@@ -28,7 +28,7 @@ export function MetricTiles({ metrics, selected, onSelect }: {
             {label}
           </span>
           <span className="ix-tile-reading">
-            <span className="ix-tile-value" data-tone={tone}>{value}</span>
+            <span className="ix-tile-value" data-tone={value === 'n/a' ? 'none' : tone}>{value}</span>
             {delta && (
               <span className="ix-delta" data-tone={delta.sign === 'up' ? 'good' : 'bad'} title={delta.title}>
                 <i data-sign={delta.sign} aria-hidden="true" />{delta.sign === 'down' && '-'}{delta.text}
