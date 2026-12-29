@@ -316,7 +316,7 @@ pub fn rank_probes_by_info_gain(candidates: &[ProbeCandidate]) -> Vec<ProbeRanki
         })
         .collect();
 
-    rankings.sort_by(|a, b| {
+    crate::stable_sort(&mut rankings, &|a, b| {
         b.info_gain_bits
             .total_cmp(&a.info_gain_bits)
             .then_with(|| a.key.cmp(&b.key))

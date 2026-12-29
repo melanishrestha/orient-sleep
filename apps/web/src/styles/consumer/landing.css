@@ -1,6 +1,33 @@
-/* ── Exact cosene.ai Storefront Layout System ──────────────────────────────── */
+/* ── Landing page layout ───────────────────────────────────────────────────── */
+
+/* System fonts scaled to the web fonts' width, so nothing rewraps when those load */
+@font-face {
+  font-family: 'Outfit Fallback';
+  src: local('Arial');
+  unicode-range: U+0020-02FF, U+2000-206F;
+  size-adjust: 99%;
+  ascent-override: 101%;
+  descent-override: 26%;
+}
+
+@font-face {
+  font-family: 'Inter Fallback';
+  src: local('Arial');
+  unicode-range: U+0020-02FF, U+2000-206F;
+  size-adjust: 107%;
+  ascent-override: 91%;
+  descent-override: 22%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html:has(.cos-page) {
+    scroll-behavior: smooth;
+  }
+}
 
 .cos-page {
+  --font-sans: 'Outfit', 'Outfit Fallback', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-ui: 'Inter', 'Inter Fallback', -apple-system, BlinkMacSystemFont, sans-serif;
   min-height: 100vh;
   color: var(--color-ink);
   font-family: var(--font-sans);
@@ -58,11 +85,11 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 28px;
-  padding: 0 12px;
+  height: 36px;
+  padding: 0 14px;
   border-radius: var(--radius-control);
   font-family: var(--font-sans);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   letter-spacing: -0.02em;
   text-decoration: none;
@@ -83,6 +110,7 @@
 }
 
 .cos-btn-ink-nav {
+  min-width: 106px;
   background: var(--button-ink-nav);
   color: #ffffff;
 }
@@ -91,11 +119,16 @@
   opacity: 0.85;
 }
 
+.cos-btn-ink-nav:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
 .cos-main {
   flex: 1;
 }
 
-/* White Editorial Hero */
+/* Hero */
 .cos-hero {
   width: 100%;
   max-width: 1440px;
@@ -121,18 +154,21 @@
 }
 
 .cos-hero-h1 {
+  max-width: 760px;
   margin: 0 0 10px;
+  text-wrap: balance;
   font-family: var(--font-sans);
   font-size: clamp(28px, calc(26px + (100vw - 640px) * 0.015), 42px);
   font-weight: 500;
   line-height: 1.24;
   letter-spacing: var(--tracking-tight-4);
-  color: #000000;
+  color: var(--color-ink);
 }
 
 .cos-hero-sub {
   margin: 0;
   max-width: 680px;
+  text-wrap: pretty;
   font-size: clamp(16px, 1.35vw, 19px);
   font-weight: 400;
   line-height: 1.38;
@@ -155,13 +191,13 @@
   align-items: center;
   justify-content: center;
   gap: 7px;
-  height: 34px;
-  padding: 0 14px;
+  height: 44px;
+  padding: 0 18px;
   border-radius: var(--radius-control);
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 500;
-  letter-spacing: var(--tracking-tight-4);
+  letter-spacing: -0.02em;
   text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
@@ -170,6 +206,7 @@
 }
 
 .cos-btn-dark {
+  min-width: 222px;
   background: var(--button-ink);
   color: #ffffff;
   box-shadow: var(--shadow-btn-dark);
@@ -194,13 +231,27 @@
   filter: brightness(0.97);
 }
 
+/* Pinned, so it shows whichever quiz button was pressed */
 .cos-error-note {
-  margin: 12px 0 0;
-  font-size: 13px;
+  position: fixed;
+  z-index: 50;
+  bottom: 20px;
+  left: 50%;
+  width: max-content;
+  max-width: calc(100vw - 40px);
+  margin: 0;
+  padding: 12px 18px;
+  transform: translateX(-50%);
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-lg);
+  background: var(--glass-pop);
+  box-shadow: var(--glass-shadow-pop);
+  backdrop-filter: var(--glass-blur);
+  font-size: 14px;
   color: var(--delta-bad);
 }
 
-/* Iconic cosene.ai Metallic Gradient Stage + Elevated Studio Window */
+/* Sample report */
 .cos-stage-section {
   width: 100%;
   max-width: 1440px;
@@ -209,14 +260,18 @@
 }
 
 .cos-stage-backdrop {
-  padding: clamp(18px, 3vw, 42px);
+  padding: clamp(8px, 1.6vw, 20px);
   border-radius: var(--radius-lg);
+}
+
+.cos-stage-backdrop .or-report {
+  max-width: none;
 }
 
 /* Editorial Sections */
 .cos-section {
   width: 100%;
-  scroll-margin-top: calc(var(--site-bar) + 1px);
+  scroll-margin-top: calc(var(--site-bar) + 24px);
   max-width: 1440px;
   margin: 0 auto;
   padding: 0 var(--gutter) 56px;
@@ -224,9 +279,6 @@
 
 .cos-eyebrow {
   margin: 0 0 8px;
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 500;
@@ -235,25 +287,15 @@
   color: var(--color-muted);
 }
 
-.cos-eyebrow-sq {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  background-image: var(--chrome-accent);
-  flex-shrink: 0;
-}
-
-.cos-heading-grad {
+.cos-heading {
   margin: 0;
   font-family: var(--font-sans);
   font-size: clamp(24px, 2.25vw, 30px);
   font-weight: 500;
   line-height: 1.28;
   letter-spacing: -0.025em;
-  background: linear-gradient(90deg, #353535 0%, #151414 50%, #090909 62.622%, #000000 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
+  text-wrap: balance;
+  color: var(--color-ink);
 }
 
 /* 2-Column Asymmetric Numbered Workflow */
@@ -335,20 +377,25 @@
   border-bottom: 1px solid var(--color-hairline-soft);
 }
 
-.cos-table td {
+.cos-table :is(td, .cos-td-metric) {
   padding: 12px 14px;
   border-bottom: 1px solid var(--color-hairline-soft);
+  font-family: inherit;
+  font-size: inherit;
+  letter-spacing: normal;
+  text-transform: none;
   vertical-align: top;
   line-height: 1.48;
 }
 
-.cos-table tbody tr:last-child td {
+.cos-table tbody tr:last-child > * {
   border-bottom: none;
 }
 
-.cos-td-metric {
+.cos-table .cos-td-metric {
   font-weight: 600;
   color: var(--color-ink);
+  background: none;
 }
 
 .cos-td-orient {
@@ -373,7 +420,8 @@
 .cos-faq-summary {
   list-style: none;
   cursor: pointer;
-  padding: 14px 0;
+  min-height: 48px;
+  padding: 12px 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -453,7 +501,7 @@
 .cos-footer-brand {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
@@ -488,22 +536,48 @@
   }
 }
 
-@media (max-width: 720px) {
+@media (max-width: 720px), (pointer: coarse) {
+  .cos-page .cos-brand,
+  .cos-nav a,
   .cos-btn-silver,
   .cos-btn-ink-nav,
-  .cos-btn-dark,
-  .cos-btn-silver-lg,
   .cos-footer-links a {
     min-height: 44px;
   }
-  .cos-footer-links {
-    row-gap: 0;
-  }
+  .cos-nav a,
   .cos-footer-links a {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     min-width: 44px;
+    padding-inline: 8px;
+  }
+  .cos-nav,
+  .cos-footer-links {
+    gap: 0 8px;
+  }
+  .cos-footer-links {
+    margin-inline: -8px;
+  }
+}
+
+@media (max-width: 720px) {
+  .cos-hero-actions > * {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 0 12px;
+    font-size: 14px;
+  }
+  .cos-hero-actions .cos-btn-dark {
+    min-width: 190px;
+  }
+  .cos-closing .cos-btn-dark {
+    width: 100%;
+  }
+  .cos-footer-links {
+    width: calc(100% + 16px);
+    gap: 0;
+    justify-content: space-between;
   }
   .cos-nav {
     display: none;
@@ -518,9 +592,6 @@
   .cos-stage-section {
     margin: 20px auto 38px;
   }
-  .cos-stage-backdrop {
-    padding: 12px;
-  }
   .cos-section {
     padding-bottom: 40px;
   }
@@ -531,24 +602,13 @@
   .cos-faq-list {
     padding-inline: 14px;
   }
-  .cos-table :is(th, td) {
+  .cos-table :is(th, td, .cos-td-metric) {
     padding-inline: 8px;
   }
   .cos-step-row {
     grid-template-columns: 32px minmax(0, 1fr);
     gap: 10px;
   }
-}
-
-.cos-nav a:focus-visible,
-.cos-btn-silver:focus-visible,
-.cos-btn-ink-nav:focus-visible,
-.cos-btn-dark:focus-visible,
-.cos-btn-silver-lg:focus-visible,
-.cos-faq-summary:focus-visible,
-.cos-footer-links a:focus-visible {
-  outline: 2px solid var(--color-ink);
-  outline-offset: 2px;
 }
 
 .cos-faq-summary:focus-visible {

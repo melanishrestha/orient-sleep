@@ -28,10 +28,7 @@ interface ProfileSpec {
   markerY: number;
   windowStartX: number;
   windowWidth: number;
-  annotation: string;
-  metric: string;
-  calloutText: string;
-  calloutAlign: 'left' | 'right';
+  callout: string;
 }
 
 const IDEAL_PATH =
@@ -39,7 +36,7 @@ const IDEAL_PATH =
 
 const PROFILES: Record<ThermalCurveProfile, ProfileSpec> = {
   hero: {
-    title: 'CORE-PROXY THERMAL TRACE · 10 PM – 6 AM',
+    title: 'Night heat',
     path: 'M 48 64 C 84 68, 108 126, 154 138 C 194 148, 228 142, 254 118 C 270 103, 279 84, 289 84 C 302 84, 314 112, 336 122 C 364 134, 390 100, 416 74',
     areaPath:
       'M 48 64 C 84 68, 108 126, 154 138 C 194 148, 228 142, 254 118 C 270 103, 279 84, 289 84 C 302 84, 314 112, 336 122 C 364 134, 390 100, 416 74 L 416 164 L 48 164 Z',
@@ -47,13 +44,10 @@ const PROFILES: Record<ThermalCurveProfile, ProfileSpec> = {
     markerY: 84,
     windowStartX: 258,
     windowWidth: 62,
-    annotation: '3:14 AM · Thermal wake-up window',
-    metric: '+0.6°C rebound',
-    calloutText: '3:14 AM',
-    calloutAlign: 'left',
+    callout: 'Heat spike',
   },
   heat_spike: {
-    title: 'HEAT-TRAP SIGNATURE · 10 PM – 6 AM',
+    title: 'Trapped bed heat',
     path: 'M 48 62 C 80 68, 106 116, 142 126 C 172 134, 192 104, 210 78 C 216 69, 221 64, 228 65 C 244 68, 258 106, 284 114 C 322 125, 368 108, 416 72',
     areaPath:
       'M 48 62 C 80 68, 106 116, 142 126 C 172 134, 192 104, 210 78 C 216 69, 221 64, 228 65 C 244 68, 258 106, 284 114 C 322 125, 368 108, 416 72 L 416 164 L 48 164 Z',
@@ -61,13 +55,10 @@ const PROFILES: Record<ThermalCurveProfile, ProfileSpec> = {
     markerY: 65,
     windowStartX: 194,
     windowWidth: 64,
-    annotation: '1:48 AM · Trapped mattress heat spike',
-    metric: '+0.8°C microclimate rise',
-    calloutText: '1:48 AM',
-    calloutAlign: 'right',
+    callout: 'Heat spike',
   },
   rem_3am: {
-    title: 'REM THERMAL DRIFT · 10 PM – 6 AM',
+    title: 'Warm wake-up',
     path: 'M 48 64 C 86 68, 112 130, 158 140 C 204 150, 238 144, 260 116 C 272 100, 280 78, 289 78 C 301 78, 314 108, 336 122 C 364 138, 388 102, 416 74',
     areaPath:
       'M 48 64 C 86 68, 112 130, 158 140 C 204 150, 238 144, 260 116 C 272 100, 280 78, 289 78 C 301 78, 314 108, 336 122 C 364 138, 388 102, 416 74 L 416 164 L 48 164 Z',
@@ -75,13 +66,10 @@ const PROFILES: Record<ThermalCurveProfile, ProfileSpec> = {
     markerY: 78,
     windowStartX: 258,
     windowWidth: 62,
-    annotation: '3:14 AM · Thermal wake-up window',
-    metric: 'REM cooling pause',
-    calloutText: '3:14 AM',
-    calloutAlign: 'left',
+    callout: 'Wake-up risk',
   },
   delayed_onset: {
-    title: 'DELAYED CORE COOLING · 10 PM – 6 AM',
+    title: 'Slow cool-down',
     path: 'M 48 56 C 78 55, 106 58, 129 63 C 162 70, 184 126, 224 136 C 266 146, 304 140, 344 122 C 374 108, 396 90, 416 76',
     areaPath:
       'M 48 56 C 78 55, 106 58, 129 63 C 162 70, 184 126, 224 136 C 266 146, 304 140, 344 122 C 374 108, 396 90, 416 76 L 416 164 L 48 164 Z',
@@ -89,13 +77,10 @@ const PROFILES: Record<ThermalCurveProfile, ProfileSpec> = {
     markerY: 63,
     windowStartX: 78,
     windowWidth: 74,
-    annotation: '11:45 PM · Delayed 1°C core drop',
-    metric: '+65 min onset lag',
-    calloutText: '11:45 PM',
-    calloutAlign: 'right',
+    callout: 'Still warm',
   },
   flat_recovery: {
-    title: 'SHALLOW THERMAL TROUGH · 10 PM – 6 AM',
+    title: 'Shallow cooling',
     path: 'M 48 68 C 88 74, 118 108, 160 112 C 192 115, 212 104, 234 110 C 256 116, 270 100, 288 104 C 308 108, 326 114, 356 108 C 382 103, 398 96, 416 90',
     areaPath:
       'M 48 68 C 88 74, 118 108, 160 112 C 192 115, 212 104, 234 110 C 256 116, 270 100, 288 104 C 308 108, 326 114, 356 108 C 382 103, 398 96, 416 90 L 416 164 L 48 164 Z',
@@ -103,10 +88,7 @@ const PROFILES: Record<ThermalCurveProfile, ProfileSpec> = {
     markerY: 104,
     windowStartX: 236,
     windowWidth: 96,
-    annotation: '3:10 AM · Silent micro-arousal band',
-    metric: 'Shallow -0.4°C trough',
-    calloutText: '3:10 AM',
-    calloutAlign: 'left',
+    callout: 'Stays too warm',
   },
 };
 
@@ -153,53 +135,39 @@ export function ThermalCurveSvg({
   const bandFill = isDark ? 'rgba(74, 139, 199, 0.11)' : 'rgba(74, 139, 199, 0.08)';
   const bandLabelFill = isDark ? 'rgba(154, 204, 245, 0.84)' : '#284f83';
   const idealStroke = isDark ? 'rgba(108, 168, 224, 0.56)' : 'rgba(40, 79, 131, 0.52)';
-  const calloutFill = isDark ? '#141821' : '#ffffff';
-  const calloutStroke = isDark ? 'rgba(224, 134, 89, 0.75)' : 'rgba(168, 74, 28, 0.58)';
   const calloutTextColor = isDark ? '#f7f7f7' : '#0a0a0a';
   const guideStroke = isDark ? 'rgba(224, 134, 89, 0.55)' : 'rgba(168, 74, 28, 0.45)';
   const markerRingStroke = isDark ? '#0b0d12' : '#ffffff';
-  const metricTextColor = isDark ? '#e08659' : 'var(--accent-ember)';
 
   // Align the warm ember gradient stop dynamically to the actual disruption hour
   const peakPct = Math.max(14, Math.min(86, Math.round(((spec.markerX - 48) / 368) * 100)));
   const prePeakPct = Math.max(4, peakPct - 18);
   const postPeakPct = Math.min(96, peakPct + 20);
 
-  const labelBoxWidth = 72;
-  const labelBoxHeight = 22;
-  const labelBoxX =
-    spec.calloutAlign === 'right'
-      ? Math.min(spec.markerX + 14, 416 - labelBoxWidth)
-      : Math.max(spec.markerX - labelBoxWidth - 14, 52);
-  const labelBoxY = Math.max(spec.markerY - 32, 16);
-  const stemStartX =
-    spec.calloutAlign === 'right' ? labelBoxX : labelBoxX + labelBoxWidth;
-  const stemStartY = labelBoxY + labelBoxHeight / 2;
-
   return (
     <div
       className={`os-curve-frame ${isDark ? 'os-curve-frame-dark' : 'os-curve-frame-light'} ${className}`.trim()}
       role="img"
-      aria-label={`Overnight core-proxy temperature curve from 10 PM to 6 AM showing ${spec.annotation}`}
+      aria-label={`Example overnight temperature curve from 10 PM to 6 AM. ${spec.title}: ${spec.callout}.`}
     >
       <div className="os-curve-header">
-        <span className="os-curve-title" style={{ color: headerMutedText }}>
+        <span className="os-curve-title" style={{ color: headerMutedText, textTransform: 'uppercase' }}>
           {spec.title}
         </span>
         <span className="os-curve-legend" style={{ color: headerMutedText }}>
           <span className="os-curve-legend-item">
             <span className="os-curve-swatch-actual" aria-hidden="true" />
-            Core-proxy
+            Example night
           </span>
           <span className="os-curve-legend-item">
             <span className="os-curve-swatch-ideal" aria-hidden="true" />
-            Ideal -1°C
+            Ideal
           </span>
         </span>
       </div>
 
       <svg
-        viewBox="0 0 440 198"
+        viewBox="0 18 440 172"
         className="os-curve-svg"
         xmlns="http://www.w3.org/2000/svg"
       >
@@ -237,21 +205,20 @@ export function ThermalCurveSvg({
           x="48"
           y="124"
           width="368"
-          height="32"
+          height="40"
           rx="4"
           fill={bandFill}
         />
         <text
-          x="56"
-          y="151.5"
-          textAnchor="start"
+          x="409"
+          y="159"
+          textAnchor="end"
           fill={bandLabelFill}
           fontSize="8.5"
           fontFamily="var(--font-mono)"
           fontWeight="500"
-          letterSpacing="0.09em"
         >
-          DEEP COOLING ZONE
+          Cool zone
         </text>
 
         {/* Subtle ember disruption window highlight */}
@@ -293,7 +260,7 @@ export function ThermalCurveSvg({
           fontWeight="500"
           style={TABULAR_NUMS_STYLE}
         >
-          -1.0°
+          -1°C
         </text>
 
         {/* Soft area wash under curve */}
@@ -333,16 +300,6 @@ export function ThermalCurveSvg({
           strokeDasharray="2 3"
         />
 
-        {/* Sightline connector from callout pill to peak */}
-        <line
-          x1={stemStartX}
-          y1={stemStartY}
-          x2={spec.markerX}
-          y2={spec.markerY}
-          stroke={guideStroke}
-          strokeWidth="1"
-        />
-
         {/* Glowing ember disruption marker */}
         <circle
           cx={spec.markerX}
@@ -361,32 +318,22 @@ export function ThermalCurveSvg({
           filter={`url(#${glowId})`}
         />
 
-        {/* Inline time pill near peak */}
-        <g>
-          <rect
-            x={labelBoxX}
-            y={labelBoxY}
-            width={labelBoxWidth}
-            height={labelBoxHeight}
-            rx={labelBoxHeight / 2}
-            fill={calloutFill}
-            stroke={calloutStroke}
-            strokeWidth="1"
-          />
-          <text
-            x={labelBoxX + labelBoxWidth / 2}
-            y={labelBoxY + 14.5}
-            textAnchor="middle"
-            fill={calloutTextColor}
-            fontSize="10"
-            fontFamily="var(--font-mono)"
-            fontWeight="600"
-            letterSpacing="0.01em"
-            style={TABULAR_NUMS_STYLE}
-          >
-            {spec.calloutText}
-          </text>
-        </g>
+        {/* Label sits above the peak, with a halo so the grid never cuts through it */}
+        <text
+          x={spec.markerX}
+          y={spec.markerY - 16}
+          textAnchor="middle"
+          fill={calloutTextColor}
+          stroke={isDark ? '#0b0d12' : '#fbf3ef'}
+          strokeWidth="3"
+          strokeLinejoin="round"
+          paintOrder="stroke"
+          fontSize="10"
+          fontFamily="var(--font-sans)"
+          fontWeight="700"
+        >
+          {spec.callout}
+        </text>
 
         {/* X-axis mono timestamps */}
         {TIME_TICKS.map((tick) => (
@@ -414,24 +361,6 @@ export function ThermalCurveSvg({
           </g>
         ))}
       </svg>
-
-      <div className="os-curve-callout">
-        <span
-          className="os-curve-badge"
-          style={{ color: calloutTextColor, ...TABULAR_NUMS_STYLE }}
-        >
-          <span className="os-curve-badge-dot" aria-hidden="true" />
-          {spec.annotation}
-        </span>
-        <span
-          className="os-curve-metric"
-          style={{ color: metricTextColor, ...TABULAR_NUMS_STYLE }}
-        >
-          {spec.metric}
-        </span>
-      </div>
     </div>
   );
 }
-
-export default ThermalCurveSvg;

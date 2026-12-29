@@ -28,5 +28,3 @@ export function OrientMark({ size = 20, className }: OrientMarkProps) {
     </svg>
   );
 }
-
-export default OrientMark;

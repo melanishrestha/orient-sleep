@@ -69,22 +69,6 @@ export interface OfferSummary {
 
 export type CheckStatus = 'pending' | 'passed' | 'failed';
 
-export interface CheckoutApplyResponse {
-  valid?: boolean;
-  ok?: boolean;
-  redeemed?: boolean;
-  code?: string;
-  offer_id?: string | null;
-  attempt_id?: string | null;
-  list_price_cents?: number;
-  discount_cents?: number;
-  final_price_cents?: number;
-  reason?: string;
-  error?: string;
-  message?: string;
-  offer?: Partial<OfferSummary>;
-}
-
 export interface SrmCheck {
   observed: number[];
   expected?: number[];
@@ -256,8 +240,6 @@ export interface StepDropoffRow {
   friction_label?: string;
 }
 
-export type FunnelStepRow = StepDropoffRow;
-
 export interface OnboardingSummary {
   median_quiz_seconds: number;
   biggest_drop_step: string;
@@ -339,10 +321,232 @@ export interface LiveTelemetry {
   stripe_webhooks: Array<{ outcome: string; count: number; observed_at: number }>;
 }
 
+// ---------------------------------------------------------------------------
+// Onboarding section. Rates and shares are fractions from 0 to 1, `_pp` is percentage points,
+// `_ms` is milliseconds. A value is null until its `status` is 'ready'.
+// ---------------------------------------------------------------------------
+
+export type OnboardingStatus = 'pending' | 'ready';
+export type OnboardingVerdict = 'higher' | 'lower' | 'no_clear_difference';
+
+export interface OnboardingShare {
+  count: number;
+  n: number;
+  status: OnboardingStatus;
+  rate: number | null;
+  ci_low: number | null;
+  ci_high: number | null;
+}
+
+export interface OnboardingSpread {
+  n: number;
+  status: OnboardingStatus;
+  p25_ms: number | null;
+  median_ms: number | null;
+  p75_ms: number | null;
+  p90_ms: number | null;
+}
+
+/** `group` minus `reference`. An association, not a cause. */
+export interface OnboardingComparison {
+  status: OnboardingStatus;
+  group: OnboardingShare;
+  reference: OnboardingShare;
+  diff_pp: number | null;
+  ci_low_pp: number | null;
+  ci_high_pp: number | null;
+  q_value: number | null;
+  verdict: OnboardingVerdict | null;
+}
+
+export interface OnboardingQuestionRef {
+  step_index: number;
+  number: string;
+  question_key: string;
+  branch_key: string;
+  title: string;
+}
+
+export interface OnboardingFinding {
+  kind: 'quiz_leak' | 'stall' | 'best_question' | 'channel_leak' | 'behaviour_signal';
+  subject_key: string | null;
+  subject_label: string | null;
+  /** Step key for `channel_leak`, test name for `behaviour_signal`. */
+  segment_key: string | null;
+  value: number | null;
+  ci_low: number | null;
+  ci_high: number | null;
+  unit: 'share' | 'bits_per_minute' | 'pp';
+  n: number;
+  min_n: number;
+  status: OnboardingStatus;
+  /** False with status 'ready' means enough data and nothing found. */
+  detected: boolean;
+}
+
+export interface OnboardingArrivalSlot {
+  index: number;
+  starts: number;
+  finished: OnboardingShare;
+}
+
+export interface OnboardingReport {
+  minimums: { group: number; arrival_cell: number; path: number; arrival_pattern: number };
+  basis: {
+    attempts: number;
+    people: number;
+    extra_attempts_excluded: number;
+    in_progress: number;
+    finished: number;
+    claimed: number;
+    mature_offers: number;
+    bought_7d: number;
+  };
+  findings: OnboardingFinding[];
+  landing: {
+    recorded: boolean;
+    recorded_since: number | null;
+    views: number;
+    started: OnboardingShare;
+  };
+  survival: Array<{
+    /** 'all' or a Q2 branch key. */
+    branch_key: string;
+    starts: number;
+    points: Array<{
+      /** 'q1' to 'q7', 'finished', 'claimed'. */
+      key: string;
+      still_in: OnboardingShare;
+      time_to_reach: OnboardingSpread;
+    }>;
+  }>;
+  hesitation: Array<{
+    question: OnboardingQuestionRef;
+    everyone: OnboardingSpread;
+    buyers: OnboardingSpread;
+    non_buyers: OnboardingSpread;
+    slow_above_ms: number | null;
+    claim_slow_vs_fast: OnboardingComparison;
+    buy_slow_vs_fast: OnboardingComparison;
+  }>;
+  second_thoughts: {
+    people: OnboardingShare;
+    questions: Array<{
+      question: OnboardingQuestionRef;
+      changed: OnboardingShare;
+      top_switch: { from_label: string; to_label: string; count: number } | null;
+      claim_changed_vs_kept: OnboardingComparison;
+      buy_changed_vs_kept: OnboardingComparison;
+    }>;
+  };
+  pace: {
+    n: number;
+    min_n: number;
+    status: OnboardingStatus;
+    groups: Array<{
+      key: 'fast' | 'steady' | 'slow';
+      from_ms: number | null;
+      to_ms: number | null;
+      people: number;
+      claimed: OnboardingShare;
+      bought: OnboardingShare;
+    }>;
+    claim_slow_vs_fast: OnboardingComparison;
+    buy_slow_vs_fast: OnboardingComparison;
+  };
+  question_value: Array<{
+    question: OnboardingQuestionRef;
+    rank: number | null;
+    median_ms: number | null;
+    left_here: OnboardingShare;
+    n: number;
+    min_n: number;
+    status: OnboardingStatus;
+    answers_compared: number;
+    measured_bits: number | null;
+    noise_bits: number | null;
+    signal_bits: number | null;
+    bits_per_minute: number | null;
+    q_value: number | null;
+    signal_proven: boolean;
+    advice: 'keep' | 'shorten' | 'move_later' | null;
+  }>;
+  paths: {
+    n: number;
+    min_n: number;
+    status: OnboardingStatus;
+    /** Columns 0 to 5: start, Q1 answer, Q2 answer, quiz, claim, purchase. */
+    nodes: Array<{ id: string; column: number; label: string; count: number }>;
+    links: Array<{ from: string; to: string; count: number }>;
+    top_paths: Array<{ node_ids: string[]; count: number; share: number }>;
+  };
+  channels: Array<{
+    channel: string;
+    starts: number;
+    steps: Array<{
+      /** 'landing', 'q1' to 'q7', 'claim'. */
+      step_key: string;
+      left: OnboardingShare;
+      vs_others_pp: number | null;
+      vs_others_low_pp: number | null;
+      vs_others_high_pp: number | null;
+      q_value: number | null;
+      verdict: OnboardingVerdict | null;
+    }>;
+    worst_step_key: string | null;
+  }>;
+  gaps: Array<{
+    key: 'quiz_to_claim' | 'claim_to_checkout' | 'checkout_to_paid';
+    from: string;
+    to: string;
+    moved_on: OnboardingShare;
+    stalled: number;
+    still_open: number;
+    time: OnboardingSpread;
+    /** The last bucket has no upper edge. */
+    buckets: Array<{ up_to_ms: number | null; count: number }>;
+  }>;
+  arrivals: {
+    timezone: string;
+    timezone_label: string;
+    n: number;
+    min_n: number;
+    status: OnboardingStatus;
+    pattern_p_value: number | null;
+    follows_clock: boolean | null;
+    /** Set only when `follows_clock` is true. */
+    busiest_hour: number | null;
+    hours: OnboardingArrivalSlot[];
+    /** Monday is 0. */
+    days: OnboardingArrivalSlot[];
+    cells: Array<{
+      day: number;
+      hour: number;
+      starts: number;
+      n: number;
+      finish_rate: number | null;
+      status: OnboardingStatus;
+    }>;
+  };
+}
+
+/** Observed activity on one UTC calendar day; quiet days are zeros. */
+export interface DailyPoint {
+  /** ISO date, YYYY-MM-DD (UTC). */
+  day: string;
+  visits: number;
+  quiz_completed: number;
+  offers: number;
+  orders: number;
+  net_revenue_cents: number;
+}
+
 export interface TeamReport {
   scope: Scope;
   generated_at: number;
   kpis: TeamKpis;
+  /** First observed day through the report date, oldest first; empty when nothing has happened. */
+  daily: DailyPoint[];
   srm: {
     arm_split: SrmCheck;
     random_price_split: SrmCheck;
@@ -366,9 +570,142 @@ export interface TeamReport {
   };
   policy_summary: PolicySegmentAllocation[];
   funnel_dropoff: FunnelDropoffReport;
+  onboarding: OnboardingReport;
   ad_attribution: AdAttributionRow[];
   hot_leads: HotLeadRow[];
   telemetry?: LiveTelemetry;
+  proof: ProofReport;
+}
+
+/** `result` is null, and `more_needed` above zero, until every compared group has `min_sample` people. */
+export interface ProofGate<T> {
+  status: 'pending' | 'ready';
+  n: number;
+  more_needed: number;
+  result: T | null;
+}
+
+export type ProofStabilityLabel = 'holds_up' | 'not_stable_yet';
+
+export interface ProofStability {
+  status: 'pending' | 'ready';
+  more_needed: number;
+  first_half_pp: number | null;
+  second_half_pp: number | null;
+  channels_checked: number;
+  channels_agreeing: number;
+  label: ProofStabilityLabel | null;
+}
+
+/** Random-price people only. Dates are ISO 8601 in UTC. */
+export interface ProofReport {
+  randomization: CheckStatus;
+  min_sample: number;
+  clock: ProofGate<{
+    percent: number;
+    expected_at: string | null;
+    with_q2_percent: number;
+    with_q2_expected_at: string | null;
+    answers_total: number;
+    answers_settled: number;
+    proven: number;
+    likely: number;
+    could_be_luck: number;
+    holdout_people_per_day: number;
+    waiting_to_mature: number;
+    planned_effect_pp: number;
+  }>;
+  answers: Array<ProofGate<{
+    lift_pp: number;
+    ci_low_pp: number;
+    ci_high_pp: number;
+    p_value: number;
+    q_value: number;
+    verdict: 'proven' | 'likely' | 'could_be_luck' | 'no_large_difference' | 'no_difference_yet';
+    daily_q_value: number;
+    daily_low_pp: number | null;
+    daily_high_pp: number | null;
+    faded: boolean;
+    settled: boolean;
+    progress_pct: number;
+    more_people: number;
+    expected_at: string | null;
+    more_people_at_current_effect: number | null;
+    stability: ProofStability;
+  }> & {
+    question_key: string;
+    branch_key: string;
+    answer_index: number;
+    subject: string;
+    used_for_pricing: boolean;
+  }>;
+  discount_response: Array<ProofGate<{
+    buy_rate_300: number;
+    buy_rate_600: number;
+    buy_rate_1000: number;
+    uplift_pp: number;
+    ci_low_pp: number;
+    ci_high_pp: number;
+    q_value: number;
+    need: 'needs_discount' | 'lift_not_worth_it' | 'buys_anyway' | 'rarely_buys' | 'not_clear_yet';
+    best_discount_cents: number;
+    best_is_clear: boolean;
+  }> & { question_key: string; answer_index: number; subject: string }>;
+  group_pricing: Array<ProofGate<{
+    one_price_cents_per_100_offers: number;
+    by_group_cents_per_100_offers: number;
+    gain_cents_per_100_offers: number;
+    ci_low_cents: number;
+    ci_high_cents: number;
+    gain_is_clear: boolean;
+  }> & { question_key: string }>;
+  questions: Array<ProofGate<{
+    unique_share_pct: number | null;
+    unique_low_pct: number | null;
+    unique_high_pct: number | null;
+    alone_share_pct: number | null;
+    q_value: number;
+    most_similar_question: string | null;
+    similarity_pct: number | null;
+    lost_pct: number | null;
+    loses_more_than_others: boolean;
+    verdict: 'keep' | 'shorten' | 'kept_for_pricing' | 'candidate_to_cut' | 'not_clear_yet';
+  }> & { question_key: string; used_for_pricing: boolean; people_reached: number; people_lost: number }>;
+  shortest_quiz: ProofGate<{ question_keys: string[]; signal_kept_pct: number }> & { target_pct: number };
+  combinations: {
+    status: 'pending' | 'ready';
+    n: number;
+    more_needed: number;
+    tested: number;
+    survived: number;
+    top: Array<{
+      subject: string;
+      n: number;
+      lift_pp: number;
+      ci_low_pp: number;
+      ci_high_pp: number;
+      best_single_pp: number;
+      q_value: number;
+      survives: boolean;
+      stability: ProofStability;
+    }>;
+  };
+  findings: Array<{
+    kind:
+      | 'answer_predicts_buying'
+      | 'needs_discount'
+      | 'group_pricing_gain'
+      | 'combination_predicts_buying'
+      | 'question_worth_keeping'
+      | 'shortest_quiz'
+      | 'question_to_cut';
+    subject: string;
+    effect: number;
+    unit: 'pp' | 'cents_per_100_offers' | 'pct_of_signal';
+    strength: 'proven' | 'likely' | 'suggestive';
+    n: number;
+    stability: ProofStabilityLabel | null;
+  }>;
 }
 
 export interface TeamAiMemoResponse {

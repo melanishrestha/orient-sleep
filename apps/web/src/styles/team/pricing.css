@@ -1,14 +1,98 @@
-.ci-arm-card {
-  display: grid;
-  gap: 10px;
+/* Pricing sits on the Insights panes (insights.css). Each section is the pane, so a chart inside draws none. */
+
+.px .ix-section .ix-chart::before { content: none; }
+
+/* The tooltip shows this reading; in flow it would wrap the head and shift the chart on hover */
+.px .ix-reading {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
+
+.px-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 28px 40px;
+}
+
+.px .ci-more { margin-top: 8px; }
+
+.px-missing {
+  display: grid;
+  justify-items: center;
+  padding-top: 8px;
+}
+
+.px-action { margin-left: auto; }
+
+/* Same width idle and busy, so the button never jumps under the cursor */
+.px-update {
+  min-width: 142px;
+  height: 36px;
+  transition: filter 140ms ease, transform 90ms ease;
+}
+
+.px-update:active:not([aria-disabled='true']) { transform: scale(0.97); }
+
+.px-update[aria-disabled='true'] {
+  cursor: progress;
+  filter: brightness(1.7);
+}
+
+/* The two groups */
 
 .ci-arms {
-  gap: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px 40px;
 }
 
-.ci-arm-card + .ci-arm-card {
-  border-left: var(--section-edge);
+.ci-arm-card {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  min-width: 0;
+  padding: 0;
+}
+
+.ci-arm-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.ci-arm-head h2 {
+  margin: 0;
+  color: #1b1c22;
+  font: 600 14px/20px var(--font-ui);
+}
+
+.ci-arm-card > .ci-need { justify-self: center; }
+.ci-arm-card > .ci-more { margin-top: -4px; }
+
+.ci-arm-metrics {
+  display: grid;
+  grid-template-columns: 1.5fr 1fr 1fr;
+  gap: 8px 16px;
+}
+
+.ci-arm-metrics .ci-kpi-val,
+.ci-arm-sub {
+  font-family: var(--font-ui);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.ci-arm-sub {
+  color: var(--color-ink);
+  font-size: 19px;
+  line-height: 26px;
 }
 
 .ci-arm-metrics .ci-bar-track {
@@ -16,122 +100,276 @@
   margin-top: 6px;
 }
 
-.ci-rate,
-.ci-net {
-  display: inline-grid;
-  justify-items: end;
+.ci-split-bar {
+  display: flex;
+  gap: 2px;
+  height: 10px;
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.ci-split-bar i { flex: 0 1 0; }
+
+.px-mix-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  margin-top: 6px;
+  color: var(--color-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.px-mix-key span {
+  display: inline-flex;
+  align-items: center;
   gap: 4px;
+  white-space: nowrap;
 }
 
-.ci-rate .ci-bar-track {
+.px-mix-key i {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+}
+
+.px-mix-key strong {
+  color: var(--color-ink);
+  font-weight: 600;
+}
+
+/* Day picker and that day's profit */
+
+.px-day {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px 20px;
+  margin-top: 12px;
+}
+
+.px-stepper {
+  display: flex;
+  align-items: center;
+  border-radius: 12px;
+  background: var(--glass-control);
+  box-shadow: var(--shadow-btn-light);
+}
+
+.px-stepper output {
+  display: grid;
+  flex: 1;
+  align-content: center;
+  min-height: 44px;
+  min-width: 84px;
+  text-align: center;
+  color: var(--color-muted);
+  font-size: 11px;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.px-stepper strong {
+  color: var(--color-ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.px-stepper button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--color-ink);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 120ms ease;
+}
+
+.px-stepper button:active:not([aria-disabled='true']) { background: rgb(15 23 42 / 10%); }
+
+.px-stepper button[aria-disabled='true'] {
+  cursor: default;
+  opacity: 0.28;
+}
+
+.px-stepper button i {
+  width: 8px;
+  height: 8px;
+  border: solid currentColor;
+  border-width: 1.75px 1.75px 0 0;
+  transform: translateX(-2px) rotate(45deg);
+}
+
+.px-stepper button i[data-dir='back'] { transform: translateX(2px) rotate(225deg); }
+
+@media (hover: hover) {
+  .px-stepper button:not([aria-disabled='true']):hover { background: rgb(15 23 42 / 5%); }
+}
+
+.px-profit {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) 58px;
+  gap: 4px 10px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.px-profit > div,
+.px-profit dd { display: contents; }
+
+.px-profit dt { color: var(--color-muted); }
+
+.px-profit .ci-bar-track {
+  align-self: center;
+  width: 100%;
+}
+
+.px-profit .ci-bar-fill { transition: width 200ms var(--ease-serene); }
+
+.px-profit :is(dd > strong, dd > span:last-child) {
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.px-caption {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 11px;
+  text-align: right;
+}
+
+/* Tables */
+
+.ci-pricing-table { font-family: var(--font-ui); }
+
+.ci-pricing-table th { background: none; }
+
+.ci-pricing-table :is(th, td) { padding: 10px 14px 10px 0; }
+.ci-pricing-table :is(th, td):last-child { padding-right: 0; }
+
+.ci-pricing-table strong {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.px-rate { width: 13%; }
+
+.px-rate .ci-bar-track {
+  width: 100%;
+  height: 8px;
+  margin-top: 4px;
+  border-radius: 3px;
+}
+
+.px-rate[data-best] .ci-bar-fill { background: #16a34a; }
+
+.px-buyers .ci-discount-mix { min-width: 168px; }
+.px-buyers .px-mix-key { flex-wrap: nowrap; justify-content: space-between; gap: 6px; font-size: 11px; }
+.px-best { width: 176px; }
+:is(.px-best, .px-none) .ci-need { justify-items: start; }
+
+.px-whatif { table-layout: fixed; }
+.px-whatif th:first-child { width: 18%; }
+.ci-pricing-table .px-vs {
+  width: 112px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.px-net > .ci-net-range {
+  display: inline-block;
+  width: calc(100% - 64px);
+  vertical-align: middle;
+}
+
+.px-net > strong {
+  display: inline-block;
   width: 64px;
-}
-
-.ci-net {
-  min-width: 190px;
+  text-align: right;
 }
 
 .ci-net-range {
+  --tone: #526a86;
   position: relative;
-  width: 100%;
-  height: 10px;
+  height: 18px;
   background: linear-gradient(var(--color-hairline-soft), var(--color-hairline-soft)) center / 100% 1px no-repeat;
 }
 
-.ci-net-range i,
-.ci-net-range b {
+.ci-net-range[data-smart] { --tone: var(--report-blue); }
+
+.ci-net-range :is(i, b) {
   position: absolute;
   top: 50%;
   transform: translateY(-50%);
-  border-radius: var(--radius-pill);
 }
 
 .ci-net-range i {
-  height: 4px;
-  background: var(--report-blue);
-  opacity: 0.35;
+  height: 14px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--tone) 34%, transparent);
 }
 
 .ci-net-range b {
-  width: 8px;
-  height: 8px;
-  margin-left: -4px;
-  background: var(--color-ink);
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  border: 1.5px solid #fff;
+  border-radius: 50%;
+  background: var(--tone);
 }
 
 .ci-overlap {
   margin: 0;
-  padding: 10px 16px;
   color: var(--color-muted);
   font-size: 12px;
 }
 
-.ci-pricing-table .ci-need { justify-items: end; }
+/* Before either group has enough people */
 
-.ci-toast > .ci-more { flex-basis: 100%; }
-
-.ci-arm-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-}
-
-.ci-arm-card > .ci-pill {
-  justify-self: start;
-}
-
-.ci-arm-metrics {
+.px-waiting ul {
   display: grid;
-  align-items: start;
-  grid-template-columns: 1.25fr 1fr 1fr;
-  gap: 8px;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
-.ci-arm-sub {
-  font-size: 16px;
+.px-waiting li {
+  display: grid;
+  grid-template-columns: 124px minmax(0, 1fr) 52px;
+  align-items: center;
+  gap: 12px;
+  min-height: 40px;
+  font-size: 13px;
+}
+
+.px-waiting .ci-bar-track {
+  width: 100%;
+  height: 12px;
+}
+
+.px-waiting li strong {
+  text-align: right;
   font-weight: 600;
-  color: var(--color-ink);
-  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
 }
 
-.ci-discount-mix .mono {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 10px;
-  margin-top: 6px;
-  font-size: 11px;
+.px-waiting small {
+  color: var(--color-muted);
+  font-size: 12px;
+  font-weight: 400;
 }
 
-.ci-discount-mix span {
-  white-space: nowrap;
-}
+@container ix (max-width: 860px) {
+  .px-pair { grid-template-columns: minmax(0, 1fr); }
 
-.ci-split-bar {
-  display: flex;
-  height: 9px;
-  border-radius: var(--radius-pill);
-  overflow: hidden;
-}
-
-.ci-split-bar > :first-child { background: var(--report-blue); }
-.ci-split-bar > :nth-child(2) { background: #078eac; }
-.ci-split-bar > :last-child { background: #cc457f; }
-
-.ci-pricing-table :is(th, td) {
-  padding-inline: 12px;
-}
-
-@media (width > 1150px) {
-  .ci-pricing-table :is(th, td):first-child { padding-left: 16px; }
-  .ci-pricing-table :is(th, td):last-child { padding-right: 16px; }
-}
-
-.ci-pricing-table .ci-muted { font-size: 11.5px; }
-.ci-pricing-table .ci-discount-mix { width: 168px; }
-.ci-pricing-table .ci-discount-mix .mono { justify-content: space-between; gap: 2px; }
-
-@media (max-width: 1150px) {
   .ci-pricing-table thead {
     position: absolute;
     width: 1px;
@@ -141,59 +379,70 @@
   }
 
   .ci-pricing-table,
-  .ci-pricing-table tbody {
-    display: block;
-  }
+  .ci-pricing-table tbody { display: block; }
 
-  .ci-pricing-table tr {
+  .ci-pricing-table tbody tr {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px 24px;
-    padding: 14px 16px;
+    gap: 10px 16px;
+    padding: 14px 0;
   }
 
   .ci-pricing-table tr + tr { border-top: 1px solid var(--color-hairline-soft); }
 
   .ci-pricing-table tbody tr td {
-    padding: 0;
-    border: none;
-    white-space: normal;
+    width: auto;
     min-width: 0;
-  }
-
-  .ci-pricing-table td:first-child {
-    grid-column: 1 / -1;
-    margin-bottom: 4px;
-  }
-
-  .ci-pricing-table td[data-label] {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+    padding: 0;
+    border: 0;
   }
 
   .ci-pricing-table td[data-label]::before {
     content: attr(data-label);
     color: var(--color-muted);
-    font: 500 12px/1.4 var(--font-ui);
-    text-align: left;
+    font: 400 12px/18px var(--font-ui);
   }
+
+  .px-buyers tbody tr { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .px-buyers td:not(.px-rate) { grid-column: 1 / -1; }
+  .px-rate::before { margin-right: 6px; }
+  .px-buyers .ci-discount-mix { margin-top: 4px; }
+  .px-buyers .px-mix-key { justify-content: flex-start; gap: 14px; font-size: 12px; }
+
+  .px-best {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .px-whatif tbody tr { grid-template-columns: minmax(0, 1fr) auto; }
+  .px-net { grid-row: 2; grid-column: 1 / -1; }
+  .px-none { grid-column: 1 / -1; }
+  .ci-pricing-table tbody tr .px-vs {
+    width: auto;
+    white-space: nowrap;
+  }
+
+  .px-vs::before { margin-right: 8px; }
+  .px-best::before { flex: none; }
 }
 
-@media (max-width: 660px), (min-width: 821px) and (max-width: 920px) {
-  .ci-pricing-table tr { grid-template-columns: minmax(0, 1fr); }
+@container ix (max-width: 640px) {
+  .ci-arms { grid-template-columns: minmax(0, 1fr); }
+  .ci-arm-card + .ci-arm-card { padding-top: 18px; border-top: var(--section-edge); }
+}
+
+@container ix (max-width: 460px) {
+  .px-action,
+  .px-update { width: 100%; }
+  .ci-arm-metrics { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .px-day { grid-template-columns: minmax(0, 1fr); }
+  .px-stepper { justify-content: space-between; }
 }
 
 @media (max-width: 1080px) {
-  .ci-arm-card + .ci-arm-card {
-    border-left: 0;
-    border-top: var(--section-edge);
-  }
+  .px-update { height: 44px; }
 }
 
-@media (max-width: 640px) {
-  .ci-arm-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ci-arm-metrics .ci-kpi-val { font-size: 22px; }
-  .ci-arm-metrics > :first-child { grid-column: 1 / -1; }
+@media (prefers-reduced-motion: reduce) {
+  .px :is(.px-update, .px-stepper button, .ci-bar-fill) { transition: none; }
 }

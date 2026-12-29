@@ -11,6 +11,8 @@ export function RankedBars({ rows, label, picked, onPick }: {
   onPick?: (index: number) => void;
 }) {
   const largest = Math.max(...rows.map((row) => row.value)) || 1;
+  // An empty note keeps every value in the same column.
+  const noted = rows.some((row) => row.note);
   return (
     <ul className="ix-rank" aria-label={label}>
       {rows.map((row, i) => {
@@ -18,7 +20,7 @@ export function RankedBars({ rows, label, picked, onPick }: {
           <>
             <span className="ix-rank-label">{row.label}</span>
             <span className="ix-rank-track" aria-hidden="true"><i /></span>
-            <span className="ix-rank-value">{row.text ?? fmtInt(row.value)}{row.note && <small>{row.note}</small>}</span>
+            <span className="ix-rank-value">{row.text ?? fmtInt(row.value)}{noted && <small>{row.note}</small>}</span>
           </>
         );
         return (

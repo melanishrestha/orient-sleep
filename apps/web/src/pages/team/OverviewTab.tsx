@@ -1,4 +1,4 @@
-import { useState, type Dispatch, type SetStateAction } from 'react';
+import { useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { AdAttributionRow, IntentSignalRow, Scope, TeamReport, TeamTab } from '../../api/types';
 import { ConfidenceWhisker } from '../../components/ConfidenceWhisker';
 import { FunnelShape } from '../../components/insights/FunnelShape';
@@ -9,15 +9,12 @@ import { RankedBars, type RankedRow } from '../../components/insights/RankedBars
 import { SignalBars, signalKey } from '../../components/insights/SignalBars';
 import { Details, NeedMore } from './Plain';
 import {
-  adIsZeroCac,
-  adReadable,
   adVerdict,
   BRANCH_LABELS,
+  channelName,
   displayTag,
   fmtInt,
-  fmtLatency,
   fmtP,
-  fmtPct,
   fmtPeople,
   fmtPoints,
   fmtRate,
@@ -27,6 +24,8 @@ import {
   onboardingFindings,
   RANDOM_GROUP,
   TOO_EARLY,
+  topPaidAd,
+  worstQuestion,
   type IntentSort,
 } from './shared';
 
@@ -46,7 +45,6 @@ interface Props {
   refreshing: boolean;
   handleSimulateStep: () => Promise<void>;
   handleManualRefit: () => Promise<void>;
-  onRefresh: () => void;
 }
 
 export function OverviewTab({
@@ -63,9 +61,11 @@ export function OverviewTab({
   refreshing,
   handleSimulateStep,
   handleManualRefit,
-  onRefresh,
 }: Props) {
+  // aria-disabled, not disabled: the button keeps focus, so it can be pressed again from the keyboard.
+  const blocked = busyAction || refreshing;
   const [expanded, setExpanded] = useState(false);
+  const signalsPane = useRef<HTMLElement>(null);
   const [metricId, setMetricId] = useState('profit');
   const { intent_leaderboard: signals, kpis, bandit_comparison: comparison } = rep;
   const { random_holdout: holdout } = comparison;
@@ -110,13 +110,9 @@ export function OverviewTab({
   const topSignals = rankedSignals.slice(0, PREVIEW_ROWS).sort((a, b) => b.lift_pp - a.lift_pp);
   const topSig = rankedSignals.find((row) => row.lift_pp > 0);
 
-  const found = onboardingFindings(rep);
-  const { leak, drop, slow, dropName, slowName, highName, lowName } = found;
-  const rankedAds = rep.ad_attribution
-    .filter((a) => a.visits > 0 && a.max_cac_cents != null && adReadable(rep, a))
-    .sort((a, b) => (b.max_cac_cents ?? 0) - (a.max_cac_cents ?? 0));
-  const topAd = rankedAds[0];
-  const zeroCacAd = rankedAds.find(adIsZeroCac);
+  const { leak, highName, lowName } = onboardingFindings(rep);
+  const worst = worstQuestion(rep);
+  const topAd = topPaidAd(rep);
   const pauseAd = rep.ad_attribution.find((a) => adVerdict(rep, a) === 'pause');
   const perVisit = (a: AdAttributionRow) => `${fmtUsd(a.max_cac_cents ?? NaN)}/visit`;
 
@@ -125,37 +121,11 @@ export function OverviewTab({
     : kpis.total_orders > 0
       ? `${fmtInt(kpis.total_orders)} ${scope === 'real' ? 'live' : 'simulated'} ${kpis.total_orders === 1 ? 'order' : 'orders'} (${fmtUsd(kpis.total_net_revenue_cents)})`
       : TOO_EARLY;
-  const channelNote = zeroCacAd
-    ? `${displayTag(zeroCacAd.source)} brings free traffic at ${perVisit(zeroCacAd)}.`
-    : topAd
-      ? `${displayTag(topAd.source)} leads channels at ${perVisit(topAd)}.`
-      : 'Share a link to rank channel value.';
-  const workingDetail = topSig
-    ? `${topSig.fdr_significant ? 'Strongest buying answer with price held fair' : 'Leans toward buying, could be luck'}${topSig.step_index === 1 ? ' (within the same sleep type)' : ''}, and ${channelNote}`
-    : `${fmtInt(kpis.total_offers)} ${kpis.total_offers === 1 ? 'offer' : 'offers'} claimed so far; ${channelNote}`;
 
-  const stepLeak = drop && `${dropName} (${fmtPct(drop.dropoff_rate)} drop)`;
-  const leakHeadline = leak
-    ? `${leak.label} (-${leak.dropPct.toFixed(0)}%)`
-    : stepLeak
-      ?? (slow
-        ? `${slowName} (${fmtLatency(slow.median_latency_ms)} wait)`
-        : hasSample(kpis.total_visits) ? 'No drop-off leak yet' : TOO_EARLY);
-  const leakDetail = leak && stepLeak
-    ? `Biggest stage drop is ${leak.label} (${leak.dropPct.toFixed(1)}% lost); top quiz-step drop is ${stepLeak}.`
-    : found.headline
-      ?? (leak
-        ? `${leak.dropPct.toFixed(1)}% of visitors drop between ${leak.label}.`
-        : drop
-          ? `${fmtInt(drop.dropped)} of ${fmtInt(drop.shown)} people left on this question.`
-          : 'Drop-off and hesitation alerts populate as visitors answer the quiz.');
-
-  const pricingSummary = !hasLift
-    ? '7-day outcomes keep building'
-    : liftCents >= 0
-      ? `smart pricing adds ${fmtUsd(liftCents, true)}/offer`
-      : `smart pricing trails by ${fmtUsd(Math.abs(liftCents))}/offer`;
-  const pauseSource = pauseAd && displayTag(pauseAd.source);
+  const leakHeadline = worst
+    ? `${worst.name} (${fmtInt(worst.dropped)} lost)`
+    : hasSample(kpis.total_visits) ? 'No drop-off leak yet' : TOO_EARLY;
+  const pauseSource = pauseAd && channelName(pauseAd.source);
   const nextHeadline = pauseAd
     ? `Pause ${pauseSource} (${displayTag(pauseAd.campaign)})`
     : lowName
@@ -167,57 +137,72 @@ export function OverviewTab({
           : hasLift && liftCents < 0
             ? 'Hold discounts, gather more data'
             : 'Grow free partner referrals';
-  const nextDetail = !highName
-    ? pauseAd
-      ? `Cut low-yield ${pauseSource} spend and grow ${zeroCacAd ? 'free referral shares' : 'top ads'}; waiting for 7-day results to rank the questions.`
-      : 'Waiting for 7-day results to rank the questions.'
-    : pauseAd
-      ? `Cut low-yield ${pauseSource} spend, shift focus to ${zeroCacAd ? 'free referral shares' : 'top ads'}${lowName ? `, and trim ${lowName}` : ''}; ${pricingSummary}.`
-      : lowName
-        ? `Keep ${highName}, tighten weak ${lowName}, and grow ${zeroCacAd ? 'free partner shares' : 'top ads'} while ${pricingSummary}.`
-        : `Grow ${zeroCacAd ? 'free partner shares' : 'top-converting ads'} to lower acquisition cost while ${pricingSummary}.`;
 
   const { stages } = rep.funnel_dropoff;
   const hasVisits = kpis.total_visits > 0;
   const metrics = buildMetrics(rep, scope);
   const metric = metrics.find((m) => m.id === metricId && m.chart) ?? metrics.find((m) => m.chart);
 
-  const leakAt = leak ? stages.findIndex((stage, i) => i > 0 && `${stages[i - 1]!.label} → ${stage.label}` === leak.label) : -1;
-  const leakCue: RankedRow[] = leakAt > 0
-    ? stages.slice(leakAt - 1, leakAt + 1).map((stage, i) => ({ label: stage.label, value: stage.count, hot: i === 1 }))
+  const leakCue: RankedRow[] = worst
+    ? [
+        { label: 'Reached it', value: worst.reached },
+        { label: 'Answered', value: worst.reached - worst.dropped, hot: true },
+      ]
     : [];
   const nextCue: RankedRow[] = pauseAd && topAd && pauseAd !== topAd && pauseAd.max_cac_cents != null
     ? [topAd, pauseAd].map((ad) => ({
-        label: displayTag(ad.source), value: ad.max_cac_cents ?? 0, text: perVisit(ad), hot: ad === pauseAd,
+        label: channelName(ad.source), value: ad.max_cac_cents ?? 0, text: perVisit(ad), hot: ad === pauseAd,
       }))
     : [];
+
+  // Closing the long list from its end would otherwise leave the reader somewhere further down the page.
+  const toggleSignals = () => {
+    setExpanded(!expanded);
+    if (expanded) requestAnimationFrame(() => signalsPane.current?.scrollIntoView({ block: 'start' }));
+  };
 
   return (
     <div className="ix">
       <MetricTiles metrics={metrics} selected={metric?.id ?? null} onSelect={setMetricId} />
 
-      {metric?.chart && <MetricChart key={metric.id} metric={metric} chart={metric.chart} simulated={scope === 'synthetic'} />}
+      <section className="ix-section" aria-label={metric?.chart?.title ?? 'Visits'}>
+        {metric?.chart
+          ? <MetricChart key={metric.id} metric={metric} chart={metric.chart} simulated={scope === 'synthetic'} />
+          : <div className="ix-empty" role="status">{scope === 'real' ? 'No live visits yet' : 'No visits yet'}</div>}
+        <div className="ci-signals-footer">
+          <button
+            type="button"
+            className="ci-btn-silver"
+            aria-disabled={blocked}
+            aria-busy={busyAction}
+            onClick={() => { if (!blocked) void (scope === 'synthetic' ? handleSimulateStep() : handleManualRefit()); }}
+          >
+            {scope === 'synthetic'
+              ? busyAction ? 'Simulating…' : '+ Simulate 500'
+              : busyAction ? 'Updating…' : 'Update Live Pricing'}
+          </button>
+        </div>
+      </section>
 
-      {hasVisits ? (
+      {hasVisits && (
         <section className="ix-section" aria-label="Funnel">
           <div className="ix-head"><h2>Funnel</h2></div>
           <FunnelShape stages={stages} leakLabel={leak?.label} />
         </section>
-      ) : (
-        <div className="ix-empty" role="status">{scope === 'real' ? 'No live visits yet' : 'No visits yet'}</div>
       )}
 
       {hasVisits && (
-        <section className="ix-section ci-signals">
+        <section ref={signalsPane} className="ix-section ci-signals" aria-label="Quiz Answers vs Buying">
           <div className="ix-head">
             <h2>Quiz Answers vs Buying</h2>
             {topSignals.length > 0 && !expanded && (
               <span className="ix-legend">
                 <span><i data-tone="good" /><i data-tone="bad" />Strong evidence</span>
                 <span><i />Could be luck</span>
+                <span><i data-range />Likely range</span>
               </span>
             )}
-            <span className="ix-reading">Points vs other answers</span>
+            {topSignals.length > 0 && !expanded && <span className="ix-reading">Points vs other answers</span>}
           </div>
           <div id="ci-quiz-signals">
             {expanded ? (
@@ -240,7 +225,7 @@ export function OverviewTab({
                     aria-label="Sort signals"
                     onChange={(e) => setIntentSort(e.target.value as IntentSort)}
                   >
-                    <option value="lift">Sort: Points vs others</option>
+                    <option value="lift">Sort: Points vs other answers</option>
                     <option value="deconf">Sort: Buying rate</option>
                     <option value="n">Sort: Most people</option>
                   </select>
@@ -257,14 +242,14 @@ export function OverviewTab({
                 </div>
                 <div className="ci-table-wrap">
                   {filteredIntent.length === 0 ? (
-                    <div className="ci-empty-state" role="status">No matching signals.</div>
+                    <div className="ci-empty-state" role="status">No matching answers</div>
                   ) : (
                     <table className="ci-table">
                       <thead>
                         <tr>
                           <th>Answer</th>
-                          <th className="ci-num" >Everyone</th>
-                          <th className="ci-num" >{RANDOM_GROUP}</th>
+                          <th className="ci-num">Bought, everyone</th>
+                          <th className="ci-num">Bought, random discount</th>
                           <th>Points vs other answers</th>
                           <th>Evidence</th>
                         </tr>
@@ -276,40 +261,34 @@ export function OverviewTab({
                               <div style={{ fontWeight: 500, color: 'var(--color-ink)' }}>{row.short_tag}</div>
                               <div className="ci-muted" style={{ fontSize: 11.5 }}>
                                 {row.step_index === 1
-                                  ? `Q2 · ${BRANCH_LABELS[row.branch_key] ?? row.branch_key} only`
+                                  ? `Q2 ${BRANCH_LABELS[row.branch_key] ?? row.branch_key}`
                                   : `Q${row.step_index + 1}`}
                               </div>
                             </td>
-                            <td className="ci-num ci-muted" data-label="Everyone">
+                            <td className="ci-num ci-muted" data-label="Bought, everyone">
                               {fmtRate(row.naive_rate, row.sample_n)}
                               <div className="ci-sample">{fmtPeople(row.sample_n)}</div>
                             </td>
-                            <td className="ci-num" data-label={RANDOM_GROUP}>
+                            <td className="ci-num" data-label="Bought, random discount">
                               <strong>{fmtRate(row.deconfounded_rate, row.mature_random_n)}</strong>
                               <div className="ci-sample">{fmtPeople(row.mature_random_n)}</div>
                             </td>
-                            <td className="ci-signal-lift" data-label="Points vs other answers">
+                            <td className="ci-signal-lift">
                               {canCompare(row) ? (
                                 <ConfidenceWhisker significant={row.fdr_significant} liftPp={row.lift_pp} lowPp={row.ci_low_pp} highPp={row.ci_high_pp} />
-                              ) : 'n/a'}
+                              ) : <span className="ci-muted">n/a</span>}
                             </td>
                             <td className="ci-signal-status">
                               <div className="ci-chips">
                                 {!canCompare(row) ? (
                                   <span className="ci-pill ci-pill-neutral">{TOO_EARLY}</span>
                                 ) : row.fdr_significant ? (
-                                  <span className="ci-pill ci-pill-green" title={`BH-FDR ${fmtP(row.fdr_q_value, 'q')}`}>
-                                    Strong evidence
-                                  </span>
+                                  <span className="ci-pill ci-pill-green">Strong evidence</span>
                                 ) : (
-                                  <span className="ci-pill ci-pill-neutral" title={`Not statistically significant (BH-FDR ${fmtP(row.fdr_q_value, 'q')})`}>
-                                    Could be luck
-                                  </span>
+                                  <span className="ci-pill ci-pill-neutral">Could be luck</span>
                                 )}
                                 {canCompare(row) && row.naive_misleading && (
-                                  <span className="ci-pill ci-pill-amber" title={row.misleading_reason ?? 'Confounded by personalized discounts'}>
-                                    Skewed by discount
-                                  </span>
+                                  <span className="ci-pill ci-pill-amber">Skewed by discount</span>
                                 )}
                               </div>
                             </td>
@@ -343,7 +322,7 @@ export function OverviewTab({
               className="ci-btn-silver"
               aria-controls="ci-quiz-signals"
               aria-expanded={expanded}
-              onClick={() => setExpanded((value) => !value)}
+              onClick={toggleSignals}
             >
               {expanded ? 'Show fewer' : `Show all ${signals.length}`}
             </button>
@@ -351,20 +330,20 @@ export function OverviewTab({
         </section>
       )}
 
-      <section className="ix-moves" aria-label="Executive Decision Summary">
-        <article title={workingDetail}>
+      <section className="ix-moves" aria-label="What to know">
+        <article>
           <span>What’s Working{topSig && !topSig.fdr_significant && ' · Could be luck'}</span>
           <strong>{workingHeadline}</strong>
           {topSig && (
             <ConfidenceWhisker significant={topSig.fdr_significant} liftPp={topSig.lift_pp} lowPp={topSig.ci_low_pp} highPp={topSig.ci_high_pp} />
           )}
         </article>
-        <article title={leakDetail}>
-          <span>Biggest Onboarding Leak</span>
+        <article>
+          <span>Biggest Leak</span>
           <strong>{leakHeadline}</strong>
           {leakCue.length > 0 && <RankedBars rows={leakCue} label={leakHeadline} />}
         </article>
-        <article title={nextDetail}>
+        <article>
           <span>What To Do Next</span>
           <strong>{nextHeadline}</strong>
           {nextCue.length > 0 && <RankedBars rows={nextCue} label={nextHeadline} />}
@@ -372,37 +351,15 @@ export function OverviewTab({
       </section>
 
       <div className="ci-controls ix-actions">
-        <div className="ci-controls">
-          <button type="button" className="ci-btn-ink ci-btn-xs" onClick={() => setTab('pricing')}>
-            Pricing Studio →
-          </button>
-          <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setTab('people')}>
-            Hot Leads ({fmtInt(rep.hot_leads.length)})
-          </button>
-          <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setTab('acquisition')}>
-            {topAd ? `Top Channel: ${displayTag(topAd.source)} (${perVisit(topAd)})` : 'Funnel & Ads →'}
-          </button>
-        </div>
-        <div className="ci-controls">
-          <button
-            type="button"
-            className="ci-btn-silver ci-btn-xs"
-            disabled={busyAction || refreshing}
-            onClick={() => void (scope === 'synthetic' ? handleSimulateStep() : handleManualRefit())}
-          >
-            {scope === 'synthetic'
-              ? busyAction ? 'Simulating…' : '+ Simulate 500'
-              : busyAction ? 'Updating…' : 'Update Live Pricing'}
-          </button>
-          <button
-            type="button"
-            className="ci-btn-silver ci-btn-xs"
-            disabled={busyAction || refreshing}
-            onClick={onRefresh}
-          >
-            Refresh
-          </button>
-        </div>
+        <button type="button" className="ci-btn-ink ci-btn-xs" onClick={() => setTab('pricing')}>
+          Pricing →
+        </button>
+        <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setTab('people')}>
+          Hot Leads ({fmtInt(rep.hot_leads.length)})
+        </button>
+        <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setTab('acquisition')}>
+          {topAd ? `Top Paid Channel: ${channelName(topAd.source)} (${perVisit(topAd)})` : 'Funnel & Ads →'}
+        </button>
       </div>
     </div>
   );

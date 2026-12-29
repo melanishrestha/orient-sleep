@@ -18,7 +18,6 @@ type MatchTier = 'High' | 'Moderate' | 'Mixed';
 interface StageSegment {
   id: string;
   label: string;
-  readoutLabel: string;
   timeSpan: string;
   kind: StageKind;
   start: number;
@@ -29,6 +28,7 @@ interface HeatSlot {
   index: number;
   timeRange: string;
   stageLabel: string;
+  stageKind: StageKind;
   level: HeatLevel;
   loadLabel: string;
   explanation: string;
@@ -85,23 +85,23 @@ const TIME_RANGES: readonly string[] = [
 const TIME_AXIS_TICKS: readonly string[] = ['10 PM', '12 AM', '2 AM', '4 AM', '6 AM'];
 
 const STANDARD_STAGES: readonly StageSegment[] = [
-  { id: 'onset', label: 'Onset', readoutLabel: 'Onset', timeSpan: '10:00–11:00 PM', kind: 'onset', start: 0, span: 2 },
-  { id: 'deep-1', label: 'Deep', readoutLabel: 'Deep #1', timeSpan: '11:00 PM–12:30 AM', kind: 'deep', start: 2, span: 3 },
-  { id: 'rem-1', label: 'REM 1', readoutLabel: 'REM #1', timeSpan: '12:30–1:30 AM', kind: 'rem', start: 5, span: 2 },
-  { id: 'deep-2', label: 'Deep', readoutLabel: 'Deep #2', timeSpan: '1:30–2:30 AM', kind: 'deep', start: 7, span: 2 },
-  { id: 'rem-2', label: 'REM 2', readoutLabel: 'REM #2', timeSpan: '2:30–3:30 AM', kind: 'rem', start: 9, span: 2 },
-  { id: 'rem-3', label: 'REM 3', readoutLabel: 'REM #3', timeSpan: '3:30–5:00 AM', kind: 'rem', start: 11, span: 3 },
-  { id: 'light', label: 'Light', readoutLabel: 'Light', timeSpan: '5:00–6:00 AM', kind: 'light', start: 14, span: 2 },
+  { id: 'onset', label: 'Onset', timeSpan: '10:00–11:00 PM', kind: 'onset', start: 0, span: 2 },
+  { id: 'deep-1', label: 'Deep 1', timeSpan: '11:00 PM–12:30 AM', kind: 'deep', start: 2, span: 3 },
+  { id: 'rem-1', label: 'REM 1', timeSpan: '12:30–1:30 AM', kind: 'rem', start: 5, span: 2 },
+  { id: 'deep-2', label: 'Deep 2', timeSpan: '1:30–2:30 AM', kind: 'deep', start: 7, span: 2 },
+  { id: 'rem-2', label: 'REM 2', timeSpan: '2:30–3:30 AM', kind: 'rem', start: 9, span: 2 },
+  { id: 'rem-3', label: 'REM 3', timeSpan: '3:30–5:00 AM', kind: 'rem', start: 11, span: 3 },
+  { id: 'light', label: 'Light', timeSpan: '5:00–6:00 AM', kind: 'light', start: 14, span: 2 },
 ];
 
 const DELAYED_ONSET_STAGES: readonly StageSegment[] = [
-  { id: 'onset', label: 'Onset', readoutLabel: 'Onset', timeSpan: '10:00–11:30 PM', kind: 'onset', start: 0, span: 3 },
-  { id: 'deep-1', label: 'Deep', readoutLabel: 'Deep #1', timeSpan: '11:30 PM–1:00 AM', kind: 'deep', start: 3, span: 3 },
-  { id: 'rem-1', label: 'REM 1', readoutLabel: 'REM #1', timeSpan: '1:00–2:00 AM', kind: 'rem', start: 6, span: 2 },
-  { id: 'deep-2', label: 'Deep', readoutLabel: 'Deep #2', timeSpan: '2:00–3:00 AM', kind: 'deep', start: 8, span: 2 },
-  { id: 'rem-2', label: 'REM 2', readoutLabel: 'REM #2', timeSpan: '3:00–4:00 AM', kind: 'rem', start: 10, span: 2 },
-  { id: 'rem-3', label: 'REM 3', readoutLabel: 'REM #3', timeSpan: '4:00–5:00 AM', kind: 'rem', start: 12, span: 2 },
-  { id: 'light', label: 'Light', readoutLabel: 'Light', timeSpan: '5:00–6:00 AM', kind: 'light', start: 14, span: 2 },
+  { id: 'onset', label: 'Onset', timeSpan: '10:00–11:30 PM', kind: 'onset', start: 0, span: 3 },
+  { id: 'deep-1', label: 'Deep 1', timeSpan: '11:30 PM–1:00 AM', kind: 'deep', start: 3, span: 3 },
+  { id: 'rem-1', label: 'REM 1', timeSpan: '1:00–2:00 AM', kind: 'rem', start: 6, span: 2 },
+  { id: 'deep-2', label: 'Deep 2', timeSpan: '2:00–3:00 AM', kind: 'deep', start: 8, span: 2 },
+  { id: 'rem-2', label: 'REM 2', timeSpan: '3:00–4:00 AM', kind: 'rem', start: 10, span: 2 },
+  { id: 'rem-3', label: 'REM 3', timeSpan: '4:00–5:00 AM', kind: 'rem', start: 12, span: 2 },
+  { id: 'light', label: 'Light', timeSpan: '5:00–6:00 AM', kind: 'light', start: 14, span: 2 },
 ];
 
 function clamp(val: number, min: number, max: number): number {
@@ -292,20 +292,15 @@ function quantizeHeatLevel(raw: number): HeatLevel {
   return 0;
 }
 
-function formatHeatLoad(level: HeatLevel, raw: number): string {
-  switch (level) {
-    case 4:
-      return raw >= 4.15 ? 'Peak · +0.8°C risk' : 'Peak · +0.7°C risk';
-    case 3:
-      return 'Elevated · +0.5°C risk';
-    case 2:
-      return 'Warm · +0.3°C risk';
-    case 1:
-      return 'Mild · +0.1°C drift';
-    case 0:
-      return 'Cool · On target';
-  }
-}
+const HEAT_LABELS: Record<HeatLevel, string> = {
+  0: 'Cool',
+  1: 'Mild',
+  2: 'Warm',
+  3: 'Hot',
+  4: 'Peak',
+};
+
+const HEAT_LEVELS: readonly HeatLevel[] = [0, 1, 2, 3, 4];
 
 function buildSlotExplanation(
   stageKind: StageKind,
@@ -338,7 +333,7 @@ function buildSlotExplanation(
       if (q1 === 3) {
         return 'Bed warmth keeps core temperature too shallow for full deep recovery.';
       }
-      return 'Mattress heat builds mid-night and interrupts your deepest cooling window.';
+      return 'Mattress heat builds and interrupts your deepest cooling window.';
     }
     if (level === 2) {
       return 'Mild duvet warmth starts flattening your deep-sleep cooling curve here.';
@@ -383,7 +378,7 @@ function findStageForSlot(stages: readonly StageSegment[], slotIdx: number): Sta
   return stages[0] ?? {
     id: 'onset',
     label: 'Onset',
-    readoutLabel: 'Onset',
+   
     timeSpan: '10:00–11:00 PM',
     kind: 'onset',
     start: 0,
@@ -571,9 +566,10 @@ function computeSleepProfile(
     return {
       index: idx,
       timeRange,
-      stageLabel: stage.readoutLabel,
+      stageLabel: stage.label,
+      stageKind: stage.kind,
       level,
-      loadLabel: formatHeatLoad(level, raw),
+      loadLabel: HEAT_LABELS[level],
       explanation: buildSlotExplanation(stage.kind, level, q1, q2, q3),
     };
   });
@@ -707,7 +703,7 @@ export interface PartnerShareBarProps {
 
 export function PartnerShareBar({ profileKey }: PartnerShareBarProps) {
   const safeProfile = profileKey.trim() || 'rem_3am';
-  const [shareStatus, setShareStatus] = useState<'idle' | 'copied' | 'shared'>('idle');
+  const [shareStatus, setShareStatus] = useState<'idle' | 'copied' | 'shared' | 'failed'>('idle');
   const shareTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -726,11 +722,13 @@ export function PartnerShareBar({ profileKey }: PartnerShareBarProps) {
     };
   }, []);
 
-  function markShareFeedback(status: 'copied' | 'shared') {
-    trackOnboardingEvent('partner_link_shared', {
-      surface: 'result',
-      profile: safeProfile,
-    });
+  function showShareStatus(status: 'copied' | 'shared' | 'failed') {
+    if (status !== 'failed') {
+      trackOnboardingEvent('partner_link_shared', {
+        surface: 'result',
+        profile: safeProfile,
+      });
+    }
     setShareStatus(status);
     if (shareTimerRef.current !== null) {
       window.clearTimeout(shareTimerRef.current);
@@ -741,23 +739,23 @@ export function PartnerShareBar({ profileKey }: PartnerShareBarProps) {
     }, 2600);
   }
 
+  const usesShareSheet =
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function' &&
+    (window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0);
+
   async function handleSharePartnerLink() {
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
     const shareUrl = `${origin}/?utm_source=referral&utm_medium=profile_share&utm_campaign=partner_invite&ad_id=profile_share`;
 
-    const isTouchDevice =
-      typeof window !== 'undefined' &&
-      ((typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) ||
-        (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0));
-
-    if (isTouchDevice && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+    if (usesShareSheet) {
       try {
         await navigator.share({
           title: 'Orient 45-Second Sleep Check',
           text: 'Check if overnight bed heat is behind your wake-ups (45s quiz).',
           url: shareUrl,
         });
-        markShareFeedback('shared');
+        showShareStatus('shared');
         return;
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') {
@@ -768,20 +766,18 @@ export function PartnerShareBar({ profileKey }: PartnerShareBarProps) {
     }
 
     const copied = await copyTextToClipboard(shareUrl);
-    if (copied) {
-      markShareFeedback('copied');
-    }
+    showShareStatus(copied ? 'copied' : 'failed');
   }
 
   return (
     <div className="rp-share-bar">
       <div className="rp-share-copy">
-        <strong>Share 45s check with a partner</strong>
-        <span>Zero personal info · Free 45s check</span>
+        <strong>Share with a partner</strong>
+        <span>Free 45-second quiz. The link says nothing about you.</span>
       </div>
       <button
         type="button"
-        className={`rp-share-btn${shareStatus !== 'idle' ? ' is-copied' : ''}`}
+        className={`rp-share-btn${shareStatus === 'copied' || shareStatus === 'shared' ? ' is-copied' : ''}`}
         onClick={() => {
           void handleSharePartnerLink();
         }}
@@ -799,10 +795,14 @@ export function PartnerShareBar({ profileKey }: PartnerShareBarProps) {
           </svg>
         )}
         {shareStatus === 'copied'
-          ? 'Copied partner link ✓'
+          ? 'Copied ✓'
           : shareStatus === 'shared'
-            ? 'Shared partner link ✓'
-            : 'Copy partner link'}
+            ? 'Shared ✓'
+            : shareStatus === 'failed'
+              ? 'Could not copy'
+              : usesShareSheet
+                ? 'Share link'
+                : 'Copy link'}
       </button>
     </div>
   );
@@ -972,27 +972,22 @@ export function PersonalSleepProfileChart({
       <div className="rp-heatmap-card">
         <div className="rp-heatmap-head">
           <h2 className="rp-heatmap-title">Your Predicted 8-Hour Heat Risk Map</h2>
-          <div className="rp-heatmap-legend" aria-label="Heat risk scale">
-            <span className="rp-legend-item">
-              <span className="rp-swatch-cool" aria-hidden="true" />
-              Cool
+          <div className="rp-heatmap-legend" role="img" aria-label="Heat risk scale, from cool to peak">
+            Cool
+            <span className="rp-heat-ramp">
+              {HEAT_LEVELS.map((level) => (
+                <span key={level} className="rp-heat-swatch" data-level={level} />
+              ))}
             </span>
-            <span className="rp-legend-item">
-              <span className="rp-swatch-warm" aria-hidden="true" />
-              Warm
-            </span>
-            <span className="rp-legend-item">
-              <span className="rp-swatch-peak" aria-hidden="true" />
-              Peak
-            </span>
+            Peak
           </div>
           <span className="rp-scroll-hint" aria-hidden="true">↔ Swipe</span>
         </div>
 
         {activeSlot && (
-          <div className="rp-slot-readout" role="status" aria-live="polite">
+          <div className="rp-slot-readout">
             <span className="rp-slot-time">{activeSlot.timeRange}</span>
-            <span className="rp-slot-stage">{activeSlot.stageLabel}</span>
+            <span className={`rp-slot-stage is-${activeSlot.stageKind}`}>{activeSlot.stageLabel}</span>
             <span
               className="rp-slot-load"
               style={{ color: loadLabelColor(activeSlot.level) }}
@@ -1020,7 +1015,7 @@ export function PersonalSleepProfileChart({
                       ? 'inset 0 0 0 1px rgba(10, 10, 10, 0.24)'
                       : undefined,
                   }}
-                  title={`${seg.readoutLabel} · ${seg.timeSpan}`}
+                  title={`${seg.label} · ${seg.timeSpan}`}
                 >
                   <span>{seg.label}</span>
                 </div>
@@ -1053,6 +1048,7 @@ export function PersonalSleepProfileChart({
                   data-level={String(slot.level)}
                   data-active={isActive ? 'true' : 'false'}
                   aria-pressed={isActive}
+                  tabIndex={isActive ? 0 : -1}
                   aria-label={`${slot.timeRange}, ${slot.stageLabel}, ${slot.loadLabel}. ${slot.explanation}`}
                   onMouseEnter={() => setActiveSlotIdx(slot.index)}
                   onFocus={() => setActiveSlotIdx(slot.index)}
@@ -1126,5 +1122,3 @@ export function PersonalSleepProfileChart({
     </section>
   );
 }
-
-export default PersonalSleepProfileChart;

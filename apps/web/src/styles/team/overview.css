@@ -2,7 +2,10 @@
 
 .ci-signals {
   container-type: inline-size;
+  scroll-margin-top: 70px;
 }
+
+.ci-signals .ci-table .ci-num { font-family: inherit; }
 
 .ci-signals .ci-signal-lift {
   width: 26%;
@@ -16,6 +19,7 @@
 .ci-signals-footer {
   display: flex;
   justify-content: center;
+  gap: 8px;
   padding: 12px 0 0;
 }
 
@@ -23,6 +27,8 @@
   .ci-signals .ci-table :is(th, td) {
     padding-inline: 10px;
   }
+
+  .ci-signals .ci-table th { white-space: normal; }
 }
 
 @container (max-width: 700px) {
@@ -43,8 +49,8 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: start;
-    gap: 10px 12px;
-    padding: 16px;
+    gap: 8px 12px;
+    padding: 12px 0;
     border-top: var(--section-edge);
   }
 
@@ -70,18 +76,34 @@
   .ci-signals .ci-signal-status {
     grid-area: 1 / 2;
     justify-self: end;
-    max-width: 110px;
+    max-width: 140px;
   }
 
   .ci-signals .ci-chips {
     justify-content: flex-end;
   }
 
-  .ci-signals .ci-whisker-meta {
-    align-self: flex-end;
-    order: -1;
-    margin-top: -17px;
+  .ci-signals .ci-sample { display: inline; }
+  .ci-signals .ci-sample::before { content: ' · '; }
+
+  /* Points and range on the left, picture on the right */
+  .ci-signals .ci-whisker {
+    flex-direction: row-reverse;
+    gap: 12px;
   }
+
+  .ci-signals .ci-whisker svg {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .ci-signals .ci-whisker-meta {
+    flex: none;
+    justify-content: flex-start;
+    width: 136px;
+  }
+
+  .ci-signals .ci-signal-lift:has(> .ci-muted) { display: none; }
 }
 
 @media (max-width: 640px) {
@@ -89,4 +111,6 @@
   .ci-signals-footer button {
     width: 100%;
   }
+
+  .ci-signals-footer button { flex: 1; }
 }

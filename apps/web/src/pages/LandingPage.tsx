@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
+import { session } from '../api/session';
 import { api } from '../api/client';
-import { flushPendingOnboardingEvents } from '../api/track';
+import { flushPendingOnboardingEvents, recordLandingView } from '../api/track';
 import { OrientDesktopPreview } from '../components/OrientDesktopPreview';
 import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
@@ -86,7 +87,7 @@ const FAQS = [
   },
   {
     q: 'Is this a medical test?',
-    a: 'No. Non-diagnostic thermal data—share your graph with a doctor if needed.',
+    a: 'No. Non-diagnostic thermal data. Share your graph with a doctor if needed.',
   },
 ] as const;
 
@@ -131,7 +132,7 @@ function readAttributionFromLocation(
 
 function readStoredAttribution(): AttributionPayload | null {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.attribution);
+    const raw = session.getItem(STORAGE_KEYS.attribution);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return null;
@@ -188,6 +189,15 @@ function resolveIntentPill(attribution: AttributionPayload | null): string | nul
   if (/wearable|oura|whoop/i.test(campaign)) {
     return 'Wearable missing it? Measure overnight core heat';
   }
+  if (/sleep-disruption/i.test(campaign)) {
+    return 'Broken sleep? See if bed heat is the cause';
+  }
+  if (/cooler-nights/i.test(campaign)) {
+    return 'Too warm at night? See when it peaks';
+  }
+  if (/menopause/i.test(campaign)) {
+    return 'Night sweats? See when the heat peaks';
+  }
   return null;
 }
 
@@ -195,10 +205,10 @@ let schemaPrefetch: Promise<void> | undefined;
 
 async function prefetchSchema() {
   try {
-    if (sessionStorage.getItem(STORAGE_KEYS.schemaCache)) return;
+    if (session.getItem(STORAGE_KEYS.schemaCache)) return;
     const schema = await api.getQuizSchema();
     if (!schema || typeof schema !== 'object') return;
-    sessionStorage.setItem(STORAGE_KEYS.schemaCache, JSON.stringify(schema));
+    session.setItem(STORAGE_KEYS.schemaCache, JSON.stringify(schema));
   } catch {
     // Silent prefetch; QuizPage fetches directly if cache is absent
   }
@@ -207,6 +217,7 @@ async function prefetchSchema() {
 export function LandingPage() {
   const location = useLocation();
   const navigate = useNavigate();
+  const navigationType = useNavigationType();
   const visitPending = useRef(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -222,22 +233,22 @@ export function LandingPage() {
     if (incoming) {
       const stored = readStoredAttribution();
       if (hasDifferentTrackedAttribution(stored, incoming)) {
-        sessionStorage.removeItem(STORAGE_KEYS.visitorId);
-        sessionStorage.removeItem(STORAGE_KEYS.attemptId);
-        sessionStorage.removeItem(STORAGE_KEYS.answers);
-        sessionStorage.removeItem(STORAGE_KEYS.pendingAnswers);
-        sessionStorage.removeItem(STORAGE_KEYS.branchKey);
-        sessionStorage.removeItem(STORAGE_KEYS.step);
-        sessionStorage.removeItem(STORAGE_KEYS.brief);
-        sessionStorage.removeItem(STORAGE_KEYS.offer);
-        sessionStorage.removeItem(STORAGE_KEYS.receipt);
-        sessionStorage.setItem(
+        session.removeItem(STORAGE_KEYS.visitorId);
+        session.removeItem(STORAGE_KEYS.attemptId);
+        session.removeItem(STORAGE_KEYS.answers);
+        session.removeItem(STORAGE_KEYS.pendingAnswers);
+        session.removeItem(STORAGE_KEYS.branchKey);
+        session.removeItem(STORAGE_KEYS.step);
+        session.removeItem(STORAGE_KEYS.brief);
+        session.removeItem(STORAGE_KEYS.offer);
+        session.removeItem(STORAGE_KEYS.receipt);
+        session.setItem(
           STORAGE_KEYS.attribution,
           JSON.stringify(incoming)
         );
       }
     } else if (!readStoredAttribution()) {
-      sessionStorage.setItem(
+      session.setItem(
         STORAGE_KEYS.attribution,
         JSON.stringify({
           utm_source: null,
@@ -249,7 +260,19 @@ export function LandingPage() {
         })
       );
     }
+    const current = readStoredAttribution();
+    recordLandingView(current?.utm_source ?? null, JSON.stringify(current));
   }, [location.search]);
+
+  // The router keeps the previous page's scroll position, so set it on arrival
+  useEffect(() => {
+    const target = location.hash && document.getElementById(location.hash.slice(1));
+    if (target) {
+      target.scrollIntoView({ behavior: 'instant' });
+    } else if (navigationType === 'PUSH') {
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    }
+  }, []);
 
   useEffect(() => {
     schemaPrefetch ??= prefetchSchema().finally(() => {
@@ -264,7 +287,7 @@ export function LandingPage() {
     setError(null);
 
     try {
-      const existingVisitor = sessionStorage.getItem(STORAGE_KEYS.visitorId);
+      const existingVisitor = session.getItem(STORAGE_KEYS.visitorId);
       const attribution = getStoredAttribution();
 
       const res = await fetch('/api/visit/start', {
@@ -277,29 +300,26 @@ export function LandingPage() {
       });
 
       if (!res.ok) {
-        const text = await res.text();
-        throw new Error(text || `Unable to start quiz (${res.status})`);
+        throw new Error(`Unable to start quiz (${res.status})`);
       }
 
       const data = (await res.json()) as StartVisitResponse;
-      sessionStorage.setItem(STORAGE_KEYS.visitorId, data.visitor_id);
-      sessionStorage.setItem(STORAGE_KEYS.attemptId, data.attempt_id);
-      sessionStorage.removeItem(STORAGE_KEYS.answers);
-      sessionStorage.removeItem(STORAGE_KEYS.pendingAnswers);
-      sessionStorage.removeItem(STORAGE_KEYS.branchKey);
-      sessionStorage.setItem(STORAGE_KEYS.step, '0');
-      sessionStorage.removeItem(STORAGE_KEYS.brief);
-      sessionStorage.removeItem(STORAGE_KEYS.offer);
-      sessionStorage.removeItem(STORAGE_KEYS.receipt);
+      session.setItem(STORAGE_KEYS.visitorId, data.visitor_id);
+      session.setItem(STORAGE_KEYS.attemptId, data.attempt_id);
+      session.removeItem(STORAGE_KEYS.answers);
+      session.removeItem(STORAGE_KEYS.pendingAnswers);
+      session.removeItem(STORAGE_KEYS.branchKey);
+      session.setItem(STORAGE_KEYS.step, '0');
+      session.removeItem(STORAGE_KEYS.brief);
+      session.removeItem(STORAGE_KEYS.offer);
+      session.removeItem(STORAGE_KEYS.receipt);
       flushPendingOnboardingEvents(data.visitor_id, data.attempt_id);
 
+      // Navigate first, so Back still returns to this scroll position
       navigate('/quiz');
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Could not start the quiz. Please try again.'
-      );
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    } catch {
+      setError('The quiz did not start. Please try again.');
       visitPending.current = false;
       setStarting(false);
     }
@@ -309,7 +329,12 @@ export function LandingPage() {
     <div className="cos-page">
       <header className="cos-header">
         <div className="cos-header-inner">
-          <Link to="/" className="cos-brand" aria-label="Orient Sleep home">
+          <Link
+            to="/"
+            className="cos-brand"
+            aria-label="Orient Sleep home"
+            onClick={() => window.scrollTo({ top: 0 })}
+          >
             <OrientMark size={19} />
             <span className="cos-wordmark">orient</span>
           </Link>
@@ -346,7 +371,7 @@ export function LandingPage() {
               <span>{intentPill}</span>
             </div>
           )}
-          <h1 className="cos-hero-h1" style={{ maxWidth: 760 }}>
+          <h1 className="cos-hero-h1">
             The $25 overnight sleep test that shows if heat wakes you up.
           </h1>
           <p className="cos-hero-sub">
@@ -367,12 +392,6 @@ export function LandingPage() {
               What's Inside ($25)
             </a>
           </div>
-
-          {error && (
-            <p role="alert" className="cos-error-note">
-              {error}
-            </p>
-          )}
         </section>
 
         <section className="cos-stage-section" aria-label="Sample Orient overnight report">
@@ -388,10 +407,9 @@ export function LandingPage() {
           <div className="cos-workflow-grid">
             <div>
               <p className="cos-eyebrow">
-                <span className="cos-eyebrow-sq" aria-hidden="true" />
                 How It Works
               </p>
-              <h2 className="cos-heading-grad">
+              <h2 className="cos-heading">
                 $25 once. One night.
               </h2>
             </div>
@@ -412,10 +430,9 @@ export function LandingPage() {
 
         <section id="compare" className="cos-section">
           <p className="cos-eyebrow">
-            <span className="cos-eyebrow-sq" aria-hidden="true" />
             vs. Wearables
           </p>
-          <h2 className="cos-heading-grad" style={{ maxWidth: 640 }}>
+          <h2 className="cos-heading">
             Why rings and watches miss 3 AM spikes.
           </h2>
 
@@ -423,15 +440,15 @@ export function LandingPage() {
             <table className="cos-table">
               <thead>
                 <tr>
-                  <th>Measure</th>
-                  <th>Orient ($25 once)</th>
-                  <th>Oura / Whoop / Apple Watch</th>
+                  <th scope="col">Measure</th>
+                  <th scope="col">Orient</th>
+                  <th scope="col">Oura / Whoop / Apple Watch</th>
                 </tr>
               </thead>
               <tbody>
                 {PATCH_VS_WEARABLES.map((row) => (
                   <tr key={row.metric}>
-                    <td className="cos-td-metric">{row.metric}</td>
+                    <th scope="row" className="cos-td-metric">{row.metric}</th>
                     <td className="cos-td-orient">{row.orient}</td>
                     <td className="cos-td-other">{row.wearable}</td>
                   </tr>
@@ -445,10 +462,9 @@ export function LandingPage() {
           <div className="cos-workflow-grid">
             <div>
               <p className="cos-eyebrow">
-                <span className="cos-eyebrow-sq" aria-hidden="true" />
                 FAQ
               </p>
-              <h2 className="cos-heading-grad">Straight answers.</h2>
+              <h2 className="cos-heading">Straight answers.</h2>
             </div>
 
             <div className="cos-faq-list">
@@ -466,10 +482,10 @@ export function LandingPage() {
         </section>
 
         <section className="cos-closing">
-          <h2 className="cos-heading-grad">
+          <h2 className="cos-heading">
             45-second quiz. Instant kit code.
           </h2>
-          <div className="cos-hero-actions" style={{ marginTop: 18 }}>
+          <div className="cos-hero-actions">
             <button
               type="button"
               className="cos-btn-dark"
@@ -483,23 +499,27 @@ export function LandingPage() {
         </section>
       </main>
 
+      {error && (
+        <p role="alert" className="cos-error-note">
+          {error}
+        </p>
+      )}
+
       <footer className="cos-footer">
         <div className="cos-footer-inner">
           <div className="cos-footer-brand">
             <OrientMark size={16} />
             <span className="cos-wordmark" style={{ fontSize: 16 }}>orient</span>
-            <span className="cos-footer-copy">· Non-diagnostic · $25 Sleep Test</span>
+            <span className="cos-footer-copy">Non-diagnostic · $25 Sleep Test</span>
           </div>
           <div className="cos-footer-links">
             <a href="#how-it-works">How It Works</a>
             <a href="#compare">vs. Wearables</a>
             <a href="#faq">FAQ</a>
-            <Link to="/team">Team Studio →</Link>
+            <Link to="/team">Team Studio</Link>
           </div>
         </div>
       </footer>
     </div>
   );
 }
-
-export default LandingPage;

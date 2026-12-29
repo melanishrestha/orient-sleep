@@ -13,7 +13,8 @@ import { FunnelShape, useStacked } from '../../components/insights/FunnelShape';
 import { MetricChart } from '../../components/insights/MetricChart';
 import { MetricTiles } from '../../components/insights/MetricTiles';
 import { RankedBars } from '../../components/insights/RankedBars';
-import { collecting, displayTag, fmtInt, fmtPct, hasSample, onboardingFindings } from './shared';
+import { Details, NeedMore } from './Plain';
+import { channelName, displayTag, fmtInt, fmtPct, hasSample, onboardingFindings, TOO_EARLY } from './shared';
 
 interface Props {
   rep: TeamReport;
@@ -61,13 +62,13 @@ function CopyLink({ href }: { href: string }) {
 
 /** Numbers for whatever is selected in the chart above it. */
 function Picked({ title, stats, children }: {
-  title?: ReactNode;
+  title: ReactNode;
   stats: Array<readonly [string, string]>;
   children?: ReactNode;
 }) {
   return (
     <div className="aq-picked">
-      {title && <span className="aq-picked-name">{title}</span>}
+      <span className="aq-picked-name">{title}</span>
       {stats.length > 0 && (
         <dl>
           {stats.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
@@ -120,13 +121,13 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
   const curve = quizCurve(rep);
   const starters = stages.find((s) => s.stage_key === 'quiz_started')?.count ?? 0;
   const claimLift = ob?.heatmap_claim_lift_pp ?? 0;
-  const facts: Array<readonly [string, string]> = ob ? [
-    ['Top signal', found.high ? `${found.highName} · ${(found.high.info_gain_bits ?? 0).toFixed(3)} bits` : 'Collecting'],
+  const facts: Array<[string, string]> = ob ? [
+    ['Most telling question', found.high ? `${found.highName} · ${(found.high.info_gain_bits ?? 0).toFixed(3)} bits` : TOO_EARLY],
     ['Partner shares', fmtInt(ob.partner_shares_count)],
     ['Heatmap taps', fmtInt(ob.heatmap_interactions_count)],
     ...(hasSample(ob.heatmap_interactions_count, rep.kpis.quiz_completed - ob.heatmap_interactions_count) && Math.abs(claimLift) >= 0.05
-      ? [['Claim lift from taps', `${claimLift > 0 ? '+' : ''}${claimLift.toFixed(1)} pp`] as const] : []),
-    ...((ob.preview_taps_count ?? 0) > 0 ? [['Preview taps', fmtInt(ob.preview_taps_count ?? 0)] as const] : []),
+      ? [['Claim rate, tapped vs not', `${claimLift > 0 ? '+' : ''}${claimLift.toFixed(1)} points`] as [string, string]] : []),
+    ...((ob.preview_taps_count ?? 0) > 0 ? [['Preview taps', fmtInt(ob.preview_taps_count ?? 0)] as [string, string]] : []),
   ] : [];
 
   const leakAt = stages.findIndex((s, i) => i > 0 && found.leak?.label === `${stages[i - 1]!.label} → ${s.label}`);
@@ -152,7 +153,7 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
           />
           {ad && action && (
             <Picked
-              title={<><strong><bdi>{displayTag(ad.source)}</bdi></strong> <bdi>{displayTag(ad.campaign)}</bdi> · <bdi>{displayTag(ad.ad_id)}</bdi></>}
+              title={<><strong><bdi>{channelName(ad.source)}</bdi></strong> <bdi>{displayTag(ad.campaign)}</bdi>{ad.ad_id !== 'none' && <> · <bdi>{displayTag(ad.ad_id)}</bdi></>}</>}
               stats={asList ? channelStats(rep, ad).filter(([label]) => label !== 'Action') : []}
             >
               <span className="aq-action"><i style={{ background: action.color }} />{action.label}</span>
@@ -174,15 +175,15 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
           ) : (
             <>
               <div className="ix-head"><h2>Quiz Retention</h2></div>
-              <div className="ix-empty">{collecting(starters)}</div>
+              <div className="ix-empty"><NeedMore counts={[starters]} /></div>
             </>
           )}
-          {steps.length > 0 && (
+          {curve && (
             <>
               <div id="aq-questions" className="aq-questions" hidden={!allQuestions}>
-                <div className="ix-head"><h2>Drop-Off by Question</h2></div>
-                <RankedBars rows={dropoffRows(rep)} label="Drop-Off by Question" />
-                <Picked stats={facts} />
+                <div className="ix-head"><h2>People Lost by Question</h2></div>
+                <RankedBars rows={dropoffRows(rep)} label="People Lost by Question" />
+                {facts.length > 0 && <Details rows={facts} />}
               </div>
               <ShowAll open={allQuestions} count={steps.length} controls="aq-questions" onToggle={() => setAllQuestions((v) => !v)} />
             </>
@@ -192,7 +193,7 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
 
       {hasVisits && stage && (
         <section className="ix-section" aria-label="Funnel">
-          <div className="ix-head"><h2>Funnel</h2></div>
+          <div className="ix-head"><h2>Funnel</h2>{simulated && <span className="ix-fake">FAKE</span>}</div>
           <FunnelShape
             stages={stages}
             leakLabel={found.leak?.label}
@@ -206,7 +207,7 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
               ['Of visits', fmtPct(stage.pct_of_visits / 100)],
               ...(before ? [
                 [`Of ${before.label}`, before.count > 0 ? fmtPct(stage.count / before.count) : 'n/a'] as const,
-                ['Lost', fmtInt(Math.max(0, before.count - stage.count))] as const,
+                ['Did not go on', fmtInt(Math.max(0, before.count - stage.count))] as const,
               ] : []),
             ]}
           />

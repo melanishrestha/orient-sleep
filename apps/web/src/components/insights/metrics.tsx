@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import type { PolicyPoint, Scope, TeamReport } from '../../api/types';
-import { displayTag, fmtInt, fmtPct, fmtPeople, fmtRate, fmtUsd, hasSample, liftReadable, missingPeople, RANDOM_GROUP, SMART_GROUP, subsetReadable } from '../../pages/team/shared';
+import { channelName, fmtInt, fmtPct, fmtRate, fmtUsd, hasSample, liftReadable, missingPeople, RANDOM_GROUP, SMART_GROUP, subsetReadable } from '../../pages/team/shared';
 import type { AxisUnit } from './chartMath';
 import type { RankedRow } from './RankedBars';
 
@@ -80,7 +80,11 @@ const TIER_COLORS = [KPI_COLORS.blue, KPI_COLORS.violet, KPI_COLORS.coral];
 export function buildMetrics(rep: TeamReport, scope: Scope): Metric[] {
   const { kpis, bandit_comparison: comparison } = rep;
   const { bandit, random_holdout: holdout, price_tiers: tiers } = comparison;
-  const hasMature = kpis.mature_offers > 0;
+  // Every rate and average needs this many 7-day results; plain counts do not.
+  const enough = hasSample(kpis.mature_offers);
+  const gated = (value: () => string) => enough
+    ? { value: value() }
+    : { value: 'Too early', note: `${missingPeople([kpis.mature_offers])}+ more people needed` };
   const compared = liftReadable(rep);
   const lift = kpis.bandit_lift_cents;
   const hasLift = compared && Number.isFinite(lift);
@@ -97,7 +101,7 @@ export function buildMetrics(rep: TeamReport, scope: Scope): Metric[] {
 
   const visitsBySource = new Map<string, number>();
   for (const ad of rep.ad_attribution) {
-    const source = displayTag(ad.source);
+    const source = channelName(ad.source);
     visitsBySource.set(source, (visitsBySource.get(source) ?? 0) + ad.visits);
   }
   const channels = Array.from(visitsBySource, ([label, value]) => ({ label, value }))
@@ -131,7 +135,7 @@ export function buildMetrics(rep: TeamReport, scope: Scope): Metric[] {
       };
     }
     return compared ? {
-      kind: 'bar', title: 'Smart vs Random, Net Profit / Offer', unit: '$', format: usd,
+      kind: 'bar', title: 'Smart vs Random, Net Profit / Offer', unit: '$', format: usd, legend: [],
       points: [{ label: SMART_GROUP, n: bandit.mature_offers }, { label: RANDOM_GROUP, n: holdout.mature_offers }],
       series: [{
         id: 'arms', label: 'Net profit / offer', color: KPI_COLORS.green,
@@ -178,10 +182,10 @@ export function buildMetrics(rep: TeamReport, scope: Scope): Metric[] {
       } : null,
     },
     {
-      id: 'conversion', label: hasMature ? 'Bought in 7 Days' : 'Bought So Far', color: KPI_COLORS.violet,
+      id: 'conversion', label: 'Bought in 7 Days', color: KPI_COLORS.violet,
       icon: <><circle cx="8" cy="8" r="6.2" /><circle cx="8" cy="8" r="2.6" /></>,
-      value: hasMature ? fmtRate(kpis.conv_rate_7d, kpis.mature_offers) : fmtRate(kpis.overall_conv_rate, kpis.total_offers),
-      note: kpis.total_offers > 0 ? `of ${fmtPeople(hasMature ? kpis.mature_offers : kpis.total_offers)}` : undefined,
+      note: `of ${fmtInt(kpis.mature_offers)}`,
+      ...gated(() => fmtRate(kpis.conv_rate_7d, kpis.mature_offers)),
       chart: tiersReadable ? {
         kind: 'bar', title: 'Bought in 7 Days, by Discount', unit: '%', format: pct, points: tierPoints,
         series: [{
@@ -194,7 +198,7 @@ export function buildMetrics(rep: TeamReport, scope: Scope): Metric[] {
     {
       id: 'profit', label: 'Net Profit / Offer', color: KPI_COLORS.teal,
       icon: <><circle cx="8" cy="8" r="6.2" /><path d="M10 5.9C9.6 5.2 8.9 4.9 8 4.9c-1.1 0-2 .5-2 1.5 0 2.1 4.1 1 4.1 3.2 0 1-1 1.5-2.1 1.5-1 0-1.8-.4-2.2-1.1M8 3.8v8.4" /></>,
-      value: hasMature ? fmtUsd(kpis.net_contribution_per_claimant_cents) : 'n/a',
+      ...gated(() => fmtUsd(kpis.net_contribution_per_claimant_cents)),
       chart: profitChart(),
     },
     {
@@ -211,7 +215,7 @@ export function buildMetrics(rep: TeamReport, scope: Scope): Metric[] {
     {
       id: 'discount', label: 'Avg Discount', color: KPI_COLORS.coral,
       icon: <><path d="M2 2.3h5.6l6.2 6.2-5.3 5.3L2.3 7.6Z" /><circle cx="5.2" cy="5.3" r=".9" /></>,
-      value: kpis.total_offers > 0 ? fmtUsd(kpis.avg_discount_cents) : 'n/a',
+      ...gated(() => fmtUsd(kpis.avg_discount_cents)),
       chart: discountChart(),
     },
   ];

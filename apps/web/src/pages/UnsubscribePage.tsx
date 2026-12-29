@@ -9,8 +9,6 @@ interface UnsubscribeResponse {
   already_unsubscribed?: boolean;
   unsubscribed_at?: number | null;
   email?: string;
-  error?: string;
-  message?: string;
 }
 
 export function UnsubscribePage() {
@@ -19,8 +17,16 @@ export function UnsubscribePage() {
   const [email, setEmail] = useState<string | null>(null);
   const [alreadyUnsubscribed, setAlreadyUnsubscribed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState(false);
+  const [badLink, setBadLink] = useState(false);
+  const [checkCount, setCheckCount] = useState(0);
+
+  // Buttons vanish when the state changes, so hand focus to the new heading
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const actedRef = useRef(false);
+  useEffect(() => {
+    if (actedRef.current) headingRef.current?.focus();
+  }, [status]);
 
   const mountedRef = useRef(true);
   const activeTokenRef = useRef<string | undefined>(token);
@@ -38,9 +44,9 @@ export function UnsubscribePage() {
       setEmail(null);
       setAlreadyUnsubscribed(false);
       setSubmitting(false);
-      setSubmitError(null);
+      setSubmitError(false);
       setStatus('error');
-      setErrorMessage('This unsubscribe link is missing a valid token.');
+      setBadLink(true);
       return;
     }
 
@@ -49,8 +55,7 @@ export function UnsubscribePage() {
     setEmail(null);
     setAlreadyUnsubscribed(false);
     setSubmitting(false);
-    setSubmitError(null);
-    setErrorMessage(null);
+    setSubmitError(false);
 
     fetch(`/api/unsubscribe/${encodeURIComponent(token)}`, {
       method: 'GET',
@@ -63,31 +68,24 @@ export function UnsubscribePage() {
           // ignore empty body
         }
 
+        if (cancelled) return;
         if (!res.ok || !data.ok) {
-          throw new Error(
-            data.error ||
-              data.message ||
-              'We could not match this unsubscribe link.'
-          );
+          setBadLink(res.status === 400 || res.status === 404);
+          setStatus('error');
+          return;
         }
 
-        if (!cancelled) {
-          setEmail(data.email ?? null);
-          if (data.unsubscribed || data.already_unsubscribed) {
-            setAlreadyUnsubscribed(true);
-            setStatus('done');
-          } else {
-            setStatus('confirm');
-          }
+        setEmail(data.email ?? null);
+        if (data.unsubscribed || data.already_unsubscribed) {
+          setAlreadyUnsubscribed(true);
+          setStatus('done');
+        } else {
+          setStatus('confirm');
         }
       })
-      .catch((err) => {
+      .catch(() => {
         if (!cancelled) {
-          setErrorMessage(
-            err instanceof Error && !(err instanceof TypeError)
-              ? err.message
-              : 'Unable to check your email preferences right now.'
-          );
+          setBadLink(false);
           setStatus('error');
         }
       });
@@ -95,14 +93,15 @@ export function UnsubscribePage() {
     return () => {
       cancelled = true;
     };
-  }, [token]);
+  }, [token, checkCount]);
 
   async function handleConfirmUnsubscribe(): Promise<void> {
     if (!token || submitting) return;
     const targetToken = token;
 
+    actedRef.current = true;
     setSubmitting(true);
-    setSubmitError(null);
+    setSubmitError(false);
 
     try {
       const res = await fetch(
@@ -120,13 +119,7 @@ export function UnsubscribePage() {
         // ignore empty body
       }
 
-      if (!res.ok || !data.ok) {
-        throw new Error(
-          data.error ||
-            data.message ||
-            'Unable to update your email preferences right now.'
-        );
-      }
+      if (!res.ok || !data.ok) throw new Error();
 
       if (mountedRef.current && activeTokenRef.current === targetToken) {
         if (data.email) {
@@ -135,20 +128,18 @@ export function UnsubscribePage() {
         setAlreadyUnsubscribed(Boolean(data.already_unsubscribed));
         setStatus('done');
       }
-    } catch (err) {
-      if (mountedRef.current && activeTokenRef.current === targetToken) {
-        setSubmitError(
-          err instanceof Error && !(err instanceof TypeError)
-            ? err.message
-            : 'Unable to update your email preferences right now.'
-        );
-      }
+    } catch {
+      if (mountedRef.current && activeTokenRef.current === targetToken) setSubmitError(true);
     } finally {
       if (mountedRef.current && activeTokenRef.current === targetToken) {
         setSubmitting(false);
       }
     }
   }
+
+  // Break a long address before the @ instead of mid-word
+  const at = email?.lastIndexOf('@') ?? -1;
+  const address = email && <>{email.slice(0, Math.max(at, 0))}<wbr />{email.slice(Math.max(at, 0))}</>;
 
   return (
     <div className="os-page">
@@ -163,47 +154,35 @@ export function UnsubscribePage() {
         </div>
       </header>
 
-      <main className="os-container-brief">
-        <section className="os-surface-card" style={{ gap: 16 }}>
+      <main className="os-container-brief os-calm">
+        <section className="os-surface-card">
           {status === 'loading' && (
-            <>
-              <p className="os-eyebrow">EMAIL PREFERENCES</p>
-              <h1 className="os-serif-md">Checking link…</h1>
-            </>
+            <h1 className="os-serif-lg" ref={headingRef} tabIndex={-1} role="status">
+              One moment…
+            </h1>
           )}
 
           {status === 'confirm' && (
             <>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <p className="os-eyebrow">48H REMINDERS</p>
-                <h1 className="os-serif-lg" style={{ textWrap: 'balance' }}>Stop 48h code reminders?</h1>
-                {email && (
-                  <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ink-secondary)' }}>
-                    <span className="mono" style={{ overflowWrap: 'anywhere' }}>{email}</span>
-                    {' · '}Your single-use code stays valid.
-                  </p>
-                )}
+              <div className="os-message">
+                <h1 className="os-serif-lg" ref={headingRef} tabIndex={-1}>Stop reminder emails?</h1>
+                {address && <p className="mono">{address}</p>}
               </div>
-
               {submitError && (
                 <div className="os-banner os-banner-error" role="alert">
-                  {submitError}
+                  That didn’t go through. Try again.
                 </div>
               )}
-
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
+              <div className="os-actions-stack">
                 <button
                   type="button"
                   className="os-btn-primary"
-                  style={{ flex: '1 1 auto' }}
-                  onClick={handleConfirmUnsubscribe}
+                  onClick={() => void handleConfirmUnsubscribe()}
                   disabled={submitting}
                 >
-                  {submitting ? 'Unsubscribing…' : 'Confirm Unsubscribe'}
+                  {submitting ? 'Unsubscribing…' : 'Unsubscribe'}
                 </button>
-                <Link to="/" className="os-btn-secondary" style={{ flex: '1 1 auto' }}>
-                  Back to Orient
-                </Link>
+                <Link to="/" className="os-btn-ghost">Keep Them</Link>
               </div>
             </>
           )}
@@ -212,59 +191,56 @@ export function UnsubscribePage() {
             <>
               <span className="os-receipt-check" aria-hidden="true">
                 <svg
-                  width="24"
-                  height="24"
+                  width="22"
+                  height="22"
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
-                  strokeWidth="2.2"
+                  strokeWidth="2.3"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 >
                   <polyline points="20 6 9 17 4 12" />
                 </svg>
               </span>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <p className="os-eyebrow">
-                  {alreadyUnsubscribed ? 'ALREADY UNSUBSCRIBED' : 'UNSUBSCRIBED'}
-                </p>
-                <h1 className="os-serif-lg" style={{ textWrap: 'balance' }}>
-                  {alreadyUnsubscribed ? 'Already unsubscribed.' : 'Unsubscribed.'}
+              <div className="os-message">
+                <h1 className="os-serif-lg" ref={headingRef} tabIndex={-1}>
+                  {alreadyUnsubscribed ? 'Already unsubscribed.' : 'You’re unsubscribed.'}
                 </h1>
-                <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ink-secondary)' }}>
-                  {email ? (
-                    <>
-                      No 48h reminders to{' '}
-                      <span className="mono" style={{ overflowWrap: 'anywhere' }}>{email}</span>.
-                      Code still valid.
-                    </>
-                  ) : (
-                    'No 48h reminders will be sent. Your code stays valid.'
-                  )}
-                </p>
+                {address && <p className="mono">{address}</p>}
+                <p>No more reminders. Your discount code isn’t affected.</p>
               </div>
-
-              <Link to="/" className="os-btn-secondary" style={{ alignSelf: 'flex-start' }}>
-                Back to Orient
-              </Link>
+              <Link to="/" className="os-btn-secondary">Back to Orient</Link>
             </>
           )}
 
           {status === 'error' && (
             <>
-              <p className="os-eyebrow">UNSUBSCRIBE LINK</p>
-              <h1 className="os-serif-md">
-                Could not verify this unsubscribe link.
-              </h1>
-              {errorMessage && (
-                <div className="os-banner os-banner-error" role="alert">
-                  {errorMessage}
-                </div>
-              )}
-              <Link to="/" className="os-btn-secondary" style={{ alignSelf: 'flex-start' }}>
-                Back to Orient
-              </Link>
+              <div className="os-message" role="alert">
+                <h1 className="os-serif-lg" ref={headingRef} tabIndex={-1}>
+                  {badLink ? 'This link isn’t valid.' : 'We couldn’t load this page.'}
+                </h1>
+                <p>
+                  {badLink
+                    ? 'Open it again from your email.'
+                    : 'Try again in a moment.'}
+                </p>
+              </div>
+              <div className="os-actions-stack">
+                {!badLink && (
+                  <button
+                    type="button"
+                    className="os-btn-primary"
+                    onClick={() => {
+                      actedRef.current = true;
+                      setCheckCount((n) => n + 1);
+                    }}
+                  >
+                    Try Again
+                  </button>
+                )}
+                <Link to="/" className="os-btn-secondary">Back to Orient</Link>
+              </div>
             </>
           )}
         </section>
@@ -272,5 +248,3 @@ export function UnsubscribePage() {
     </div>
   );
 }
-
-export default UnsubscribePage;

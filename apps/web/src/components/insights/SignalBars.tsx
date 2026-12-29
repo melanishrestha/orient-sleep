@@ -1,9 +1,8 @@
 import type { CSSProperties } from 'react';
 import type { IntentSignalRow } from '../../api/types';
-import { BRANCH_LABELS, fmtPoints } from '../../pages/team/shared';
+import { BRANCH_LABELS, fmtPeople, fmtPoints } from '../../pages/team/shared';
 import { pickNiceAxisStep } from './chartMath';
 
-const signed = (v: number, digits = 1) => `${v > 0 ? '+' : ''}${v.toFixed(digits)}`;
 export const signalKey = (row: IntentSignalRow) => `${row.question_key}-${row.branch_key}-${row.answer_index}`;
 
 /** Diverging lift bars around zero with their 95% interval. Callers pass only sample-gated rows. */
@@ -27,14 +26,14 @@ export function SignalBars({ rows }: { rows: IntentSignalRow[] }) {
           const question = row.step_index === 1
             ? `Q2 ${BRANCH_LABELS[row.branch_key] ?? row.branch_key}`
             : `Q${row.step_index + 1}`;
-          const ci = `95% CI ${signed(row.ci_low_pp)} to ${signed(row.ci_high_pp)} pp`;
+          const range = `Likely range ${fmtPoints(row.ci_low_pp)} to ${fmtPoints(row.ci_high_pp)} points`;
           return (
-            <li key={signalKey(row)} data-tone={tone} title={`${ci}${row.step_index === 1 ? ' (within-branch)' : ''} · n=${row.mature_random_n}`}>
+            <li key={signalKey(row)} data-tone={tone} title={`${range} · ${fmtPeople(row.mature_random_n)}`}>
               <span className="ix-signal-name">{row.short_tag}<small>{question}</small></span>
               <span
                 className="ix-signal-track"
                 role="img"
-                aria-label={`${row.fdr_significant ? 'Strong evidence' : 'Could be luck'}, likely range ${fmtPoints(row.ci_low_pp)} to ${fmtPoints(row.ci_high_pp)} points`}
+                aria-label={`${row.fdr_significant ? 'Strong evidence' : 'Could be luck'}, ${range}`}
                 style={{
                   '--zero': `${at(0)}%`,
                   '--from': `${at(Math.min(0, row.lift_pp))}%`,
@@ -53,7 +52,7 @@ export function SignalBars({ rows }: { rows: IntentSignalRow[] }) {
         })}
       </ul>
       <div className="ix-signal-axis" aria-hidden="true">
-        <span>{ticks.map((t) => <em key={t} style={{ left: `${at(t)}%` }}>{Math.abs(t) < 1e-6 ? '0' : signed(t, 0)}</em>)}</span>
+        <span>{ticks.map((t) => <em key={t} style={{ left: `${at(t)}%` }}>{fmtPoints(t)}</em>)}</span>
       </div>
     </div>
   );
