@@ -223,7 +223,15 @@ try {
   pass("a resume link logs nothing, a checkout apply logs one code_applied, neither starts a checkout");
 
   // Emails: local links locally, production links when mail is live, readable small print, no em dash.
+  function checkDemoEmail(subject, html, text) {
+    assert.match(subject, /^Demo\b/);
+    assert.match(html, /<div style="display:none[^"]*">Test-mode demo\. No charge, nothing ships\./);
+    assert.match(html, /<a [^>]*>Apply Code at Demo Checkout /);
+    assert.match(text, /Apply code at demo checkout:/);
+    assert.doesNotMatch(html + text, /San Francisco, CA|45s sleep check/);
+  }
   const mailed = await claim(sam, "second@example.invalid");
+  checkDemoEmail(mailed.email_preview_subject, mailed.email_preview_html, mailed.email_preview_text);
   for (const body of [mailed.email_preview_html, mailed.email_preview_text, mailed.checkout_url]) {
     assert.ok(body.includes(LOCAL) && !body.includes("https://orientsleep.com"));
     assert.doesNotMatch(body, /\u2014|&mdash;/);
@@ -248,6 +256,7 @@ try {
   outbound = resend(200);
   assert.deepEqual(await outcome("second@example.invalid"), ["sent", null]);
   assert.ok(sentMail.html.includes("https://orientsleep.com/checkout") && !sentMail.html.includes(LOCAL));
+  checkDemoEmail(sentMail.subject, sentMail.html, sentMail.text);
   assert.deepEqual(await outcome("second@example.invalid"), ["skipped", "already_sent"]);
   assert.deepEqual(await outcome("first@example.invalid", "main"), ["preview", null]);
   assert.deepEqual(await outcome("first@example.invalid", "main"), ["skipped", "already_previewed"]);

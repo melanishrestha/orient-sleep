@@ -122,7 +122,7 @@ function loadOfferState(): 'none' | 'ready' | 'unsent' {
   }
 }
 
-const CLAIM_FAILED = 'Could not send your code. Try again.';
+const CLAIM_FAILED = 'Could not get your code. Try again.';
 
 /** Our own words for a refused claim. The server's text never reaches the page. */
 function claimProblem(status: number, code: unknown): string {
@@ -178,6 +178,7 @@ function extractOfferFromResponse(
 }
 
 function useTurnstile(hasBrief: boolean) {
+  const [emailPreview, setEmailPreview] = useState(false);
   const [siteKey, setSiteKey] = useState<string | null>();
   const [verificationError, setVerificationError] = useState(false);
   const [token, setToken] = useState('');
@@ -210,6 +211,7 @@ function useTurnstile(hasBrief: boolean) {
         if (!res.ok) throw new Error();
         const config = await res.json();
         if (cancelled) return;
+        setEmailPreview(config?.email_live === false);
         if (config?.turnstile_enabled === false && config.turnstile_site_key == null) {
           setSiteKey(null);
         } else if (
@@ -303,6 +305,7 @@ function useTurnstile(hasBrief: boolean) {
 
   return {
     boxRef,
+    emailPreview,
     siteKey,
     token,
     verificationError,
@@ -510,7 +513,7 @@ export function ResultPage() {
         {!brief && recovery === 'required' && (
           <div className="os-surface-card">
             <h1 className="os-serif-md">
-              {quizStarted ? 'Finish the quiz first.' : 'Take the 45-second quiz first.'}
+              {quizStarted ? 'Finish the quiz first.' : 'Take the quiz first.'}
             </h1>
             <Link to="/quiz" className="os-btn-primary">
               {quizStarted ? 'Continue Quiz →' : 'Start Quiz →'}
@@ -531,9 +534,7 @@ export function ResultPage() {
                   }`}
                 >
                   <span className="rp-ai-dot" aria-hidden="true" />
-                  {brief.result_source === 'claude'
-                    ? 'Personalized · 7 answers'
-                    : 'Pattern Match · 7 answers'}
+                  Based on 7 answers
                 </span>
               </div>
 
@@ -612,6 +613,12 @@ export function ResultPage() {
                   <label htmlFor="os-claim-email" className="os-label">
                     Email
                   </label>
+                  <p id="os-claim-note" className="os-offer-note">
+                    Test-mode demo. No charge, nothing ships.{' '}
+                    {verification.emailPreview
+                      ? 'The email preview includes your code and Sleep Brief. No email will be sent.'
+                      : 'The email includes your code and Sleep Brief.'}
+                  </p>
                   <div className="os-input-wrap">
                     <input
                       ref={emailRef}
@@ -632,7 +639,7 @@ export function ResultPage() {
                       onBlur={() => setEmail((v) => v.trim())}
                       required
                       aria-invalid={Boolean(claimError) && !isEmailValid}
-                      aria-describedby={claimError ? 'os-claim-error' : undefined}
+                      aria-describedby={claimError ? 'os-claim-note os-claim-error' : 'os-claim-note'}
                     />
                     {isEmailValid && !claimError && (
                       <span className="os-input-valid-badge" aria-hidden="true">
@@ -697,7 +704,7 @@ export function ResultPage() {
                   disabled={!verification.ready}
                   aria-disabled={submitting}
                 >
-                  {submitting ? 'Sending your code…' : 'Email My Code →'}
+                  {submitting ? 'Getting your code…' : 'Get My Code →'}
                 </button>
               </form>
             </section>}

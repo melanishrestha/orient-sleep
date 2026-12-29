@@ -389,7 +389,7 @@ export function CheckoutPage() {
               </div>
             ) : !code ? (
               <Link to="/quiz" className="os-checkout-link">
-                No code? Take the 45-second quiz →
+                No code? Take the quiz →
               </Link>
             ) : null}
           </div>

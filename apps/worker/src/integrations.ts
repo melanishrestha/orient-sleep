@@ -151,8 +151,8 @@ export function sanitizePublicOrigin(publicOrigin: string): string {
 export function emailSubject(email: OutboundEmail): string {
   const discount = formatUsd(email.discount_cents);
   return email.is_reminder
-    ? `Your ${discount} Orient Sleep Test code (${email.code}) is still ready`
-    : `Your Orient Sleep Brief + ${discount} off your $25 Sleep Test`;
+    ? `Demo · Your ${discount} Orient Sleep Test code (${email.code}) is still ready`
+    : `Demo · Your Orient Sleep Brief + ${discount} off your $25 Sleep Test`;
 }
 
 /** Reminders skip the stored headline, which may predate the current wording rules. */
@@ -177,9 +177,7 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
     : email.brief_summary
       ? htmlEscape(email.brief_summary)
       : "Single-use code for the $25 one-night sleep test: sensor patch, report and advisor call. Demo: no charge, nothing ships.";
-  const ctaLabel = email.is_reminder
-    ? `Use Your Code (${finalPrice})`
-    : `Apply Code at Checkout (${finalPrice})`;
+  const ctaLabel = `Apply Code at Demo Checkout (${finalPrice})`;
 
   const briefDetailsHtml =
     !email.is_reminder && (email.brief_insight || email.brief_experiment || email.brief_advisor_question)
@@ -200,7 +198,7 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
   <title>${htmlEscape(emailSubject(email))}</title>
 </head>
 <body style="margin:0;padding:0;background-color:#f7f7f7;color:#0a0a0a;font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-  <div style="display:none;max-height:0;overflow:hidden;opacity:0;">${htmlEscape(email.code)}: ${discountStr} off your ${listPrice} Orient Sleep Test (${finalPrice} total).</div>
+  <div style="display:none;max-height:0;overflow:hidden;opacity:0;">Test-mode demo. No charge, nothing ships. ${htmlEscape(email.code)}: ${discountStr} off your ${listPrice} Orient Sleep Test (${finalPrice} total).</div>
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f7f7f7;padding:32px 16px;">
     <tr>
       <td align="center">
@@ -230,7 +228,7 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
                 <a href="${htmlEscape(checkoutUrl)}" style="display:inline-block;background-color:#0a0a0a;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:12px 24px;border-radius:8px;">${ctaLabel}</a>
               </div>
               <p style="margin:16px 0 0 0;font-size:12px;line-height:1.5;color:#5f5f5f;text-align:center;">
-                Direct checkout link:<br />
+                Direct demo checkout link:<br />
                 <a href="${htmlEscape(checkoutUrl)}" style="color:#2c2c2c;word-break:break-all;">${htmlEscape(checkoutUrl)}</a>
               </p>
             </td>
@@ -239,12 +237,12 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
             <td style="padding:18px 32px 24px 32px;background-color:#fafafa;border-top:1px solid #e4e4e7;font-size:12px;line-height:1.6;color:#5f5f5f;">
               <p style="margin:0 0 8px 0;color:#2c2c2c;">
                 Know a hot sleeper?
-                <a href="${htmlEscape(partnerShareUrl)}" style="color:#1565b8;text-decoration:underline;font-weight:500;">Share the 45s sleep check</a>
+                <a href="${htmlEscape(partnerShareUrl)}" style="color:#1565b8;text-decoration:underline;font-weight:500;">Share the demo quiz</a>
               </p>
               <p style="margin:0 0 6px 0;">This is an automated no-reply address; replies are not monitored. Estimated from your quiz answers; not a diagnosis or medical advice.</p>
               <p style="margin:0 0 6px 0;">Test-mode demo: no card is charged and nothing ships.</p>
               <p style="margin:0;">
-                Orient Sleep · San Francisco, CA &middot;
+                Orient Sleep &middot;
                 <a href="${htmlEscape(unsubUrl)}" style="color:#0a0a0a;text-decoration:underline;">Unsubscribe from reminders</a>
               </p>
             </td>
@@ -275,7 +273,7 @@ export function renderEmailPlainText(email: OutboundEmail, publicOrigin: string)
         .filter(Boolean)
         .join("\n\n")
     : "";
-  return `ORIENT SLEEP
+  return `ORIENT SLEEP · TEST-MODE DEMO
 ${emailHeadline(email)}
 
 ${intro}${extras ? `\n\n${extras}` : ""}
@@ -283,10 +281,10 @@ ${intro}${extras ? `\n\n${extras}` : ""}
 Personal single-use code: ${email.code}
 List price: ${listPrice} | Your discount: -${formatUsd(email.discount_cents)} | Total: ${formatUsd(email.final_price_cents)}
 
-Apply code at checkout:
+Apply code at demo checkout:
 ${checkoutUrl}
 
-Know a hot sleeper? Share the 45s sleep check:
+Know a hot sleeper? Share the demo quiz:
 ${partnerShareUrl}
 
 Automated no-reply address (replies are not monitored). Estimated from your quiz answers; not a diagnosis or medical advice.
