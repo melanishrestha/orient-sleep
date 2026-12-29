@@ -1,0 +1,237 @@
+.ci-cac-strip > * {
+  min-width: 0;
+}
+
+.ci-cac-strip > :not(.ci-kpi) {
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.075);
+  border-radius: 14px;
+  padding: 16px 18px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 6px 20px -12px rgba(15, 23, 42, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ci-cac-strip .ci-kpi-row {
+  flex-wrap: wrap;
+}
+
+/* ── Funnel Waterfall & Adaptive Branch Cards ─────────────────────────────── */
+
+.ci-waterfall {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ci-wf-row {
+  display: grid;
+  grid-template-columns: 160px minmax(0, 1fr) 120px;
+  align-items: center;
+  gap: 14px;
+}
+
+.ci-wf-label {
+  font-weight: 500;
+  font-size: 13px;
+  color: var(--color-app-strong);
+}
+
+.ci-wf-track {
+  height: 11px;
+  border-radius: 99px;
+  background: #eff1f5;
+  overflow: hidden;
+}
+
+.ci-wf-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #0a0a0a 0%, #3f3f46 100%);
+}
+
+.ci-wf-num {
+  text-align: right;
+  font-size: 12px;
+}
+
+.ci-branch-card {
+  padding: 15px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ci-branch-name {
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--color-ink);
+}
+
+.ci-branch-stat {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ci-act-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.ci-act-pill.is-organic {
+  background: #e4f3e9;
+  color: #1f6243;
+  border-color: rgba(31, 98, 67, 0.16);
+}
+
+.ci-act-pill.is-scale {
+  background: #eef6ff;
+  color: #1565b8;
+  border-color: #cfe3fb;
+}
+
+.ci-act-pill.is-hold {
+  background: #f4f4f6;
+  color: #52525b;
+  border-color: #e4e4e7;
+}
+
+.ci-act-pill.is-pause {
+  background: #fef2f2;
+  color: #b91c1c;
+  border-color: #fecaca;
+}
+
+.ci-bar-track {
+  height: 6px;
+  border-radius: 99px;
+  background: #eceef2;
+  overflow: hidden;
+}
+
+.ci-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: #1874ce;
+}
+
+.ci-bar-fill.bad {
+  background: var(--delta-bad);
+}
+
+/* LiveAdLinkCard harmonization */
+.ci-panel {
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.075);
+  border-radius: 14px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 8px 24px -12px rgba(15, 23, 42, 0.06);
+  overflow: hidden;
+}
+
+.ci-panel-head {
+  padding: 16px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.ci-panel-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.ci-panel-sub {
+  margin: 3px 0 0;
+  font-size: 12px;
+  color: var(--color-muted);
+}
+
+.ci-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ci-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--color-muted);
+}
+
+.ci-ad-output {
+  margin: 0 20px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: #f7f7f9;
+  border: 1px solid rgba(15, 23, 42, 0.075);
+  flex-wrap: wrap;
+}
+
+.ci-ad-output code {
+  flex: 1;
+  min-width: 220px;
+  font-size: 11.5px;
+  color: var(--color-ink);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.ci-ad-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 820px) {
+  .ci-wf-row {
+    grid-template-columns: 110px minmax(0, 1fr) 92px;
+  }
+}
+
+@media (max-width: 640px) {
+  .ci-ad-output {
+    margin: 0 14px 14px;
+  }
+  .ci-ad-output code {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .ci-waterfall {
+    padding: 14px 16px;
+  }
+  .ci-wf-row {
+    grid-template-columns: 96px minmax(0, 1fr) 86px;
+    gap: 10px;
+  }
+}
