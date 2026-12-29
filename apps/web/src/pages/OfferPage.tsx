@@ -23,8 +23,16 @@ interface ApplyLookupResponse {
   final_price_cents?: number;
   redeemed?: boolean;
   email?: string;
+  email_status?: string;
   offer?: Partial<OfferSummary>;
 }
+
+const previewStyles = `<style>
+  a:focus-visible { outline: 2px solid CanvasText; outline-offset: 2px; }
+  @media (max-width: 520px) {
+    a { display: block; min-height: 44px; align-content: center; }
+  }
+</style>`;
 
 const STORAGE_KEYS = {
   attemptId: 'orient_sleep_attempt_id',
@@ -69,6 +77,51 @@ function hasStoredReceiptForCode(code: string): boolean {
   }
 }
 
+function CopyButton({ label, value }: { label: string; value: string }) {
+  const [copied, setCopied] = useState<boolean | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  async function copy() {
+    let success = false;
+    try {
+      await navigator.clipboard.writeText(value);
+      success = true;
+    } catch {
+      const el = document.createElement('textarea');
+      const focused = document.activeElement;
+      el.value = value;
+      el.style.position = 'fixed';
+      el.style.opacity = '0';
+      document.body.appendChild(el);
+      try {
+        el.select();
+        success = document.execCommand('copy');
+      } catch {
+        success = false;
+      } finally {
+        el.remove();
+        if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
+      }
+    }
+    setCopied(success);
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setCopied(null), 2000);
+  }
+
+  return (
+    <button
+      type="button"
+      className={`os-copy-btn ${copied ? 'is-copied' : ''}`}
+      aria-live="polite"
+      onClick={copy}
+    >
+      {copied === null ? label : copied ? 'Copied ✓' : 'Copy failed'}
+    </button>
+  );
+}
+
 export function OfferPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -76,31 +129,21 @@ export function OfferPage() {
   const queryCode = searchParams.get('code')?.trim().toUpperCase() || '';
   const queryAttempt = searchParams.get('attempt')?.trim() || '';
 
-  const [offer, setOffer] = useState<StoredOffer | null>(() => loadStoredOffer());
-  const [brief] = useState<SleepBrief | null>(() => loadStoredBrief());
-  const [email, setEmail] = useState<string>(
-    () =>
-      loadStoredOffer()?.email ||
-      sessionStorage.getItem(STORAGE_KEYS.email) ||
-      ''
-  );
-  const [hydrating, setHydrating] = useState<boolean>(false);
-  const [lookupError, setLookupError] = useState<string | null>(null);
-  const [copied, setCopied] = useState<boolean>(false);
-  const [shareCopied, setShareCopied] = useState<boolean>(false);
-  const [showPreview, setShowPreview] = useState<boolean>(false);
-  const copyTimerRef = useRef<number | null>(null);
-  const shareTimerRef = useRef<number | null>(null);
+  const [savedOffer, setOffer] = useState(loadStoredOffer);
+  const offer =
+    queryCode && savedOffer?.code?.toUpperCase() !== queryCode ? null : savedOffer;
+  const [brief] = useState(loadStoredBrief);
+  const email = offer?.email;
+  const [lookupFailure, setLookupFailure] = useState<{
+    code: string;
+    message: string;
+  } | null>(null);
+  const lookupError = lookupFailure?.code === queryCode ? lookupFailure.message : null;
+  const hydrating = Boolean(queryCode && !offer && !lookupError);
+  const [showPreview, setShowPreview] = useState(false);
 
   useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      if (shareTimerRef.current !== null) {
-        window.clearTimeout(shareTimerRef.current);
-      }
-    };
+    window.scrollTo(0, 0);
   }, []);
 
   useEffect(() => {
@@ -108,12 +151,11 @@ export function OfferPage() {
       sessionStorage.setItem(STORAGE_KEYS.attemptId, queryAttempt);
     }
 
-    if (!queryCode) return;
-    if (offer && offer.code.toUpperCase() === queryCode) return;
+    if (!queryCode || offer) return;
 
     let cancelled = false;
-    setHydrating(true);
-    setLookupError(null);
+    setLookupFailure(null);
+    setShowPreview(false);
 
     const activeAttempt =
       queryAttempt || sessionStorage.getItem(STORAGE_KEYS.attemptId) || '';
@@ -135,37 +177,29 @@ export function OfferPage() {
         }
 
         const nested = data.offer;
-        const listPrice =
-          data.list_price_cents ?? nested?.list_price_cents ?? 2500;
-        const discount = data.discount_cents ?? nested?.discount_cents ?? 0;
-        const finalPrice =
-          data.final_price_cents ??
-          nested?.final_price_cents ??
-          Math.max(0, listPrice - discount);
-        const reasonText = (
-          data.reason ||
-          data.error ||
-          data.message ||
-          ''
-        ).trim();
-        const isRedeemed =
-          Boolean(data.redeemed ?? nested?.redeemed) ||
-          res.status === 409 ||
-          /redeem|already used/i.test(reasonText);
+        const listPrice = data.list_price_cents ?? nested?.list_price_cents;
+        const discount = data.discount_cents ?? nested?.discount_cents;
+        const finalPrice = data.final_price_cents ?? nested?.final_price_cents;
+        const code = data.code ?? nested?.code;
+        const isRedeemed = data.redeemed ?? nested?.redeemed ?? false;
 
-        if (!res.ok && !isRedeemed && discount === 0) {
+        if ((!res.ok || !data.valid) && !isRedeemed) {
           throw new Error(
-            reasonText || `We couldn't find code ${queryCode}.`
+            data.reason || data.error || data.message || `We couldn't find code ${queryCode}.`
           );
         }
-
-        if (data.valid === false && !isRedeemed && discount === 0) {
-          throw new Error(reasonText || `Code ${queryCode} is not valid.`);
+        if (
+          code?.toUpperCase() !== queryCode ||
+          typeof listPrice !== 'number' ||
+          typeof discount !== 'number' ||
+          typeof finalPrice !== 'number'
+        ) {
+          throw new Error('Unable to load your saved code from the link.');
         }
 
         const hydrated: StoredOffer = {
           offer_id: data.offer_id ?? nested?.offer_id ?? '',
-          code: data.code ?? nested?.code ?? queryCode,
+          code,
           list_price_cents: listPrice,
           discount_cents: discount,
           final_price_cents: finalPrice,
@@ -174,14 +208,13 @@ export function OfferPage() {
           propensity_score: nested?.propensity_score ?? 1,
           is_retake_return: false,
           redeemed: isRedeemed,
-          email_status: nested?.email_status ?? 'sent',
-          email: data.email || email || undefined,
+          email_status: data.email_status ?? nested?.email_status ?? '',
+          email: data.email,
         };
 
         if (!cancelled) {
           setOffer(hydrated);
           if (data.email) {
-            setEmail(data.email);
             sessionStorage.setItem(STORAGE_KEYS.email, data.email);
           }
           sessionStorage.setItem(STORAGE_KEYS.offer, JSON.stringify(hydrated));
@@ -189,68 +222,19 @@ export function OfferPage() {
       })
       .catch((err) => {
         if (!cancelled) {
-          setLookupError(
-            err instanceof Error
+          setLookupFailure({
+            code: queryCode,
+            message: err instanceof Error
               ? err.message
-              : 'Unable to load your saved code from the link.'
-          );
+              : 'Unable to load your saved code from the link.',
+          });
         }
-      })
-      .finally(() => {
-        if (!cancelled) setHydrating(false);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [queryCode, queryAttempt, offer, email]);
-
-  async function handleCopyCode() {
-    if (!offer?.code) return;
-    try {
-      await navigator.clipboard.writeText(offer.code);
-      setCopied(true);
-    } catch {
-      const el = document.createElement('textarea');
-      el.value = offer.code;
-      el.style.position = 'fixed';
-      el.style.opacity = '0';
-      document.body.appendChild(el);
-      el.select();
-      document.execCommand('copy');
-      document.body.removeChild(el);
-      setCopied(true);
-    }
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-    }
-    copyTimerRef.current = window.setTimeout(() => setCopied(false), 2000);
-  }
-
-  async function handleCopyShareLink() {
-    const shareUrl = `${window.location.origin}/?utm_source=referral&utm_medium=offer_share&utm_campaign=partner_invite&ad_id=offer_share`;
-    try {
-      await navigator.clipboard.writeText(shareUrl);
-      setShareCopied(true);
-    } catch {
-      const el = document.createElement('textarea');
-      el.value = shareUrl;
-      el.style.position = 'fixed';
-      el.style.opacity = '0';
-      document.body.appendChild(el);
-      el.select();
-      document.execCommand('copy');
-      document.body.removeChild(el);
-      setShareCopied(true);
-    }
-    if (shareTimerRef.current !== null) {
-      window.clearTimeout(shareTimerRef.current);
-    }
-    shareTimerRef.current = window.setTimeout(
-      () => setShareCopied(false),
-      2000
-    );
-  }
+  }, [queryCode, queryAttempt, offer]);
 
   function handleProceedToCheckout() {
     if (offer) {
@@ -259,8 +243,9 @@ export function OfferPage() {
     navigate('/checkout');
   }
 
-  const emailStatusNormalized = (offer?.email_status || 'preview').toLowerCase();
+  const emailStatusNormalized = offer?.email_status?.toLowerCase();
   const isEmailSent = emailStatusNormalized === 'sent';
+  const canPreview = emailStatusNormalized && !isEmailSent;
   const isEmailFailed =
     emailStatusNormalized === 'failed' || emailStatusNormalized === 'error';
   const isLocalPreview =
@@ -281,7 +266,7 @@ export function OfferPage() {
     : '/offer';
 
   return (
-    <div className="os-page">
+    <div className="os-page os-offer-page">
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
           <Link to="/" className="os-brand-mark" aria-label="Orient Sleep home">
@@ -293,9 +278,11 @@ export function OfferPage() {
             <span className="os-brand-sep"> · </span>
             <span className="os-brand-sub">Your Code</span>
           </Link>
-          <Link to="/result" className="os-team-link">
-            ← Sleep Brief
-          </Link>
+          {(brief || activeAttemptId) && (
+            <Link to="/result" className="os-team-link">
+              ← Sleep Brief
+            </Link>
+          )}
         </div>
       </header>
 
@@ -340,7 +327,6 @@ export function OfferPage() {
             <section
               className="os-code-vault"
               aria-label="Single-use discount code"
-              style={{ padding: '20px 22px', gap: 14 }}
             >
               <div
                 style={{
@@ -380,13 +366,7 @@ export function OfferPage() {
 
               <div className="os-code-row">
                 <span className="os-code-value">{offer.code}</span>
-                <button
-                  type="button"
-                  className={`os-copy-btn ${copied ? 'is-copied' : ''}`}
-                  onClick={handleCopyCode}
-                >
-                  {copied ? 'Copied ✓' : 'Copy code'}
-                </button>
+                <CopyButton label="Copy code" value={offer.code} />
               </div>
 
               <p
@@ -420,14 +400,10 @@ export function OfferPage() {
                 >
                   Know someone waking up hot? Share the 45s check
                 </span>
-                <button
-                  type="button"
-                  className={`os-copy-btn ${shareCopied ? 'is-copied' : ''}`}
-                  style={{ padding: '5px 11px', fontSize: 12 }}
-                  onClick={handleCopyShareLink}
-                >
-                  {shareCopied ? 'Copied ✓' : 'Copy link'}
-                </button>
+                <CopyButton
+                  label="Copy link"
+                  value={`${window.location.origin}/?utm_source=referral&utm_medium=offer_share&utm_campaign=partner_invite&ad_id=offer_share`}
+                />
               </div>
             </section>
 
@@ -504,7 +480,7 @@ export function OfferPage() {
                     className="os-btn-primary"
                     onClick={handleProceedToCheckout}
                   >
-                    Continue to Test Checkout ({formatDollars(offer.final_price_cents)}) →
+                    Continue to Test Checkout ({formatDollars(offer.final_price_cents)})&nbsp;→
                   </button>
 
                   <p
@@ -522,51 +498,54 @@ export function OfferPage() {
               )}
 
               {/* Email delivery status */}
-              <div className="os-email-status-bar">
-                <div className="os-email-status-left">
-                  <span
-                    className={`os-status-led ${
-                      isEmailSent
-                        ? 'os-status-led-sent'
+              {offer.email_status && (
+                <div className="os-email-status-bar">
+                  <div className="os-email-status-left">
+                    <span
+                      className={`os-status-led ${
+                        isEmailSent
+                          ? 'os-status-led-sent'
+                          : isLocalPreview
+                          ? 'os-status-led-preview'
+                          : 'os-status-led-warn'
+                      }`}
+                      style={
+                        isEmailFailed
+                          ? { background: 'var(--delta-bad)' }
+                          : undefined
+                      }
+                      aria-hidden="true"
+                    />
+                    <span
+                      style={
+                        isEmailFailed
+                          ? { color: 'var(--status-red-ink)', fontWeight: 500 }
+                          : undefined
+                      }
+                    >
+                      {isEmailSent
+                        ? `Sent to ${email || 'your email'}`
                         : isLocalPreview
-                        ? 'os-status-led-preview'
-                        : 'os-status-led-warn'
-                    }`}
-                    style={
-                      isEmailFailed
-                        ? { background: 'var(--delta-bad)' }
-                        : undefined
-                    }
-                    aria-hidden="true"
-                  />
-                  <span
-                    style={
-                      isEmailFailed
-                        ? { color: 'var(--status-red-ink)', fontWeight: 500 }
-                        : undefined
-                    }
-                  >
-                    {isEmailSent
-                      ? `Sent to ${email || 'your email'}`
-                      : isLocalPreview
-                      ? `Email Preview${email ? ` (${email})` : ''}`
-                      : isEmailFailed
-                      ? `Email delivery failed${email ? ` (${email})` : ''}`
-                      : `Email status: ${offer.email_status}`}
-                  </span>
-                </div>
+                        ? `Email Preview${email ? ` (${email})` : ''}`
+                        : isEmailFailed
+                        ? `Email delivery failed${email ? ` (${email})` : ''}`
+                        : `Email status: ${offer.email_status}`}
+                    </span>
+                  </div>
 
-                {!isEmailSent && (
-                  <button
-                    type="button"
-                    className="os-btn-secondary"
-                    style={{ minHeight: 34, padding: '6px 12px', fontSize: 12.5 }}
-                    onClick={() => setShowPreview((prev) => !prev)}
-                  >
-                    {showPreview ? 'Hide Email Copy' : 'View Email Copy'}
-                  </button>
-                )}
-              </div>
+                  {canPreview && (
+                    <button
+                      type="button"
+                      aria-expanded={showPreview}
+                      className="os-btn-secondary"
+                      style={{ padding: '6px 12px', fontSize: 12.5 }}
+                      onClick={() => setShowPreview((prev) => !prev)}
+                    >
+                      {showPreview ? 'Hide Email Copy' : 'View Email Copy'}
+                    </button>
+                  )}
+                </div>
+              )}
 
               {isEmailFailed && (
                 <div
@@ -591,7 +570,7 @@ export function OfferPage() {
                 </div>
               )}
 
-              {showPreview && !isEmailSent && (
+              {showPreview && canPreview && (
                 <div className="os-email-preview-box">
                   <div className="os-email-preview-meta">
                     <div className="os-email-preview-meta-top">
@@ -613,7 +592,7 @@ export function OfferPage() {
                         </span>
                       )}
                     </div>
-                    <span>To: {email || 'guest@example.com'}</span>
+                    {email && <span>To: {email}</span>}
                     <span>
                       Subject:{' '}
                       {offer.email_preview_subject ||
@@ -626,7 +605,7 @@ export function OfferPage() {
                   {hasHtmlPreview ? (
                     <>
                       <iframe
-                        srcDoc={emailPreviewHtml}
+                        srcDoc={emailPreviewHtml.replace('</head>', `${previewStyles}</head>`)}
                         sandbox=""
                         title="Email preview"
                         className="os-email-preview-iframe"
