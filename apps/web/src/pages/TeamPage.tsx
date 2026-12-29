@@ -426,6 +426,7 @@ export function TeamPage() {
 
   const handleSimulateStep = async () => {
     const epoch = scopeEpoch.current;
+    const before = state.kind === 'ready' ? state.report.simulation : undefined;
     setBusyAction(true);
     setToast(null);
     try {
@@ -440,7 +441,8 @@ export function TeamPage() {
       if (epoch !== scopeEpoch.current) return;
       reportReqRef.current += 1;
       acceptReport(report);
-      setToast({ tone: 'ok', text: `Simulation updated: ${fmtInt(report.kpis.total_visits)} visitors.` });
+      const restarted = Boolean(before && report.simulation && before.batches >= before.max_batches && report.simulation.batches < before.batches);
+      setToast({ tone: 'ok', text: `Simulation ${restarted ? 'restarted' : 'updated'}: ${fmtInt(report.kpis.total_visits)} visitors.` });
     } catch (err) {
       if (epoch !== scopeEpoch.current) return;
       const full = err instanceof ApiError && err.status === 400;

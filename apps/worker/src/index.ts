@@ -17,6 +17,7 @@ import {
   HttpError,
   incrementSyntheticExtraBatches,
   prepareStripeCheckoutOffer,
+  MAX_SYNTHETIC_EXTRA_BATCHES,
   PRIOR_POLICY_VERSION,
   QUIZ_VERSION,
   realVisitorXRay,
@@ -105,6 +106,8 @@ function getCachedSyntheticReport(extraBatches: number): Record<string, unknown>
   const policy = report.bandit_comparison.policy_history.at(-1);
   const fresh = {
     ...report,
+    // The next step past the last batch starts the simulation over.
+    simulation: { batches: extraBatches, max_batches: MAX_SYNTHETIC_EXTRA_BATCHES },
     telemetry: {
       email_counts: { sent: 0, preview: 0, failed: 0, queued: 0, suppressed: 0 },
       policy_version: policy?.policy_version ?? PRIOR_POLICY_VERSION,

@@ -544,6 +544,8 @@ export interface DailyPoint {
 export interface TeamReport {
   scope: Scope;
   generated_at: number;
+  /** Simulated scope only: how many extra batches are loaded. One more step past the last starts over. */
+  simulation?: { batches: number; max_batches: number };
   kpis: TeamKpis;
   /** First observed day through the report date, oldest first; empty when nothing has happened. */
   daily: DailyPoint[];

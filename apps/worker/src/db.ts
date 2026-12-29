@@ -19,7 +19,7 @@ export const QUIZ_VERSION = "v2-orion-7q";
 export const SEVEN_DAYS_MS = 7 * 24 * 3_600_000;
 export const FORTY_EIGHT_HOURS_MS = 48 * 3_600_000;
 const DAY_MS = 24 * 3_600_000;
-const MAX_SYNTHETIC_EXTRA_BATCHES = 22;
+export const MAX_SYNTHETIC_EXTRA_BATCHES = 22;
 const TOTAL_QUIZ_STEPS = 7;
 const EXPORT_PAGE_SIZE = 1000;
 /** The version every offer and report carries until the first live pricing update. */

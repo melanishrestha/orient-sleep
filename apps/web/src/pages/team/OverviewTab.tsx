@@ -63,6 +63,8 @@ export function OverviewTab({
   handleSimulateStep,
   handleManualRefit,
 }: Props) {
+  // At the last batch the next step starts over with the smallest simulation, so the button says so.
+  const simulationFull = Boolean(rep.simulation && rep.simulation.batches >= rep.simulation.max_batches);
   // aria-disabled, not disabled: the button keeps focus, so it can be pressed again from the keyboard.
   const blocked = busyAction || refreshing;
   const [expanded, setExpanded] = useState(false);
@@ -185,7 +187,7 @@ export function OverviewTab({
           onClick={() => { if (!blocked) void (scope === 'synthetic' ? handleSimulateStep() : handleManualRefit()); }}
         >
           {scope === 'synthetic'
-            ? busyAction ? 'Simulating…' : '+ Simulate 500'
+            ? busyAction ? 'Simulating…' : simulationFull ? 'Restart Simulation' : '+ Simulate 500'
             : busyAction ? 'Updating…' : 'Update Live Pricing'}
         </button>
         <button type="button" className="ci-btn-ink ci-btn-xs" onClick={() => setTab('pricing')}>
