@@ -797,8 +797,8 @@ pub fn deterministic_sleep_brief(answers: &BTreeMap<usize, usize>) -> SleepBrief
     };
 
     let patch_value = match q5 {
-        1 => "Unlike wrist or ring wearables that measure noisy hand temperature affected by blanket position, Orion's one-night underarm patch tracks your continuous core-proxy temperature curve minute by minute—lining up every thermal shift directly against your wake-ups, followed by a 30-minute 1:1 Sleep Advisor review.".to_string(),
-        _ => "Orion's wire-free one-night adhesive patch tracks your continuous core-proxy temperature trajectory overnight and overlays it against sleep interruptions—then a human Orion Sleep Advisor walks through your report line by line so you know whether temperature is actually the culprit.".to_string(),
+        1 => "Unlike wrist or ring wearables that measure noisy hand temperature affected by blanket position, Orient's one-night underarm patch tracks your continuous core-proxy temperature curve minute by minute—lining up every thermal shift directly against your wake-ups, followed by a 30-minute 1:1 Sleep Advisor review.".to_string(),
+        _ => "Orient's wire-free one-night adhesive patch tracks your continuous core-proxy temperature trajectory overnight and overlays it against sleep interruptions—then a human Orient Sleep Advisor walks through your report line by line so you know whether temperature is actually the culprit.".to_string(),
     };
 
     SleepBrief {

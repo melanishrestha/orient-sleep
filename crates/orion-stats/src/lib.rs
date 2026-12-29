@@ -146,7 +146,7 @@ pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
     }
 }
 
-fn erfc_approx(x: f64) -> f64 {
+pub(crate) fn erfc_approx(x: f64) -> f64 {
     // Abramowitz & Stegun 7.1.26 approximation (max error ~1.5e-7)
     let t = 1.0 / (1.0 + 0.3275911 * x.abs());
     let poly = t
@@ -972,5 +972,59 @@ mod tests {
         assert_eq!(leads.len(), 1);
         assert_eq!(leads[0].person_id, "p-keep");
         assert!(leads[0].expected_ltv_cents.is_finite() && leads[0].expected_ltv_cents > 0.0);
+    }
+
+    #[test]
+    fn bh_fdr_and_doubly_robust_invariants() {
+        let ds = generate_synthetic_dataset(TEST_NOW_MS, 3600, 2026_1229);
+        let report = compute_team_report(
+            "synthetic",
+            TEST_NOW_MS,
+            &ds.visits,
+            &ds.exposures,
+            &ds.offers,
+            &ds.orders,
+            &ds.events,
+            &ds.policy_history,
+        );
+        assert_eq!(
+            report.kpis.mature_offers + report.kpis.immature_offers,
+            report.kpis.total_offers
+        );
+        // Verify BH-FDR bounds on all 40 intent rows & at least one true signal passes q <= 0.05.
+        let mut sig_count = 0usize;
+        for row in &report.intent_leaderboard {
+            assert!((0.0..=1.0).contains(&row.p_value));
+            assert!((0.0..=1.0).contains(&row.fdr_q_value));
+            assert!(
+                row.fdr_q_value + 1e-12 >= row.p_value,
+                "BH q-value ({}) must be >= raw p-value ({})",
+                row.fdr_q_value,
+                row.p_value
+            );
+            if row.fdr_significant {
+                assert!(row.fdr_q_value <= 0.05 && row.mature_random_n >= 15);
+                sig_count += 1;
+            }
+        }
+        assert!(
+            sig_count >= 2,
+            "Expected >= 2 BH-FDR significant signals at 3600 visitors, got {sig_count}"
+        );
+
+        // Verify Doubly Robust (AIPW) estimates & 95% CIs on all 4 off-policy rows.
+        for est in &report.bandit_comparison.off_policy_eval.policies {
+            assert!(est.dr_ev_cents.is_finite());
+            assert!(est.dr_ci_low_cents <= est.dr_ev_cents + 1e-9);
+            assert!(est.dr_ev_cents <= est.dr_ci_high_cents + 1e-9);
+            // DR and SNIPS should agree closely on well-populated policies.
+            assert!(
+                (est.dr_ev_cents - est.snips_ev_cents).abs() < 60.0,
+                "DR ({:.1}) diverged too far from SNIPS ({:.1}) on {}",
+                est.dr_ev_cents,
+                est.snips_ev_cents,
+                est.policy_key
+            );
+        }
     }
 }

@@ -800,27 +800,29 @@
   outline-offset: -1px;
 }
 
-/* ── Whisker 95% CI Plot ────────────────────────────────────────────────── */
+/* ── Whisker 95% CI Plot & BH-FDR Audit Cell ────────────────────────────── */
 
 .tm-whisker-cell {
-  min-width: 176px;
+  min-width: 192px;
 }
 
-.tm-whisker-wrap {
+.tm-audit-cell {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 5px;
+  min-width: 170px;
 }
 
-.tm-whisker-svg {
-  width: 156px;
-  height: 16px;
-  display: block;
+.tm-audit-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
-.tm-whisker-caption {
+.tm-fdr-caption {
   font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--tm-ink-3);
   font-variant-numeric: tabular-nums;
 }
@@ -926,37 +928,41 @@
   cursor: not-allowed;
 }
 
-.tm-chart-box {
-  position: relative;
-  width: 100%;
+/* ── Counterfactual Off-Policy Evaluation (IPS / SNIPS / DR) ────────────── */
+
+.tm-ope-ci {
+  font-size: 10.5px;
+  color: var(--tm-ink-3);
+  font-weight: 400;
+  margin-top: 2px;
 }
 
-.tm-chart-svg {
-  width: 100%;
-  height: auto;
-  display: block;
-}
-
-.tm-chart-legend {
+.tm-ope-policy-cell {
   display: flex;
   align-items: center;
-  gap: 18px;
+  gap: 7px;
   flex-wrap: wrap;
-  margin-bottom: 12px;
-  font-size: 12px;
+}
+
+.tm-table tbody tr.tm-ope-bandit-row {
+  background: #f5f9fd;
+}
+
+.tm-table tbody tr.tm-ope-bandit-row:hover {
+  background: #ecf4fc;
+}
+
+.tm-ope-footer {
+  padding: 11px 18px;
+  border-top: 1px solid var(--tm-border);
+  background: var(--tm-surface-subtle);
+  font-size: 11.5px;
   color: var(--tm-ink-2);
-}
-
-.tm-legend-item {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 6px;
-}
-
-.tm-legend-swatch {
-  width: 11px;
-  height: 11px;
-  border-radius: 3px;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
 /* ── Funnel Waterfall ───────────────────────────────────────────────────── */
@@ -1060,65 +1066,6 @@
 
 .tm-mini-fill[data-severity='mid'] {
   background: var(--tm-amber-border);
-}
-
-/* ── Ad Link Generator ──────────────────────────────────────────────────── */
-
-.tm-link-builder {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.tm-presets {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.tm-form-grid {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.tm-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.tm-field label {
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 10.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--tm-ink-3);
-}
-
-.tm-url-preview {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
-  border-radius: 8px;
-  background: var(--tm-surface-subtle);
-  border: 1px solid var(--tm-border-strong);
-  flex-wrap: wrap;
-}
-
-.tm-url-code {
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 12px;
-  color: var(--tm-glacier);
-  word-break: break-all;
-  text-decoration: none;
-}
-
-.tm-url-code:hover {
-  text-decoration: underline;
 }
 
 /* ── Hot Leads Reason Chips ─────────────────────────────────────────────── */
@@ -1487,6 +1434,12 @@
   border-color: #fed7aa;
 }
 
+.tm-plan-card[data-tone='roadmap'] {
+  margin-top: 20px;
+  background: var(--tm-glacier-bg);
+  border-color: var(--tm-glacier-border);
+}
+
 .tm-plan-card h3 {
   margin: 0 0 10px;
   font-size: 14px;
@@ -1495,6 +1448,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .tm-plan-card ul {
@@ -1509,6 +1463,44 @@
 
 .tm-plan-card li strong {
   color: var(--tm-ink);
+}
+
+.tm-roadmap-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.tm-roadmap-item {
+  background: var(--tm-surface);
+  border: 1px solid var(--tm-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tm-roadmap-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tm-roadmap-item-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--tm-ink);
+}
+
+.tm-roadmap-item p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--tm-ink-2);
+  line-height: 1.5;
 }
 
 /* ── States: Toast, Loading, Empty, Error ───────────────────────────────── */
@@ -1573,12 +1565,9 @@
   }
 
   .tm-grid-2,
-  .tm-plan-grid {
+  .tm-plan-grid,
+  .tm-roadmap-grid {
     grid-template-columns: 1fr;
-  }
-
-  .tm-form-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .tm-xray-layout {
@@ -1612,8 +1601,7 @@
     text-align: left;
   }
 
-  .tm-brief-grid,
-  .tm-form-grid {
+  .tm-brief-grid {
     grid-template-columns: 1fr;
   }
 

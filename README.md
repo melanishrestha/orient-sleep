@@ -27,8 +27,9 @@ python3 infra/verify_e2e.py http://127.0.0.1:8080
 
 ## Environment
 - `RESEND_API_KEY` + `MAIL_FROM`: live email delivery to any address (falls back cleanly to HTML preview if unset).
-- `RESEND_WEBHOOK_SECRET`: Svix HMAC-SHA256 verification for `/api/webhooks/resend`.
+- `RESEND_WEBHOOK_SECRET`: Svix HMAC-SHA256 + ±300s replay verification for `/api/webhooks/resend` (required when live email is enabled).
 - `ANTHROPIC_API_KEY`: live grounded Sleep Brief via `claude-sonnet-4-6` (zero PII; falls back cleanly to deterministic thermoregulation rules if unset).
+- `TEAM_KEY`: optional Bearer / `X-Team-Key` token protecting `/api/team/*` (unset = open for local evaluation).
 - `PUBLIC_ORIGIN`, `DATABASE_URL`, `PORT` (defaults: `http://127.0.0.1:8080`, `sqlite://orient_sleep.db?mode=rwc`, `8080`).
 
 See [`AGENTS.md`](AGENTS.md) for engineering invariants and verification gates.

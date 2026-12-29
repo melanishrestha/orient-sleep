@@ -21,15 +21,15 @@ const RESEND_TIMEOUT: Duration = Duration::from_secs(5);
 const RESEND_RETRY_BACKOFF: Duration = Duration::from_millis(350);
 const CLAUDE_TIMEOUT: Duration = Duration::from_millis(4500);
 
-const ORION_THERMOREGULATION_SYSTEM_PROMPT: &str = r#"You are the sleep science editor for Orion Sleep.
+const ORION_THERMOREGULATION_SYSTEM_PROMPT: &str = r#"You are the sleep science editor for Orient Sleep.
 Write a calm, concise, deeply grounded Sleep Brief from 7 anonymous Night Audit quiz answers.
 
 Scientific facts you may ground your response in (never fabricate statistics or claims):
 - Sleep onset relies on an active ~1°C drop in core body temperature peaking ~40 minutes before sleep onset, driven by heat release through warm hands and feet (distal vasodilation).
 - Deep restorative sleep depends on a narrow 87–95°F skin microclimate inside a cooler bedroom.
 - Between roughly 2–4 AM, longer second-half REM cycles occur while the hypothalamus temporarily pauses active sweating and shivering; trapped duvet or mattress heat can trigger sudden wake-ups.
-- Orion's $25 one-night wire-free underarm adhesive sensor patch measures a continuous core-proxy temperature curve overnight—unlike wrist or ring wearables that capture noisy peripheral hand temperature distorted by blanket position.
-- Every Orion Sleep Test includes a 30-minute 1:1 Orion Sleep Advisor call to review the overnight curve line by line.
+- Orient's $25 one-night wire-free underarm adhesive sensor patch measures a continuous core-proxy temperature curve overnight—unlike wrist or ring wearables that capture noisy peripheral hand temperature distorted by blanket position.
+- Every Orient Sleep Test includes a 30-minute 1:1 Orient Sleep Advisor call to review the overnight curve line by line.
 
 Strict guardrails:
 - Strictly non-diagnostic: NEVER diagnose insomnia, sleep apnea, perimenopause, hormone disorders, or any medical condition. If persistent all-day fatigue is indicated, calmly mention sharing data with a clinician.
@@ -38,9 +38,9 @@ Strict guardrails:
   "headline": 6-12 words, specific to their primary pattern
   "pattern_summary": 1-2 calm non-diagnostic sentences synthesizing their 7 answers
   "physiology_insight": 2-3 sentences linking their pattern to thermoregulation science
-  "patch_value": 2 sentences explaining why Orion's core-proxy patch + 30-min Sleep Advisor review answers their specific uncertainty
+  "patch_value": 2 sentences explaining why Orient's core-proxy patch + 30-min Sleep Advisor review answers their specific uncertainty
   "tonight_experiment": 1 concrete, safe, zero-cost experiment to try tonight
-  "advisor_question": 1 sharp question to ask their Orion Sleep Advisor during their 30-minute call
+  "advisor_question": 1 sharp question to ask their Orient Sleep Advisor during their 30-minute call
   "curve_profile": one of "heat_spike", "rem_3am", "delayed_onset", or "flat_recovery""#;
 
 // ---------------------------------------------------------------------------
@@ -215,11 +215,11 @@ fn email_subject(email: &OutboundEmail) -> String {
     let discount = format_usd(email.discount_cents);
     if email.is_reminder {
         format!(
-            "Your {discount} Orion Sleep Test code ({}) is still ready",
+            "Your {discount} Orient Sleep Test code ({}) is still ready",
             email.code
         )
     } else {
-        format!("Your Orion Night Audit + {discount} off your Sleep Test")
+        format!("Your Orient Night Audit + {discount} off your Sleep Test")
     }
 }
 
@@ -233,15 +233,15 @@ pub fn render_email_preview_html(email: &OutboundEmail, public_origin: &str) -> 
     let final_price = format_usd(email.final_price_cents);
 
     let eyebrow = if email.is_reminder {
-        "ORION SLEEP &middot; 48-HOUR REMINDER"
+        "ORIENT SLEEP &middot; 48-HOUR REMINDER"
     } else {
-        "ORION SLEEP &middot; YOUR NIGHT AUDIT"
+        "ORIENT SLEEP &middot; YOUR NIGHT AUDIT"
     };
 
     let lead_copy = if email.is_reminder {
-        "Your personal Orion Sleep Test code is still reserved for you. One wire-free night under the covers gives you a continuous core-proxy temperature curve plus a 30-minute 1:1 Sleep Advisor review."
+        "Your personal Orient Sleep Test code is still reserved for you. One wire-free night under the covers gives you a continuous core-proxy temperature curve plus a 30-minute 1:1 Sleep Advisor review."
     } else {
-        "Thank you for completing your Orion Night Audit. Below is your single-use code for the one-night core-proxy temperature test and 30-minute 1:1 Orion Sleep Advisor call."
+        "Thank you for completing your Orient Night Audit. Below is your single-use code for the one-night core-proxy temperature test and 30-minute 1:1 Orient Sleep Advisor call."
     };
 
     let cta_label = if email.is_reminder {
@@ -261,7 +261,7 @@ pub fn render_email_preview_html(email: &OutboundEmail, public_origin: &str) -> 
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Orion Sleep — Your Night Audit</title>
+  <title>Orient Sleep — Your Night Audit</title>
 </head>
 <body style="margin:0;padding:0;background-color:#f6f4ef;color:#141518;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f6f4ef;padding:32px 16px;">
@@ -299,7 +299,7 @@ pub fn render_email_preview_html(email: &OutboundEmail, public_origin: &str) -> 
           </tr>
           <tr>
             <td style="padding:20px 32px 28px 32px;background-color:#faf8f4;border-top:1px solid #efeae0;font-size:12px;line-height:1.6;color:#6b675e;">
-              <p style="margin:0 0 8px 0;">Orion Sleep Night Audit insights are educational and non-diagnostic. Your code is tied to your email and valid for one Sleep Test checkout.</p>
+              <p style="margin:0 0 8px 0;">Orient Sleep Night Audit insights are educational and non-diagnostic. Your code is tied to your email and valid for one Sleep Test checkout.</p>
               <p style="margin:0;">
                 Prefer not to receive reminders?
                 <a href="{unsub_esc}" style="color:#141518;text-decoration:underline;">Unsubscribe in one click</a>.
@@ -324,20 +324,20 @@ pub fn render_email_plain_text(email: &OutboundEmail, public_origin: &str) -> St
     let final_price = format_usd(email.final_price_cents);
 
     let intro = if email.is_reminder {
-        "Friendly 48-hour reminder: your personal Orion Sleep Test code is still reserved for you."
+        "Friendly 48-hour reminder: your personal Orient Sleep Test code is still reserved for you."
     } else {
-        "Thank you for completing your Orion Night Audit."
+        "Thank you for completing your Orient Night Audit."
     };
 
     format!(
-        "ORION SLEEP\n\
+        "ORIENT SLEEP\n\
          {}\n\n\
          {}\n\n\
          Personal single-use code: {}\n\
          List price: {} | Your discount: -{} | Total today: {}\n\n\
          Resume checkout directly:\n\
          {}\n\n\
-         Non-diagnostic notice: Orion Sleep insights are educational and not a medical diagnosis.\n\
+         Non-diagnostic notice: Orient Sleep insights are educational and not a medical diagnosis.\n\
          Unsubscribe from reminders: {}\n",
         email.brief_headline,
         intro,
@@ -350,16 +350,37 @@ pub fn render_email_plain_text(email: &OutboundEmail, public_origin: &str) -> St
     )
 }
 
-/// Verifies Resend / Svix HMAC-SHA256 webhook signatures (`svix-id`, `svix-timestamp`, `svix-signature`).
-///
-/// Supports standard `whsec_<base64>` secrets as well as raw secrets, and space-delimited
-/// `v1,<base64>` signature lists using constant-time MAC verification.
+/// Maximum allowed Svix webhook timestamp skew (5 minutes) to prevent replay attacks.
+const SVIX_REPLAY_WINDOW_SECS: i64 = 300;
+
+/// Verifies Resend / Svix HMAC-SHA256 webhook signatures (`svix-id`, `svix-timestamp`, `svix-signature`)
+/// against the current wall-clock timestamp with a ±300s replay window.
 pub fn verify_resend_webhook_signature(
     secret: &str,
     svix_id: &str,
     svix_ts: &str,
     svix_sig: &str,
     body: &[u8],
+) -> bool {
+    verify_resend_webhook_signature_at(
+        secret,
+        svix_id,
+        svix_ts,
+        svix_sig,
+        body,
+        chrono::Utc::now().timestamp(),
+    )
+}
+
+/// Deterministic timestamp-parameterized Svix verifier supporting `whsec_<base64>` and raw secrets,
+/// ±300s replay protection, and constant-time HMAC-SHA256 verification.
+pub fn verify_resend_webhook_signature_at(
+    secret: &str,
+    svix_id: &str,
+    svix_ts: &str,
+    svix_sig: &str,
+    body: &[u8],
+    now_secs: i64,
 ) -> bool {
     let secret = secret.trim();
     let svix_id = svix_id.trim();
@@ -369,7 +390,10 @@ pub fn verify_resend_webhook_signature(
     if secret.is_empty() || svix_id.is_empty() || svix_ts.is_empty() || svix_sig.is_empty() {
         return false;
     }
-    if svix_ts.parse::<i64>().is_err() {
+    let Ok(ts_secs) = svix_ts.parse::<i64>() else {
+        return false;
+    };
+    if (now_secs - ts_secs).abs() > SVIX_REPLAY_WINDOW_SECS {
         return false;
     }
 
@@ -869,7 +893,8 @@ mod tests {
         let raw_key = b"orion-super-secret-webhook-key-32b";
         let secret = format!("whsec_{}", base64_encode(raw_key));
         let svix_id = "msg_2abc123";
-        let svix_ts = "1735432100";
+        let ts_val: i64 = 1_735_432_100;
+        let svix_ts = ts_val.to_string();
         let body = br#"{"type":"email.delivered","data":{"email_id":"re_123"}}"#;
 
         let mut mac = HmacSha256::new_from_slice(raw_key).unwrap();
@@ -881,22 +906,38 @@ mod tests {
         let sig = base64_encode(&mac.finalize().into_bytes());
         let header = format!("v1,invalidSig== v1,{sig}");
 
-        assert!(verify_resend_webhook_signature(
-            &secret, svix_id, svix_ts, &header, body
-        ));
-        assert!(!verify_resend_webhook_signature(
+        assert!(verify_resend_webhook_signature_at(
             &secret,
             svix_id,
-            svix_ts,
+            &svix_ts,
             &header,
-            b"tampered"
+            body,
+            ts_val + 45
         ));
-        assert!(!verify_resend_webhook_signature(
+        // Stale replay (>300s) MUST be rejected even with a valid HMAC.
+        assert!(!verify_resend_webhook_signature_at(
+            &secret,
+            svix_id,
+            &svix_ts,
+            &header,
+            body,
+            ts_val + 301
+        ));
+        assert!(!verify_resend_webhook_signature_at(
+            &secret,
+            svix_id,
+            &svix_ts,
+            &header,
+            b"tampered",
+            ts_val + 10
+        ));
+        assert!(!verify_resend_webhook_signature_at(
             "whsec_wrong",
             svix_id,
-            svix_ts,
+            &svix_ts,
             &header,
-            body
+            body,
+            ts_val + 10
         ));
     }
 

@@ -133,10 +133,10 @@ impl SegmentKey {
     pub fn description(&self) -> &'static str {
         match self {
             SegmentKey::HighIntentLowFriction => {
-                "Ready this week or zero-friction invested buyers; convert strongly at $3 off without margin giveaways."
+                "\"This week\" or no-barrier invested buyers; convert strongly at $3 off without margin giveaways."
             }
             SegmentKey::PriceSensitiveReady => {
-                "Active purchase timeline but flagged $25 price/ROI pause; steep lift from $10 off."
+                "Active purchase timeline with $25 price/ROI hesitation; steep lift from $10 off."
             }
             SegmentKey::ModerateIntentInvested => {
                 "Wearable owners, mattress spenders, or opposite-temp couples evaluating this month; sweet spot at $6 off."
@@ -145,7 +145,7 @@ impl SegmentKey {
                 "Comparing options with proof or patch-comfort hesitation; moderate nudge from $6 off."
             }
             SegmentKey::CuriousBrowser => {
-                "Just curious or passive browsers; low conversion at every price tier—preserve margin with $3 off."
+                "Researching or passive browsers; low conversion at every price tier—preserve margin with $3 off."
             }
         }
     }

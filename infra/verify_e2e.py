@@ -707,9 +707,24 @@ def main() -> int:
             f"Expected is_retake_return=true on repeat email, got {retake_offer.get('is_retake_return')!r}",
         )
 
+        # Attempting to mutate answers on the already-claimed attempt MUST return 409 Conflict.
+        tamper_resp = client.post(
+            "/api/quiz/answer",
+            {
+                "attempt_id": ctx["primary_attempt_id"],
+                "step_index": 6,
+                "answer_index": 3,
+                "latency_ms": 250,
+            },
+        )
+        require(
+            tamper_resp.status == 409,
+            f"TAMPER LOOPHOLE: mutating claimed attempt returned HTTP {tamper_resp.status} instead of 409",
+        )
+
         return (
             f"mangled email {mangled_email!r} locked to original {retake_offer['code']} "
-            f"(${retake_offer['discount_cents'] // 100}, {retake_offer['arm']}, is_retake_return=true)"
+            f"(${retake_offer['discount_cents'] // 100}, {retake_offer['arm']}, is_retake_return=true, post-claim tamper=409)"
         )
 
     # ------------------------------------------------------------------
@@ -966,10 +981,22 @@ def main() -> int:
         )
         populated_rows = sum(1 for r in leaderboard if isinstance(r, dict) and int(r.get("sample_n", 0)) > 0)
         require(populated_rows == len(leaderboard), f"Only {populated_rows}/{len(leaderboard)} intent rows have sample_n > 0")
+        fdr_sig_rows = sum(
+            1
+            for r in leaderboard
+            if isinstance(r, dict) and r.get("fdr_significant") is True and float(r.get("fdr_q_value", 1.0)) <= 0.05
+        )
+        require(fdr_sig_rows >= 2, f"Expected >= 2 BH-FDR significant rows, got {fdr_sig_rows}")
 
         bandit_cmp = synth.get("bandit_comparison") or {}
         policy_history = bandit_cmp.get("policy_history") or []
         require(isinstance(policy_history, list) and len(policy_history) > 0, "Synthetic policy_history is empty")
+        ope_policies = (bandit_cmp.get("off_policy_eval") or {}).get("policies") or []
+        require(len(ope_policies) == 4, f"Expected 4 off_policy_eval rows, got {len(ope_policies)}")
+        require(
+            all(isinstance(p.get("dr_ev_cents"), (int, float)) for p in ope_policies),
+            f"Missing Doubly Robust dr_ev_cents in off_policy_eval: {ope_policies}",
+        )
 
         synth_hot_leads = synth.get("hot_leads") or []
         require(isinstance(synth_hot_leads, list) and len(synth_hot_leads) > 0, "Synthetic hot_leads is empty")

@@ -28,6 +28,12 @@ pub fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
+/// Starts a SQLite `BEGIN IMMEDIATE` write transaction so concurrent read-to-write upgrades
+/// wait on `busy_timeout` instead of failing immediately with `SQLITE_BUSY`.
+async fn begin_immediate(db: &SqlitePool) -> Result<Transaction<'_, Sqlite>, sqlx::Error> {
+    db.begin_with("BEGIN IMMEDIATE").await
+}
+
 // ---------------------------------------------------------------------------
 // Error Type & HTTP Mapping
 // ---------------------------------------------------------------------------
@@ -36,6 +42,8 @@ pub fn now_ms() -> i64 {
 pub enum FunnelError {
     #[error("{0}")]
     BadRequest(String),
+    #[error("{0}")]
+    Unauthorized(String),
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
@@ -50,6 +58,7 @@ impl FunnelError {
     pub fn status_code(&self) -> StatusCode {
         match self {
             FunnelError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            FunnelError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             FunnelError::NotFound(_) => StatusCode::NOT_FOUND,
             FunnelError::Conflict(_) => StatusCode::CONFLICT,
             FunnelError::Database(_) | FunnelError::Internal(_) => {
@@ -64,6 +73,7 @@ impl IntoResponse for FunnelError {
         let status = self.status_code();
         let code = match &self {
             FunnelError::BadRequest(_) => "bad_request",
+            FunnelError::Unauthorized(_) => "unauthorized",
             FunnelError::NotFound(_) => "not_found",
             FunnelError::Conflict(_) => "conflict",
             FunnelError::Database(_) => "database_error",
@@ -317,7 +327,7 @@ pub async fn start_visit(
     req: StartVisitRequest,
 ) -> Result<StartVisitResponse, FunnelError> {
     let now = now_ms();
-    let mut tx = db.begin().await?;
+    let mut tx = begin_immediate(db).await?;
 
     let mut is_returning_visitor = false;
     let visitor_id = if let Some(candidate) = req
@@ -491,7 +501,7 @@ pub async fn record_answer(
     }
 
     let now = now_ms();
-    let mut tx = db.begin().await?;
+    let mut tx = begin_immediate(db).await?;
 
     let attempt = sqlx::query_as::<_, AttemptRow>(
         "SELECT id, visitor_id, person_id, answers_json, branch_key, completed_at
@@ -503,8 +513,34 @@ pub async fn record_answer(
     .await?
     .ok_or_else(|| FunnelError::NotFound(format!("Quiz attempt '{}' not found", req.attempt_id)))?;
 
+    // Lock answers immutably once an offer has been claimed from this attempt (prevents causal cohort tampering).
+    let attempt_claimed = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM offers WHERE first_attempt_id = ?1)",
+    )
+    .bind(&attempt.id)
+    .fetch_one(&mut *tx)
+    .await?
+        != 0;
+    if attempt_claimed {
+        return Err(FunnelError::Conflict(
+            "This quiz attempt is locked because an offer has already been claimed.".to_string(),
+        ));
+    }
+
     let mut answers: BTreeMap<usize, usize> =
         serde_json::from_str(&attempt.answers_json).unwrap_or_default();
+
+    // Enforce adaptive DAG ordering: Q1 must be answered before Q2 so branch selection is well-defined.
+    if req.step_index == 1 && !answers.contains_key(&0) {
+        return Err(FunnelError::BadRequest(
+            "Step 0 (Q1) must be answered before step 1 (adaptive Q2).".to_string(),
+        ));
+    }
+
+    let prev_branch = attempt
+        .branch_key
+        .clone()
+        .or_else(|| answers.get(&0).map(|&a| branch_key_for_q1(a).to_string()));
 
     let q1_answer = if req.step_index == 0 {
         Some(req.answer_index)
@@ -525,7 +561,12 @@ pub async fn record_answer(
     answers.insert(req.step_index, req.answer_index);
 
     let branch_key = if req.step_index == 0 {
-        Some(branch_key_for_q1(req.answer_index).to_string())
+        let next_branch = branch_key_for_q1(req.answer_index).to_string();
+        // If Q1 changed branch, discard any stale Q2 answer from the prior branch.
+        if prev_branch.as_deref() != Some(next_branch.as_str()) {
+            answers.remove(&1);
+        }
+        Some(next_branch)
     } else {
         attempt
             .branch_key
@@ -538,7 +579,7 @@ pub async fn record_answer(
     let completed_at = if completed {
         Some(attempt.completed_at.unwrap_or(now))
     } else {
-        attempt.completed_at
+        None
     };
 
     let answers_json = serde_json::to_string(&answers)
@@ -720,7 +761,7 @@ pub async fn generate_or_get_result(
     if let Some(existing) = fetch_ai_result(db, attempt_id).await? {
         let (brief, created_at) = existing.into_brief();
         let now = now_ms();
-        let mut tx = db.begin().await?;
+        let mut tx = begin_immediate(db).await?;
         insert_event_tx(
             &mut tx,
             &attempt.visitor_id,
@@ -754,7 +795,7 @@ pub async fn generate_or_get_result(
     }
 
     let now = now_ms();
-    let mut tx = db.begin().await?;
+    let mut tx = begin_immediate(db).await?;
     let insert_res = sqlx::query(
         "INSERT INTO ai_results (
             attempt_id, headline, pattern_summary, physiology_insight, patch_value,
@@ -860,7 +901,7 @@ where
             .await?
             .unwrap_or_else(|| deterministic_sleep_brief(&answers).headline);
 
-    let mut tx = db.begin().await?;
+    let mut tx = begin_immediate(db).await?;
 
     // Check if an immutable offer already exists for this email (repeat / retake path).
     if let Some(existing) = fetch_offer_by_email_tx(&mut tx, &email_normalized).await? {
@@ -965,8 +1006,8 @@ where
         ));
     }
 
-    // Identity stitching: backfill person_id across this attempt and all prior events for this visitor.
-    sqlx::query("UPDATE quiz_attempts SET person_id = ?1 WHERE id = ?2")
+    // Identity stitching: backfill person_id atomically without overwriting already-linked attempts.
+    sqlx::query("UPDATE quiz_attempts SET person_id = ?1 WHERE id = ?2 AND person_id IS NULL")
         .bind(&person_id)
         .bind(&attempt.id)
         .execute(&mut *tx)
@@ -1196,12 +1237,19 @@ async fn handle_retake_return_tx(
         .await?;
     let new_retake_count = existing.retake_count + 1;
 
-    // Stitch current attempt & unlinked visitor events to the original person.
-    sqlx::query("UPDATE quiz_attempts SET person_id = ?1 WHERE id = ?2")
+    // Stitch current attempt + unlinked visitor attempts & events to the original person.
+    sqlx::query("UPDATE quiz_attempts SET person_id = ?1 WHERE id = ?2 AND person_id IS NULL")
         .bind(&existing.person_id)
         .bind(&attempt.id)
         .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "UPDATE quiz_attempts SET person_id = ?1 WHERE visitor_id = ?2 AND person_id IS NULL",
+    )
+    .bind(&existing.person_id)
+    .bind(&attempt.visitor_id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("UPDATE events SET person_id = ?1 WHERE visitor_id = ?2 AND person_id IS NULL")
         .bind(&existing.person_id)
         .bind(&attempt.visitor_id)
@@ -1587,7 +1635,7 @@ pub async fn complete_checkout(
         }
         PaymentOutcome::Succeeded { payment_ref, mode } => {
             let order_id = format!("ord_{}", Uuid::new_v4().simple());
-            let mut tx = db.begin().await?;
+            let mut tx = begin_immediate(db).await?;
 
             // Race-proof atomic single-use commit:
             // ON CONFLICT DO NOTHING catches BOTH UNIQUE(offer_id) AND UNIQUE(email_normalized).
@@ -1699,7 +1747,7 @@ pub async fn unsubscribe(db: &SqlitePool, token: &str) -> Result<UnsubscribeResp
     }
 
     let now = now_ms();
-    let mut tx = db.begin().await?;
+    let mut tx = begin_immediate(db).await?;
 
     let row = sqlx::query_as::<_, UnsubRow>(
         "SELECT p.id AS person_id, p.first_visitor_id, p.unsubscribed_at,
@@ -1719,19 +1767,36 @@ pub async fn unsubscribe(db: &SqlitePool, token: &str) -> Result<UnsubscribeResp
             ok: true,
             already_unsubscribed: true,
             unsubscribed_at: existing_ts,
-            message: "You are already unsubscribed from Orion Sleep reminders.".to_string(),
+            message: "You are already unsubscribed from Orient Sleep reminders.".to_string(),
         });
     }
 
-    sqlx::query(
+    let upd = sqlx::query(
         "UPDATE people
          SET unsubscribed_at = ?1, reminder_opt_in = 0
-         WHERE id = ?2",
+         WHERE id = ?2 AND unsubscribed_at IS NULL",
     )
     .bind(now)
     .bind(&row.person_id)
     .execute(&mut *tx)
     .await?;
+
+    if upd.rows_affected() == 0 {
+        let existing_ts = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT unsubscribed_at FROM people WHERE id = ?1",
+        )
+        .bind(&row.person_id)
+        .fetch_one(&mut *tx)
+        .await?
+        .unwrap_or(now);
+        tx.commit().await?;
+        return Ok(UnsubscribeResponse {
+            ok: true,
+            already_unsubscribed: true,
+            unsubscribed_at: existing_ts,
+            message: "You are already unsubscribed from Orient Sleep reminders.".to_string(),
+        });
+    }
 
     insert_event_tx(
         &mut tx,
@@ -1753,7 +1818,7 @@ pub async fn unsubscribe(db: &SqlitePool, token: &str) -> Result<UnsubscribeResp
         ok: true,
         already_unsubscribed: false,
         unsubscribed_at: now,
-        message: "You have been unsubscribed from future Orion Sleep reminders.".to_string(),
+        message: "You have been unsubscribed from future Orient Sleep reminders.".to_string(),
     })
 }
 
@@ -2022,7 +2087,7 @@ pub async fn handle_resend_webhook(
         });
     }
 
-    let mut tx = db.begin().await?;
+    let mut tx = begin_immediate(db).await?;
     let job = sqlx::query_as::<_, WebhookJobRow>(
         "SELECT ej.id AS job_id, ej.offer_id, ej.person_id, ej.job_type,
                 o.first_visitor_id, o.first_attempt_id
@@ -2086,9 +2151,17 @@ pub async fn handle_resend_webhook(
             sqlx::query(
                 "UPDATE email_jobs
                  SET status = 'failed', last_error = COALESCE(last_error, 'email.bounced')
-                 WHERE id = ?1",
+                 WHERE id = ?1 AND status != 'suppressed'",
             )
             .bind(&job.job_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE people
+                 SET reminder_opt_in = 0
+                 WHERE id = ?1",
+            )
+            .bind(&job.person_id)
             .execute(&mut *tx)
             .await?;
             "email_bounced"
@@ -2594,5 +2667,133 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(w3.recorded_event.as_deref(), Some("email_clicked"));
+    }
+
+    #[tokio::test]
+    async fn attempt_tamper_lock_q1_branch_prune_and_bounce_suppression() {
+        let db = test_db().await;
+        let email_provider =
+            ResendEmailProvider::new(None, None, "https://orientsleep.test".into());
+
+        let visit = start_visit(
+            &db,
+            StartVisitRequest {
+                visitor_id: None,
+                attribution: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. Answering Q2 before Q1 must be rejected cleanly.
+        let early_q2 = record_answer(
+            &db,
+            AnswerRequest {
+                attempt_id: visit.attempt_id.clone(),
+                step_index: 1,
+                answer_index: 0,
+                latency_ms: Some(500),
+            },
+        )
+        .await;
+        assert!(matches!(early_q2, Err(FunnelError::BadRequest(_))));
+
+        // 2. Answer Q1=0 (heat_trap) + Q2=2, then change Q1=1 (wake_3am) -> stale Q2 must be pruned!
+        record_answer(
+            &db,
+            AnswerRequest {
+                attempt_id: visit.attempt_id.clone(),
+                step_index: 0,
+                answer_index: 0,
+                latency_ms: Some(500),
+            },
+        )
+        .await
+        .unwrap();
+        record_answer(
+            &db,
+            AnswerRequest {
+                attempt_id: visit.attempt_id.clone(),
+                step_index: 1,
+                answer_index: 2,
+                latency_ms: Some(600),
+            },
+        )
+        .await
+        .unwrap();
+        let switched = record_answer(
+            &db,
+            AnswerRequest {
+                attempt_id: visit.attempt_id.clone(),
+                step_index: 0,
+                answer_index: 1,
+                latency_ms: Some(400),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(switched.branch_key.as_deref(), Some("wake_3am"));
+        assert_eq!(switched.answered_count, 1);
+
+        // Complete steps 1..7 and claim offer.
+        for step in 1..TOTAL_QUIZ_STEPS {
+            record_answer(
+                &db,
+                AnswerRequest {
+                    attempt_id: visit.attempt_id.clone(),
+                    step_index: step,
+                    answer_index: 0,
+                    latency_ms: Some(400),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let claimed = claim_offer(
+            &db,
+            &email_provider,
+            "https://orientsleep.test",
+            ClaimOfferRequest {
+                attempt_id: visit.attempt_id.clone(),
+                email: "bounce-guard@example.test".into(),
+                reminder_opt_in: true,
+            },
+            |_| fixed_decision(300),
+        )
+        .await
+        .unwrap();
+
+        // 3. Post-claim answer tampering on the claimed attempt MUST fail with 409 Conflict.
+        let tamper = record_answer(
+            &db,
+            AnswerRequest {
+                attempt_id: visit.attempt_id.clone(),
+                step_index: 6,
+                answer_index: 3,
+                latency_ms: Some(200),
+            },
+        )
+        .await;
+        assert!(matches!(tamper, Err(FunnelError::Conflict(_))));
+
+        // 4. Bounced email sets reminder_opt_in = 0 so reminders cannot target bounced mailboxes.
+        sqlx::query(
+            "UPDATE email_jobs SET provider_message_id = 're_bounce_1' WHERE offer_id = ?1",
+        )
+        .bind(&claimed.offer.offer_id)
+        .execute(&db)
+        .await
+        .unwrap();
+        let b = handle_resend_webhook(&db, "email.bounced", "re_bounce_1", 1_700_000_010)
+            .await
+            .unwrap();
+        assert_eq!(b.recorded_event.as_deref(), Some("email_bounced"));
+        let opt_in: i64 = sqlx::query_scalar(
+            "SELECT reminder_opt_in FROM people WHERE email_normalized = 'bounce-guard@example.test'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(opt_in, 0);
     }
 }

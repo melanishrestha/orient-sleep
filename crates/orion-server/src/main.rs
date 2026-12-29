@@ -65,8 +65,41 @@ pub struct AppState {
     pub payment_gateway: BuiltinTestPaymentGateway,
     pub public_origin: String,
     pub resend_webhook_secret: Option<String>,
+    pub team_key: Option<String>,
     pub real_policy: RwLock<BanditPolicy>,
     pub synthetic_dataset: RwLock<SyntheticDataset>,
+    pub synthetic_report_cache: RwLock<Option<Arc<TeamReport>>>,
+}
+
+fn verify_team_access(state: &AppState, headers: &HeaderMap) -> Result<(), FunnelError> {
+    let Some(expected) = state.team_key.as_deref() else {
+        return Ok(());
+    };
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .or_else(|| headers.get("x-team-key").and_then(|v| v.to_str().ok()))
+        .map(str::trim)
+        .unwrap_or("");
+    if constant_time_eq(expected.as_bytes(), supplied.as_bytes()) {
+        Ok(())
+    } else {
+        Err(FunnelError::Unauthorized(
+            "Valid TEAM_KEY Bearer token required.".into(),
+        ))
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[derive(Serialize)]
@@ -258,24 +291,33 @@ async fn api_resend_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<funnel::WebhookHandleResult>, FunnelError> {
-    if let Some(ref secret) = state.resend_webhook_secret {
-        let svix_id = headers
-            .get("svix-id")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let svix_ts = headers
-            .get("svix-timestamp")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let svix_sig = headers
-            .get("svix-signature")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !verify_resend_webhook_signature(secret, svix_id, svix_ts, svix_sig, &body) {
-            return Err(FunnelError::BadRequest(
-                "Invalid Resend webhook signature.".into(),
+    match &state.resend_webhook_secret {
+        Some(secret) => {
+            let svix_id = headers
+                .get("svix-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let svix_ts = headers
+                .get("svix-timestamp")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let svix_sig = headers
+                .get("svix-signature")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !verify_resend_webhook_signature(secret, svix_id, svix_ts, svix_sig, &body) {
+                return Err(FunnelError::Unauthorized(
+                    "Invalid or expired Resend webhook signature.".into(),
+                ));
+            }
+        }
+        None if state.email_provider.is_live() => {
+            return Err(FunnelError::Unauthorized(
+                "RESEND_WEBHOOK_SECRET must be configured when live email delivery is enabled."
+                    .into(),
             ));
         }
+        None => {}
     }
     let payload: ResendWebhookPayload = serde_json::from_slice(&body)
         .map_err(|_| FunnelError::BadRequest("Invalid webhook JSON.".into()))?;
@@ -293,20 +335,37 @@ struct ScopeQuery {
     scope: Option<String>,
 }
 
-async fn api_team_report(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<ScopeQuery>,
-) -> Result<Json<TeamReport>, FunnelError> {
-    let scope = q.scope.as_deref().unwrap_or("synthetic");
-    if scope == "real" {
-        let report = build_real_report(&state.db).await?;
-        Ok(Json(report))
-    } else {
+fn get_or_build_synthetic_report(state: &AppState) -> Result<Arc<TeamReport>, FunnelError> {
+    if let Ok(guard) = state.synthetic_report_cache.read() {
+        if let Some(cached) = guard.as_ref() {
+            return Ok(Arc::clone(cached));
+        }
+    }
+    let built = {
         let ds = state
             .synthetic_dataset
             .read()
             .map_err(|_| FunnelError::Internal("Synthetic store lock poisoned.".into()))?;
-        Ok(Json(build_synthetic_report(&ds)))
+        Arc::new(build_synthetic_report(&ds))
+    };
+    if let Ok(mut guard) = state.synthetic_report_cache.write() {
+        *guard = Some(Arc::clone(&built));
+    }
+    Ok(built)
+}
+
+async fn api_team_report(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ScopeQuery>,
+) -> Result<Json<Arc<TeamReport>>, FunnelError> {
+    verify_team_access(&state, &headers)?;
+    let scope = q.scope.as_deref().unwrap_or("synthetic");
+    if scope == "real" {
+        let report = build_real_report(&state.db).await?;
+        Ok(Json(Arc::new(report)))
+    } else {
+        Ok(Json(get_or_build_synthetic_report(&state)?))
     }
 }
 
@@ -318,8 +377,10 @@ struct VisitorSearchQuery {
 
 async fn api_team_visitors(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(params): Query<VisitorSearchQuery>,
 ) -> Result<Json<VisitorSearchResponse>, FunnelError> {
+    verify_team_access(&state, &headers)?;
     let scope = params.scope.as_deref().unwrap_or("synthetic");
     let query = params.q.as_deref().unwrap_or("");
     if scope == "real" {
@@ -335,9 +396,11 @@ async fn api_team_visitors(
 
 async fn api_team_visitor_xray(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(email): Path<String>,
     Query(params): Query<ScopeQuery>,
 ) -> Result<Json<VisitorXRay>, FunnelError> {
+    verify_team_access(&state, &headers)?;
     let scope = params.scope.as_deref().unwrap_or("real");
     if scope == "synthetic" {
         let ds = state
@@ -352,18 +415,26 @@ async fn api_team_visitor_xray(
 
 async fn api_team_simulate_step(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<TeamReport>, FunnelError> {
-    let mut ds = state
-        .synthetic_dataset
-        .write()
-        .map_err(|_| FunnelError::Internal("Synthetic store lock poisoned.".into()))?;
-    if ds.total_generated_visitors >= 15_000 {
-        return Err(FunnelError::BadRequest(
-            "Synthetic simulation cap (15,000 visitors) reached.".into(),
-        ));
+    headers: HeaderMap,
+) -> Result<Json<Arc<TeamReport>>, FunnelError> {
+    verify_team_access(&state, &headers)?;
+    let updated = {
+        let mut ds = state
+            .synthetic_dataset
+            .write()
+            .map_err(|_| FunnelError::Internal("Synthetic store lock poisoned.".into()))?;
+        if ds.total_generated_visitors >= 15_000 {
+            return Err(FunnelError::BadRequest(
+                "Synthetic simulation cap (15,000 visitors) reached.".into(),
+            ));
+        }
+        append_synthetic_batch(&mut ds, now_ms(), 500);
+        Arc::new(build_synthetic_report(&ds))
+    };
+    if let Ok(mut cache) = state.synthetic_report_cache.write() {
+        *cache = Some(Arc::clone(&updated));
     }
-    append_synthetic_batch(&mut ds, now_ms(), 500);
-    Ok(Json(build_synthetic_report(&ds)))
+    Ok(Json(updated))
 }
 
 #[derive(Deserialize)]
@@ -373,8 +444,10 @@ struct TriggerReminderPayload {
 
 async fn api_team_trigger_reminder(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<TriggerReminderPayload>,
 ) -> Result<Json<funnel::ReminderRunSummary>, FunnelError> {
+    verify_team_access(&state, &headers)?;
     let summary = send_due_reminders(
         &state.db,
         &state.email_provider,
@@ -383,6 +456,62 @@ async fn api_team_trigger_reminder(
     )
     .await?;
     Ok(Json(summary))
+}
+
+async fn persist_real_policy_snapshot(
+    db: &SqlitePool,
+    policy: &BanditPolicy,
+    mature_observations: usize,
+) -> Result<(), FunnelError> {
+    let allocs = orion_stats::policy_allocation_summary(policy);
+    let denom = allocs.len().max(1) as f64;
+    let mut s300 = 0.0;
+    let mut s600 = 0.0;
+    let mut s1000 = 0.0;
+    let mut segment_winners = std::collections::BTreeMap::new();
+    for a in &allocs {
+        s300 += *a.arm_win_probabilities.get(&300).unwrap_or(&0.0);
+        s600 += *a.arm_win_probabilities.get(&600).unwrap_or(&0.0);
+        s1000 += *a.arm_win_probabilities.get(&1000).unwrap_or(&0.0);
+        segment_winners.insert(a.segment.as_str().to_string(), a.winning_discount_cents);
+    }
+    let existing_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM policy_snapshots WHERE is_synthetic = 0")
+            .fetch_one(db)
+            .await?;
+    let report = build_real_report(db).await?;
+    let now = now_ms();
+    let point = orion_stats::PolicyPoint {
+        policy_version: policy.policy_version.clone(),
+        day_index: (existing_count.max(0) as usize) + 1,
+        timestamp_ms: now,
+        mature_observations,
+        share_300: s300 / denom,
+        share_600: s600 / denom,
+        share_1000: s1000 / denom,
+        bandit_net_contribution_cents: report
+            .bandit_comparison
+            .bandit
+            .net_contribution_per_claimant_cents,
+        random_net_contribution_cents: report
+            .bandit_comparison
+            .random_holdout
+            .net_contribution_per_claimant_cents,
+        segment_winners,
+    };
+    let weights_json = serde_json::to_string(&point)
+        .map_err(|e| FunnelError::Internal(format!("Failed to serialize policy snapshot: {e}")))?;
+    sqlx::query(
+        "INSERT INTO policy_snapshots (policy_version, weights_json, mature_observations, created_at, is_synthetic)
+         VALUES (?1, ?2, ?3, ?4, 0)",
+    )
+    .bind(&policy.policy_version)
+    .bind(weights_json)
+    .bind(mature_observations as i64)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 async fn api_not_found() -> (StatusCode, Json<serde_json::Value>) {
@@ -505,6 +634,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let team_key = std::env::var("TEAM_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let real_obs = load_real_bandit_observations(&db).await.unwrap_or_default();
     let initial_real_policy = if real_obs.is_empty() {
@@ -524,11 +657,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         payment_gateway,
         public_origin,
         resend_webhook_secret,
+        team_key,
         real_policy: RwLock::new(initial_real_policy),
         synthetic_dataset: RwLock::new(synthetic_dataset),
+        synthetic_report_cache: RwLock::new(None),
     });
 
-    // Hourly background maintenance: 48h unused-code reminders + real bandit refit.
+    // Hourly background maintenance: 48h unused-code reminders + real bandit refit & snapshot persistence.
     let bg_state = Arc::clone(&state);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
@@ -549,6 +684,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if !obs.is_empty() {
                     let version = format!("v-live-{}", now_ms() / 1000);
                     let next_policy = refit_from_observations(&obs, &version);
+                    if let Err(err) =
+                        persist_real_policy_snapshot(&bg_state.db, &next_policy, obs.len()).await
+                    {
+                        tracing::warn!(error = ?err, "failed to persist real policy snapshot");
+                    }
                     if let Ok(mut guard) = bg_state.real_policy.write() {
                         *guard = next_policy;
                     }

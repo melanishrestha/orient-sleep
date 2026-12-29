@@ -29,15 +29,15 @@
 
 Terminal 1 — Rust backend (`http://127.0.0.1:8080`):
 ```bash
-DATABASE_URL="sqlite://backend/orient_sleep.db?mode=rwc" \
+DATABASE_URL="sqlite://orient_sleep.db?mode=rwc" \
 PUBLIC_ORIGIN="http://127.0.0.1:5173" \
-cargo run --manifest-path backend/Cargo.toml --bin orion-server
+cargo run --manifest-path crates/Cargo.toml --bin orion-server
 ```
 
 Terminal 2 — React + Vite dev server (`http://127.0.0.1:5173`, proxies `/api/*` → `:8080`):
 ```bash
-npm --prefix frontend install
-npm --prefix frontend run dev
+npm --prefix apps/web install
+npm --prefix apps/web run dev
 ```
 
 Verify health:
@@ -48,18 +48,16 @@ curl -fsS http://127.0.0.1:8080/api/health
 
 ### Option B: Unified Production Container (Docker)
 
-1. Build the React static bundle and stage it into `backend/static/` (optional — omit if hosting the SPA on Cloudflare Pages):
+1. Build the React static bundle:
    ```bash
-   npm --prefix frontend ci
-   npm --prefix frontend run build
-   rm -rf backend/static && cp -r frontend/dist backend/static
+   npm --prefix apps/web ci
+   npm --prefix apps/web run build
    ```
-2. Build the multi-stage Rust image:
+2. Build the multi-stage Rust image from the repo root (packages `crates/` and `apps/web/dist` into `/app/static`):
    ```bash
-   docker build -t orient-sleep-backend backend/
-   rm -rf backend/static
+   docker build -f infra/Dockerfile -t orient-sleep-backend .
    ```
-3. Run with a persistent `/data` volume for SQLite WAL files (fresh Docker named volumes inherit `10001:10001` from the image; if using a host bind mount such as `-v ./data:/data`, ensure the host directory is owned by UID/GID `10001:10001` so the non-root `orion` user can write DB/`-wal`/`-shm` files. You can also bind-mount the SPA at runtime via `-v "$PWD/frontend/dist:/app/static:ro"` provided files are world-readable):
+3. Run with a persistent `/data` volume for SQLite WAL files (fresh Docker named volumes inherit `10001:10001` from the image; if using a host bind mount such as `-v ./data:/data`, ensure the host directory is owned by UID/GID `10001:10001` so the non-root `orion` user can write DB/`-wal`/`-shm` files):
    ```bash
    docker run --rm -p 8080:8080 \
      -v orient_sleep_data:/data \
@@ -74,13 +72,13 @@ curl -fsS http://127.0.0.1:8080/api/health
 
 > **Important:** Run these commands only when explicitly deploying to a target preview/staging environment. Do **not** deploy over an active live release without approval.
 
-### A. Frontend — Cloudflare Pages (`frontend/`)
+### A. Frontend — Cloudflare Pages (`apps/web/`)
 
-1. Connect the repository (or upload `frontend/dist`) in Cloudflare Pages:
-   - **Root directory:** `frontend`
+1. Connect the repository (or upload `apps/web/dist`) in Cloudflare Pages:
+   - **Root directory:** `apps/web`
    - **Build command:** `npm run build`
    - **Build output directory:** `dist`
-2. Security and crawl-hygiene headers are automatically packaged from `frontend/public/_headers` into `dist/_headers`:
+2. Security and crawl-hygiene headers are automatically packaged from `apps/web/public/_headers` into `dist/_headers`:
    - `X-Robots-Tag: noindex, nofollow, noarchive`
    - `X-Content-Type-Options: nosniff`
    - `Referrer-Policy: strict-origin-when-cross-origin`
@@ -93,8 +91,8 @@ curl -fsS http://127.0.0.1:8080/api/health
 Fly Volumes provide persistent local NVMe storage for SQLite WAL at `/data`:
 
 ```bash
-# Run from backend/
-fly launch --no-deploy --dockerfile Dockerfile --region sjc
+# Run from repo root
+fly launch --no-deploy --dockerfile infra/Dockerfile --region sjc
 fly volumes create orient_data --size 1 --region sjc
 ```
 
@@ -111,16 +109,16 @@ fly secrets set \
   MAIL_FROM="Orient Sleep <brief@orientsleep.com>" \
   ANTHROPIC_API_KEY="<optional-anthropic-key>"
 
-fly deploy --dockerfile Dockerfile
+fly deploy --dockerfile infra/Dockerfile
 ```
 
 ### C. Backend — Google Cloud Run (Alternative)
 
-Cloud Run works cleanly with `backend/Dockerfile` for stateless/ephemeral preview environments or single-instance deployments backed by a persistent volume (for multi-replica production, migrate `0001_init.sql` to Cloud SQL / PostgreSQL first):
+Cloud Run works cleanly with `infra/Dockerfile` for stateless/ephemeral preview environments or single-instance deployments backed by a persistent volume (for multi-replica production, migrate `0001_init.sql` to Cloud SQL / PostgreSQL first):
 
 ```bash
 gcloud run deploy orient-sleep-api \
-  --source ./backend \
+  --source . \
   --region us-east1 \
   --port 8080 \
   --min-instances 1 \

@@ -505,7 +505,7 @@ export function QuizPage() {
         <div className="os-transition-inner">
           <div>
             <p className="os-eyebrow os-eyebrow-dark">
-              ANALYZING YOUR 7-STEP NIGHT AUDIT
+              ORIENT SLEEP · ANALYZING YOUR 7-STEP NIGHT AUDIT
             </p>
             <h1
               className="os-serif-lg"

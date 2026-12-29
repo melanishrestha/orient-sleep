@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
+import type { QuizQuestion, QuizSchemaResponse } from '../api/types';
+import { ConfidenceWhisker } from '../components/ConfidenceWhisker';
+import { LiveAdLinkCard } from '../components/LiveAdLinkCard';
+import {
+  PolicyEvolutionChart,
+  type PolicyEvolutionPoint,
+} from '../components/PolicyEvolutionChart';
 import '../styles/team.css';
 
 // ============================================================================
@@ -56,6 +63,9 @@ interface IntentRow {
   lift_pp: number;
   ci_low_pp: number;
   ci_high_pp: number;
+  p_value: number | null;
+  fdr_q_value: number | null;
+  fdr_significant: boolean;
   sample_n: number;
   total_n: number;
   naive_misleading: boolean;
@@ -97,6 +107,32 @@ interface SegmentUpliftRow {
   uplift_pp: number;
   recommended_discount_cents: number;
   net_contribution_cents: number;
+}
+
+interface OffPolicyPolicyRow {
+  policy_key: string;
+  label: string;
+  discount_cents: number | null;
+  ips_ev_cents: number;
+  ips_ci_low_cents: number;
+  ips_ci_high_cents: number;
+  snips_ev_cents: number;
+  snips_ci_low_cents: number;
+  snips_ci_high_cents: number;
+  dr_ev_cents: number | null;
+  dr_ci_low_cents: number | null;
+  dr_ci_high_cents: number | null;
+  effective_sample_size: number;
+  matched_observations: number;
+  lift_vs_best_static_cents: number;
+}
+
+interface OffPolicyEvalData {
+  mature_observations: number;
+  estimator_note: string;
+  best_static_policy_key: string;
+  best_static_snips_cents: number;
+  policies: OffPolicyPolicyRow[];
 }
 
 interface EvolutionPoint {
@@ -159,6 +195,7 @@ interface HotLeadRow {
   email: string;
   is_synthetic: boolean;
   buy_probability: number;
+  expected_ltv_cents: number | null;
   reasons: LeadReason[];
   offer_code: string;
   discount_cents: number;
@@ -179,6 +216,7 @@ interface NormalizedReport {
   arm_comparison: ArmComparisonRow[];
   price_elasticity: PriceElasticityRow[];
   segment_uplift: SegmentUpliftRow[];
+  off_policy_eval: OffPolicyEvalData | null;
   policy_evolution: EvolutionPoint[];
   funnel_stages: FunnelStage[];
   question_dropoff: DropoffRow[];
@@ -203,6 +241,7 @@ interface VisitorAnswer {
   step_index: number;
   question_key: string;
   question_label: string;
+  answer_index: number | null;
   answer_label: string;
   latency_ms: number | null;
 }
@@ -387,6 +426,35 @@ function questionDisplay(key: string, stepIndex?: number, branchKey?: string): s
     return `Q${stepIndex + 1} · ${key.replace(/_/g, ' ')}`;
   }
   return key.replace(/_/g, ' ');
+}
+
+function branchFromQ1Answer(q1Index: number | null): string {
+  if (q1Index === 0) return 'heat_trap';
+  if (q1Index === 1) return 'wake_3am';
+  if (q1Index === 2) return 'sleep_onset';
+  if (q1Index === 3) return 'morning_fog';
+  return 'heat_trap';
+}
+
+function lookupSchemaQuestion(
+  schema: QuizSchemaResponse | null,
+  stepIndex: number,
+  branchKey: string
+): QuizQuestion | null {
+  if (!schema) return null;
+  if (stepIndex === 0) return schema.q1 ?? null;
+  if (stepIndex === 1) {
+    return (
+      schema.q2_branches?.[branchKey] ??
+      Object.values(schema.q2_branches ?? {})[0] ??
+      null
+    );
+  }
+  return (
+    schema.shared_questions?.find((q) => q.step_index === stepIndex) ??
+    schema.shared_questions?.[stepIndex - 2] ??
+    null
+  );
 }
 
 function wilson95Bounds(k: number, n: number): [number, number] {
@@ -597,6 +665,14 @@ function normalizeReport(raw: unknown, scope: Scope): NormalizedReport {
     const ci_low_pp = ciLowPpRaw !== null ? ciLowPpRaw : lift_pp - 4.0;
     const ci_high_pp = ciHighPpRaw !== null ? ciHighPpRaw : lift_pp + 4.0;
 
+    const p_value = optNum(pick(r, ['p_value', 'p', 'raw_p_value']));
+    const fdr_q_value = optNum(pick(r, ['fdr_q_value', 'q_value', 'bh_q_value']));
+    const fdrSigRaw = pick(r, ['fdr_significant', 'is_fdr_significant', 'bh_significant']);
+    const fdr_significant =
+      fdrSigRaw !== undefined
+        ? bool(fdrSigRaw)
+        : fdr_q_value !== null && fdr_q_value < 0.05;
+
     const diffPp = (naive - deconf) * 100;
     const misleadingFlag = pick(r, ['naive_misleading', 'is_misleading', 'confounded', 'divergent']);
     const naive_misleading =
@@ -627,6 +703,9 @@ function normalizeReport(raw: unknown, scope: Scope): NormalizedReport {
       lift_pp,
       ci_low_pp,
       ci_high_pp,
+      p_value,
+      fdr_q_value,
+      fdr_significant,
       sample_n: matureRandomN > 0 ? matureRandomN : allN,
       total_n: allN,
       naive_misleading,
@@ -725,6 +804,48 @@ function normalizeReport(raw: unknown, scope: Scope): NormalizedReport {
       ),
     };
   });
+
+  // Counterfactual Off-Policy Evaluation (IPS / SNIPS / Doubly Robust DR)
+  const opeRawVal =
+    pick(banditRoot, ['off_policy_eval', 'ope', 'counterfactual_eval']) ??
+    pick(root, ['off_policy_eval']);
+  let off_policy_eval: OffPolicyEvalData | null = null;
+  if (opeRawVal && typeof opeRawVal === 'object' && !Array.isArray(opeRawVal)) {
+    const opeObj = asRec(opeRawVal);
+    const rawPolicies = asArr(pick(opeObj, ['policies', 'estimates', 'rows']));
+    const policies: OffPolicyPolicyRow[] = rawPolicies.map((item, idx) => {
+      const r = asRec(item);
+      return {
+        policy_key: str(pick(r, ['policy_key', 'key', 'id']), `policy_${idx}`),
+        label: str(pick(r, ['label', 'name']), `Policy ${idx + 1}`),
+        discount_cents: optNum(pick(r, ['discount_cents', 'discount'])),
+        ips_ev_cents: num(pick(r, ['ips_ev_cents', 'ips_cents']), 0),
+        ips_ci_low_cents: num(pick(r, ['ips_ci_low_cents', 'ips_low_cents']), 0),
+        ips_ci_high_cents: num(pick(r, ['ips_ci_high_cents', 'ips_high_cents']), 0),
+        snips_ev_cents: num(pick(r, ['snips_ev_cents', 'snips_cents']), 0),
+        snips_ci_low_cents: num(pick(r, ['snips_ci_low_cents', 'snips_low_cents']), 0),
+        snips_ci_high_cents: num(pick(r, ['snips_ci_high_cents', 'snips_high_cents']), 0),
+        dr_ev_cents: optNum(pick(r, ['dr_ev_cents', 'dr_cents', 'doubly_robust_ev_cents'])),
+        dr_ci_low_cents: optNum(pick(r, ['dr_ci_low_cents', 'dr_low_cents'])),
+        dr_ci_high_cents: optNum(pick(r, ['dr_ci_high_cents', 'dr_high_cents'])),
+        effective_sample_size: num(pick(r, ['effective_sample_size', 'ess', 'kish_ess']), 0),
+        matched_observations: num(pick(r, ['matched_observations', 'matched', 'n']), 0),
+        lift_vs_best_static_cents: num(pick(r, ['lift_vs_best_static_cents', 'lift_cents']), 0),
+      };
+    });
+    if (policies.length > 0 || optNum(opeObj.mature_observations) !== null) {
+      off_policy_eval = {
+        mature_observations: num(pick(opeObj, ['mature_observations', 'n']), 0),
+        estimator_note: str(
+          pick(opeObj, ['estimator_note', 'note']),
+          'Exact logged conditional 1/p IPS, Swaminathan-Joachims SNIPS, and Doubly Robust (DR) with 95% intervals.'
+        ),
+        best_static_policy_key: str(pick(opeObj, ['best_static_policy_key', 'best_static']), ''),
+        best_static_snips_cents: num(pick(opeObj, ['best_static_snips_cents']), 0),
+        policies,
+      };
+    }
+  }
 
   // Funnel Stages
   const rawStages = asArr(
@@ -867,6 +988,7 @@ function normalizeReport(raw: unknown, scope: Scope): NormalizedReport {
       email: str(pick(r, ['email', 'email_normalized']), 'unknown@example.com'),
       is_synthetic: isSynth !== undefined ? bool(isSynth) : scope === 'synthetic',
       buy_probability: rateVal(pick(r, ['buy_probability', 'calibrated_probability', 'probability', 'score']), 0),
+      expected_ltv_cents: optNum(pick(r, ['expected_ltv_cents', 'expected_value_cents', 'ev_cents'])),
       reasons,
       offer_code: str(pick(r, ['offer_code', 'code']), '—'),
       discount_cents: num(pick(r, ['discount_cents', 'discount']), 0),
@@ -888,6 +1010,7 @@ function normalizeReport(raw: unknown, scope: Scope): NormalizedReport {
     arm_comparison,
     price_elasticity,
     segment_uplift,
+    off_policy_eval,
     policy_evolution,
     funnel_stages,
     question_dropoff,
@@ -918,7 +1041,11 @@ function normalizeVisitorsList(raw: unknown, scope: Scope): VisitorListItem[] {
   });
 }
 
-function normalizeVisitorDetail(raw: unknown, scope: Scope): VisitorDetail {
+function normalizeVisitorDetail(
+  raw: unknown,
+  scope: Scope,
+  quizSchema: QuizSchemaResponse | null
+): VisitorDetail {
   const root = asRec(raw);
   const person = asRec(pick(root, ['person', 'visitor']) ?? root);
   const attr = asRec(pick(root, ['attribution', 'visitor']) ?? root);
@@ -932,36 +1059,68 @@ function normalizeVisitorDetail(raw: unknown, scope: Scope): VisitorDetail {
 
   const rawAnswersVal = pick(root, ['answers', 'quiz_answers', 'responses']);
   const rawAnswers = Array.isArray(rawAnswersVal) ? rawAnswersVal : [];
-  const branchVal = str(pick(root, ['branch_key', 'branch']), '');
+  const rawAnswersObj =
+    !Array.isArray(rawAnswersVal) && rawAnswersVal && typeof rawAnswersVal === 'object'
+      ? asRec(rawAnswersVal)
+      : null;
+  const branchVal = str(pick(root, ['branch_key', 'branch']) ?? asRec(root.attempt).branch_key, '');
+  const resolvedBranch =
+    branchVal || branchFromQ1Answer(rawAnswersObj ? optNum(rawAnswersObj['0']) : null);
+
   const answers: VisitorAnswer[] =
     rawAnswers.length > 0
       ? rawAnswers.map((item, idx) => {
           const r = asRec(item);
           const qKey = str(pick(r, ['question_key', 'key']), `q_${idx}`);
           const step = num(pick(r, ['step_index', 'step']), idx);
+          const optIdx = optNum(pick(r, ['answer_index', 'option_index']));
+          const schemaQ = lookupSchemaQuestion(quizSchema, step, resolvedBranch);
+          const schemaOpt =
+            schemaQ && optIdx !== null
+              ? (schemaQ.options.find((o) => o.index === optIdx) ?? schemaQ.options[optIdx])
+              : undefined;
           return {
             step_index: step,
             question_key: qKey,
-            question_label: str(pick(r, ['question_label', 'title', 'question']), questionDisplay(qKey, step)),
-            answer_label: str(pick(r, ['answer_label', 'label', 'short_tag', 'answer']), '—'),
+            question_label: str(
+              pick(r, ['question_label', 'title', 'question']),
+              schemaQ?.title ?? questionDisplay(qKey, step, resolvedBranch)
+            ),
+            answer_index: optIdx,
+            answer_label: str(
+              pick(r, ['answer_label', 'label', 'short_tag', 'answer']),
+              schemaOpt?.label ?? (optIdx !== null ? `Option ${optIdx + 1}` : '—')
+            ),
             latency_ms: optNum(pick(r, ['latency_ms', 'duration_ms'])),
           };
         })
-      : rawAnswersVal && typeof rawAnswersVal === 'object'
-        ? Object.entries(asRec(rawAnswersVal))
+      : rawAnswersObj
+        ? Object.entries(rawAnswersObj)
             .map(([k, v]) => {
-              const step = Number(k);
-              const qKey =
+              const parsedStep = Number(k);
+              const step = Number.isFinite(parsedStep) ? parsedStep : 0;
+              const optIdx = optNum(v);
+              const schemaQ = lookupSchemaQuestion(quizSchema, step, resolvedBranch);
+              const schemaOpt =
+                schemaQ && optIdx !== null
+                  ? (schemaQ.options.find((o) => o.index === optIdx) ?? schemaQ.options[optIdx])
+                  : undefined;
+              const fallbackKey =
                 step === 0
                   ? 'q1_disruption'
                   : step === 1
-                    ? `q2_${branchVal || 'heat_trap'}`
-                    : ['q3_partner', 'q4_frequency', 'q5_tried', 'q6_barrier', 'q7_readiness'][step - 2] || `q_${step}`;
+                    ? `q2_${resolvedBranch}`
+                    : ['q3_partner', 'q4_frequency', 'q5_tried', 'q6_barrier', 'q7_readiness'][
+                        step - 2
+                      ] || `q_${step}`;
+              const qKey = schemaQ?.key ?? fallbackKey;
               return {
-                step_index: Number.isFinite(step) ? step : 0,
+                step_index: step,
                 question_key: qKey,
-                question_label: questionDisplay(qKey, Number.isFinite(step) ? step : 0),
-                answer_label: `Option ${Number(v) + 1}`,
+                question_label: schemaQ?.title ?? questionDisplay(qKey, step, resolvedBranch),
+                answer_index: optIdx,
+                answer_label:
+                  schemaOpt?.label ?? (optIdx !== null ? `Option ${optIdx + 1}` : str(v, '—')),
                 latency_ms: null,
               };
             })
@@ -1129,252 +1288,25 @@ function ScopeBadge({ scope }: { scope: Scope }) {
   return <span className="tm-badge tm-badge-real">LIVE · REAL TRAFFIC</span>;
 }
 
-function WhiskerPlot({
-  liftPp,
-  ciLowPp,
-  ciHighPp,
-  maxAbsPp,
-}: {
-  liftPp: number;
-  ciLowPp: number;
-  ciHighPp: number;
-  maxAbsPp: number;
-}) {
-  const halfSpan = Math.max(12, maxAbsPp);
-  const toX = (pp: number) => Math.max(4, Math.min(152, 78 + (pp / halfSpan) * 74));
-  const xLow = toX(ciLowPp);
-  const xHigh = toX(ciHighPp);
-  const xDot = toX(liftPp);
-  const xZero = 78;
-  const dotColor = ciLowPp > 0 ? '#047857' : ciHighPp < 0 ? '#b91c1c' : '#2c6ba6';
-
-  return (
-    <div className="tm-whisker-wrap">
-      <svg className="tm-whisker-svg" viewBox="0 0 156 16" aria-hidden="true">
-        <line x1="4" y1="8" x2="152" y2="8" stroke="#e4e0d7" strokeWidth="1.5" />
-        <line
-          x1={xZero}
-          y1="2"
-          x2={xZero}
-          y2="14"
-          stroke="#9aa3b2"
-          strokeWidth="1"
-          strokeDasharray="2 2"
-        />
-        <line x1={xLow} y1="8" x2={xHigh} y2="8" stroke="#14171c" strokeWidth="2.2" strokeLinecap="round" />
-        <line x1={xLow} y1="4.5" x2={xLow} y2="11.5" stroke="#14171c" strokeWidth="1.4" />
-        <line x1={xHigh} y1="4.5" x2={xHigh} y2="11.5" stroke="#14171c" strokeWidth="1.4" />
-        <circle cx={xDot} cy="8" r="3.4" fill={dotColor} stroke="#ffffff" strokeWidth="1" />
-      </svg>
-      <span className="tm-whisker-caption">
-        [{ciLowPp > 0 ? '+' : ''}
-        {ciLowPp.toFixed(1)}, {ciHighPp > 0 ? '+' : ''}
-        {ciHighPp.toFixed(1)} pp]
-      </span>
-    </div>
-  );
-}
-
-function BanditEvolutionChart({ points }: { points: EvolutionPoint[] }) {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-
-  if (points.length === 0) {
-    return (
-      <div className="tm-empty">
-        <strong>No policy snapshots yet</strong>
-        Policy evolution appears as soon as the bandit logs day-by-day or batch posterior snapshots.
-      </div>
-    );
-  }
-
-  const W = 820;
-  const H = 250;
-  const padL = 44;
-  const padR = 22;
-  const padT = 18;
-  const padB = 34;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
-
-  const xAt = (i: number) =>
-    points.length === 1 ? padL + plotW / 2 : padL + (i / (points.length - 1)) * plotW;
-  const yAt = (share: number) => padT + (1 - Math.max(0, Math.min(1, share))) * plotH;
-
-  const buildPath = (getter: (p: EvolutionPoint) => number) =>
-    points
-      .map((p, i) => `${i === 0 ? 'M' : 'L'} ${xAt(i).toFixed(1)} ${yAt(getter(p)).toFixed(1)}`)
-      .join(' ');
-
-  const activeIdx = hoverIdx !== null ? hoverIdx : points.length - 1;
-  const active = points[activeIdx];
-  const yTicks = [0, 0.25, 0.5, 0.75, 1];
-  const xStep = Math.max(1, Math.ceil(points.length / 7));
-
-  return (
-    <div className="tm-chart-box">
-      <div className="tm-chart-legend">
-        <span className="tm-legend-item">
-          <span className="tm-legend-swatch" style={{ background: '#2c6ba6' }} />
-          $3 off ($22 · High Margin)
-        </span>
-        <span className="tm-legend-item">
-          <span className="tm-legend-swatch" style={{ background: '#14171c' }} />
-          $6 off ($19 · Balanced)
-        </span>
-        <span className="tm-legend-item">
-          <span className="tm-legend-swatch" style={{ background: '#d47e52' }} />
-          $10 off ($15 · High Elasticity)
-        </span>
-        <span style={{ marginLeft: 'auto', fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>
-          {active.label} ({active.policy_version}) · $3: <strong>{fmtPct(active.share_300, 0)}</strong> · $6:{' '}
-          <strong>{fmtPct(active.share_600, 0)}</strong> · $10: <strong>{fmtPct(active.share_1000, 0)}</strong>
-          {active.mature_observations > 0 ? ` · n=${fmtInt(active.mature_observations)}` : ''}
-        </span>
-      </div>
-
-      <svg
-        className="tm-chart-svg"
-        viewBox={`0 0 ${W} ${H}`}
-        role="img"
-        aria-label="Bandit discount tier allocation evolution from Day 1 to Day 30"
-        onMouseLeave={() => setHoverIdx(null)}
-      >
-        {yTicks.map((t) => {
-          const y = yAt(t);
-          return (
-            <g key={t}>
-              <line x1={padL} y1={y} x2={W - padR} y2={y} stroke="#ece8df" strokeWidth="1" />
-              <text
-                x={padL - 8}
-                y={y + 4}
-                textAnchor="end"
-                fontSize="10.5"
-                fill="#767e8c"
-                fontFamily="JetBrains Mono, monospace"
-              >
-                {Math.round(t * 100)}%
-              </text>
-            </g>
-          );
-        })}
-
-        {/* Equal 33.3% uniform reference line */}
-        <line
-          x1={padL}
-          y1={yAt(1 / 3)}
-          x2={W - padR}
-          y2={yAt(1 / 3)}
-          stroke="#cfc9bc"
-          strokeDasharray="4 4"
-          strokeWidth="1"
-        />
-
-        {/* Series paths */}
-        <path d={buildPath((p) => p.share_300)} fill="none" stroke="#2c6ba6" strokeWidth="2.4" />
-        <path d={buildPath((p) => p.share_600)} fill="none" stroke="#14171c" strokeWidth="2.4" />
-        <path d={buildPath((p) => p.share_1000)} fill="none" stroke="#d47e52" strokeWidth="2.4" />
-
-        {/* Active crosshair */}
-        <line
-          x1={xAt(activeIdx)}
-          y1={padT}
-          x2={xAt(activeIdx)}
-          y2={H - padB}
-          stroke="#9aa3b2"
-          strokeWidth="1"
-          strokeDasharray="3 3"
-        />
-        <circle cx={xAt(activeIdx)} cy={yAt(active.share_300)} r="4" fill="#2c6ba6" stroke="#fff" strokeWidth="1.5" />
-        <circle cx={xAt(activeIdx)} cy={yAt(active.share_600)} r="4" fill="#14171c" stroke="#fff" strokeWidth="1.5" />
-        <circle cx={xAt(activeIdx)} cy={yAt(active.share_1000)} r="4" fill="#d47e52" stroke="#fff" strokeWidth="1.5" />
-
-        {/* X-axis labels & hover hit targets */}
-        {points.map((p, i) => {
-          const x = xAt(i);
-          const showLabel = i === 0 || i === points.length - 1 || i % xStep === 0;
-          const colW = points.length > 1 ? plotW / (points.length - 1) : plotW;
-          return (
-            <g key={`${p.day}-${i}`}>
-              {showLabel && (
-                <text
-                  x={x}
-                  y={H - 10}
-                  textAnchor="middle"
-                  fontSize="10.5"
-                  fill="#767e8c"
-                  fontFamily="JetBrains Mono, monospace"
-                >
-                  {p.label}
-                </text>
-              )}
-              <rect
-                x={Math.max(padL, x - colW / 2)}
-                y={padT}
-                width={colW}
-                height={plotH}
-                fill="transparent"
-                style={{ cursor: 'crosshair' }}
-                onMouseEnter={() => setHoverIdx(i)}
-              />
-            </g>
-          );
-        })}
-      </svg>
-    </div>
-  );
-}
-
-// ============================================================================
-// Ad Link Presets
-// ============================================================================
-
-const AD_PRESETS = [
-  {
-    name: 'Instagram · Cold War Reel',
-    utm_source: 'instagram',
-    utm_medium: 'paid_social',
-    utm_campaign: 'couple-cold-war',
-    utm_content: 'reel-thermostat-04',
-    ad_id: 'ig_cw_04',
-  },
-  {
-    name: 'Meta · 3 AM Thermal Hook',
-    utm_source: 'meta',
-    utm_medium: 'paid_social',
-    utm_campaign: 'rem-3am-audit',
-    utm_content: 'static-curve-v2',
-    ad_id: 'fb_3am_02',
-  },
-  {
-    name: 'Podcast · Sleep Lab Read',
-    utm_source: 'podcast',
-    utm_medium: 'audio',
-    utm_campaign: 'huberman-adjacent',
-    utm_content: 'midroll-thermal',
-    ad_id: 'pod_sl_11',
-  },
-  {
-    name: 'TikTok · Hot Sleeper UGC',
-    utm_source: 'tiktok',
-    utm_medium: 'paid_social',
-    utm_campaign: 'heat-trap-ugc',
-    utm_content: 'foot-out-covers',
-    ad_id: 'tt_ht_07',
-  },
-];
-
 // ============================================================================
 // Main Component
 // ============================================================================
 
 export function TeamPage() {
-  const [scope, setScope] = useState<Scope>('synthetic');
-  const [activeTab, setActiveTab] = useState<TabId>('overview');
+  const [searchParams] = useSearchParams();
+  const emailParam = searchParams.get('email')?.trim() || '';
+
+  const [scope, setScope] = useState<Scope>(() => (emailParam ? 'real' : 'synthetic'));
+  const [activeTab, setActiveTab] = useState<TabId>(() => (emailParam ? 'xray' : 'overview'));
 
   const [report, setReport] = useState<NormalizedReport | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<number | null>(null);
+
+  // Quiz Schema for decoding Visitor X-Ray answer maps into real labels
+  const [quizSchema, setQuizSchema] = useState<QuizSchemaResponse | null>(null);
+  const quizSchemaRef = useRef<QuizSchemaResponse | null>(null);
 
   // SRM Popover
   const [srmOpen, setSrmOpen] = useState<boolean>(false);
@@ -1389,29 +1321,56 @@ export function TeamPage() {
   const [simulating, setSimulating] = useState<boolean>(false);
   const [actionToast, setActionToast] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
 
-  // Tab 4 Ad Link Sorting & Generator
+  // Tab 4 Ad Link Sorting
   const [adSortKey, setAdSortKey] = useState<keyof AdLinkRow>('net_rev_per_visitor_cents');
   const [adSortDir, setAdSortDir] = useState<'asc' | 'desc'>('desc');
-  const [utmSource, setUtmSource] = useState<string>('instagram');
-  const [utmMedium, setUtmMedium] = useState<string>('paid_social');
-  const [utmCampaign, setUtmCampaign] = useState<string>('couple-cold-war');
-  const [utmContent, setUtmContent] = useState<string>('reel-thermostat-04');
-  const [adId, setAdId] = useState<string>('ig_cw_04');
-  const [linkToQuiz, setLinkToQuiz] = useState<boolean>(false);
-  const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
 
   // Tab 5 Hot Leads Reminder State
   const [sendingEmail, setSendingEmail] = useState<string | null>(null);
   const [sentEmails, setSentEmails] = useState<Record<string, string>>({});
 
   // Tab 6 Visitor X-Ray State
-  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [searchQuery, setSearchQuery] = useState<string>(() => emailParam);
   const [visitors, setVisitors] = useState<VisitorListItem[]>([]);
   const [visitorsLoading, setVisitorsLoading] = useState<boolean>(false);
-  const [selectedEmail, setSelectedEmail] = useState<string | null>(null);
+  const [selectedEmail, setSelectedEmail] = useState<string | null>(() => emailParam || null);
   const [visitorDetail, setVisitorDetail] = useState<VisitorDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+
+  const prevScopeRef = useRef<Scope>(scope);
+  const lastSyncedEmailParamRef = useRef<string>(emailParam);
+
+  // Fetch /api/quiz/schema once so Visitor X-Ray shows real question titles & option labels
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/quiz/schema')
+      .then((res) => (res.ok ? (res.json() as Promise<QuizSchemaResponse>) : null))
+      .then((data) => {
+        if (!cancelled && data) {
+          quizSchemaRef.current = data;
+          setQuizSchema(data);
+        }
+      })
+      .catch(() => {
+        // Safe fallback to QUESTION_META / Option N labels if schema endpoint is unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Support deep-link navigation to /team?email=<addr> without locking the scope toggle afterwards
+  useEffect(() => {
+    if (emailParam && emailParam !== lastSyncedEmailParamRef.current) {
+      lastSyncedEmailParamRef.current = emailParam;
+      prevScopeRef.current = 'real';
+      setScope('real');
+      setActiveTab('xray');
+      setSearchQuery(emailParam);
+      setSelectedEmail(emailParam);
+    }
+  }, [emailParam]);
 
   // Close SRM popover on outside click
   useEffect(() => {
@@ -1446,9 +1405,12 @@ export function TeamPage() {
   }, []);
 
   useEffect(() => {
-    setActionToast(null);
-    setSelectedEmail(null);
-    setVisitorDetail(null);
+    if (prevScopeRef.current !== scope) {
+      prevScopeRef.current = scope;
+      setActionToast(null);
+      setSelectedEmail(null);
+      setVisitorDetail(null);
+    }
     void fetchReport(scope);
   }, [scope, fetchReport]);
 
@@ -1464,7 +1426,11 @@ export function TeamPage() {
       const list = normalizeVisitorsList(json, targetScope);
       setVisitors(list);
       setSelectedEmail((prev) => {
-        if (prev && list.some((v) => v.email === prev)) return prev;
+        if (prev) {
+          const match = list.find((v) => v.email.toLowerCase() === prev.toLowerCase());
+          if (match) return match.email;
+          if (query.trim().toLowerCase() === prev.toLowerCase()) return prev;
+        }
         return list.length > 0 && list[0].email ? list[0].email : prev;
       });
     } catch {
@@ -1496,7 +1462,7 @@ export function TeamPage() {
         throw new Error(msg || `Could not load visitor (${res.status})`);
       }
       const json: unknown = await res.json();
-      setVisitorDetail(normalizeVisitorDetail(json, targetScope));
+      setVisitorDetail(normalizeVisitorDetail(json, targetScope, quizSchemaRef.current));
     } catch (err) {
       setDetailError(err instanceof Error ? err.message : 'Failed to load visitor journey.');
       setVisitorDetail(null);
@@ -1635,6 +1601,13 @@ export function TeamPage() {
     return Array.from(seen.entries());
   }, [report]);
 
+  const fdrSummary = useMemo(() => {
+    if (!report) return { hasFdr: false, significant: 0, total: 0 };
+    const hasFdr = report.intent_rows.some((r) => r.fdr_q_value !== null || r.fdr_significant);
+    const significant = report.intent_rows.filter((r) => r.fdr_significant).length;
+    return { hasFdr, significant, total: report.intent_rows.length };
+  }, [report]);
+
   const filteredIntentRows = useMemo(() => {
     if (!report) return [];
     const list = report.intent_rows.filter((r) => {
@@ -1658,6 +1631,45 @@ export function TeamPage() {
     return Math.ceil(peak / 5) * 5;
   }, [filteredIntentRows]);
 
+  // Policy Evolution points mapped to standalone PolicyEvolutionChart contract
+  const policyEvolutionPoints: PolicyEvolutionPoint[] = useMemo(() => {
+    if (!report) return [];
+    return report.policy_evolution.map((pt) => ({
+      label: pt.label,
+      day: pt.day,
+      share_300: pt.share_300,
+      share_600: pt.share_600,
+      share_1000: pt.share_1000,
+      expected_margin_cents: pt.net_contribution_cents ?? 0,
+    }));
+  }, [report]);
+
+  // Hydrate Visitor X-Ray answers with /api/quiz/schema even if schema finishes loading after detail
+  const resolvedVisitorAnswers: VisitorAnswer[] = useMemo(() => {
+    if (!visitorDetail) return [];
+    if (!quizSchema) return visitorDetail.answers;
+    const q1Ans = visitorDetail.answers.find((a) => a.step_index === 0);
+    const branchKey =
+      visitorDetail.branch_key && visitorDetail.branch_key !== '—'
+        ? visitorDetail.branch_key
+        : branchFromQ1Answer(q1Ans?.answer_index ?? null);
+    return visitorDetail.answers.map((ans) => {
+      const schemaQ = lookupSchemaQuestion(quizSchema, ans.step_index, branchKey);
+      if (!schemaQ) return ans;
+      const schemaOpt =
+        ans.answer_index !== null
+          ? (schemaQ.options.find((o) => o.index === ans.answer_index) ??
+              schemaQ.options[ans.answer_index])
+          : undefined;
+      return {
+        ...ans,
+        question_key: schemaQ.key || ans.question_key,
+        question_label: schemaQ.title || ans.question_label,
+        answer_label: schemaOpt?.label ?? ans.answer_label,
+      };
+    });
+  }, [visitorDetail, quizSchema]);
+
   // Derived Sorted Ad Links
   const sortedAdLinks = useMemo(() => {
     if (!report) return [];
@@ -1679,30 +1691,6 @@ export function TeamPage() {
     } else {
       setAdSortKey(key);
       setAdSortDir('desc');
-    }
-  };
-
-  // Generated Test Ad URL
-  const generatedAdUrl = useMemo(() => {
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://orient-sleep.app';
-    const basePath = linkToQuiz ? '/quiz' : '/';
-    const params = new URLSearchParams();
-    if (utmSource.trim()) params.set('utm_source', utmSource.trim());
-    if (utmMedium.trim()) params.set('utm_medium', utmMedium.trim());
-    if (utmCampaign.trim()) params.set('utm_campaign', utmCampaign.trim());
-    if (utmContent.trim()) params.set('utm_content', utmContent.trim());
-    if (adId.trim()) params.set('ad_id', adId.trim());
-    const qs = params.toString();
-    return qs ? `${origin}${basePath}?${qs}` : `${origin}${basePath}`;
-  }, [utmSource, utmMedium, utmCampaign, utmContent, adId, linkToQuiz]);
-
-  const handleCopyAdUrl = async () => {
-    try {
-      await navigator.clipboard.writeText(generatedAdUrl);
-      setCopiedUrl(true);
-      window.setTimeout(() => setCopiedUrl(false), 1800);
-    } catch {
-      setActionToast({ tone: 'error', text: 'Clipboard unavailable — copy the URL directly.' });
     }
   };
 
@@ -1866,7 +1854,7 @@ export function TeamPage() {
             </span>
             <span>
               {scope === 'synthetic'
-                ? 'Viewing 30-day seeded simulation (is_synthetic = 1). All visitors, orders, and downstream Advisor / $2,195 System figures are fictional.'
+                ? 'Viewing 30-day seeded simulation (is_synthetic = 1). All visitors, orders, and downstream Advisor / $2,495 System figures are fictional.'
                 : 'Viewing real first-party visits, quiz completions, offers, and test-mode orders (is_synthetic = 0). Strictly isolated from simulation data.'}
             </span>
           </div>
@@ -2020,10 +2008,15 @@ export function TeamPage() {
                       Naive vs. True De-Confounded Intent Leaderboard (All 7 Questions + Q2 Branches)
                     </h2>
                     <ScopeBadge scope={scope} />
+                    {fdrSummary.hasFdr && (
+                      <span className="tm-badge tm-badge-real">
+                        BH-FDR q &lt; 0.05: {fmtInt(fdrSummary.significant)} / {fmtInt(fdrSummary.total)}
+                      </span>
+                    )}
                   </div>
                   <p className="tm-panel-sub">
                     Price-stratified equal-weight 7-day conversion computed strictly on the 30% uniform random
-                    holdout ($3 / $6 / $10 off), exposing where personalized discounts distort naive conversion rates.
+                    holdout ($3 / $6 / $10 off), with Benjamini-Hochberg FDR control across all 40 answer options.
                   </p>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -2091,7 +2084,7 @@ export function TeamPage() {
                           <th className="tm-num">Intent Lift (pp)</th>
                           <th>95% CI Whisker</th>
                           <th className="tm-num">Sample N</th>
-                          <th>Bias Audit</th>
+                          <th>Bias Audit &amp; Significance</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -2146,11 +2139,13 @@ export function TeamPage() {
                               {fmtSignedPp(row.lift_pp)}
                             </td>
                             <td className="tm-whisker-cell">
-                              <WhiskerPlot
+                              <ConfidenceWhisker
                                 liftPp={row.lift_pp}
-                                ciLowPp={row.ci_low_pp}
-                                ciHighPp={row.ci_high_pp}
-                                maxAbsPp={maxWhiskerAxis}
+                                lowPp={row.ci_low_pp}
+                                highPp={row.ci_high_pp}
+                                domainMin={-maxWhiskerAxis}
+                                domainMax={maxWhiskerAxis}
+                                highlight={row.naive_misleading}
                               />
                             </td>
                             <td className="tm-num">
@@ -2163,18 +2158,54 @@ export function TeamPage() {
                               )}
                             </td>
                             <td>
-                              {row.naive_misleading ? (
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                                  <span className="tm-badge tm-badge-warn">NAIVE MISLEADING</span>
-                                  <span style={{ fontSize: 11, color: 'var(--tm-amber-strong)' }}>
+                              <div className="tm-audit-cell">
+                                {row.fdr_significant ? (
+                                  <div className="tm-audit-row">
+                                    <span
+                                      className="tm-badge tm-badge-real"
+                                      title={
+                                        row.fdr_q_value !== null
+                                          ? `Benjamini-Hochberg adjusted q = ${fmtPValue(row.fdr_q_value)}${
+                                              row.p_value !== null ? ` · raw p = ${fmtPValue(row.p_value)}` : ''
+                                            }`
+                                          : 'Significant under Benjamini-Hochberg FDR control (q < 0.05)'
+                                      }
+                                    >
+                                      FDR q &lt; 0.05
+                                    </span>
+                                    {row.fdr_q_value !== null && (
+                                      <span className="tm-fdr-caption">
+                                        q = {fmtPValue(row.fdr_q_value)}
+                                      </span>
+                                    )}
+                                  </div>
+                                ) : (
+                                  row.fdr_q_value !== null && (
+                                    <span
+                                      className="tm-fdr-caption"
+                                      title={
+                                        row.p_value !== null
+                                          ? `BH-FDR q = ${fmtPValue(row.fdr_q_value)} · raw p = ${fmtPValue(row.p_value)}`
+                                          : `BH-FDR q = ${fmtPValue(row.fdr_q_value)}`
+                                      }
+                                    >
+                                      q = {fmtPValue(row.fdr_q_value)}
+                                    </span>
+                                  )
+                                )}
+                                {row.naive_misleading ? (
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                                    <span className="tm-badge tm-badge-warn">NAIVE MISLEADING</span>
+                                    <span style={{ fontSize: 11, color: 'var(--tm-amber-strong)' }}>
+                                      {row.bias_note}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <span style={{ fontSize: 11.5, color: 'var(--tm-ink-3)' }}>
                                     {row.bias_note}
                                   </span>
-                                </div>
-                              ) : (
-                                <span style={{ fontSize: 11.5, color: 'var(--tm-ink-3)' }}>
-                                  {row.bias_note}
-                                </span>
-                              )}
+                                )}
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -2422,6 +2453,150 @@ export function TeamPage() {
               </section>
             </div>
 
+            {/* Counterfactual Off-Policy Evaluation (IPS / SNIPS / Doubly Robust DR) */}
+            <section className="tm-panel">
+              <div className="tm-panel-head">
+                <div className="tm-panel-title-wrap">
+                  <div className="tm-panel-title-row">
+                    <h2 className="tm-panel-title">
+                      Counterfactual Off-Policy Evaluation (IPS / SNIPS / Doubly Robust DR)
+                    </h2>
+                    <ScopeBadge scope={scope} />
+                    {report?.off_policy_eval && report.off_policy_eval.mature_observations > 0 && (
+                      <span className="tm-badge tm-badge-glacier">
+                        n = {fmtInt(report.off_policy_eval.mature_observations)} mature
+                      </span>
+                    )}
+                  </div>
+                  <p className="tm-panel-sub">
+                    {report?.off_policy_eval?.estimator_note ||
+                      'Counterfactual net contribution per claimant across static discount policies and the cross-fitted bandit using exact logged 1/p propensities, SNIPS self-normalization, and Doubly Robust (DR) variance reduction.'}
+                  </p>
+                </div>
+              </div>
+              <div className="tm-panel-body-flush">
+                {report?.off_policy_eval && report.off_policy_eval.policies.length > 0 ? (
+                  <>
+                    <div className="tm-table-wrap">
+                      <table className="tm-table">
+                        <thead>
+                          <tr>
+                            <th>Evaluated Policy</th>
+                            <th className="tm-num">IPS (95% CI)</th>
+                            <th className="tm-num">SNIPS (95% CI)</th>
+                            <th className="tm-num">Doubly Robust DR (95% CI)</th>
+                            <th className="tm-num">Kish ESS</th>
+                            <th className="tm-num">Lift vs. Best Static</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {report.off_policy_eval.policies.map((pol) => {
+                            const isBandit = pol.policy_key === 'current_bandit';
+                            const isBestStatic =
+                              pol.policy_key === report.off_policy_eval?.best_static_policy_key;
+                            const isNeutralStatic =
+                              isBestStatic && Math.abs(pol.lift_vs_best_static_cents) < 0.05;
+                            return (
+                              <tr
+                                key={pol.policy_key}
+                                className={isBandit ? 'tm-ope-bandit-row' : undefined}
+                              >
+                                <td>
+                                  <div className="tm-ope-policy-cell">
+                                    <strong>{pol.label}</strong>
+                                    {isBandit && (
+                                      <span className="tm-badge tm-badge-glacier">
+                                        CROSS-FIT BANDIT
+                                      </span>
+                                    )}
+                                    {isBestStatic && (
+                                      <span className="tm-badge tm-badge-neutral">
+                                        BEST STATIC
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="tm-num">
+                                  <div>{fmtCents(pol.ips_ev_cents)}</div>
+                                  <div className="tm-ope-ci">
+                                    [{fmtCents(pol.ips_ci_low_cents)}, {fmtCents(pol.ips_ci_high_cents)}]
+                                  </div>
+                                </td>
+                                <td className="tm-num">
+                                  <div style={{ fontWeight: 600 }}>{fmtCents(pol.snips_ev_cents)}</div>
+                                  <div className="tm-ope-ci">
+                                    [{fmtCents(pol.snips_ci_low_cents)}, {fmtCents(pol.snips_ci_high_cents)}]
+                                  </div>
+                                </td>
+                                <td className="tm-num">
+                                  {pol.dr_ev_cents !== null ? (
+                                    <>
+                                      <div style={{ fontWeight: 700, color: 'var(--tm-ink)' }}>
+                                        {fmtCents(pol.dr_ev_cents)}
+                                      </div>
+                                      {pol.dr_ci_low_cents !== null && pol.dr_ci_high_cents !== null && (
+                                        <div className="tm-ope-ci">
+                                          [{fmtCents(pol.dr_ci_low_cents)}, {fmtCents(pol.dr_ci_high_cents)}]
+                                        </div>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <span style={{ color: 'var(--tm-ink-3)' }}>—</span>
+                                  )}
+                                </td>
+                                <td className="tm-num">
+                                  <div>{fmtInt(pol.effective_sample_size)}</div>
+                                  <div className="tm-ope-ci">
+                                    {fmtInt(pol.matched_observations)} matched
+                                  </div>
+                                </td>
+                                <td
+                                  className="tm-num"
+                                  style={{
+                                    fontWeight: 600,
+                                    color: isNeutralStatic
+                                      ? 'var(--tm-ink-3)'
+                                      : pol.lift_vs_best_static_cents > 0.05
+                                        ? 'var(--tm-emerald)'
+                                        : pol.lift_vs_best_static_cents < -0.05
+                                          ? 'var(--tm-crimson)'
+                                          : 'var(--tm-ink-2)',
+                                  }}
+                                >
+                                  {isNeutralStatic
+                                    ? 'Best Static'
+                                    : fmtCents(pol.lift_vs_best_static_cents, true)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                    <div className="tm-ope-footer">
+                      <span>
+                        Best static baseline:{' '}
+                        <strong className="mono">
+                          {report.off_policy_eval.best_static_policy_key || '—'}
+                        </strong>{' '}
+                        ({fmtCents(report.off_policy_eval.best_static_snips_cents)} SNIPS net
+                        contribution / claimant)
+                      </span>
+                      <span className="mono">
+                        Kish ESS = (Σw)² / Σw² · 95% asymptotic CIs
+                      </span>
+                    </div>
+                  </>
+                ) : (
+                  <div className="tm-empty">
+                    <strong>No counterfactual off-policy estimates yet</strong>
+                    IPS, SNIPS, and Doubly Robust (DR) estimates populate once mature 7-day offers
+                    accumulate with logged propensity scores.
+                  </div>
+                )}
+              </div>
+            </section>
+
             {/* Bandit Policy Evolution SVG Chart */}
             <section className="tm-panel">
               <div className="tm-panel-head">
@@ -2432,12 +2607,13 @@ export function TeamPage() {
                   </div>
                   <p className="tm-panel-sub">
                     How the 70% Thompson-Sampling bandit shifted discount allocations away from uniform 33/33/33 as
-                    mature 7-day outcomes accumulated. Hover any day to inspect exact tier shares.
+                    mature 7-day outcomes accumulated. Hover any day to inspect exact tier shares and expected net
+                    contribution.
                   </p>
                 </div>
               </div>
               <div className="tm-panel-body">
-                <BanditEvolutionChart points={report?.policy_evolution ?? []} />
+                <PolicyEvolutionChart points={policyEvolutionPoints} />
               </div>
             </section>
           </>
@@ -2635,7 +2811,7 @@ export function TeamPage() {
                                 Sim. Advisor <span className="tm-badge tm-badge-fake">FAKE</span>
                               </th>
                               <th className="tm-num tm-col-sim">
-                                Sim. $2,195 System <span className="tm-badge tm-badge-fake">FAKE</span>
+                                Sim. $2,495 System <span className="tm-badge tm-badge-fake">FAKE</span>
                               </th>
                             </>
                           )}
@@ -2704,136 +2880,8 @@ export function TeamPage() {
               </div>
             </section>
 
-            {/* Interactive Test Ad Link Builder */}
-            <section className="tm-panel">
-              <div className="tm-panel-head">
-                <div className="tm-panel-title-wrap">
-                  <div className="tm-panel-title-row">
-                    <h2 className="tm-panel-title">Interactive Test Ad Link Builder</h2>
-                    <span className="tm-badge tm-badge-glacier">END-TO-END ATTRIBUTION TEST</span>
-                  </div>
-                  <p className="tm-panel-sub">
-                    Pick a preset or enter custom UTM parameters, then click or copy the generated link to test real
-                    first-touch ad attribution through the storefront, quiz, offer, and checkout.
-                  </p>
-                </div>
-              </div>
-              <div className="tm-panel-body">
-                <div className="tm-link-builder">
-                  <div className="tm-presets">
-                    <span style={{ fontSize: 11.5, color: 'var(--tm-ink-3)', marginRight: 4 }}>Presets:</span>
-                    {AD_PRESETS.map((p) => (
-                      <button
-                        key={p.ad_id}
-                        type="button"
-                        className="tm-pill-btn"
-                        data-active={adId === p.ad_id && utmSource === p.utm_source}
-                        onClick={() => {
-                          setUtmSource(p.utm_source);
-                          setUtmMedium(p.utm_medium);
-                          setUtmCampaign(p.utm_campaign);
-                          setUtmContent(p.utm_content);
-                          setAdId(p.ad_id);
-                        }}
-                      >
-                        {p.name}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="tm-form-grid">
-                    <div className="tm-field">
-                      <label htmlFor="tm-utm-source">utm_source</label>
-                      <input
-                        id="tm-utm-source"
-                        className="tm-input"
-                        value={utmSource}
-                        onChange={(e) => setUtmSource(e.target.value)}
-                        placeholder="instagram"
-                      />
-                    </div>
-                    <div className="tm-field">
-                      <label htmlFor="tm-utm-medium">utm_medium</label>
-                      <input
-                        id="tm-utm-medium"
-                        className="tm-input"
-                        value={utmMedium}
-                        onChange={(e) => setUtmMedium(e.target.value)}
-                        placeholder="paid_social"
-                      />
-                    </div>
-                    <div className="tm-field">
-                      <label htmlFor="tm-utm-campaign">utm_campaign</label>
-                      <input
-                        id="tm-utm-campaign"
-                        className="tm-input"
-                        value={utmCampaign}
-                        onChange={(e) => setUtmCampaign(e.target.value)}
-                        placeholder="couple-cold-war"
-                      />
-                    </div>
-                    <div className="tm-field">
-                      <label htmlFor="tm-utm-content">utm_content</label>
-                      <input
-                        id="tm-utm-content"
-                        className="tm-input"
-                        value={utmContent}
-                        onChange={(e) => setUtmContent(e.target.value)}
-                        placeholder="reel-04"
-                      />
-                    </div>
-                    <div className="tm-field">
-                      <label htmlFor="tm-ad-id">ad_id</label>
-                      <input
-                        id="tm-ad-id"
-                        className="tm-input"
-                        value={adId}
-                        onChange={(e) => setAdId(e.target.value)}
-                        placeholder="ig_cw_04"
-                      />
-                    </div>
-                  </div>
-
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12.5, width: 'fit-content' }}>
-                    <input
-                      type="checkbox"
-                      checked={linkToQuiz}
-                      onChange={(e) => setLinkToQuiz(e.target.checked)}
-                    />
-                    <span>Deep-link directly into /quiz (skip storefront landing)</span>
-                  </label>
-
-                  <div className="tm-url-preview">
-                    <a
-                      href={generatedAdUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="tm-url-code"
-                    >
-                      {generatedAdUrl}
-                    </a>
-                    <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="tm-btn-primary"
-                        onClick={() => void handleCopyAdUrl()}
-                      >
-                        {copiedUrl ? '✓ Copied!' : 'Copy URL'}
-                      </button>
-                      <a
-                        href={generatedAdUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="tm-btn-ghost"
-                        style={{ textDecoration: 'none' }}
-                      >
-                        Open ↗
-                      </a>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </section>
+            {/* Standalone Live Ad Link Builder */}
+            <LiveAdLinkCard />
           </>
         )}
 
@@ -2849,8 +2897,8 @@ export function TeamPage() {
                   <ScopeBadge scope={scope} />
                 </div>
                 <p className="tm-panel-sub">
-                  Ranked by calibrated 7-day buy probability using interpretable additive reason chips. Jump straight
-                  into Visitor X-Ray or trigger an immediate follow-up reminder for eligible real leads.
+                  Ranked by calibrated 7-day buy probability and multi-action Expected Value (X-Style EV: test margin +
+                  Advisor + $2,495 System LTV − unsubscribe penalty) with additive reason chips.
                 </p>
               </div>
             </div>
@@ -2862,6 +2910,7 @@ export function TeamPage() {
                       <tr>
                         <th># · Lead</th>
                         <th>Calibrated Buy Prob</th>
+                        <th className="tm-num">Expected Value (X-Style EV)</th>
                         <th>Reason Chips</th>
                         <th>Offer</th>
                         <th>Reminder Status</th>
@@ -2916,6 +2965,20 @@ export function TeamPage() {
                                   />
                                 </span>
                               </div>
+                            </td>
+                            <td className="tm-num">
+                              {lead.expected_ltv_cents !== null ? (
+                                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 1 }}>
+                                  <strong style={{ color: 'var(--tm-ink)' }}>
+                                    {fmtCents(lead.expected_ltv_cents)}
+                                  </strong>
+                                  <span style={{ fontSize: 10.5, color: 'var(--tm-ink-3)' }}>
+                                    test + advisor + $2,495 EV
+                                  </span>
+                                </div>
+                              ) : (
+                                <span style={{ color: 'var(--tm-ink-3)' }}>—</span>
+                              )}
                             </td>
                             <td>
                               <div className="tm-chips">
@@ -3399,7 +3462,7 @@ export function TeamPage() {
                       </div>
                     </div>
                     <div className="tm-panel-body-flush">
-                      {visitorDetail.answers.length > 0 ? (
+                      {resolvedVisitorAnswers.length > 0 ? (
                         <div className="tm-table-wrap">
                           <table className="tm-table">
                             <thead>
@@ -3411,10 +3474,22 @@ export function TeamPage() {
                               </tr>
                             </thead>
                             <tbody>
-                              {visitorDetail.answers.map((ans) => (
+                              {resolvedVisitorAnswers.map((ans) => (
                                 <tr key={`${ans.step_index}-${ans.question_key}`}>
                                   <td className="mono">Q{ans.step_index + 1}</td>
-                                  <td>{ans.question_label}</td>
+                                  <td>
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                      <span style={{ fontWeight: 500, color: 'var(--tm-ink)' }}>
+                                        {ans.question_label}
+                                      </span>
+                                      <span
+                                        className="mono"
+                                        style={{ fontSize: 10.5, color: 'var(--tm-ink-3)' }}
+                                      >
+                                        {ans.question_key}
+                                      </span>
+                                    </div>
+                                  </td>
                                   <td>
                                     <strong>{ans.answer_label}</strong>
                                   </td>
@@ -3552,7 +3627,8 @@ export function TeamPage() {
                 <ul>
                   <li>
                     <strong>De-Confounded Predictive Intent per Answer:</strong> Price-stratified 7-day conversion on
-                    the 30% holdout with 95% Wilson/MOVER intervals—exposing where naive overall conversion misleads.
+                    the 30% holdout with 95% Wilson/MOVER intervals and Benjamini-Hochberg FDR control—exposing where
+                    naive overall conversion misleads.
                   </li>
                   <li>
                     <strong>Price Elasticity ($15 / $19 / $22):</strong> Exact conversion rate and post-COGS net
@@ -3560,7 +3636,8 @@ export function TeamPage() {
                   </li>
                   <li>
                     <strong>Bandit Profit Lift:</strong> Whether the 70% contextual bandit beats random pricing on
-                    net contribution per claimant, verified by chi-square SRM checks.
+                    net contribution per claimant, verified by chi-square SRM checks and IPS / SNIPS / DR off-policy
+                    evaluation.
                   </li>
                   <li>
                     <strong>Exact Funnel, Branch &amp; Ad Quality:</strong> Per-question &amp; per-branch drop-off,
@@ -3573,17 +3650,16 @@ export function TeamPage() {
                 <h3>4. What We CANNOT Conclude After 30 Days</h3>
                 <ul>
                   <li>
-                    <strong>Predictive Intent ≠ Causal Question Effect:</strong> Answering &ldquo;Ready this
-                    week&rdquo; predicts purchase; rewriting copy to nudge people into picking it does not create
-                    demand.
+                    <strong>Predictive Intent ≠ Causal Question Effect:</strong> Answering &ldquo;This week&rdquo;
+                    predicts purchase; rewriting copy to nudge people into picking it does not create demand.
                   </li>
                   <li>
                     <strong>No $0 Full-Price or No-Quiz Control:</strong> We measure relative lift across $3 / $6 /
                     $10 off and bandit vs. random—not absolute quiz incrementality or undiscounted $25 demand.
                   </li>
                   <li>
-                    <strong>Mature $2,195 Orion Sleep System LTV:</strong> 30 days is too short for late-month test
-                    buyers to ship, wear the patch, complete a 1:1 Advisor review, and upgrade to the $2,195 system.
+                    <strong>Mature $2,495 Orient Sleep System LTV:</strong> 30 days is too short for late-month test
+                    buyers to ship, wear the patch, complete a 1:1 Advisor review, and upgrade to the $2,495 system.
                   </li>
                   <li>
                     <strong>Fine-Grained 4-Way Interactions:</strong> Sparse slices (specific ad × Q2 branch ×
@@ -3592,6 +3668,63 @@ export function TeamPage() {
                 </ul>
               </section>
             </div>
+
+            <section className="tm-plan-card" data-tone="roadmap">
+              <h3>
+                <span>5. Month-2 Roadmap (Closing the 4 30-Day Gaps)</span>
+                <span className="tm-badge tm-badge-glacier">CLOSED-LOOP UPGRADE PATH</span>
+              </h3>
+              <div className="tm-roadmap-grid">
+                <div className="tm-roadmap-item">
+                  <div className="tm-roadmap-item-head">
+                    <span className="tm-roadmap-item-title">
+                      Randomized <code className="mono">quiz_version</code> A/B Test
+                    </span>
+                    <span className="tm-badge tm-badge-neutral">MONTH 2</span>
+                  </div>
+                  <p>
+                    Randomize visitors across <code className="mono">quiz_version</code> copy and framing variants to
+                    isolate causal quiz-design lift from observational answer intent.
+                  </p>
+                </div>
+
+                <div className="tm-roadmap-item">
+                  <div className="tm-roadmap-item-head">
+                    <span className="tm-roadmap-item-title">10% Direct-PDP / $0-Credit Control</span>
+                    <span className="tm-badge tm-badge-neutral">MONTH 2</span>
+                  </div>
+                  <p>
+                    Hold back 10% of ad traffic to a Direct-PDP / <code className="mono">$0</code>-credit control arm
+                    to measure absolute Night Audit incrementality and undiscounted $25 baseline demand.
+                  </p>
+                </div>
+
+                <div className="tm-roadmap-item">
+                  <div className="tm-roadmap-item-head">
+                    <span className="tm-roadmap-item-title">
+                      5-Day Advisor Surrogate LTV + Kaplan-Meier Survival
+                    </span>
+                    <span className="tm-badge tm-badge-neutral">MONTH 2</span>
+                  </div>
+                  <p>
+                    Combine 5-day 1:1 Sleep Advisor bookings as an early surrogate LTV signal with right-censored
+                    Kaplan-Meier upgrade curves for the $2,495 Orient Sleep System.
+                  </p>
+                </div>
+
+                <div className="tm-roadmap-item">
+                  <div className="tm-roadmap-item-head">
+                    <span className="tm-roadmap-item-title">Doubly Robust OPE + BH-FDR Control</span>
+                    <span className="tm-badge tm-badge-real">LIVE IN RUST</span>
+                  </div>
+                  <p>
+                    Already active in the Rust analytics engine today: cross-fitted Doubly Robust (DR) off-policy
+                    evaluation (Tab 2) and Benjamini-Hochberg FDR q-values across all 40 options (Tab 1) guard against
+                    variance and false discoveries on sparse slices.
+                  </p>
+                </div>
+              </div>
+            </section>
           </article>
         )}
       </main>

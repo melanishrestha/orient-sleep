@@ -227,7 +227,7 @@ export function ResultPage() {
           <div className="os-surface-card">
             <p className="os-eyebrow">NIGHT AUDIT REQUIRED</p>
             <h1 className="os-serif-md">
-              Take the 40-second Night Audit to generate your Sleep Brief.
+              Take the 45-second Night Audit to generate your Sleep Brief.
             </h1>
             {briefError && (
               <div className="os-banner os-banner-error" role="alert">
@@ -235,7 +235,7 @@ export function ResultPage() {
               </div>
             )}
             <Link to="/quiz" className="os-btn-primary">
-              Start the 40-Second Night Audit →
+              Start the 45-Second Night Audit →
             </Link>
           </div>
         )}
@@ -246,12 +246,10 @@ export function ResultPage() {
             <article className="os-brief-card">
               <div className="os-brief-badges">
                 <span className="os-science-badge">
-                  Written for your audit · Non-diagnostic
+                  Tailored to your night · Non-diagnostic
                 </span>
                 <span className="os-eyebrow os-eyebrow-dark">
-                  {brief.result_source === 'claude'
-                    ? 'CLAUDE BRIEF'
-                    : 'THERMAL MODEL'}
+                  SLEEP PROFILE
                 </span>
               </div>
 
@@ -284,7 +282,7 @@ export function ResultPage() {
               <div className="os-brief-subgrid">
                 <div className="os-brief-tile">
                   <span className="os-brief-tile-label">
-                    TONIGHT’S EXPERIMENT
+                    TONIGHT’S PROTOCOL
                   </span>
                   <p
                     style={{
@@ -300,7 +298,7 @@ export function ResultPage() {
 
                 <div className="os-brief-tile os-brief-tile-ember">
                   <span className="os-brief-tile-label">
-                    ASK YOUR ORION ADVISOR
+                    ASK YOUR ORIENT ADVISOR
                   </span>
                   <p className="os-brief-quote">“{brief.advisor_question}”</p>
                 </div>

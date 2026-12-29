@@ -80,11 +80,11 @@ impl HotLeadModel {
     pub fn prior_fallback() -> Self {
         let mut quiz_weights = BTreeMap::new();
         // High-intent commercial priors
-        quiz_weights.insert((6, "core".into(), 0), (0.55, "Ready this week".into()));
+        quiz_weights.insert((6, "core".into(), 0), (0.55, "This week".into()));
         quiz_weights.insert((6, "core".into(), 1), (0.15, "This month".into()));
-        quiz_weights.insert((6, "core".into(), 3), (-0.65, "Just curious".into()));
-        quiz_weights.insert((5, "core".into(), 3), (0.45, "Zero friction".into()));
-        quiz_weights.insert((4, "core".into(), 1), (0.35, "Sleep wearable owner".into()));
+        quiz_weights.insert((6, "core".into(), 3), (-0.65, "Researching".into()));
+        quiz_weights.insert((5, "core".into(), 3), (0.45, "No barrier".into()));
+        quiz_weights.insert((4, "core".into(), 1), (0.35, "Wearable owner".into()));
         quiz_weights.insert((2, "core".into(), 1), (0.30, "Opposite-temp couple".into()));
         quiz_weights.insert((3, "core".into(), 3), (0.20, "6–7 nights/wk".into()));
 

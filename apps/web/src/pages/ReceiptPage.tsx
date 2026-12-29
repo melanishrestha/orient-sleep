@@ -137,7 +137,7 @@ export function ReceiptPage() {
                     lineHeight: 1.58,
                   }}
                 >
-                  Your one-night wire-free thermal patch and 30-minute Orion
+                  Your one-night wire-free thermal patch and 30-minute Orient
                   Sleep Advisor review have been recorded in test mode.
                 </p>
               </div>

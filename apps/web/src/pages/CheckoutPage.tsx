@@ -443,7 +443,7 @@ export function CheckoutPage() {
       <main className="os-container-brief">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <div>
-            <p className="os-eyebrow">ORION SLEEP DISRUPTION TEST</p>
+            <p className="os-eyebrow">ORIENT SLEEP DISRUPTION TEST</p>
             <h1 className="os-serif-lg" style={{ marginTop: 8 }}>
               Complete your test-mode order.
             </h1>
@@ -453,11 +453,11 @@ export function CheckoutPage() {
           <section className="os-surface-card" style={{ marginTop: 0 }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <strong style={{ fontSize: 15.5 }}>
-                Orion Sleep Disruption Test Kit
+                Orient Sleep Disruption Test Kit
               </strong>
               <span style={{ fontSize: 13.5, color: 'var(--ink-secondary)' }}>
                 Wire-free 1-night underarm thermal patch · Morning Temperature
-                Sleep Report · 30-min 1:1 Sleep Advisor call
+                Sleep Report · 30-min 1:1 Orient Sleep Advisor call
               </span>
             </div>
 

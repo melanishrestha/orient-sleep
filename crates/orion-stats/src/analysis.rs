@@ -2,7 +2,7 @@ use crate::bandit::{
     policy_allocation_summary, refit_from_observations, BanditPolicy, OfferObservation, SegmentKey,
 };
 use crate::hot_leads::{score_hot_leads, train_hot_lead_model};
-use crate::{srm_chi_square, wilson_95, SrmCheck};
+use crate::{erfc_approx, srm_chi_square, wilson_95, SrmCheck};
 use orion_core::{
     all_branch_keys, branch_key_for_q1, q2_for_branch, question_for_step, BANDIT_EXPLORE_FLOOR,
     DISCOUNT_TIERS_CENTS, ESTIMATED_COGS_CENTS, RANDOM_HOLDOUT_PROB, TEST_PRICE_CENTS,
@@ -124,6 +124,7 @@ pub struct TeamKpis {
     pub quiz_completed: usize,
     pub total_offers: usize,
     pub mature_offers: usize,
+    pub immature_offers: usize,
     pub orders_7d: usize,
     pub conv_rate_7d: f64,
     pub net_contribution_per_claimant_cents: f64,
@@ -150,6 +151,9 @@ pub struct IntentSignalRow {
     pub lift_pp: f64,
     pub ci_low_pp: f64,
     pub ci_high_pp: f64,
+    pub p_value: f64,
+    pub fdr_q_value: f64,
+    pub fdr_significant: bool,
     pub sample_n: usize,
     pub mature_random_n: usize,
     pub avg_discount_bandit_cents: f64,
@@ -168,6 +172,9 @@ pub struct OffPolicyEstimate {
     pub snips_ev_cents: f64,
     pub snips_ci_low_cents: f64,
     pub snips_ci_high_cents: f64,
+    pub dr_ev_cents: f64,
+    pub dr_ci_low_cents: f64,
+    pub dr_ci_high_cents: f64,
     pub effective_sample_size: f64,
     pub matched_observations: usize,
     pub mean_weight: f64,
@@ -425,6 +432,7 @@ pub fn compute_team_report(
         quiz_completed,
         total_offers,
         mature_offers,
+        immature_offers: total_offers.saturating_sub(mature_offers),
         orders_7d,
         conv_rate_7d,
         net_contribution_per_claimant_cents,
@@ -732,8 +740,16 @@ fn segment_policy_probs(policy: &BanditPolicy) -> HashMap<SegmentKey, BTreeMap<i
         .collect()
 }
 
-/// Vowpal-Wabbit-style IPS (Horvitz-Thompson) and SNIPS (Swaminathan & Joachims 2015)
-/// counterfactual evaluator over all mature offers with valid logged `propensity_score`.
+fn segment_reward_means(policy: &BanditPolicy) -> HashMap<SegmentKey, BTreeMap<i64, f64>> {
+    policy_allocation_summary(policy)
+        .into_iter()
+        .map(|row| (row.segment, row.arm_expected_profits_cents))
+        .collect()
+}
+
+/// Vowpal-Wabbit-style IPS (Horvitz-Thompson), SNIPS (Swaminathan & Joachims 2015),
+/// and 2-fold cross-fitted Doubly Robust (AIPW) counterfactual evaluator over all mature
+/// offers with valid logged `propensity_score`.
 ///
 /// Estimates expected net contribution per claimant (cents) with 95% intervals for:
 /// - `always_300` ("Always $3 off")
@@ -765,8 +781,16 @@ fn compute_off_policy_eval<'a>(
     let n = valid.len();
     let uniform = 1.0 / (DISCOUNT_TIERS_CENTS.len() as f64);
 
-    // 2-fold cross-fitted contextual bandit target policy avoids in-sample overfitting optimism.
-    let (use_cross_fit, fold_0_probs, fold_1_probs, fallback_probs) = if n >= 100 {
+    // 2-fold cross-fitted policy & reward models avoid in-sample overfitting optimism.
+    let (
+        use_cross_fit,
+        fold_0_probs,
+        fold_1_probs,
+        fallback_probs,
+        fold_0_mu,
+        fold_1_mu,
+        fallback_mu,
+    ) = if n >= 100 {
         let mut obs_even = Vec::with_capacity(n / 2 + 1);
         let mut obs_odd = Vec::with_capacity(n / 2 + 1);
         for (idx, &(o, conv, _)) in valid.iter().enumerate() {
@@ -781,11 +805,17 @@ fn compute_off_policy_eval<'a>(
                 obs_odd.push(obs);
             }
         }
-        // Score even rows using odd-trained policy (fold 0), and odd rows using even-trained policy (fold 1).
-        let p0 = segment_policy_probs(&refit_from_observations(&obs_odd, "ope-fold0"));
-        let p1 = segment_policy_probs(&refit_from_observations(&obs_even, "ope-fold1"));
-        (true, p0, p1, HashMap::new())
+        // Score even rows using odd-trained policy & reward model (fold 0), and odd rows using even-trained (fold 1).
+        let pol0 = refit_from_observations(&obs_odd, "ope-fold0");
+        let pol1 = refit_from_observations(&obs_even, "ope-fold1");
+        let p0 = segment_policy_probs(&pol0);
+        let p1 = segment_policy_probs(&pol1);
+        let mu0 = segment_reward_means(&pol0);
+        let mu1 = segment_reward_means(&pol1);
+        (true, p0, p1, HashMap::new(), mu0, mu1, HashMap::new())
     } else {
+        let prior_pol = BanditPolicy::default_prior("ope-prior");
+        let fb_mu = segment_reward_means(&prior_pol);
         let mut fb: HashMap<SegmentKey, BTreeMap<i64, f64>> = HashMap::new();
         if let Some(last) = policy_history.last() {
             for &seg in SegmentKey::all() {
@@ -807,15 +837,39 @@ fn compute_off_policy_eval<'a>(
                 fb.insert(seg, m);
             }
         } else {
-            fb = segment_policy_probs(&BanditPolicy::default_prior("ope-prior"));
+            fb = segment_policy_probs(&prior_pol);
         }
-        (false, HashMap::new(), HashMap::new(), fb)
+        (
+            false,
+            HashMap::new(),
+            HashMap::new(),
+            fb,
+            HashMap::new(),
+            HashMap::new(),
+            fb_mu,
+        )
+    };
+
+    let reward_model_for = |idx: usize, seg: SegmentKey, tier: i64| -> f64 {
+        let map = if use_cross_fit {
+            if idx.is_multiple_of(2) {
+                &fold_0_mu
+            } else {
+                &fold_1_mu
+            }
+        } else {
+            &fallback_mu
+        };
+        map.get(&seg)
+            .and_then(|arms| arms.get(&tier))
+            .copied()
+            .unwrap_or(0.0)
     };
 
     let evaluate = |key: &str,
                     label: &str,
                     discount_cents: Option<i64>,
-                    target_prob: &dyn Fn(usize, &RecordOffer) -> f64|
+                    target_prob_for_tier: &dyn Fn(usize, &RecordOffer, i64) -> f64|
      -> OffPolicyEstimate {
         if n == 0 {
             return OffPolicyEstimate {
@@ -828,6 +882,9 @@ fn compute_off_policy_eval<'a>(
                 snips_ev_cents: 0.0,
                 snips_ci_low_cents: 0.0,
                 snips_ci_high_cents: 0.0,
+                dr_ev_cents: 0.0,
+                dr_ci_low_cents: 0.0,
+                dr_ci_high_cents: 0.0,
                 effective_sample_size: 0.0,
                 matched_observations: 0,
                 mean_weight: 0.0,
@@ -839,12 +896,14 @@ fn compute_off_policy_eval<'a>(
         let mut sum_w = 0.0_f64;
         let mut sum_w2 = 0.0_f64;
         let mut sum_wr = 0.0_f64;
+        let mut sum_dr = 0.0_f64;
+        let mut dr_scores = Vec::with_capacity(n);
         let mut matched = 0_usize;
         let mut max_w = 0.0_f64;
 
         for (idx, &(o, _, r)) in valid.iter().enumerate() {
-            let pi = target_prob(idx, o).clamp(0.0, 1.0);
-            let w = pi / o.propensity_score;
+            let pi_obs = target_prob_for_tier(idx, o, o.discount_cents).clamp(0.0, 1.0);
+            let w = pi_obs / o.propensity_score;
             if w > 0.0 {
                 matched += 1;
             }
@@ -854,22 +913,38 @@ fn compute_off_policy_eval<'a>(
             sum_w += w;
             sum_w2 += w * w;
             sum_wr += w * r;
+
+            // Doubly Robust (AIPW) influence score: sum_d pi(d|s) * mu_hat(s, d) + w * (r - mu_hat(s, a))
+            let mut direct_ev = 0.0_f64;
+            for &tier in &DISCOUNT_TIERS_CENTS {
+                let pi_d = target_prob_for_tier(idx, o, tier).clamp(0.0, 1.0);
+                direct_ev += pi_d * reward_model_for(idx, o.segment_key, tier);
+            }
+            let mu_obs = reward_model_for(idx, o.segment_key, o.discount_cents);
+            let psi = direct_ev + w * (r - mu_obs);
+            sum_dr += psi;
+            dr_scores.push(psi);
         }
 
         let nf = n as f64;
         let ips = sum_wr / nf;
         let snips = if sum_w > 0.0 { sum_wr / sum_w } else { 0.0 };
+        let dr = sum_dr / nf;
 
-        // Two-pass Bessel-corrected IPS variance and Hajek/SNIPS ratio delta-method SE.
+        // Two-pass Bessel-corrected IPS & DR variance and Hajek/SNIPS ratio delta-method SE.
         let mut ips_ss = 0.0_f64;
         let mut snips_num = 0.0_f64;
+        let mut dr_ss = 0.0_f64;
         for (idx, &(o, _, r)) in valid.iter().enumerate() {
-            let w = target_prob(idx, o).clamp(0.0, 1.0) / o.propensity_score;
+            let w =
+                target_prob_for_tier(idx, o, o.discount_cents).clamp(0.0, 1.0) / o.propensity_score;
             let wr = w * r;
             let d_ips = wr - ips;
             ips_ss += d_ips * d_ips;
             let d_snips = r - snips;
             snips_num += w * w * d_snips * d_snips;
+            let d_dr = dr_scores[idx] - dr;
+            dr_ss += d_dr * d_dr;
         }
         let ips_se = if n > 1 {
             (ips_ss / ((n - 1) as f64) / nf).sqrt()
@@ -886,6 +961,14 @@ fn compute_off_policy_eval<'a>(
         };
         let snips_ci_low = snips - Z_95 * snips_se;
         let snips_ci_high = snips + Z_95 * snips_se;
+
+        let dr_se = if n > 1 {
+            (dr_ss / ((n - 1) as f64) / nf).sqrt()
+        } else {
+            0.0
+        };
+        let dr_ci_low = dr - Z_95 * dr_se;
+        let dr_ci_high = dr + Z_95 * dr_se;
 
         let ess = if sum_w2 > 0.0 {
             (sum_w * sum_w) / sum_w2
@@ -919,6 +1002,17 @@ fn compute_off_policy_eval<'a>(
             } else {
                 0.0
             },
+            dr_ev_cents: if dr.is_finite() { dr } else { 0.0 },
+            dr_ci_low_cents: if dr_ci_low.is_finite() {
+                dr_ci_low
+            } else {
+                0.0
+            },
+            dr_ci_high_cents: if dr_ci_high.is_finite() {
+                dr_ci_high
+            } else {
+                0.0
+            },
             effective_sample_size: if ess.is_finite() { ess } else { 0.0 },
             matched_observations: matched,
             mean_weight: sum_w / nf,
@@ -928,32 +1022,37 @@ fn compute_off_policy_eval<'a>(
     };
 
     let mut policies = vec![
-        evaluate("always_300", "Always $3 off", Some(300), &|_, o| {
-            if o.discount_cents == 300 {
+        evaluate("always_300", "Always $3 off", Some(300), &|_, _, tier| {
+            if tier == 300 {
                 1.0
             } else {
                 0.0
             }
         }),
-        evaluate("always_600", "Always $6 off", Some(600), &|_, o| {
-            if o.discount_cents == 600 {
-                1.0
-            } else {
-                0.0
-            }
-        }),
-        evaluate("always_1000", "Always $10 off", Some(1000), &|_, o| {
-            if o.discount_cents == 1000 {
+        evaluate("always_600", "Always $6 off", Some(600), &|_, _, tier| {
+            if tier == 600 {
                 1.0
             } else {
                 0.0
             }
         }),
         evaluate(
+            "always_1000",
+            "Always $10 off",
+            Some(1000),
+            &|_, _, tier| {
+                if tier == 1000 {
+                    1.0
+                } else {
+                    0.0
+                }
+            },
+        ),
+        evaluate(
             "current_bandit",
             "Current Bandit Policy",
             None,
-            &|idx, o| {
+            &|idx, o, tier| {
                 let map = if use_cross_fit {
                     if idx % 2 == 0 {
                         &fold_0_probs
@@ -964,7 +1063,7 @@ fn compute_off_policy_eval<'a>(
                     &fallback_probs
                 };
                 map.get(&o.segment_key)
-                    .and_then(|arms| arms.get(&o.discount_cents))
+                    .and_then(|arms| arms.get(&tier))
                     .copied()
                     .unwrap_or(uniform)
             },
@@ -988,9 +1087,9 @@ fn compute_off_policy_eval<'a>(
     }
 
     let estimator_note = if use_cross_fit {
-        "Exact logged conditional 1/p IPS & Swaminathan-Joachims SNIPS with 95% intervals; Current Bandit Policy uses 2-fold out-of-sample cross-fitting.".to_string()
+        "Exact logged conditional 1/p IPS, Swaminathan-Joachims SNIPS, and 2-fold cross-fitted Doubly Robust (AIPW) with 95% CIs.".to_string()
     } else {
-        "Exact logged conditional 1/p IPS & Swaminathan-Joachims SNIPS with 95% intervals; <100 mature offers uses latest snapshot/prior policy.".to_string()
+        "Exact logged conditional 1/p IPS, Swaminathan-Joachims SNIPS, and Doubly Robust (AIPW) with 95% CIs; <100 mature offers uses latest snapshot/prior.".to_string()
     };
 
     OffPolicyEval {
@@ -1044,6 +1143,67 @@ fn mover_diff_pp(g1: (f64, f64, f64), g0: (f64, f64, f64)) -> (f64, f64, f64) {
         (diff - half_low) * 100.0,
         (diff + half_high) * 100.0,
     )
+}
+
+/// Two-sided pooled stratified z-test p-value comparing group vs. complement across discount strata.
+fn stratified_two_sided_p(grp: &[(usize, usize)], comp: &[(usize, usize)]) -> f64 {
+    let mut active = 0_usize;
+    let mut diff_sum = 0.0_f64;
+    let mut var_sum = 0.0_f64;
+
+    for (&(k1, n1), &(k0, n0)) in grp.iter().zip(comp.iter()) {
+        if n1 == 0 || n0 == 0 {
+            continue;
+        }
+        active += 1;
+        let p1 = k1 as f64 / n1 as f64;
+        let p0 = k0 as f64 / n0 as f64;
+        let p_pool = (k1 + k0) as f64 / (n1 + n0) as f64;
+        diff_sum += p1 - p0;
+        var_sum += p_pool * (1.0 - p_pool) * (1.0 / (n1 as f64) + 1.0 / (n0 as f64));
+    }
+
+    if active == 0 || var_sum <= 1e-12 {
+        return 1.0;
+    }
+    let z = (diff_sum / var_sum.sqrt()).abs();
+    let p = erfc_approx(z / std::f64::consts::SQRT_2);
+    if p.is_finite() {
+        p.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Benjamini-Hochberg (1995) step-up FDR q-values over all tested rows (`mature_random_n > 0`).
+fn apply_benjamini_hochberg_fdr(rows: &mut [IntentSignalRow]) {
+    let mut tested: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.mature_random_n > 0)
+        .map(|(idx, _)| idx)
+        .collect();
+    let m = tested.len();
+    if m == 0 {
+        return;
+    }
+    tested.sort_by(|&a, &b| {
+        rows[a]
+            .p_value
+            .partial_cmp(&rows[b].p_value)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mf = m as f64;
+    let mut running_min = 1.0_f64;
+    for rev_i in (0..m).rev() {
+        let rank = (rev_i + 1) as f64;
+        let idx = tested[rev_i];
+        let raw_q = (rows[idx].p_value * mf / rank).clamp(0.0, 1.0);
+        running_min = running_min.min(raw_q);
+        rows[idx].fdr_q_value = running_min;
+        rows[idx].fdr_significant = rows[idx].mature_random_n >= 15 && running_min <= 0.05;
+    }
 }
 
 fn compute_intent_leaderboard<'a>(
@@ -1149,6 +1309,7 @@ fn compute_intent_leaderboard<'a>(
             } else {
                 (0.0, 0.0, 0.0)
             };
+            let p_value = stratified_two_sided_p(&grp_rand_tiers, &comp_rand_tiers);
 
             let avg_discount_bandit_cents = if bandit_n > 0 {
                 bandit_disc_sum as f64 / bandit_n as f64
@@ -1169,6 +1330,9 @@ fn compute_intent_leaderboard<'a>(
                 lift_pp,
                 ci_low_pp,
                 ci_high_pp,
+                p_value,
+                fdr_q_value: 1.0,
+                fdr_significant: false,
                 sample_n: all_n,
                 mature_random_n,
                 avg_discount_bandit_cents,
@@ -1177,6 +1341,9 @@ fn compute_intent_leaderboard<'a>(
             });
         }
     }
+
+    // Benjamini-Hochberg (1995) step-up FDR adjustment across all tested answer options.
+    apply_benjamini_hochberg_fdr(&mut rows);
 
     // Detect rank shifts between naive ordering and de-confounded ordering to flag confounded rows
     let mut naive_order: Vec<usize> = (0..rows.len()).collect();

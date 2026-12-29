@@ -72,7 +72,9 @@ export function OfferPage() {
   const [hydrating, setHydrating] = useState<boolean>(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
-  const [showPreview, setShowPreview] = useState<boolean>(false);
+  const [showPreview, setShowPreview] = useState<boolean>(() =>
+    Boolean(loadStoredOffer()?.email_preview_html?.trim())
+  );
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -213,10 +215,14 @@ export function OfferPage() {
 
   const emailStatusNormalized = (offer?.email_status || 'preview').toLowerCase();
   const isEmailSent = emailStatusNormalized === 'sent';
+  const isEmailFailed =
+    emailStatusNormalized === 'failed' || emailStatusNormalized === 'error';
   const isLocalPreview =
     emailStatusNormalized === 'preview' ||
     emailStatusNormalized === 'queued' ||
     emailStatusNormalized === 'local_preview';
+  const emailPreviewHtml = offer?.email_preview_html?.trim() || '';
+  const hasHtmlPreview = Boolean(emailPreviewHtml);
 
   const activeAttemptId =
     queryAttempt || sessionStorage.getItem(STORAGE_KEYS.attemptId) || '';
@@ -336,17 +342,17 @@ export function OfferPage() {
                 }}
               >
                 We’ll pre-fill this code at checkout. It is single-use and only
-                redeemed once your test-mode payment succeeds.
+                redeemed once your order completes.
               </p>
             </section>
 
-            {/* Transparent Pricing Math & Email Status */}
+            {/* Transparent Pricing Math & Checkout CTA */}
             <section className="os-surface-card" style={{ marginTop: 0 }}>
               <p className="os-eyebrow">TRANSPARENT PRICING BREAKDOWN</p>
 
               <div className="os-price-rows">
                 <div className="os-price-row">
-                  <span>Orion Sleep Disruption Test (1-night patch + advisor)</span>
+                  <span>Orient Sleep Disruption Test (1-night patch + advisor)</span>
                   <span className="mono">
                     {formatDollars(offer.list_price_cents)}
                   </span>
@@ -369,6 +375,14 @@ export function OfferPage() {
                 </div>
               </div>
 
+              <button
+                type="button"
+                className="os-btn-primary"
+                onClick={handleProceedToCheckout}
+              >
+                Continue to Checkout →
+              </button>
+
               {/* Email delivery status */}
               <div className="os-email-status-bar">
                 <div className="os-email-status-left">
@@ -386,7 +400,9 @@ export function OfferPage() {
                     {isEmailSent
                       ? `Sent to ${email || 'your email'}`
                       : isLocalPreview
-                      ? `Local Email Preview${email ? ` (${email})` : ''}`
+                      ? `Email Preview${email ? ` (${email})` : ''}`
+                      : isEmailFailed
+                      ? `Email Copy${email ? ` (${email})` : ''}`
                       : `Email status: ${offer.email_status}`}
                   </span>
                 </div>
@@ -398,7 +414,7 @@ export function OfferPage() {
                     style={{ minHeight: 34, padding: '6px 12px', fontSize: 12.5 }}
                     onClick={() => setShowPreview((prev) => !prev)}
                   >
-                    {showPreview ? 'Hide Email Preview' : 'Local Email Preview'}
+                    {showPreview ? 'Hide Email Copy' : 'View Email Copy'}
                   </button>
                 )}
               </div>
@@ -406,71 +422,93 @@ export function OfferPage() {
               {showPreview && !isEmailSent && (
                 <div className="os-email-preview-box">
                   <div className="os-email-preview-meta">
-                    <span>From: Orient Sleep &lt;brief@orientsleep.local&gt;</span>
+                    <div className="os-email-preview-meta-top">
+                      <span>From: Orient Sleep &lt;brief@orientsleep.com&gt;</span>
+                      {hasHtmlPreview && (
+                        <span className="os-pill-neutral">Email Copy</span>
+                      )}
+                    </div>
                     <span>To: {email || 'guest@example.com'}</span>
                     <span>
                       Subject:{' '}
                       {offer.email_preview_subject ||
-                        `Your ${formatDollars(offer.discount_cents)} Orion Sleep Test Code (${offer.code})`}
+                        `Your ${formatDollars(offer.discount_cents)} Orient Sleep Test Code (${offer.code})`}
                     </span>
                   </div>
-                  <div className="os-email-preview-body">
-                    {offer.email_preview_text ? (
-                      <pre
-                        style={{
-                          margin: 0,
-                          whiteSpace: 'pre-wrap',
-                          fontFamily: 'var(--font-sans)',
-                          fontSize: 13.5,
-                          lineHeight: 1.6,
-                        }}
-                      >
-                        {offer.email_preview_text}
-                      </pre>
-                    ) : (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                        <p style={{ margin: 0, fontWeight: 500 }}>
-                          {brief?.headline ||
-                            'Your Overnight Thermal Sleep Brief & Personal Code'}
-                        </p>
-                        <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>
-                          Use code <strong className="mono">{offer.code}</strong>{' '}
-                          to save{' '}
-                          <strong>{formatDollars(offer.discount_cents)}</strong>{' '}
-                          on the $25.00 Orion Sleep Disruption Test — bringing
-                          your total to{' '}
-                          <strong>
-                            {formatDollars(offer.final_price_cents)}
-                          </strong>
-                          .
-                        </p>
-                        <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ink-muted)' }}>
+
+                  {hasHtmlPreview ? (
+                    <>
+                      <iframe
+                        srcDoc={emailPreviewHtml}
+                        sandbox=""
+                        title="Email preview"
+                        className="os-email-preview-iframe"
+                      />
+                      <div className="os-email-preview-foot">
+                        <span>
                           Resume link:{' '}
                           <Link to={resumeHref} className="mono">
                             {resumeHref}
                           </Link>
-                        </p>
+                        </span>
                         {offer.unsubscribe_token && (
-                          <p style={{ margin: 0, fontSize: 12, color: 'var(--ink-muted)' }}>
-                            Prefer no 48-hour reminder?{' '}
-                            <Link to={`/unsubscribe/${offer.unsubscribe_token}`}>
-                              One-click unsubscribe
-                            </Link>
-                          </p>
+                          <Link to={`/unsubscribe/${offer.unsubscribe_token}`}>
+                            One-click unsubscribe
+                          </Link>
                         )}
                       </div>
-                    )}
-                  </div>
+                    </>
+                  ) : (
+                    <div className="os-email-preview-body">
+                      {offer.email_preview_text ? (
+                        <pre
+                          style={{
+                            margin: 0,
+                            whiteSpace: 'pre-wrap',
+                            fontFamily: 'var(--font-sans)',
+                            fontSize: 13.5,
+                            lineHeight: 1.6,
+                          }}
+                        >
+                          {offer.email_preview_text}
+                        </pre>
+                      ) : (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                          <p style={{ margin: 0, fontWeight: 500 }}>
+                            {brief?.headline ||
+                              'Your Overnight Thermal Sleep Brief & Personal Code'}
+                          </p>
+                          <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>
+                            Use code <strong className="mono">{offer.code}</strong>{' '}
+                            to save{' '}
+                            <strong>{formatDollars(offer.discount_cents)}</strong>{' '}
+                            on the $25.00 Orient Sleep Disruption Test — bringing
+                            your total to{' '}
+                            <strong>
+                              {formatDollars(offer.final_price_cents)}
+                            </strong>
+                            .
+                          </p>
+                          <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ink-muted)' }}>
+                            Resume link:{' '}
+                            <Link to={resumeHref} className="mono">
+                              {resumeHref}
+                            </Link>
+                          </p>
+                          {offer.unsubscribe_token && (
+                            <p style={{ margin: 0, fontSize: 12, color: 'var(--ink-muted)' }}>
+                              Prefer no 48-hour reminder?{' '}
+                              <Link to={`/unsubscribe/${offer.unsubscribe_token}`}>
+                                One-click unsubscribe
+                              </Link>
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
-
-              <button
-                type="button"
-                className="os-btn-primary"
-                onClick={handleProceedToCheckout}
-              >
-                Continue to Test Checkout →
-              </button>
             </section>
           </div>
         )}

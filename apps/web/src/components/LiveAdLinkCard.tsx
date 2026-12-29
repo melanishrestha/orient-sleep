@@ -14,39 +14,39 @@ interface CampaignPreset {
 
 const CAMPAIGN_PRESETS: CampaignPreset[] = [
   {
-    id: 'google-high-intent',
-    label: 'Google Search · High Intent',
+    id: 'google-sleep-disruption-test',
+    label: 'Google Search · Sleep Disruption Test',
     utm_source: 'google',
-    utm_campaign: 'high_intent_night_sweats',
-    ad_id: 'gads_thermal_01',
+    utm_campaign: 'sleep-disruption-test',
+    ad_id: 'search-hsat-01',
   },
   {
-    id: 'ig-cooler-nights',
-    label: 'Instagram · Cooler Nights Reel',
+    id: 'ig-couple-cold-war',
+    label: 'Instagram · Couple Cold War Reel',
     utm_source: 'instagram',
-    utm_campaign: 'cooler_nights_reel',
-    ad_id: 'ig_reel_cool_02',
+    utm_campaign: 'couple-cold-war',
+    ad_id: 'reel-04',
   },
   {
     id: 'ig-menopause-relief',
     label: 'Instagram · Menopause Relief',
     utm_source: 'instagram',
-    utm_campaign: 'menopause_relief',
-    ad_id: 'ig_meno_03',
+    utm_campaign: 'menopause-relief',
+    ad_id: 'carousel-02',
   },
   {
     id: 'tiktok-3am-wakeup',
     label: 'TikTok · 3 AM Wake-Up',
     utm_source: 'tiktok',
-    utm_campaign: '3am_wakeup_hook',
-    ad_id: 'tt_3am_04',
+    utm_campaign: '3am-wakeup',
+    ad_id: 'creator-03',
   },
   {
-    id: 'yt-oura-vs-patch',
-    label: 'YouTube · Oura vs Patch',
+    id: 'yt-wearable-vs-patch',
+    label: 'YouTube · Wearable vs Patch',
     utm_source: 'youtube',
-    utm_campaign: 'oura_vs_patch',
-    ad_id: 'yt_compare_05',
+    utm_campaign: 'wearable-vs-patch',
+    ad_id: 'review-01',
   },
 ];
 
@@ -98,7 +98,7 @@ function DeterministicTagBadge({
   adId,
 }: DeterministicTagBadgeProps) {
   const seed = `${utmSource.trim()}|${utmCampaign.trim()}|${adId.trim()}`;
-  const hash = fnv1a32(seed || 'orion:direct');
+  const hash = fnv1a32(seed || 'orient:direct');
   const hexTag = hash.toString(16).toUpperCase().padStart(8, '0').slice(0, 6);
   const accent = resolveBadgeAccent(utmSource, hash);
 
@@ -380,7 +380,7 @@ export function LiveAdLinkCard({ origin }: LiveAdLinkCardProps) {
             Test Ad Link Builder
           </h3>
           <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ink-secondary)' }}>
-            Select an Orion campaign preset or customize UTM parameters to launch a live attributed funnel session.
+            Select an Orient Sleep campaign preset or customize UTM parameters to launch a live attributed funnel session.
           </p>
         </div>
 
@@ -393,7 +393,7 @@ export function LiveAdLinkCard({ origin }: LiveAdLinkCardProps) {
 
       {/* Campaign Presets */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-        <span style={labelStyle}>Orion Campaign Presets</span>
+        <span style={labelStyle}>Orient Sleep Campaign Presets</span>
         <div
           style={{
             display: 'flex',
@@ -401,7 +401,7 @@ export function LiveAdLinkCard({ origin }: LiveAdLinkCardProps) {
             gap: 6,
           }}
           role="group"
-          aria-label="Orion campaign presets"
+          aria-label="Orient Sleep campaign presets"
         >
           {CAMPAIGN_PRESETS.map((preset) => {
             const isActive = activePresetId === preset.id;
@@ -472,7 +472,7 @@ export function LiveAdLinkCard({ origin }: LiveAdLinkCardProps) {
               setCopied(false);
             }}
             onBlur={() => setUtmCampaign((v) => v.trim())}
-            placeholder="e.g. cooler_nights_reel"
+            placeholder="e.g. couple-cold-war"
             style={inputStyle}
           />
         </div>
@@ -490,7 +490,7 @@ export function LiveAdLinkCard({ origin }: LiveAdLinkCardProps) {
               setCopied(false);
             }}
             onBlur={() => setAdId((v) => v.trim())}
-            placeholder="e.g. ig_reel_cool_02"
+            placeholder="e.g. reel-04"
             style={inputStyle}
           />
         </div>
