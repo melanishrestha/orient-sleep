@@ -82,6 +82,10 @@ def main():
         ["npx", "wrangler", "d1", "execute", "DB", "--local", "--persist-to", PERSIST, "--file", "migrations/0003_orient_v2.sql"],
         cwd=worker_dir, check=True, stdout=subprocess.DEVNULL,
     )
+    subprocess.run(
+        ["npx", "wrangler", "d1", "execute", "DB", "--local", "--persist-to", PERSIST, "--file", "migrations/0004_hardening_indexes.sql"],
+        cwd=worker_dir, check=True, stdout=subprocess.DEVNULL,
+    )
 
     cmd = [
         "npx", "wrangler", "dev", "--local", "--port", str(PORT),
@@ -148,7 +152,8 @@ def main():
             assert req("POST", "/api/quiz/answer", {"attempt_id": att, "step_index": step, "answer_index": 0})[0] == 200
         st, brief = req("POST", "/api/quiz/result", {"attempt_id": att})
         assert st == 200 and brief["branch_key"] == "wake_3am" and brief["brief"]["headline"]
-        print("[PASS 4/10] Zero-answer claim lockout + Q1 back-button branch-switch verified")
+        assert isinstance(brief.get("answers"), dict) and len(brief["answers"]) == 7, f"Expected 7 answers in brief payload, got: {brief.get('answers')}"
+        print("[PASS 4/10] Zero-answer claim lockout + Q1 back-button branch-switch + 7-answer brief payload verified")
 
         # 5. Atomic stable code + double-submit retake guard + attempt reuse lockout
         email = "Jane.Doe+Tag@Example.Invalid"
@@ -172,17 +177,20 @@ def main():
         bad_amt = json.dumps({"type": "checkout.session.completed", "livemode": False, "data": {"object": {"id": "cs_test_bad", "livemode": False, "payment_status": "paid", "amount_total": 100, "currency": "usd", "metadata": {"offer_id": c1["offer_id"]}}}})
         assert req("POST", "/api/stripe/webhook", bad_amt, headers={"Content-Type": "application/json", "stripe-signature": sign_stripe(WH_SECRET, bad_amt)})[0] == 400
         # Valid Stripe test fulfillment + idempotent replay + single-use code burn
-        ok_ev = json.dumps({"type": "checkout.session.completed", "livemode": False, "data": {"object": {"id": "cs_test_ok_1", "livemode": False, "payment_status": "paid", "amount_total": c1["final_price_cents"], "currency": "usd", "client_reference_id": c1["offer_id"], "metadata": {"offer_id": c1["offer_id"], "attempt_id": att, "code": c1["code"], "checkout_mode": "stripe-test"}}}})
+        ok_ev = json.dumps({"type": "checkout.session.completed", "livemode": False, "data": {"object": {"id": "cs_test_ok_00000001", "livemode": False, "payment_status": "paid", "amount_total": c1["final_price_cents"], "currency": "usd", "client_reference_id": c1["offer_id"], "metadata": {"offer_id": c1["offer_id"], "attempt_id": att, "code": c1["code"], "checkout_mode": "stripe-test"}}}})
         ok_sig = sign_stripe(WH_SECRET, ok_ev)
         st, w1 = req("POST", "/api/stripe/webhook", ok_ev, headers={"Content-Type": "application/json", "stripe-signature": ok_sig})
         assert st == 200 and w1["created"] is True
         st, w2 = req("POST", "/api/stripe/webhook", ok_ev, headers={"Content-Type": "application/json", "stripe-signature": ok_sig})
         assert st == 200 and w2["created"] is False and w2["order_id"] == w1["order_id"]
-        st, rec = req("GET", "/api/checkout/stripe-status?session_id=cs_test_ok_1")
+        st, rec = req("GET", "/api/checkout/stripe-status?session_id=cs_test_ok_00000001")
         assert st == 200 and rec["receipt"]["payment_mode"] == "stripe_test"
         st, ap = req("POST", "/api/checkout/apply", {"code": c1["code"]})
         assert st == 200 and ap["redeemed"] is True and ap["valid"] is False
-        print("[PASS 6/10] Stripe Test checkout/webhook: 400 builtin lock, 405 GET, 401 bad-sig, 403 live, 400 bad-amount, 200 idempotent + single-use")
+        # P0 regression: 0-answer attempt must NOT enumerate/leak existing email's code
+        st_v2, v2 = req("POST", "/api/visit/start", {})
+        assert st_v2 == 200 and req("POST", "/api/offer/claim", {"attempt_id": v2["attempt_id"], "email": email})[0] == 400
+        print("[PASS 6/10] Stripe Test checkout/webhook: 400 builtin lock, 405 GET, 401 bad-sig, 403 live, 400 bad-amount, 200 idempotent + single-use + 0-answer enum locked")
 
         # 7. Real-time KPIs show Day-1 order + Q2 wake_3am branch visible + Visitor X-Ray complete
         st, real_rep = req("GET", "/api/team/report?scope=real", headers=hdr)
@@ -203,14 +211,17 @@ def main():
         assert st == 200 and u_post2["already_unsubscribed"] is True
         print("[PASS 8/10] Unsubscribe GET is prefetch-safe read-only; POST unsubscribes idempotently")
 
-        # 9. Manual policy refit endpoint protected by TEAM_KEY + SRM gate + bot/honeypot guards + calibration
+        # 9. Manual policy refit + AI executive memo endpoints protected by TEAM_KEY + SRM gate + bot/honeypot guards + calibration
         assert syn1["model_calibration"]["roc_auc"] > 0.55 and syn1["model_calibration"]["method"] == "l2_logistic_cv5"
         assert req("POST", "/api/team/refit")[0] == 401
         st, refit = req("POST", "/api/team/refit", {}, headers=hdr)
         assert st == 200 and refit["ok"] is True and refit["promoted"] is True and refit["srm_blocked"] is False
+        assert req("POST", "/api/team/ai-memo", {"scope": "synthetic"})[0] == 401
+        st, memo = req("POST", "/api/team/ai-memo", {"scope": "synthetic"}, headers=hdr)
+        assert st == 200 and isinstance(memo, dict) and memo.get("ok") is True and isinstance(memo.get("bullets"), list) and len(memo["bullets"]) == 3 and memo.get("headline") and memo.get("next_action"), f"Unexpected /api/team/ai-memo response: {st} {memo}"
         assert req("POST", "/api/offer/claim", {"attempt_id": att, "email": "bot@example.invalid", "website": "https://spam.invalid"})[0] == 400
         assert req("POST", "/api/visit/start", {}, headers={"User-Agent": "sqlmap/1.7"})[0] == 403
-        print(f"[PASS 9/10] SRM-gated refit ({refit['policy_version']}), L2 CV5 AUC={syn1['model_calibration']['roc_auc']:.3f}, honeypot & bot UA blocked")
+        print(f"[PASS 9/10] SRM-gated refit ({refit['policy_version']}), AI memo (401/200), L2 CV5 AUC={syn1['model_calibration']['roc_auc']:.3f}, honeypot & bot UA blocked")
 
         # 10. Landing page & index.html contain zero legacy bed-cooler leaks
         st, landing_html = req("GET", "/")

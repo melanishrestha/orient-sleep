@@ -8,8 +8,8 @@ use crate::bandit::{
 };
 use crate::hot_leads::sigmoid;
 use orion_core::{
-    branch_key_for_q1, q2_for_branch, question_for_step, DISCOUNT_TIERS_CENTS,
-    ESTIMATED_COGS_CENTS, TEST_PRICE_CENTS, TOTAL_QUIZ_STEPS,
+    branch_key_for_q1, DISCOUNT_TIERS_CENTS, ESTIMATED_COGS_CENTS, TEST_PRICE_CENTS,
+    TOTAL_QUIZ_STEPS,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -213,8 +213,14 @@ fn sample_categorical<R: Rng>(rng: &mut R, probs: &[f64]) -> usize {
 }
 
 fn pick_ad_profile<R: Rng>(rng: &mut R) -> &'static AdProfile {
-    let weights: Vec<f64> = AD_PROFILES.iter().map(|a| a.traffic_weight).collect();
-    let idx = sample_categorical(rng, &weights);
+    const WEIGHTS: [f64; 5] = [
+        AD_PROFILES[0].traffic_weight,
+        AD_PROFILES[1].traffic_weight,
+        AD_PROFILES[2].traffic_weight,
+        AD_PROFILES[3].traffic_weight,
+        AD_PROFILES[4].traffic_weight,
+    ];
+    let idx = sample_categorical(rng, &WEIGHTS);
     &AD_PROFILES[idx]
 }
 
@@ -327,6 +333,23 @@ fn true_conversion_prob(
     sigmoid(z).clamp(0.01, 0.72)
 }
 
+fn step_keys(step: usize, q1: usize) -> (&'static str, &'static str) {
+    match step {
+        0 => ("q1_disruption", "core"),
+        1 => match branch_key_for_q1(q1) {
+            "heat_trap" => ("q2_heat_trap", "heat_trap"),
+            "wake_3am" => ("q2_wake_3am", "wake_3am"),
+            "sleep_onset" => ("q2_sleep_onset", "sleep_onset"),
+            _ => ("q2_morning_fog", "morning_fog"),
+        },
+        2 => ("q3_partner", "core"),
+        3 => ("q4_frequency", "core"),
+        4 => ("q5_tried", "core"),
+        5 => ("q6_barrier", "core"),
+        _ => ("q7_readiness", "core"),
+    }
+}
+
 fn step_median_latency_ms(step_index: usize) -> f64 {
     match step_index {
         0 => 4_400.0, // Q1 hook
@@ -425,20 +448,13 @@ fn simulate_visitor<R: Rng>(
     let mut q1_answer = 0_usize;
 
     for step in 0..TOTAL_QUIZ_STEPS {
-        let q = if step == 1 {
-            q2_for_branch(branch_key_for_q1(q1_answer))
-        } else {
-            let Some(q) = question_for_step(step, Some(q1_answer)) else {
-                continue;
-            };
-            q
-        };
+        let (question_key, branch_key) = step_keys(step, q1_answer);
 
         let shown_at = cursor_ts;
-        let cont_p = step_continue_prob(step, &q.branch_key, ad);
+        let cont_p = step_continue_prob(step, branch_key, ad);
 
         // If the visit happened within the last 22 minutes, allow a few active in-progress pending steps
-        let is_very_recent = now_ms - shown_at < 22 * 60 * 1000;
+        let is_very_recent = now_ms.saturating_sub(shown_at) < 22 * 60 * 1000;
         let dropped_here = rng.gen::<f64>() > cont_p || (is_very_recent && rng.gen::<f64>() < 0.14);
 
         if dropped_here {
@@ -447,8 +463,8 @@ fn simulate_visitor<R: Rng>(
                 visit_id: visit_id.clone(),
                 visitor_id: visitor_id.clone(),
                 step_index: step,
-                question_key: q.key,
-                branch_key: q.branch_key,
+                question_key: question_key.to_string(),
+                branch_key: branch_key.to_string(),
                 shown_at,
                 answered_at: None,
                 answer_index: None,
@@ -486,8 +502,8 @@ fn simulate_visitor<R: Rng>(
             visit_id: visit_id.clone(),
             visitor_id: visitor_id.clone(),
             step_index: step,
-            question_key: q.key,
-            branch_key: q.branch_key,
+            question_key: question_key.to_string(),
+            branch_key: branch_key.to_string(),
             shown_at,
             answered_at: Some(answered_at),
             answer_index: Some(ans),
@@ -510,7 +526,7 @@ fn simulate_visitor<R: Rng>(
         return;
     }
 
-    let offered_at = (cursor_ts + rng.gen_range(8_000..45_000)).min(now_ms - 1_000);
+    let offered_at = (cursor_ts + rng.gen_range(8_000..45_000)).min(now_ms.saturating_sub(1_000));
     let decision = assign_discount_for_context(rng, policy, &answers);
     let offer_id = format!("syn-off-{:05}", seq);
     let offer_code = make_offer_code(seq, decision.discount_cents);
@@ -524,7 +540,7 @@ fn simulate_visitor<R: Rng>(
     let unsubscribed = !reminder_opt_in && rng.gen::<f64>() < 0.25 || rng.gen::<f64>() < 0.035;
     let is_retake_return = rng.gen::<f64>() < 0.09;
 
-    let age_ms = now_ms - offered_at;
+    let age_ms = now_ms.saturating_sub(offered_at);
     let reminder_status = if unsubscribed {
         "unsubscribed".to_string()
     } else if !reminder_opt_in {
@@ -633,11 +649,11 @@ fn simulate_visitor<R: Rng>(
         let ordered_at = offered_at + purchase_delay_ms;
         push_ev(
             "code_applied",
-            (ordered_at - 90_000).max(offered_at + 5_000),
+            ordered_at.saturating_sub(90_000).max(offered_at + 5_000),
         );
         push_ev(
             "checkout_started",
-            (ordered_at - 60_000).max(offered_at + 10_000),
+            ordered_at.saturating_sub(60_000).max(offered_at + 10_000),
         );
 
         let advisor_call_booked = rng.gen::<f64>() < ad.advisor_call_prob;
@@ -718,10 +734,10 @@ fn build_policy_point(
         }
         *seg_counts.entry(o.segment_key).or_insert(0) += 1;
 
-        let is_mature = (eval_as_of_ms - o.offered_at) >= SEVEN_DAYS_MS;
+        let is_mature = eval_as_of_ms.saturating_sub(o.offered_at) >= SEVEN_DAYS_MS;
         let conv = order_ts
             .get(o.offer_id.as_str())
-            .map(|&ts| ts >= o.offered_at && (ts - o.offered_at) <= SEVEN_DAYS_MS)
+            .map(|&ts| ts >= o.offered_at && ts.saturating_sub(o.offered_at) <= SEVEN_DAYS_MS)
             .unwrap_or(false);
 
         if is_mature {
@@ -822,11 +838,11 @@ fn collect_mature_observations(
 
     offers
         .iter()
-        .filter(|o| o.offered_at <= as_of_ms && (as_of_ms - o.offered_at) >= min_age_ms)
+        .filter(|o| o.offered_at <= as_of_ms && as_of_ms.saturating_sub(o.offered_at) >= min_age_ms)
         .map(|o| {
             let conv = order_ts
                 .get(o.offer_id.as_str())
-                .map(|&ts| ts >= o.offered_at && (ts - o.offered_at) <= SEVEN_DAYS_MS)
+                .map(|&ts| ts >= o.offered_at && ts.saturating_sub(o.offered_at) <= SEVEN_DAYS_MS)
                 .unwrap_or(false);
             OfferObservation {
                 segment: o.segment_key,
@@ -854,7 +870,7 @@ pub fn generate_synthetic_dataset(now_ms: i64, n_visitors: usize, seed: u64) -> 
     let mut events = Vec::with_capacity(n_visitors);
     let mut policy_history = Vec::with_capacity(5);
 
-    let start_ms = now_ms - 30 * ONE_DAY_MS;
+    let start_ms = now_ms.saturating_sub(30 * ONE_DAY_MS);
     let mut current_policy = BanditPolicy::default_prior("v1-day1");
     policy_history.push(build_policy_point(
         &current_policy,
@@ -938,8 +954,8 @@ pub fn generate_synthetic_dataset(now_ms: i64, n_visitors: usize, seed: u64) -> 
     }
 
     // Simulate TODAY (last 24 hours) under the converged Day-30 policy (`v5-day30`)
-    let today_start = now_ms - ONE_DAY_MS + 60_000;
-    let today_end = now_ms - 120_000;
+    let today_start = now_ms.saturating_sub(ONE_DAY_MS - 60_000);
+    let today_end = now_ms.saturating_sub(120_000);
     for _ in 0..today_visitors {
         let ts = rng.gen_range(today_start..today_end);
         simulate_visitor(
@@ -987,8 +1003,8 @@ pub fn append_synthetic_batch(
     let today_count = (additional_visitors / 12).max(6).min(additional_visitors);
     let mature_count = additional_visitors.saturating_sub(today_count);
 
-    let mat_start = now_ms - 15 * ONE_DAY_MS;
-    let mat_end = now_ms - SEVEN_DAYS_MS - 2 * 3_600 * 1000;
+    let mat_start = now_ms.saturating_sub(15 * ONE_DAY_MS);
+    let mat_end = now_ms.saturating_sub(SEVEN_DAYS_MS + 2 * 3_600 * 1000);
     for _ in 0..mature_count {
         let ts = rng.gen_range(mat_start..mat_end);
         simulate_visitor(
@@ -1006,8 +1022,8 @@ pub fn append_synthetic_batch(
         seq += 1;
     }
 
-    let today_start = now_ms - ONE_DAY_MS + 60_000;
-    let today_end = now_ms - 120_000;
+    let today_start = now_ms.saturating_sub(ONE_DAY_MS - 60_000);
+    let today_end = now_ms.saturating_sub(120_000);
     for _ in 0..today_count {
         let ts = rng.gen_range(today_start..today_end);
         simulate_visitor(

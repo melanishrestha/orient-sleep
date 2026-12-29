@@ -54,31 +54,48 @@ export interface IntegrationSecrets {
   PUBLIC_ORIGIN?: string;
 }
 
-const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6";
-const CLAUDE_TIMEOUT_MS = 8500;
+const DEFAULT_ANTHROPIC_MODEL = "claude-haiku-4-5-20251001";
+const FALLBACK_ANTHROPIC_MODEL = "claude-haiku-4-5";
+const CLAUDE_TIMEOUT_MS = 12000;
+const TEAM_MEMO_TIMEOUT_MS = 10000;
 const TEST_PRICE_CENTS = 2500;
+const DEFAULT_PUBLIC_ORIGIN = "https://orientsleep.com";
 
-const ORIENT_SYSTEM_PROMPT = `You are the sleep science editor for Orient Sleep.
-Write a calm, concise, deeply grounded Sleep Brief from 7 anonymous Night Audit quiz answers.
+const ORIENT_SYSTEM_PROMPT = `You write ultra-short, blunt, zero-fluff Sleep Briefs for Orient Sleep (Cosene editorial voice).
+Use ALL 7 quiz answers directly: their exact wake pattern, timing/trigger, bed/partner setup, weekly frequency, wearable or prior fixes, hesitation, and testing timeline. Never write generic sleep copy.
 
-Scientific facts you may ground your response in (never fabricate statistics or claims):
-- Sleep onset relies on an active ~1°C drop in core body temperature peaking ~40 minutes before sleep onset, driven by heat release through warm hands and feet (distal vasodilation).
-- Deep restorative sleep depends on a narrow 87–95°F skin microclimate inside a cooler bedroom.
-- Between roughly 2–4 AM, longer second-half REM cycles occur while the hypothalamus temporarily pauses active sweating and shivering; trapped duvet or mattress heat can trigger sudden wake-ups.
-- Orient's $25 one-night wire-free underarm adhesive sensor patch measures a continuous core-proxy temperature curve overnight—unlike wrist or ring wearables that capture noisy peripheral hand temperature distorted by blanket position.
-- Every Orient Sleep Test includes a 30-minute 1:1 Orient Sleep Advisor call to review the overnight curve line by line.
+Grounded facts (never invent stats; never mention mattress pads, Dual-Zone, 50°F, or subscriptions):
+- Sleep onset needs a ~1°C core drop (~40 min before sleep) via warm hands/feet heat release.
+- Deep sleep relies on an 87–95°F skin microclimate inside a cool room.
+- Around 2–4 AM, longer REM pauses active sweating and shivering, so trapped duvet/bed heat snaps people awake.
+- Orient's $25 one-night wire-free underarm adhesive patch tracks a continuous core-proxy temperature curve—beating noisy wrist/ring wearables (skewed by blanket position) and guesswork with sheets or AC—plus a 30-min 1:1 Orient Sleep Advisor review.
 
-Strict guardrails:
-- Strictly non-diagnostic: NEVER diagnose insomnia, sleep apnea, perimenopause, hormone disorders, or any medical condition. If persistent all-day fatigue is indicated, calmly mention sharing data with a clinician.
-- Voice: calm, crisp, editorial restraint. ZERO AI clichés ("delve", "unlock", "game-changer", "journey", "tapestry", "dive in", "transform your life") and zero exclamation-mark hype.
-- Respond with ONLY a valid JSON object (no markdown fences, no commentary) containing these exact string keys:
-  "headline": 6-12 words, specific to their primary pattern
-  "pattern_summary": 1-2 calm non-diagnostic sentences synthesizing their 7 answers
-  "physiology_insight": 2-3 sentences linking their pattern to thermoregulation science
-  "patch_value": 2 sentences explaining why Orient's core-proxy patch + 30-min Sleep Advisor review answers their specific uncertainty
-  "tonight_experiment": 1 concrete, safe, zero-cost experiment to try tonight
-  "advisor_question": 1 sharp question to ask their Orient Sleep Advisor during their 30-minute call
-  "curve_profile": one of "heat_spike", "rem_3am", "delayed_onset", or "flat_recovery"`;
+Guardrails:
+- Strictly non-diagnostic. If persistent all-day fatigue or sudden night sweats appear, note calmly that sharing overnight data with a clinician is wise.
+- NEVER output these forbidden phrases: "you have sleep apnea", "you have insomnia", "diagnosed with", "diagnosis:", "we diagnose", "prescribe", "medical advice", "cure your", "treats sleep apnea", "hipaa", "fda-cleared", "fda approved", "medical-grade".
+- Plain English, blunt, zero exclamation marks, zero AI clichés ("delve", "unlock", "game-changer", "journey", "tapestry", "dive in", "transform").
+
+Output ONLY one valid JSON object (no markdown fences, no commentary) with these exact string keys and strict caps:
+- "headline": 5–8 words max, blunt and specific to their exact answers
+- "pattern_summary": 1 sharp sentence (max 18 words) tying their exact answers together (pattern, timing/frequency, bed/partner, timeline)
+- "physiology_insight": 1–2 short sentences (max 28 words), plain English
+- "patch_value": 1 short sentence (max 24 words) explaining why the $25 underarm patch beats what they currently track/tried
+- "tonight_experiment": 1 concrete zero-cost step tonight (max 18 words)
+- "advisor_question": 1 sharp question for their 30-min call (max 16 words)
+- "curve_profile": exactly one of "heat_spike", "rem_3am", "delayed_onset", "flat_recovery"`;
+
+const TEAM_MEMO_SYSTEM_PROMPT = `You write blunt, zero-fluff executive funnel readouts for Orient Sleep's growth team (Cosene voice).
+Product: $25 one-night underarm thermal sleep test + 30-min advisor call, with bandit-assigned $3/$6/$10 single-use discount codes and a 30% random holdout.
+
+Rules:
+- Cite ONLY numbers present in the JSON payload. Never invent metrics.
+- Distinguish FDR-significant signals from directional ones. If srm_passed is false, lead with the SRM failure and warn against trusting lift or promoting policy.
+- Plain English, crisp operator tone, zero exclamation marks, zero AI clichés.
+
+Output ONLY one valid JSON object (no markdown fences, no commentary) with these exact keys:
+- "headline": 5–10 words max, blunt executive verdict
+- "bullets": JSON array of EXACTLY 3 concise strings (max 22 words each): (1) funnel volume, conversion, and net revenue reality, (2) strongest deconfounded signal vs. biggest drop-off leak, (3) bandit lift vs. random holdout and SRM/data-integrity status
+- "next_action": 1 concrete highest-leverage move (max 22 words)`;
 
 function formatUsd(cents: number): string {
   const dollars = Math.floor(Math.max(0, cents) / 100);
@@ -95,6 +112,27 @@ function htmlEscape(raw: string): string {
     .replaceAll("'", "&#39;");
 }
 
+/** Validates publicOrigin via WHATWG URL, permitting only http:/https: origins and stripping path/query/CRLF. */
+export function sanitizePublicOrigin(publicOrigin: string): string {
+  const trimmed = typeof publicOrigin === "string" ? publicOrigin.trim() : "";
+  if (trimmed && !/[\u0000-\u001F\u007F]/.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (
+        (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+        parsed.origin !== "null" &&
+        Boolean(parsed.hostname)
+      ) {
+        return parsed.origin;
+      }
+    } catch {
+      // Fall through to safe canonical origin.
+    }
+  }
+  console.warn(JSON.stringify({ event: "invalid_public_origin_fallback" }));
+  return DEFAULT_PUBLIC_ORIGIN;
+}
+
 export function emailSubject(email: OutboundEmail): string {
   const discount = formatUsd(email.discount_cents);
   return email.is_reminder
@@ -103,7 +141,7 @@ export function emailSubject(email: OutboundEmail): string {
 }
 
 export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: string): string {
-  const origin = publicOrigin.trim().replace(/\/+$/, "");
+  const origin = sanitizePublicOrigin(publicOrigin);
   const checkoutUrl = `${origin}/checkout?code=${encodeURIComponent(email.code)}`;
   const unsubUrl = `${origin}/unsubscribe/${encodeURIComponent(email.unsubscribe_token)}`;
   const listPrice = formatUsd(email.list_price_cents ?? TEST_PRICE_CENTS);
@@ -114,10 +152,10 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
     ? "ORIENT SLEEP &middot; REMINDER"
     : "ORIENT SLEEP &middot; SLEEP BRIEF";
   const leadCopy = email.is_reminder
-    ? "Your single-use Orient Sleep Test credit is still reserved. One wire-free night gives you a minute-by-minute temperature curve plus a 30-minute 1:1 Sleep Advisor review."
+    ? "Your single-use code is still open. One night with the underarm patch + a 30-min advisor review of your overnight curve."
     : email.brief_summary
       ? htmlEscape(email.brief_summary)
-      : "Here is your personal single-use credit for the one-night core-proxy temperature test and 30-minute 1:1 Orient Sleep Advisor review.";
+      : "Your single-use code for the one-night underarm thermal test and 30-min Orient Sleep Advisor review.";
   const ctaLabel = email.is_reminder
     ? `Claim Your ${finalPrice} Sleep Test`
     : `Apply Credit at Checkout &mdash; ${finalPrice}`;
@@ -194,13 +232,13 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
 }
 
 export function renderEmailPlainText(email: OutboundEmail, publicOrigin: string): string {
-  const origin = publicOrigin.trim().replace(/\/+$/, "");
+  const origin = sanitizePublicOrigin(publicOrigin);
   const checkoutUrl = `${origin}/checkout?code=${encodeURIComponent(email.code)}`;
   const unsubUrl = `${origin}/unsubscribe/${encodeURIComponent(email.unsubscribe_token)}`;
   const listPrice = formatUsd(email.list_price_cents ?? TEST_PRICE_CENTS);
   const intro = email.is_reminder
-    ? "Friendly reminder: your personal Orient Sleep Test code is still reserved for you."
-    : email.brief_summary || "Thank you for completing your Orient Sleep Quiz.";
+    ? "Your single-use Orient Sleep Test code is still open."
+    : email.brief_summary || "Your Orient Sleep Brief and single-use code for the $25 one-night test.";
   const extras = !email.is_reminder
     ? [
         email.brief_insight ? `Why it happens: ${email.brief_insight}` : "",
@@ -248,9 +286,10 @@ export async function sendOfferEmail(
   email: OutboundEmail,
   idempotencyKey: string
 ): Promise<EmailSendResult> {
+  const origin = sanitizePublicOrigin(publicOrigin);
   const subject = emailSubject(email);
-  const html = renderEmailPreviewHtml(email, publicOrigin);
-  const text = renderEmailPlainText(email, publicOrigin);
+  const html = renderEmailPreviewHtml(email, origin);
+  const text = renderEmailPlainText(email, origin);
   if (!isEmailLive(env)) {
     return {
       status: "preview",
@@ -262,7 +301,6 @@ export async function sendOfferEmail(
     };
   }
 
-  const origin = publicOrigin.trim().replace(/\/+$/, "");
   const unsubUrl = `${origin}/api/unsubscribe/${encodeURIComponent(email.unsubscribe_token)}`;
   // Preserve verified noreply@orientsleep.com visible From address with no Reply-To redirect.
   const from = env.MAIL_FROM!.trim();
@@ -334,6 +372,149 @@ export class UpstreamHttpError extends Error {
   }
 }
 
+export interface TeamExecutiveMemoInput {
+  scope: string;
+  kpis: Record<string, unknown>;
+  top_signals: Array<{ label: string; lift_pp: number; significant: boolean }>;
+  bandit_lift_cents: number;
+  srm_passed: boolean;
+  top_drop_step: string;
+}
+
+export interface TeamExecutiveMemoResult {
+  source: "claude" | "fallback";
+  model_id: string;
+  headline: string;
+  bullets: string[];
+  next_action: string;
+}
+
+type AnthropicCallResult =
+  | { ok: true; model: string; text: string }
+  | { ok: false; model: string; reason: string };
+
+async function callAnthropicMessage(params: {
+  apiKey: string;
+  model: string;
+  system: string;
+  userContent: string;
+  maxTokens: number;
+  temperature: number;
+  timeoutMs: number;
+}): Promise<AnthropicCallResult> {
+  const send = (modelId: string, timeoutMs: number): Promise<Response> =>
+    fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "x-api-key": params.apiKey,
+        "anthropic-version": "2023-06-01",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: modelId,
+        max_tokens: params.maxTokens,
+        temperature: params.temperature,
+        system: params.system,
+        messages: [{ role: "user", content: params.userContent }],
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+  const startedAt = Date.now();
+  let activeModel = params.model;
+  let res = await send(activeModel, params.timeoutMs);
+
+  if (!res.ok && (res.status === 404 || res.status === 400) && activeModel !== FALLBACK_ANTHROPIC_MODEL) {
+    const errText = (await res.text().catch(() => "")).slice(0, 300);
+    const isUnknownModel = res.status === 404 || !errText || /\bmodel\b|not_found/i.test(errText);
+    if (isUnknownModel) {
+      console.warn(
+        JSON.stringify({
+          event: "anthropic_model_retry",
+          from_model: activeModel,
+          to_model: FALLBACK_ANTHROPIC_MODEL,
+          http_status: res.status,
+        })
+      );
+      activeModel = FALLBACK_ANTHROPIC_MODEL;
+      const remainingMs = Math.max(4000, params.timeoutMs - (Date.now() - startedAt));
+      res = await send(activeModel, remainingMs);
+    } else {
+      return { ok: false, model: activeModel, reason: `http_${res.status}` };
+    }
+  }
+
+  if (!res.ok) {
+    return { ok: false, model: activeModel, reason: `http_${res.status}` };
+  }
+
+  const data = (await res.json()) as {
+    content?: Array<{ type: string; text?: string }>;
+  };
+  const text = data.content?.find((c) => c.type === "text" && typeof c.text === "string")?.text ?? "";
+  return { ok: true, model: activeModel, text };
+}
+
+function extractJsonObject(rawText: string): Record<string, unknown> | null {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/, "")
+    .trim();
+  if (!cleaned) return null;
+
+  const tryParse = (candidate: string): Record<string, unknown> | null => {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = tryParse(cleaned);
+  if (direct) return direct;
+
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return tryParse(cleaned.slice(firstBrace, lastBrace + 1));
+  }
+  return null;
+}
+
+function readTrimmedString(obj: Record<string, unknown>, key: string): string {
+  const value = obj[key];
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function stripWrappingQuotes(raw: string): string {
+  const s = raw.trim();
+  if (
+    (s.startsWith('"') && s.endsWith('"') && s.length >= 2) ||
+    (s.startsWith("“") && s.endsWith("”") && s.length >= 2)
+  ) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function readFiniteNumber(record: Record<string, unknown>, key: string): number {
+  const val = record[key];
+  return typeof val === "number" && Number.isFinite(val) ? val : 0;
+}
+
+function formatSignedDollars(cents: number): string {
+  const safe = Number.isFinite(cents) ? cents : 0;
+  const rounded = Math.round(safe);
+  const sign = rounded > 0 ? "+" : rounded < 0 ? "-" : "";
+  return `${sign}$${(Math.abs(safe) / 100).toFixed(2)}`;
+}
+
 export async function writeSleepBrief(
   env: IntegrationSecrets,
   answers: Record<number, number>
@@ -345,6 +526,10 @@ export async function writeSleepBrief(
   if (!isAiLive(env)) {
     return fallback;
   }
+  const apiKey = env.ANTHROPIC_API_KEY?.trim() || "";
+  if (!apiKey) {
+    return fallback;
+  }
 
   const schema = callWasm<{
     q1: { title: string; options: { label: string }[] };
@@ -352,13 +537,17 @@ export async function writeSleepBrief(
     shared_questions: { step_index: number; title: string; options: { label: string }[] }[];
   }>("quiz_schema");
 
-  const lines: string[] = ["Anonymous 7-step Orient Night Audit responses:"];
-  if (answers[0] !== undefined) {
-    lines.push(`1. ${schema.q1.title}: ${schema.q1.options[answers[0]]?.label ?? answers[0]}`);
+  const lines: string[] = [
+    "7-step Orient Night Audit answers (ground every field in these exact specifics and obey every word cap):",
+  ];
+  const a0 = answers[0];
+  if (a0 !== undefined) {
+    lines.push(`1. ${schema.q1.title}: ${schema.q1.options[a0]?.label ?? a0}`);
   }
   const q2 = schema.q2_branches[fallback.branch_key];
-  if (q2 && answers[1] !== undefined) {
-    lines.push(`2. ${q2.title}: ${q2.options[answers[1]]?.label ?? answers[1]}`);
+  const a1 = answers[1];
+  if (q2 && a1 !== undefined) {
+    lines.push(`2. ${q2.title}: ${q2.options[a1]?.label ?? a1}`);
   }
   for (const q of schema.shared_questions) {
     const idx = answers[q.step_index];
@@ -369,43 +558,35 @@ export async function writeSleepBrief(
 
   const model = env.ANTHROPIC_MODEL?.trim() || DEFAULT_ANTHROPIC_MODEL;
   try {
-    const res = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "x-api-key": env.ANTHROPIC_API_KEY!.trim(),
-        "anthropic-version": "2023-06-01",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: 650,
-        temperature: 0.3,
-        system: ORIENT_SYSTEM_PROMPT,
-        messages: [{ role: "user", content: lines.join("\n") }],
-      }),
-      signal: AbortSignal.timeout(CLAUDE_TIMEOUT_MS),
+    const call = await callAnthropicMessage({
+      apiKey,
+      model,
+      system: ORIENT_SYSTEM_PROMPT,
+      userContent: lines.join("\n"),
+      maxTokens: 420,
+      temperature: 0.35,
+      timeoutMs: CLAUDE_TIMEOUT_MS,
     });
-    if (!res.ok) {
-      console.warn(JSON.stringify({ event: "claude_brief_fallback", reason: `http_${res.status}`, model }));
+    if (!call.ok) {
+      console.warn(JSON.stringify({ event: "claude_brief_fallback", reason: call.reason, model: call.model }));
       return fallback;
     }
-    const data = (await res.json()) as {
-      content?: Array<{ type: string; text?: string }>;
-    };
-    const rawText = data.content?.find((c) => c.type === "text" && c.text)?.text ?? "";
-    const trimmed = rawText.trim().replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/\s*```$/, "");
-    const parsed = JSON.parse(trimmed) as Partial<SleepBrief>;
-    const rawCurve = (parsed.curve_profile || "").trim();
+    const parsed = extractJsonObject(call.text);
+    if (!parsed) {
+      console.warn(JSON.stringify({ event: "claude_brief_fallback", reason: "invalid_json", model: call.model }));
+      return fallback;
+    }
+    const rawCurve = readTrimmedString(parsed, "curve_profile");
     const candidate: SleepBrief = {
-      headline: (parsed.headline || "").trim(),
-      pattern_summary: (parsed.pattern_summary || "").trim(),
-      physiology_insight: (parsed.physiology_insight || "").trim(),
-      patch_value: (parsed.patch_value || "").trim(),
-      tonight_experiment: (parsed.tonight_experiment || "").trim(),
-      advisor_question: (parsed.advisor_question || "").trim(),
+      headline: readTrimmedString(parsed, "headline"),
+      pattern_summary: readTrimmedString(parsed, "pattern_summary"),
+      physiology_insight: readTrimmedString(parsed, "physiology_insight"),
+      patch_value: readTrimmedString(parsed, "patch_value"),
+      tonight_experiment: readTrimmedString(parsed, "tonight_experiment"),
+      advisor_question: stripWrappingQuotes(readTrimmedString(parsed, "advisor_question")),
       curve_profile: VALID_CURVES.has(rawCurve) ? rawCurve : fallback.brief.curve_profile,
       result_source: "claude",
-      model_id: model,
+      model_id: call.model,
     };
     if (
       !candidate.headline ||
@@ -415,12 +596,12 @@ export async function writeSleepBrief(
       !candidate.tonight_experiment ||
       !candidate.advisor_question
     ) {
-      console.warn(JSON.stringify({ event: "claude_brief_fallback", reason: "incomplete_json", model }));
+      console.warn(JSON.stringify({ event: "claude_brief_fallback", reason: "incomplete_json", model: call.model }));
       return fallback;
     }
     const safety = callWasm<{ safe: boolean }>("check_safe_brief", { brief: candidate });
     if (!safety.safe) {
-      console.warn(JSON.stringify({ event: "claude_brief_fallback", reason: "safety_filter", model }));
+      console.warn(JSON.stringify({ event: "claude_brief_fallback", reason: "safety_filter", model: call.model }));
       return fallback;
     }
     return { branch_key: fallback.branch_key, brief: candidate };
@@ -428,6 +609,153 @@ export async function writeSleepBrief(
     console.warn(
       JSON.stringify({
         event: "claude_brief_fallback",
+        reason: err instanceof Error ? err.message.slice(0, 120) : "unknown",
+        model,
+      })
+    );
+    return fallback;
+  }
+}
+
+function buildTeamMemoFallback(input: TeamExecutiveMemoInput): TeamExecutiveMemoResult {
+  const scopeLabel = input.scope.trim().toLowerCase() === "real" ? "Live" : "Synthetic";
+  const visits = Math.max(0, Math.round(readFiniteNumber(input.kpis, "total_visits")));
+  const quizCompleted = Math.max(0, Math.round(readFiniteNumber(input.kpis, "quiz_completed")));
+  const offers = Math.max(0, Math.round(readFiniteNumber(input.kpis, "total_offers")));
+  const orders = Math.max(0, Math.round(readFiniteNumber(input.kpis, "total_orders")));
+  const netRevCents = Math.max(0, Math.round(readFiniteNumber(input.kpis, "total_net_revenue_cents")));
+  const convRate7d = readFiniteNumber(input.kpis, "conv_rate_7d");
+  const overallConv = readFiniteNumber(input.kpis, "overall_conv_rate");
+  const effectiveConv =
+    convRate7d > 0 ? convRate7d : overallConv > 0 ? overallConv : offers > 0 ? orders / offers : 0;
+  const convPct = (effectiveConv * 100).toFixed(1);
+  const quizPct = visits > 0 ? ((quizCompleted / visits) * 100).toFixed(0) : "0";
+  const dropStep = input.top_drop_step.trim() || "early quiz steps";
+  const safeLiftCents = Number.isFinite(input.bandit_lift_cents) ? input.bandit_lift_cents : 0;
+  const liftRounded = Math.round(safeLiftCents);
+  const liftStr = formatSignedDollars(safeLiftCents);
+
+  const bullet1 =
+    visits > 0
+      ? `${scopeLabel} funnel: ${visits} visits, ${quizCompleted} quiz finishes (${quizPct}%), ${offers} codes, ${orders} orders (${convPct}% conv, ${formatUsd(netRevCents)} net rev).`
+      : `${scopeLabel} funnel has 0 recorded visits so far; run a live quiz pass or inspect Synthetic Replay.`;
+
+  const signals = Array.isArray(input.top_signals) ? [...input.top_signals] : [];
+  signals.sort((a, b) => {
+    if (a.significant !== b.significant) return a.significant ? -1 : 1;
+    const aAbs = Number.isFinite(a.lift_pp) ? Math.abs(a.lift_pp) : 0;
+    const bAbs = Number.isFinite(b.lift_pp) ? Math.abs(b.lift_pp) : 0;
+    return bAbs - aAbs;
+  });
+  const topSignal = signals[0];
+  let bullet2: string;
+  if (topSignal && topSignal.label.trim()) {
+    const safeLiftPp = Number.isFinite(topSignal.lift_pp) ? topSignal.lift_pp : 0;
+    const sign = safeLiftPp >= 0 ? "+" : "";
+    const sigTag = topSignal.significant ? "FDR-significant" : "directional";
+    bullet2 = `Top signal: "${topSignal.label.trim()}" (${sign}${safeLiftPp.toFixed(1)}pp, ${sigTag}); biggest drop-off at ${dropStep}.`;
+  } else {
+    bullet2 = `No mature deconfounded answer signals yet; biggest observed funnel leak is at ${dropStep}.`;
+  }
+
+  const bullet3 = !input.srm_passed
+    ? `SRM check FAILED — traffic split drift blocks policy promotion; do not trust ${liftStr}/claimant bandit lift yet.`
+    : liftRounded > 0
+      ? `SRM passed; contextual bandit beats random holdout by ${liftStr}/claimant while holding the $25 kit margin floor.`
+      : liftRounded < 0
+        ? `SRM passed; bandit trails random holdout by ${liftStr}/claimant — keep holdout exploration running until outcomes mature.`
+        : `SRM passed; bandit and random holdout are flat (${liftStr}/claimant) pending more mature 7-day outcomes.`;
+
+  const headline = !input.srm_passed
+    ? `SRM alert blocks ${scopeLabel.toLowerCase()} policy promotion`
+    : visits === 0
+      ? `${scopeLabel} funnel awaiting initial quiz traffic`
+      : liftRounded > 0
+        ? `Bandit adds ${liftStr}/claimant; plug ${dropStep}`
+        : `Tighten ${dropStep} while outcomes mature`;
+
+  const next_action = !input.srm_passed
+    ? "Audit holdout assignment and event logging before refitting or promoting any discount policy."
+    : input.top_drop_step.trim()
+      ? `Cut friction at ${dropStep} first, then re-check 7-day conversion and FDR-significant answer signals.`
+      : "Collect more mature 7-day holdout outcomes before tightening bandit discount tiers.";
+
+  return {
+    source: "fallback",
+    model_id: "deterministic-memo-v1",
+    headline,
+    bullets: [bullet1, bullet2, bullet3],
+    next_action,
+  };
+}
+
+export async function writeTeamExecutiveMemo(
+  env: IntegrationSecrets,
+  input: TeamExecutiveMemoInput
+): Promise<TeamExecutiveMemoResult> {
+  const fallback = buildTeamMemoFallback(input);
+  if (!isAiLive(env)) {
+    return fallback;
+  }
+  const apiKey = env.ANTHROPIC_API_KEY?.trim() || "";
+  if (!apiKey) {
+    return fallback;
+  }
+
+  const payload = {
+    scope: input.scope,
+    kpis: input.kpis,
+    top_signals: Array.isArray(input.top_signals) ? input.top_signals.slice(0, 8) : [],
+    bandit_lift_cents: input.bandit_lift_cents,
+    srm_passed: input.srm_passed,
+    top_drop_step: input.top_drop_step,
+  };
+
+  const model = env.ANTHROPIC_MODEL?.trim() || DEFAULT_ANTHROPIC_MODEL;
+  try {
+    const call = await callAnthropicMessage({
+      apiKey,
+      model,
+      system: TEAM_MEMO_SYSTEM_PROMPT,
+      userContent: `Orient Sleep ${input.scope} funnel snapshot:\n${JSON.stringify(payload)}`,
+      maxTokens: 320,
+      temperature: 0.25,
+      timeoutMs: TEAM_MEMO_TIMEOUT_MS,
+    });
+    if (!call.ok) {
+      console.warn(JSON.stringify({ event: "claude_team_memo_fallback", reason: call.reason, model: call.model }));
+      return fallback;
+    }
+    const parsed = extractJsonObject(call.text);
+    if (!parsed) {
+      console.warn(JSON.stringify({ event: "claude_team_memo_fallback", reason: "invalid_json", model: call.model }));
+      return fallback;
+    }
+    const headline = readTrimmedString(parsed, "headline");
+    const nextAction = readTrimmedString(parsed, "next_action");
+    const rawBullets = Array.isArray(parsed["bullets"]) ? parsed["bullets"] : [];
+    const bullets = rawBullets
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .slice(0, 3);
+
+    if (!headline || !nextAction || bullets.length !== 3) {
+      console.warn(JSON.stringify({ event: "claude_team_memo_fallback", reason: "incomplete_json", model: call.model }));
+      return fallback;
+    }
+
+    return {
+      source: "claude",
+      model_id: call.model,
+      headline,
+      bullets,
+      next_action: nextAction,
+    };
+  } catch (err) {
+    console.warn(
+      JSON.stringify({
+        event: "claude_team_memo_fallback",
         reason: err instanceof Error ? err.message.slice(0, 120) : "unknown",
         model,
       })
@@ -486,13 +814,21 @@ export function assertStripeTestKey(rawKey: string | undefined): string {
   return key;
 }
 
-async function safeParseJson<T>(res: Response): Promise<T | null> {
-  const text = await res.text().catch(() => "");
-  if (!text) return null;
+type StripeErrorPayload = {
+  error?: {
+    message?: string;
+    type?: string;
+    code?: string;
+  };
+};
+
+async function safeParseJsonWithRaw<T>(res: Response): Promise<{ data: T | null; rawText: string }> {
+  const rawText = await res.text().catch(() => "");
+  if (!rawText) return { data: null, rawText: "" };
   try {
-    return JSON.parse(text) as T;
+    return { data: JSON.parse(rawText) as T, rawText };
   } catch {
-    return null;
+    return { data: null, rawText };
   }
 }
 
@@ -509,7 +845,7 @@ export async function createStripeTestCheckoutSession(
   }
 ): Promise<StripeTestSessionResult> {
   const key = assertStripeTestKey(stripeTestKey);
-  const origin = params.publicOrigin.trim().replace(/\/+$/, "");
+  const origin = sanitizePublicOrigin(params.publicOrigin);
   const form = new URLSearchParams();
   form.set("mode", "payment");
   form.set("customer_email", params.email);
@@ -533,22 +869,50 @@ export async function createStripeTestCheckoutSession(
   form.set("metadata[checkout_mode]", "stripe-test");
 
   const idemBucket = Math.floor(Date.now() / 30_000);
-  const res = await fetch("https://api.stripe.com/v1/checkout/sessions", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${key}`,
-      "Content-Type": "application/x-www-form-urlencoded",
-      "Idempotency-Key": `orient-sess-${params.offerId}-${idemBucket}`,
-    },
-    body: form.toString(),
-    signal: AbortSignal.timeout(8000),
-  });
-  const data = await safeParseJson<Partial<StripeTestSessionResult> & { error?: { message?: string } }>(res);
+  let res: Response;
+  try {
+    res = await fetch("https://api.stripe.com/v1/checkout/sessions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Idempotency-Key": `orient-sess-${params.offerId}-${idemBucket}`,
+      },
+      body: form.toString(),
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: "stripe_session_create_error",
+        offer_id: params.offerId,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    throw new UpstreamHttpError(
+      502,
+      "Stripe test checkout is temporarily unavailable. Please try again shortly.",
+      "stripe_session_failed"
+    );
+  }
+  const { data, rawText } = await safeParseJsonWithRaw<Partial<StripeTestSessionResult> & StripeErrorPayload>(res);
   if (!res.ok || !data?.id || !data.url) {
     const status = res.status >= 400 && res.status < 500 ? 400 : 502;
+    console.error(
+      JSON.stringify({
+        event: "stripe_session_create_failed",
+        http_status: res.status,
+        offer_id: params.offerId,
+        stripe_error_type: data?.error?.type ?? null,
+        stripe_error_code: data?.error?.code ?? null,
+        stripe_error_message: data?.error?.message ?? (!res.ok && rawText ? rawText.slice(0, 500) : null),
+      })
+    );
     throw new UpstreamHttpError(
       status,
-      data?.error?.message || `Stripe test session failed (HTTP ${res.status})`,
+      status === 400
+        ? "Unable to start Stripe test checkout session. Please verify your offer details and try again."
+        : "Stripe test checkout is temporarily unavailable. Please try again shortly.",
       "stripe_session_failed"
     );
   }
@@ -576,20 +940,52 @@ export async function fetchStripeTestCheckoutSession(
   if (!sessionId.startsWith("cs_test_")) {
     throw new UpstreamHttpError(400, "Only Stripe test sessions (cs_test_...) are permitted.", "bad_request");
   }
-  const res = await fetch(
-    `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
-    {
-      method: "GET",
-      headers: { Authorization: `Bearer ${key}` },
-      signal: AbortSignal.timeout(8000),
-    }
-  );
-  const data = await safeParseJson<Partial<StripeTestSessionResult> & { error?: { message?: string } }>(res);
+  let res: Response;
+  try {
+    res = await fetch(
+      `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${key}` },
+        signal: AbortSignal.timeout(8000),
+      }
+    );
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        event: "stripe_session_lookup_error",
+        session_id: sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    throw new UpstreamHttpError(
+      502,
+      "Unable to verify Stripe test checkout session right now. Please try again shortly.",
+      "stripe_lookup_failed"
+    );
+  }
+  const { data, rawText } = await safeParseJsonWithRaw<Partial<StripeTestSessionResult> & StripeErrorPayload>(res);
   if (!res.ok || !data?.id) {
     const status = res.status === 404 ? 404 : res.status >= 400 && res.status < 500 ? 400 : 502;
+    console.error(
+      JSON.stringify({
+        event: "stripe_session_lookup_failed",
+        http_status: res.status,
+        session_id: sessionId,
+        stripe_error_type: data?.error?.type ?? null,
+        stripe_error_code: data?.error?.code ?? null,
+        stripe_error_message: data?.error?.message ?? (!res.ok && rawText ? rawText.slice(0, 500) : null),
+      })
+    );
+    const clientMessage =
+      status === 404
+        ? "Stripe test checkout session not found."
+        : status === 400
+          ? "Invalid Stripe test checkout session request."
+          : "Unable to verify Stripe test checkout session right now. Please try again shortly.";
     throw new UpstreamHttpError(
       status,
-      data?.error?.message || `Stripe session lookup failed (HTTP ${res.status})`,
+      clientMessage,
       status === 404 ? "not_found" : "stripe_lookup_failed"
     );
   }

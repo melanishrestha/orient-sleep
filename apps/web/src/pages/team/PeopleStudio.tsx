@@ -85,15 +85,25 @@ export function PeopleStudio({
   };
 
   const selectedLead = xray ? hotLeads.find((l) => l.email === xray.email) ?? null : null;
-  const remState = selectedLead ? (sentOverrides[selectedLead.email] ?? selectedLead.reminder_status) : null;
+  const isSyntheticXray = Boolean(xray && (scope === 'synthetic' || xray.is_synthetic));
+  const hasReminderJob = Boolean(
+    xray?.email_jobs.some((j) => j.job_type === 'reminder_48h' && j.status !== 'failed')
+  );
+  const overrideState = xray ? (sentOverrides[xray.email] ?? null) : null;
+  const leadRemState = selectedLead?.reminder_status ?? null;
+  const reminderAlreadyHandled =
+    hasReminderJob ||
+    (overrideState !== null && overrideState !== 'failed') ||
+    (leadRemState !== null && leadRemState !== 'opted_in' && leadRemState !== 'failed');
   const canSendReminder = Boolean(
     scope === 'real' &&
       xray &&
+      !xray.is_synthetic &&
+      xray.offer &&
       !xray.order &&
       !xray.unsubscribed_at &&
       xray.reminder_opt_in &&
-      remState !== 'sent' &&
-      remState !== 'preview'
+      !reminderAlreadyHandled
   );
 
   const maxLatency = Math.max(
@@ -140,12 +150,16 @@ export function PeopleStudio({
             />
           ) : (
             calibration && (
-              <div className="ci-cal-strip mono">
+              <div
+                className="ci-cal-strip mono"
+                style={{ flexWrap: 'wrap', gap: '2px 8px' }}
+                title="5-fold CV calibration of the base L2 logistic model (before live behavioral boosts)"
+              >
                 <span>
-                  {calibration.method === 'l2_logistic_cv5' ? 'L2 CV5' : 'Prior'}
+                  {calibration.method.startsWith('l2_logistic_cv') ? 'L2 CV5 (base)' : 'Prior'}
                 </span>
                 <span>
-                  {calibration.method === 'l2_logistic_cv5'
+                  {calibration.method.startsWith('l2_logistic_cv')
                     ? `AUC ${calibration.roc_auc.toFixed(3)} · Brier ${calibration.brier_score.toFixed(3)} · ECE ${calibration.ece.toFixed(3)}`
                     : `n=${calibration.sample_n}`}
                 </span>
@@ -177,6 +191,11 @@ export function PeopleStudio({
                     <div className="ci-person-top">
                       <span className="ci-person-rank mono">#{idx + 1}</span>
                       <strong className="ci-person-email">{lead.email}</strong>
+                      {(scope === 'synthetic' || lead.is_synthetic) && (
+                        <span className="ci-pill ci-pill-amber" title="Simulated synthetic visitor">
+                          FAKE
+                        </span>
+                      )}
                       <span className="ci-prob-num mono">{fmtPct(lead.buy_probability)}</span>
                     </div>
                     <div className="ci-prob-track">
@@ -215,6 +234,11 @@ export function PeopleStudio({
               >
                 <div className="ci-person-top">
                   <strong className="ci-person-email">{v.email}</strong>
+                  {(scope === 'synthetic' || v.is_synthetic) && (
+                    <span className="ci-pill ci-pill-amber" title="Simulated synthetic visitor">
+                      FAKE
+                    </span>
+                  )}
                   <span className={`ci-pill ${v.purchased ? 'ci-pill-green' : v.unsubscribed ? 'ci-pill-red' : 'ci-pill-neutral'}`}>
                     {v.purchased ? 'Paid' : v.unsubscribed ? 'Unsub' : `-$${v.discount_cents / 100}`}
                   </span>
@@ -251,6 +275,11 @@ export function PeopleStudio({
                 <div style={{ minWidth: 0 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <h2 className="ci-xray-email">{xray.email}</h2>
+                    {isSyntheticXray && (
+                      <span className="ci-pill ci-pill-amber" title="Simulated synthetic visitor">
+                        FAKE
+                      </span>
+                    )}
                     <span className={`ci-pill ${xray.order ? 'ci-pill-green' : xray.unsubscribed_at ? 'ci-pill-red' : 'ci-pill-neutral'}`}>
                       {xray.order ? `Paid ${fmtUsd(xray.order.net_cents)}` : xray.unsubscribed_at ? 'Unsubscribed' : 'Unpurchased'}
                     </span>
@@ -263,6 +292,15 @@ export function PeopleStudio({
                   <p className="ci-card-sub mono" style={{ marginTop: 4 }}>
                     {xray.visitor_id || '—'} · {xray.person_id} · first seen {fmtTime(xray.created_at)}
                   </p>
+                  {selectedLead && selectedLead.reasons.length > 0 && (
+                    <div className="ci-chips" style={{ marginTop: 8 }}>
+                      {selectedLead.reasons.map((r, idx) => (
+                        <span key={`${r.label}-${idx}`} className="ci-tag ci-tag-soft">
+                          {r.delta_pp >= 0 ? `+${r.delta_pp.toFixed(0)}pp` : `${r.delta_pp.toFixed(0)}pp`} {r.label}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {canSendReminder && (

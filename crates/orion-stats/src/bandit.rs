@@ -12,6 +12,16 @@ use std::collections::BTreeMap;
 pub const PRIOR_ALPHA: f64 = 1.0;
 pub const PRIOR_BETA: f64 = 7.0;
 
+/// Default Monte Carlo draw count for Thompson-Sampling win-probability estimation
+/// (cached on `BanditPolicy` in `default_prior`/`refit_from_observations`, used by
+/// `thompson_win_probabilities` and `assign_discount_for_context` cache-miss fallback).
+/// `4,000` draws lowers Monte Carlo SE by `sqrt(10) ≈ 3.16x` (max SE `<= 0.0079`) vs `400`
+/// while keeping zero per-decision overhead when cached.
+pub const THOMPSON_MC_DRAWS: usize = 4_000;
+
+/// Lighter draw count for the uncached Phase 1 `assign_discount` API (no `BanditPolicy` cache).
+const UNCACHED_LEGACY_MC_DRAWS: usize = 400;
+
 /// Profit-neutral weak Beta prior (`alpha + beta = 8.0`) per discount tier.
 /// Each tier starts at identical prior expected net contribution (`110¢`):
 /// - `$3` off ($11 margin): Beta(0.8, 7.2) -> 10.0% * 1100¢ = 110¢
@@ -190,9 +200,11 @@ impl BetaArm {
         }
     }
 
-    /// Exact signed unit margin in cents (`list - COGS - discount`).
+    /// Exact signed unit margin in cents (`list - COGS - discount`), saturating on `i64` overflow.
     pub fn margin_cents(&self) -> f64 {
-        (TEST_PRICE_CENTS - ESTIMATED_COGS_CENTS - self.discount_cents) as f64
+        TEST_PRICE_CENTS
+            .saturating_sub(ESTIMATED_COGS_CENTS)
+            .saturating_sub(self.discount_cents) as f64
     }
 
     pub fn expected_net_contribution_cents(&self) -> f64 {
@@ -232,7 +244,7 @@ pub struct BanditPolicy {
 }
 
 impl BanditPolicy {
-    pub fn default_prior(policy_version: &str) -> Self {
+    fn default_prior_uncached(policy_version: &str) -> Self {
         let mut arms = BTreeMap::new();
         for &seg in SegmentKey::all() {
             let tier_arms = DISCOUNT_TIERS_CENTS
@@ -241,13 +253,17 @@ impl BanditPolicy {
                 .collect();
             arms.insert(seg, tier_arms);
         }
-        let mut policy = Self {
+        Self {
             policy_version: policy_version.to_string(),
             prior_alpha: PRIOR_ALPHA,
             prior_beta: PRIOR_BETA,
             arms,
             win_probs_cache: BTreeMap::new(),
-        };
+        }
+    }
+
+    pub fn default_prior(policy_version: &str) -> Self {
+        let mut policy = Self::default_prior_uncached(policy_version);
         policy.rebuild_win_probs_cache();
         policy
     }
@@ -291,10 +307,14 @@ pub struct PolicySegmentAllocation {
     pub total_observations: usize,
 }
 
-/// Deterministic Monte Carlo estimate of Thompson-Sampling win probabilities
-/// across eligible `arms` (`is_valid_discount_tier`), optimizing
-/// `theta_d * (TEST_PRICE_CENTS - ESTIMATED_COGS_CENTS - d)`.
+/// Deterministic Monte Carlo estimate (`THOMPSON_MC_DRAWS = 4,000` draws) of
+/// Thompson-Sampling win probabilities across eligible `arms` (`is_valid_discount_tier`),
+/// optimizing `theta_d * (TEST_PRICE_CENTS - ESTIMATED_COGS_CENTS - d)`.
 pub fn thompson_win_probabilities(arms: &[BetaArm]) -> BTreeMap<i64, f64> {
+    thompson_win_probabilities_with_draws(arms, THOMPSON_MC_DRAWS)
+}
+
+fn thompson_win_probabilities_with_draws(arms: &[BetaArm], n_draws: usize) -> BTreeMap<i64, f64> {
     let mut probs = BTreeMap::new();
     let eligible: Vec<&BetaArm> = arms.iter().filter(|a| a.is_eligible()).collect();
     if eligible.is_empty() {
@@ -313,10 +333,10 @@ pub fn thompson_win_probabilities(arms: &[BetaArm]) -> BTreeMap<i64, f64> {
         seed ^= arm.beta.to_bits().rotate_right(7);
     }
     let mut mc_rng = StdRng::seed_from_u64(seed);
-    let n_draws = 400_usize;
+    let draws = n_draws.max(1);
     let mut wins = vec![0_usize; eligible.len()];
 
-    for _ in 0..n_draws {
+    for _ in 0..draws {
         let mut best_idx = 0;
         let mut best_ev = f64::NEG_INFINITY;
         for (i, arm) in eligible.iter().enumerate() {
@@ -335,8 +355,12 @@ pub fn thompson_win_probabilities(arms: &[BetaArm]) -> BTreeMap<i64, f64> {
             probs.insert(arm.discount_cents, 0.0);
         }
     }
-    for (i, arm) in eligible.iter().enumerate() {
-        probs.insert(arm.discount_cents, wins[i] as f64 / n_draws as f64);
+    for (arm, win_count) in eligible.into_iter().zip(wins) {
+        *probs.entry(arm.discount_cents).or_insert(0.0) += win_count as f64;
+    }
+    let denom = draws as f64;
+    for prob in probs.values_mut() {
+        *prob /= denom;
     }
     probs
 }
@@ -358,6 +382,7 @@ pub fn assign_discount_for_context<R: Rng>(
         policy.cached_win_probs(segment),
         &policy.policy_version,
         segment,
+        THOMPSON_MC_DRAWS,
     )
 }
 
@@ -373,6 +398,7 @@ pub fn assign_discount<R: Rng>(
         None,
         policy_version,
         SegmentKey::SkepticalComparing,
+        UNCACHED_LEGACY_MC_DRAWS,
     )
 }
 
@@ -382,17 +408,13 @@ fn assign_discount_with_segment<R: Rng>(
     cached_win_probs: Option<&BTreeMap<i64, f64>>,
     policy_version: &str,
     segment: SegmentKey,
+    fallback_mc_draws: usize,
 ) -> AssignmentDecision {
     let n_tiers = DISCOUNT_TIERS_CENTS.len() as f64;
     let uniform_prob = 1.0 / n_tiers;
 
-    // Oneshot protection: underwater discount arms are never eligible for holdout or bandit selection.
-    let eligible: Vec<&BetaArm> = segment_posteriors
-        .iter()
-        .filter(|a| a.is_eligible())
-        .collect();
-
-    // 30% pure uniform random holdout for unbiased causal inference & intent leaderboard
+    // 30% pure uniform random holdout for unbiased causal inference & intent leaderboard.
+    // Checked before allocating `eligible` so holdout draws do zero extra heap allocation.
     if rng.gen::<f64>() < RANDOM_HOLDOUT_PROB {
         let idx = rng.gen_range(0..DISCOUNT_TIERS_CENTS.len());
         return AssignmentDecision {
@@ -405,11 +427,19 @@ fn assign_discount_with_segment<R: Rng>(
         };
     }
 
+    // Oneshot protection: underwater discount arms are never eligible for bandit selection
+    // (random holdout already draws exclusively from `DISCOUNT_TIERS_CENTS`).
+    let eligible: Vec<&BetaArm> = segment_posteriors
+        .iter()
+        .filter(|a| a.is_eligible())
+        .collect();
+
     let computed_probs;
     let win_probs: &BTreeMap<i64, f64> = match cached_win_probs {
         Some(c) => c,
         None => {
-            computed_probs = thompson_win_probabilities(segment_posteriors);
+            computed_probs =
+                thompson_win_probabilities_with_draws(segment_posteriors, fallback_mc_draws);
             &computed_probs
         }
     };
@@ -466,7 +496,7 @@ fn assign_discount_with_segment<R: Rng>(
 /// Refit Beta posteriors across all `(SegmentKey, discount_cents)` arms from mature 7-day observations:
 /// `alpha = prior_alpha + conversions`, `beta = prior_beta + non_conversions`.
 pub fn refit_from_observations(obs: &[OfferObservation], next_version: &str) -> BanditPolicy {
-    let mut policy = BanditPolicy::default_prior(next_version);
+    let mut policy = BanditPolicy::default_prior_uncached(next_version);
     for o in obs {
         if let Some(arms) = policy.arms.get_mut(&o.segment) {
             if let Some(arm) = arms
@@ -490,7 +520,14 @@ pub fn policy_allocation_summary(policy: &BanditPolicy) -> Vec<PolicySegmentAllo
     let mut out = Vec::with_capacity(SegmentKey::all().len());
     for &seg in SegmentKey::all() {
         let arms = policy.arms_for(seg);
-        let raw_win_probs = thompson_win_probabilities(arms);
+        let computed_probs;
+        let raw_win_probs: &BTreeMap<i64, f64> = match policy.cached_win_probs(seg) {
+            Some(c) => c,
+            None => {
+                computed_probs = thompson_win_probabilities(arms);
+                &computed_probs
+            }
+        };
         let n_tiers = DISCOUNT_TIERS_CENTS.len() as f64;
         let uniform = 1.0 / n_tiers;
 
@@ -514,7 +551,7 @@ pub fn policy_allocation_summary(policy: &BanditPolicy) -> Vec<PolicySegmentAllo
 
             let (pa, pb) = prior_for_discount(arm.discount_cents);
             let obs_n = ((arm.alpha - pa) + (arm.beta - pb)).max(0.0).round() as usize;
-            total_obs += obs_n;
+            total_obs = total_obs.saturating_add(obs_n);
 
             if ev > best_ev {
                 best_ev = ev;
@@ -535,4 +572,164 @@ pub fn policy_allocation_summary(policy: &BanditPolicy) -> Vec<PolicySegmentAllo
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_win_probs_match_4000_draw_thompson_estimate() {
+        let prior = BanditPolicy::default_prior("v1-test");
+        for &seg in SegmentKey::all() {
+            let expected = thompson_win_probabilities(prior.arms_for(seg));
+            assert_eq!(prior.cached_win_probs(seg), Some(&expected));
+            let total: f64 = expected.values().sum();
+            assert!((total - 1.0).abs() < 1e-9);
+            for &p in expected.values() {
+                let scaled = p * (THOMPSON_MC_DRAWS as f64);
+                assert!((scaled - scaled.round()).abs() < 1e-9);
+            }
+        }
+
+        let obs = [
+            OfferObservation {
+                segment: SegmentKey::HighIntentLowFriction,
+                discount_cents: 300,
+                converted_7d: true,
+            },
+            OfferObservation {
+                segment: SegmentKey::HighIntentLowFriction,
+                discount_cents: 1000,
+                converted_7d: false,
+            },
+        ];
+        let refit = refit_from_observations(&obs, "v2-test");
+        for &seg in SegmentKey::all() {
+            let expected = thompson_win_probabilities(refit.arms_for(seg));
+            assert_eq!(refit.cached_win_probs(seg), Some(&expected));
+        }
+    }
+
+    #[test]
+    fn margin_cents_and_total_observations_saturate_without_overflow() {
+        let min_arm = BetaArm {
+            discount_cents: i64::MIN,
+            alpha: 1.0,
+            beta: 1.0,
+        };
+        let min_margin = min_arm.margin_cents();
+        assert!(min_margin.is_finite());
+        assert_eq!(min_margin.to_bits(), (i64::MAX as f64).to_bits());
+
+        let max_arm = BetaArm {
+            discount_cents: i64::MAX,
+            alpha: 1.0,
+            beta: 1.0,
+        };
+        assert!(max_arm.margin_cents().is_finite() && max_arm.margin_cents() < 0.0);
+
+        assert!((BetaArm::new_prior(300).margin_cents() - 1100.0).abs() < 1e-9);
+        assert!((BetaArm::new_prior(600).margin_cents() - 800.0).abs() < 1e-9);
+        assert!((BetaArm::new_prior(1000).margin_cents() - 400.0).abs() < 1e-9);
+
+        let mut policy = BanditPolicy::default_prior("v-sat");
+        if let Some(arms) = policy.arms.get_mut(&SegmentKey::HighIntentLowFriction) {
+            for arm in arms {
+                arm.alpha = (usize::MAX as f64) * 2.0;
+                arm.beta = 10.0;
+            }
+        }
+        let summary = policy_allocation_summary(&policy);
+        let high_intent = summary
+            .iter()
+            .find(|row| row.segment == SegmentKey::HighIntentLowFriction);
+        assert_eq!(
+            high_intent.map(|row| row.total_observations),
+            Some(usize::MAX)
+        );
+    }
+
+    #[test]
+    fn thompson_win_probabilities_sums_duplicate_discount_tiers() {
+        let duplicate_arms = [
+            BetaArm {
+                discount_cents: 300,
+                alpha: 15.0,
+                beta: 35.0,
+            },
+            BetaArm {
+                discount_cents: 300,
+                alpha: 15.0,
+                beta: 35.0,
+            },
+            BetaArm {
+                discount_cents: 600,
+                alpha: 18.0,
+                beta: 32.0,
+            },
+            BetaArm {
+                discount_cents: 1500,
+                alpha: 500.0,
+                beta: 1.0,
+            },
+        ];
+
+        let probs = thompson_win_probabilities(&duplicate_arms);
+        assert_eq!(probs.len(), 3);
+        let p_300 = probs.get(&300).copied().unwrap_or(-1.0);
+        let p_600 = probs.get(&600).copied().unwrap_or(-1.0);
+        let p_1500 = probs.get(&1500).copied().unwrap_or(-1.0);
+        assert!(p_300 > 0.0 && p_300 <= 1.0);
+        assert!((0.0..=1.0).contains(&p_600));
+        assert!(p_1500.abs() < 1e-12);
+        let total: f64 = probs.values().sum();
+        assert!((total - 1.0).abs() < 1e-9);
+
+        let same_tier_only = [
+            BetaArm {
+                discount_cents: 600,
+                alpha: 12.0,
+                beta: 28.0,
+            },
+            BetaArm {
+                discount_cents: 600,
+                alpha: 12.0,
+                beta: 28.0,
+            },
+        ];
+        let same_probs = thompson_win_probabilities(&same_tier_only);
+        assert_eq!(same_probs.len(), 1);
+        let p_only = same_probs.get(&600).copied().unwrap_or(-1.0);
+        assert!((p_only - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn assign_discount_for_context_holdout_and_bandit_preserve_invariants() {
+        let policy = BanditPolicy::default_prior("v-ctx");
+        let answers: BTreeMap<usize, usize> = BTreeMap::from([(2, 1), (4, 1), (5, 0), (6, 0)]);
+        let mut rng = StdRng::seed_from_u64(0xC05E_AE20_2612);
+        let mut holdout = 0_usize;
+        let mut bandit = 0_usize;
+        let expected_holdout_p = 1.0 / (DISCOUNT_TIERS_CENTS.len() as f64);
+        for _ in 0..500 {
+            let decision = assign_discount_for_context(&mut rng, &policy, &answers);
+            assert!(is_valid_discount_tier(decision.discount_cents));
+            assert!(
+                decision.propensity_score.is_finite()
+                    && decision.propensity_score > 0.0
+                    && decision.propensity_score <= 1.0
+            );
+            assert_eq!(decision.segment, SegmentKey::PriceSensitiveReady);
+            if decision.arm == "random_holdout" {
+                holdout += 1;
+                assert!(decision.is_exploration);
+                assert!((decision.propensity_score - expected_holdout_p).abs() < 1e-12);
+            } else {
+                assert_eq!(decision.arm, "bandit");
+                bandit += 1;
+            }
+        }
+        assert!(holdout > 80 && bandit > 250);
+    }
 }

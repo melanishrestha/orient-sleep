@@ -1,5 +1,10 @@
 import { useId } from 'react';
+import type { CSSProperties } from 'react';
 import '../styles/consumer.css';
+
+const TABULAR_NUMS_STYLE: CSSProperties = {
+  fontVariantNumeric: 'tabular-nums',
+};
 
 export type ThermalCurveProfile =
   | 'hero'
@@ -142,29 +147,34 @@ export function ThermalCurveSvg({
   const windowGradId = `os-win-${uid}`;
   const glowId = `os-glow-${uid}`;
 
-  const gridStroke = isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(20, 23, 28, 0.09)';
-  const axisText = isDark ? 'rgba(242, 239, 233, 0.72)' : 'rgba(62, 69, 82, 0.86)';
+  const gridStroke = isDark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(10, 10, 10, 0.09)';
+  const axisText = isDark ? 'rgba(247, 247, 247, 0.78)' : '#44444b';
+  const headerMutedText = isDark ? 'rgba(247, 247, 247, 0.72)' : '#44444b';
   const bandFill = isDark ? 'rgba(74, 139, 199, 0.11)' : 'rgba(74, 139, 199, 0.08)';
-  const bandLabelFill = isDark ? 'rgba(139, 191, 238, 0.62)' : 'rgba(44, 107, 166, 0.72)';
-  const idealStroke = isDark ? 'rgba(74, 139, 199, 0.5)' : 'rgba(74, 139, 199, 0.56)';
-  const calloutFill = isDark ? '#1a222d' : '#ffffff';
-  const calloutStroke = 'rgba(212, 126, 82, 0.65)';
-  const calloutTextColor = isDark ? '#f7f5f0' : '#14171c';
+  const bandLabelFill = isDark ? 'rgba(154, 204, 245, 0.84)' : '#284f83';
+  const idealStroke = isDark ? 'rgba(108, 168, 224, 0.56)' : 'rgba(40, 79, 131, 0.52)';
+  const calloutFill = isDark ? '#141821' : '#ffffff';
+  const calloutStroke = isDark ? 'rgba(224, 134, 89, 0.75)' : 'rgba(168, 74, 28, 0.58)';
+  const calloutTextColor = isDark ? '#f7f7f7' : '#0a0a0a';
+  const guideStroke = isDark ? 'rgba(224, 134, 89, 0.55)' : 'rgba(168, 74, 28, 0.45)';
+  const markerRingStroke = isDark ? '#0b0d12' : '#ffffff';
+  const metricTextColor = isDark ? '#e08659' : 'var(--accent-ember)';
 
   // Align the warm ember gradient stop dynamically to the actual disruption hour
   const peakPct = Math.max(14, Math.min(86, Math.round(((spec.markerX - 48) / 368) * 100)));
   const prePeakPct = Math.max(4, peakPct - 18);
   const postPeakPct = Math.min(96, peakPct + 20);
 
-  const labelBoxWidth = 68;
+  const labelBoxWidth = 72;
+  const labelBoxHeight = 22;
   const labelBoxX =
     spec.calloutAlign === 'right'
       ? Math.min(spec.markerX + 14, 416 - labelBoxWidth)
       : Math.max(spec.markerX - labelBoxWidth - 14, 52);
-  const labelBoxY = Math.max(spec.markerY - 30, 16);
+  const labelBoxY = Math.max(spec.markerY - 32, 16);
   const stemStartX =
     spec.calloutAlign === 'right' ? labelBoxX : labelBoxX + labelBoxWidth;
-  const stemStartY = labelBoxY + 10;
+  const stemStartY = labelBoxY + labelBoxHeight / 2;
 
   return (
     <div
@@ -173,14 +183,16 @@ export function ThermalCurveSvg({
       aria-label={`Overnight core-proxy temperature curve from 10 PM to 6 AM showing ${spec.annotation}`}
     >
       <div className="os-curve-header">
-        <span className="os-curve-title">{spec.title}</span>
-        <span className="os-curve-legend">
+        <span className="os-curve-title" style={{ color: headerMutedText }}>
+          {spec.title}
+        </span>
+        <span className="os-curve-legend" style={{ color: headerMutedText }}>
           <span className="os-curve-legend-item">
-            <span className="os-curve-swatch-actual" />
+            <span className="os-curve-swatch-actual" aria-hidden="true" />
             Core-proxy
           </span>
           <span className="os-curve-legend-item">
-            <span className="os-curve-swatch-ideal" />
+            <span className="os-curve-swatch-ideal" aria-hidden="true" />
             Ideal -1°C
           </span>
         </span>
@@ -231,11 +243,12 @@ export function ThermalCurveSvg({
         />
         <text
           x="56"
-          y="151"
+          y="151.5"
           textAnchor="start"
           fill={bandLabelFill}
-          fontSize="8"
+          fontSize="8.5"
           fontFamily="var(--font-mono)"
+          fontWeight="500"
           letterSpacing="0.09em"
         >
           DEEP COOLING ZONE
@@ -260,21 +273,25 @@ export function ThermalCurveSvg({
         {/* Y-axis temperature reference labels */}
         <text
           x="40"
-          y="67"
+          y="67.5"
           textAnchor="end"
           fill={axisText}
-          fontSize="9.5"
+          fontSize="10"
           fontFamily="var(--font-mono)"
+          fontWeight="500"
+          style={TABULAR_NUMS_STYLE}
         >
           Base
         </text>
         <text
           x="40"
-          y="145"
+          y="145.5"
           textAnchor="end"
           fill={axisText}
-          fontSize="9.5"
+          fontSize="10"
           fontFamily="var(--font-mono)"
+          fontWeight="500"
+          style={TABULAR_NUMS_STYLE}
         >
           -1.0°
         </text>
@@ -311,7 +328,7 @@ export function ThermalCurveSvg({
           y1={spec.markerY + 6}
           x2={spec.markerX}
           y2="164"
-          stroke="rgba(212, 126, 82, 0.5)"
+          stroke={guideStroke}
           strokeWidth="1"
           strokeDasharray="2 3"
         />
@@ -322,7 +339,7 @@ export function ThermalCurveSvg({
           y1={stemStartY}
           x2={spec.markerX}
           y2={spec.markerY}
-          stroke="rgba(212, 126, 82, 0.45)"
+          stroke={guideStroke}
           strokeWidth="1"
         />
 
@@ -339,7 +356,7 @@ export function ThermalCurveSvg({
           cy={spec.markerY}
           r="4.6"
           fill="#E08659"
-          stroke={isDark ? '#0D1117' : '#FFFFFF'}
+          stroke={markerRingStroke}
           strokeWidth="1.8"
           filter={`url(#${glowId})`}
         />
@@ -350,20 +367,22 @@ export function ThermalCurveSvg({
             x={labelBoxX}
             y={labelBoxY}
             width={labelBoxWidth}
-            height="20"
-            rx="10"
+            height={labelBoxHeight}
+            rx={labelBoxHeight / 2}
             fill={calloutFill}
             stroke={calloutStroke}
             strokeWidth="1"
           />
           <text
             x={labelBoxX + labelBoxWidth / 2}
-            y={labelBoxY + 13}
+            y={labelBoxY + 14.5}
             textAnchor="middle"
             fill={calloutTextColor}
-            fontSize="9.5"
+            fontSize="10"
             fontFamily="var(--font-mono)"
             fontWeight="600"
+            letterSpacing="0.01em"
+            style={TABULAR_NUMS_STYLE}
           >
             {spec.calloutText}
           </text>
@@ -387,6 +406,8 @@ export function ThermalCurveSvg({
               fill={axisText}
               fontSize="10"
               fontFamily="var(--font-mono)"
+              fontWeight="500"
+              style={TABULAR_NUMS_STYLE}
             >
               {tick.label}
             </text>
@@ -395,11 +416,19 @@ export function ThermalCurveSvg({
       </svg>
 
       <div className="os-curve-callout">
-        <span className="os-curve-badge">
+        <span
+          className="os-curve-badge"
+          style={{ color: calloutTextColor, ...TABULAR_NUMS_STYLE }}
+        >
           <span className="os-curve-badge-dot" aria-hidden="true" />
           {spec.annotation}
         </span>
-        <span className="os-curve-metric">{spec.metric}</span>
+        <span
+          className="os-curve-metric"
+          style={{ color: metricTextColor, ...TABULAR_NUMS_STYLE }}
+        >
+          {spec.metric}
+        </span>
       </div>
     </div>
   );

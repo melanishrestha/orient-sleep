@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import type { OfferSummary, SleepBrief } from '../api/types';
-import { ThermalCurveSvg } from '../components/ThermalCurveSvg';
+import type { OfferSummary, QuizResultResponse, SleepBrief } from '../api/types';
+import { PersonalSleepProfileChart } from '../components/PersonalSleepProfileChart';
 import '../styles/consumer.css';
+import '../styles/result-visual.css';
 
 declare global {
   interface Window {
@@ -14,6 +15,7 @@ declare global {
           sitekey: string;
           action?: string;
           theme?: 'light' | 'dark' | 'auto';
+          size?: 'normal' | 'compact' | 'flexible';
           callback?: (token: string) => void;
           'expired-callback'?: () => void;
           'error-callback'?: () => void;
@@ -59,6 +61,8 @@ interface ClaimApiResponse {
 const STORAGE_KEYS = {
   attemptId: 'orient_sleep_attempt_id',
   brief: 'orient_sleep_brief',
+  answers: 'orient_sleep_answers',
+  branchKey: 'orient_sleep_branch_key',
   email: 'orient_sleep_email',
   offer: 'orient_sleep_offer',
 };
@@ -67,6 +71,47 @@ function loadStoredBrief(): SleepBrief | null {
   try {
     const raw = sessionStorage.getItem(STORAGE_KEYS.brief);
     return raw ? (JSON.parse(raw) as SleepBrief) : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeAnswersMap(raw: unknown): Record<number, number> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const out: Record<number, number> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const idx = Number(k);
+    if (
+      Number.isInteger(idx) &&
+      idx >= 0 &&
+      typeof v === 'number' &&
+      Number.isFinite(v)
+    ) {
+      out[idx] = v;
+      count += 1;
+    }
+  }
+  return count > 0 ? out : null;
+}
+
+function loadStoredAnswers(): Record<number, number> | null {
+  try {
+    const raw = sessionStorage.getItem(STORAGE_KEYS.answers);
+    if (!raw) return null;
+    return normalizeAnswersMap(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+function loadStoredBranchKey(): string | null {
+  try {
+    const raw = sessionStorage.getItem(STORAGE_KEYS.branchKey);
+    const trimmed = raw?.trim();
+    return trimmed ? trimmed : null;
   } catch {
     return null;
   }
@@ -103,6 +148,10 @@ export function ResultPage() {
   const navigate = useNavigate();
 
   const [brief, setBrief] = useState<SleepBrief | null>(loadStoredBrief);
+  const [answers, setAnswers] = useState<Record<number, number> | null>(
+    loadStoredAnswers
+  );
+  const [branchKey, setBranchKey] = useState<string | null>(loadStoredBranchKey);
   const [loadingBrief, setLoadingBrief] = useState(false);
   const [briefError, setBriefError] = useState<string | null>(null);
 
@@ -149,6 +198,7 @@ export function ResultPage() {
         sitekey: turnstileSiteKey,
         action: 'offer_claim',
         theme: 'light',
+        size: 'flexible',
         callback: (token: string) => {
           if (!cancelled) setTurnstileToken(token);
         },
@@ -211,11 +261,37 @@ export function ResultPage() {
         if (!res.ok) {
           throw new Error(`Could not load your Sleep Brief (${res.status})`);
         }
-        const data = (await res.json()) as SleepBrief | { brief: SleepBrief };
-        const resolved = 'brief' in data && data.brief ? data.brief : (data as SleepBrief);
+        const data = (await res.json()) as SleepBrief | QuizResultResponse;
+        let resolvedBrief: SleepBrief;
+        let resolvedAnswers: Record<number, number> | null = null;
+        let resolvedBranchKey: string | null = null;
+
+        if ('brief' in data) {
+          resolvedBrief = data.brief;
+          resolvedAnswers = normalizeAnswersMap(data.answers);
+          const trimmedBranch =
+            typeof data.branch_key === 'string' ? data.branch_key.trim() : '';
+          if (trimmedBranch) {
+            resolvedBranchKey = trimmedBranch;
+          }
+        } else {
+          resolvedBrief = data;
+        }
+
         if (!cancelled) {
-          setBrief(resolved);
-          sessionStorage.setItem(STORAGE_KEYS.brief, JSON.stringify(resolved));
+          setBrief(resolvedBrief);
+          sessionStorage.setItem(STORAGE_KEYS.brief, JSON.stringify(resolvedBrief));
+          if (resolvedAnswers) {
+            setAnswers(resolvedAnswers);
+            sessionStorage.setItem(
+              STORAGE_KEYS.answers,
+              JSON.stringify(resolvedAnswers)
+            );
+          }
+          if (resolvedBranchKey) {
+            setBranchKey(resolvedBranchKey);
+            sessionStorage.setItem(STORAGE_KEYS.branchKey, resolvedBranchKey);
+          }
         }
       })
       .catch((err) => {
@@ -316,13 +392,16 @@ export function ResultPage() {
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
           <Link to="/" className="os-brand-mark">
-            <span className="os-brand-dot" aria-hidden="true" />
-            <span className="os-brand-name">Orient Sleep</span>
-            <span className="os-brand-sep"> · </span>
-            <span className="os-brand-sub">Your Sleep Brief</span>
+            <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
+              <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
+              <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
+            </svg>
+            <span className="cos-wordmark">orient</span>
+            <span className="os-brand-sep" aria-hidden="true"> · </span>
+            <span className="os-brand-sub">Sleep Summary</span>
           </Link>
           <Link to="/quiz" className="os-team-link">
-            Review Audit
+            Review Quiz
           </Link>
         </div>
       </header>
@@ -330,15 +409,15 @@ export function ResultPage() {
       <main className="os-container-brief">
         {loadingBrief && (
           <div className="os-surface-card" style={{ textAlign: 'center' }}>
-            <p className="os-eyebrow">RETRIEVING YOUR SLEEP BRIEF…</p>
+            <p className="os-eyebrow">LOADING YOUR SUMMARY…</p>
           </div>
         )}
 
         {!loadingBrief && !brief && (
           <div className="os-surface-card">
-            <p className="os-eyebrow">NIGHT AUDIT REQUIRED</p>
+            <p className="os-eyebrow">QUIZ REQUIRED</p>
             <h1 className="os-serif-md">
-              Take the 45-second Night Audit to generate your Sleep Brief.
+              Take the 45-second quiz to see your sleep summary.
             </h1>
             {briefError && (
               <div className="os-banner os-banner-error" role="alert">
@@ -346,83 +425,77 @@ export function ResultPage() {
               </div>
             )}
             <Link to="/quiz" className="os-btn-primary">
-              Start the 45-Second Night Audit →
+              Start the 45-Second Quiz →
             </Link>
           </div>
         )}
 
         {brief && (
           <>
-            {/* Top half: Midnight Obsidian Glass Sleep Brief Card */}
-            <article className="os-brief-card">
-              <div className="os-brief-badges">
-                <span className="os-science-badge">
-                  Tailored to your night · Non-diagnostic
+            {/* Top half: Pure-white Cosene Diagnostic Sheet */}
+            <article className="rp-sheet">
+              <div className="rp-top-bar">
+                <span className="rp-eyebrow">
+                  YOUR SLEEP PROFILE · NON-DIAGNOSTIC
                 </span>
-                <span className="os-eyebrow os-eyebrow-dark">
-                  SLEEP PROFILE
-                </span>
-              </div>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <h1
-                  className="os-serif-lg"
-                  style={{ color: 'var(--ink-on-dark)' }}
+                <span
+                  className={`rp-ai-pill ${
+                    brief.result_source === 'claude' ? 'is-claude' : 'is-fallback'
+                  }`}
                 >
-                  {brief.headline}
-                </h1>
-                <p className="os-brief-summary">{brief.pattern_summary}</p>
+                  <span className="rp-ai-dot" aria-hidden="true" />
+                  {brief.result_source === 'claude'
+                    ? 'Claude AI · 7 answers'
+                    : 'Pattern Match · 7 answers'}
+                </span>
               </div>
 
-              <ThermalCurveSvg profile={brief.curve_profile} theme="dark" />
-
-              <div className="os-brief-block">
-                <h2 className="os-brief-block-title">
-                  Thermoregulation Physiology
-                </h2>
-                <p>{brief.physiology_insight}</p>
+              <div className="rp-head">
+                <h1 className="rp-title">{brief.headline}</h1>
+                <p className="rp-verdict">{brief.pattern_summary}</p>
               </div>
 
-              <div className="os-brief-block">
-                <h2 className="os-brief-block-title">
-                  What the 1-Night Thermal Patch Measures
-                </h2>
-                <p>{brief.patch_value}</p>
-              </div>
+              <PersonalSleepProfileChart
+                answers={answers}
+                branchKey={branchKey}
+                brief={brief}
+              />
 
-              <div className="os-brief-subgrid">
-                <div className="os-brief-tile">
-                  <span className="os-brief-tile-label">
-                    TONIGHT’S PROTOCOL
-                  </span>
-                  <p
-                    style={{
-                      margin: 0,
-                      fontSize: 14,
-                      lineHeight: 1.55,
-                      color: 'rgba(242, 239, 233, 0.88)',
-                    }}
-                  >
-                    {brief.tonight_experiment}
-                  </p>
+              <div className="rp-actions-grid">
+                <div className="rp-action-card">
+                  <span className="rp-action-label">TRY TONIGHT</span>
+                  <p className="rp-action-text">{brief.tonight_experiment}</p>
                 </div>
 
-                <div className="os-brief-tile os-brief-tile-ember">
-                  <span className="os-brief-tile-label">
-                    ASK YOUR ORIENT ADVISOR
-                  </span>
-                  <p className="os-brief-quote">“{brief.advisor_question}”</p>
+                <div className="rp-action-card is-accent">
+                  <span className="rp-action-label">ASK YOUR ADVISOR</span>
+                  <p className="rp-action-text">“{brief.advisor_question}”</p>
                 </div>
               </div>
+
+              <details className="rp-details">
+                <summary className="rp-details-summary">
+                  Why this happens &amp; what the $25 patch measures
+                </summary>
+                <div className="rp-details-body">
+                  <div className="rp-detail-block">
+                    <h3>Why this happens</h3>
+                    <p>{brief.physiology_insight}</p>
+                  </div>
+                  <div className="rp-detail-block">
+                    <h3>What the $25 patch measures</h3>
+                    <p>{brief.patch_value}</p>
+                  </div>
+                </div>
+              </details>
             </article>
 
             {/* Bottom half: Clean Email Gate Card */}
             <section className="os-surface-card" aria-labelledby="unlock-heading">
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <p className="os-eyebrow">PRIVATE NIGHT AUDIT CREDIT</p>
+                <p className="os-eyebrow">YOUR QUIZ CODE</p>
                 <h2 id="unlock-heading" className="os-serif-md">
-                  Unlock your personalized credit toward the $25 Sleep
-                  Disruption Test
+                  Get your code toward the $25 kit
                 </h2>
                 <p
                   style={{
@@ -432,8 +505,8 @@ export function ResultPage() {
                     lineHeight: 1.58,
                   }}
                 >
-                  Enter your email to reveal your single-use code immediately
-                  and keep a copy of your Sleep Brief in your inbox.
+                  Enter your email to unlock your single-use code right away and
+                  get a copy of your summary by email.
                 </p>
               </div>
 
@@ -483,8 +556,8 @@ export function ResultPage() {
                     onChange={(e) => setReminderOptIn(e.target.checked)}
                   />
                   <span>
-                    Send me one gentle reminder in 48 hours if I haven’t used my
-                    code — one-click unsubscribe anytime
+                    Send one reminder in 48 hours if I don’t use my code.
+                    Unsubscribe in one click.
                   </span>
                 </label>
 
@@ -521,9 +594,7 @@ export function ResultPage() {
                   className="os-btn-primary"
                   disabled={submitting}
                 >
-                  {submitting
-                    ? 'Unlocking your personal code…'
-                    : 'Unlock & Email My Code →'}
+                  {submitting ? 'Sending your code…' : 'Email My Code →'}
                 </button>
               </form>
             </section>

@@ -1,6 +1,6 @@
 use crate::bandit::{
-    policy_allocation_summary, refit_from_observations, BanditPolicy, OfferObservation,
-    PolicySegmentAllocation, SegmentKey,
+    policy_allocation_summary, refit_from_observations, thompson_win_probabilities, BanditPolicy,
+    BetaArm, OfferObservation, PolicySegmentAllocation, SegmentKey,
 };
 use crate::hot_leads::{score_hot_leads, train_hot_lead_model};
 use crate::{erfc_approx, srm_chi_square, wilson_95, SrmCheck};
@@ -382,11 +382,12 @@ pub fn compute_team_report(
     }
 
     // Helper closures for maturity and 7-day conversion
-    let is_mature = |offer: &RecordOffer| -> bool { now_ms - offer.offered_at >= SEVEN_DAYS_MS };
+    let is_mature =
+        |offer: &RecordOffer| -> bool { now_ms.saturating_sub(offer.offered_at) >= SEVEN_DAYS_MS };
     let converted_7d = |offer: &RecordOffer| -> Option<&RecordOrder> {
         let ord = order_by_offer.get(offer.offer_id.as_str()).copied()?;
         if ord.ordered_at >= offer.offered_at
-            && (ord.ordered_at - offer.offered_at) <= SEVEN_DAYS_MS
+            && ord.ordered_at.saturating_sub(offer.offered_at) <= SEVEN_DAYS_MS
         {
             Some(ord)
         } else {
@@ -438,11 +439,17 @@ pub fn compute_team_report(
     let quiz_completed = count_completed_attempts(exposures);
     let total_offers = offers.len();
     let total_orders = orders.len();
-    let total_net_revenue_cents: i64 = orders.iter().map(|o| o.net_paid_cents).sum();
-    let total_net_contribution_cents: i64 =
-        orders.iter().map(|o| o.net_paid_cents - o.cogs_cents).sum();
+    let total_net_revenue_cents: i64 = orders
+        .iter()
+        .fold(0_i64, |acc, o| acc.saturating_add(o.net_paid_cents));
+    let total_net_contribution_cents: i64 = orders.iter().fold(0_i64, |acc, o| {
+        acc.saturating_add(o.net_paid_cents.saturating_sub(o.cogs_cents))
+    });
     let avg_discount_cents = if total_offers > 0 {
-        offers.iter().map(|o| o.discount_cents).sum::<i64>() as f64 / total_offers as f64
+        offers
+            .iter()
+            .fold(0_i64, |acc, o| acc.saturating_add(o.discount_cents)) as f64
+            / total_offers as f64
     } else {
         0.0
     };
@@ -460,8 +467,10 @@ pub fn compute_team_report(
     } else {
         0.0
     };
-    let mature_net_contrib_cents = bandit_comparison.bandit.net_contribution_cents
-        + bandit_comparison.random_holdout.net_contribution_cents;
+    let mature_net_contrib_cents = bandit_comparison
+        .bandit
+        .net_contribution_cents
+        .saturating_add(bandit_comparison.random_holdout.net_contribution_cents);
     let net_contribution_per_claimant_cents = if mature_offers > 0 {
         mature_net_contrib_cents as f64 / mature_offers as f64
     } else if total_offers > 0 {
@@ -567,14 +576,15 @@ fn compute_arm_metrics<'a>(
         }
         if is_mature(o) {
             mature_offers += 1;
-            discount_sum_mature += o.discount_cents;
+            discount_sum_mature = discount_sum_mature.saturating_add(o.discount_cents);
             if let Some(pos) = tier_pos {
                 tier_counts_mature[pos] += 1;
             }
             if let Some(ord) = converted_7d(o) {
                 orders_7d += 1;
-                net_revenue_cents += ord.net_paid_cents;
-                net_contribution_cents += ord.net_paid_cents - ord.cogs_cents;
+                net_revenue_cents = net_revenue_cents.saturating_add(ord.net_paid_cents);
+                net_contribution_cents = net_contribution_cents
+                    .saturating_add(ord.net_paid_cents.saturating_sub(ord.cogs_cents));
             }
         }
     }
@@ -589,8 +599,7 @@ fn compute_arm_metrics<'a>(
         let sum: i64 = offers
             .iter()
             .filter(|o| o.arm == arm_name)
-            .map(|o| o.discount_cents)
-            .sum();
+            .fold(0_i64, |acc, o| acc.saturating_add(o.discount_cents));
         sum as f64 / total_offers as f64
     } else {
         0.0
@@ -703,14 +712,16 @@ fn compute_bandit_comparison<'a>(
                 r_n_tier[pos] += 1;
                 if let Some(ord) = ord_opt {
                     r_k_tier[pos] += 1;
-                    r_contrib_cents += ord.net_paid_cents - ord.cogs_cents;
+                    r_contrib_cents = r_contrib_cents
+                        .saturating_add(ord.net_paid_cents.saturating_sub(ord.cogs_cents));
                 }
             } else {
                 b_total += 1;
                 b_n_tier[pos] += 1;
-                b_discount_sum += o.discount_cents;
+                b_discount_sum = b_discount_sum.saturating_add(o.discount_cents);
                 if let Some(ord) = ord_opt {
-                    b_contrib_cents += ord.net_paid_cents - ord.cogs_cents;
+                    b_contrib_cents = b_contrib_cents
+                        .saturating_add(ord.net_paid_cents.saturating_sub(ord.cogs_cents));
                 }
             }
         }
@@ -730,7 +741,9 @@ fn compute_bandit_comparison<'a>(
         let ev_600 = conv_600 * ((TEST_PRICE_CENTS - ESTIMATED_COGS_CENTS - 600) as f64);
         let ev_1000 = conv_1000 * ((TEST_PRICE_CENTS - ESTIMATED_COGS_CENTS - 1000) as f64);
 
-        let recommended_discount_cents = if r_total == 0 {
+        let all_tiers_observed = r_n_tier.iter().all(|&n| n > 0);
+        let max_ev = ev_300.max(ev_600).max(ev_1000);
+        let recommended_discount_cents = if !all_tiers_observed || max_ev <= 0.0 {
             0
         } else if ev_300 >= ev_600 && ev_300 >= ev_1000 {
             300
@@ -790,18 +803,101 @@ fn compute_bandit_comparison<'a>(
     }
 }
 
-fn segment_policy_probs(policy: &BanditPolicy) -> HashMap<SegmentKey, BTreeMap<i64, f64>> {
-    policy_allocation_summary(policy)
-        .into_iter()
-        .map(|row| (row.segment, row.arm_win_probabilities))
-        .collect()
+const NUM_SEGMENTS: usize = SegmentKey::ALL.len();
+const NUM_TIERS: usize = DISCOUNT_TIERS_CENTS.len();
+type SegmentTierTable = [[f64; NUM_TIERS]; NUM_SEGMENTS];
+
+fn segment_index(seg: SegmentKey) -> usize {
+    match seg {
+        SegmentKey::HighIntentLowFriction => 0,
+        SegmentKey::PriceSensitiveReady => 1,
+        SegmentKey::ModerateIntentInvested => 2,
+        SegmentKey::SkepticalComparing => 3,
+        SegmentKey::CuriousBrowser => 4,
+    }
 }
 
-fn segment_reward_means(policy: &BanditPolicy) -> HashMap<SegmentKey, BTreeMap<i64, f64>> {
-    policy_allocation_summary(policy)
-        .into_iter()
-        .map(|row| (row.segment, row.arm_expected_profits_cents))
-        .collect()
+fn tier_index(discount_cents: i64) -> Option<usize> {
+    DISCOUNT_TIERS_CENTS
+        .iter()
+        .position(|&d| d == discount_cents)
+}
+
+fn clamp_prob(p: f64) -> f64 {
+    if p.is_finite() {
+        p.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn finite_ev_and_ci(ev: f64, se: f64, z: f64) -> (f64, f64, f64) {
+    let ev = if ev.is_finite() { ev } else { 0.0 };
+    let half_width = if se.is_finite() && se >= 0.0 {
+        let hw = z * se;
+        if hw.is_finite() && hw >= 0.0 {
+            hw
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let low = ev - half_width;
+    let high = ev + half_width;
+    if low.is_finite() && high.is_finite() {
+        (ev, low.min(ev), high.max(ev))
+    } else {
+        (ev, ev, ev)
+    }
+}
+
+fn segment_policy_probs(policy: &BanditPolicy) -> SegmentTierTable {
+    let mut table = [[0.0_f64; NUM_TIERS]; NUM_SEGMENTS];
+    let uniform = 1.0 / (NUM_TIERS as f64);
+    for &seg in SegmentKey::all() {
+        let s_idx = segment_index(seg);
+        let arms = policy.arms_for(seg);
+        let computed_probs;
+        let raw_win_probs: &BTreeMap<i64, f64> = match policy.cached_win_probs(seg) {
+            Some(c) => c,
+            None => {
+                computed_probs = thompson_win_probabilities(arms);
+                &computed_probs
+            }
+        };
+        for arm in arms {
+            if !arm.is_eligible() {
+                continue;
+            }
+            if let Some(t_idx) = tier_index(arm.discount_cents) {
+                let ts_p = *raw_win_probs.get(&arm.discount_cents).unwrap_or(&uniform);
+                let eff_share =
+                    BANDIT_EXPLORE_FLOOR * uniform + (1.0 - BANDIT_EXPLORE_FLOOR) * ts_p;
+                table[s_idx][t_idx] = clamp_prob(eff_share);
+            }
+        }
+    }
+    table
+}
+
+fn segment_reward_means(policy: &BanditPolicy) -> SegmentTierTable {
+    let mut table = [[0.0_f64; NUM_TIERS]; NUM_SEGMENTS];
+    for &seg in SegmentKey::all() {
+        let s_idx = segment_index(seg);
+        for arm in policy.arms_for(seg) {
+            if !arm.is_eligible() {
+                continue;
+            }
+            if let Some(t_idx) = tier_index(arm.discount_cents) {
+                let ev = arm.expected_net_contribution_cents();
+                if ev.is_finite() {
+                    table[s_idx][t_idx] = ev;
+                }
+            }
+        }
+    }
+    table
 }
 
 /// Vowpal-Wabbit-style IPS (Horvitz-Thompson), SNIPS (Swaminathan & Joachims 2015),
@@ -830,15 +926,20 @@ fn compute_off_policy_eval<'a>(
                 && o.propensity_score <= 1.0
         })
         .map(|o| match converted_7d(o) {
-            Some(ord) => (o, true, (ord.net_paid_cents - ord.cogs_cents) as f64),
+            Some(ord) => (
+                o,
+                true,
+                ord.net_paid_cents.saturating_sub(ord.cogs_cents) as f64,
+            ),
             None => (o, false, 0.0),
         })
         .collect();
 
     let n = valid.len();
-    let uniform = 1.0 / (DISCOUNT_TIERS_CENTS.len() as f64);
+    let uniform = 1.0 / (NUM_TIERS as f64);
 
     // 2-fold cross-fitted policy & reward models avoid in-sample overfitting optimism.
+    let zero_table = [[0.0_f64; NUM_TIERS]; NUM_SEGMENTS];
     let (
         use_cross_fit,
         fold_0_probs,
@@ -856,7 +957,7 @@ fn compute_off_policy_eval<'a>(
                 discount_cents: o.discount_cents,
                 converted_7d: conv,
             };
-            if idx % 2 == 0 {
+            if idx.is_multiple_of(2) {
                 obs_even.push(obs);
             } else {
                 obs_odd.push(obs);
@@ -869,46 +970,55 @@ fn compute_off_policy_eval<'a>(
         let p1 = segment_policy_probs(&pol1);
         let mu0 = segment_reward_means(&pol0);
         let mu1 = segment_reward_means(&pol1);
-        (true, p0, p1, HashMap::new(), mu0, mu1, HashMap::new())
+        (true, p0, p1, zero_table, mu0, mu1, zero_table)
     } else {
-        let prior_pol = BanditPolicy::default_prior("ope-prior");
-        let fb_mu = segment_reward_means(&prior_pol);
-        let mut fb: HashMap<SegmentKey, BTreeMap<i64, f64>> = HashMap::new();
-        if let Some(last) = policy_history.last() {
+        let (fb, fb_mu) = if let Some(last) = policy_history.last() {
+            let mut fb = zero_table;
+            let mut fb_mu = zero_table;
+            let mut prior_tier_mu = [0.0_f64; NUM_TIERS];
+            for (t_idx, &tier) in DISCOUNT_TIERS_CENTS.iter().enumerate() {
+                let ev = BetaArm::new_prior(tier).expected_net_contribution_cents();
+                if ev.is_finite() {
+                    prior_tier_mu[t_idx] = ev;
+                }
+            }
             for &seg in SegmentKey::all() {
+                let s_idx = segment_index(seg);
+                fb_mu[s_idx] = prior_tier_mu;
                 let winner = last
                     .segment_winners
                     .get(seg.as_str())
                     .copied()
+                    .filter(|&d| tier_index(d).is_some())
                     .unwrap_or(DISCOUNT_TIERS_CENTS[0]);
-                let mut m = BTreeMap::new();
-                for &tier in &DISCOUNT_TIERS_CENTS {
+                for (t_idx, &tier) in DISCOUNT_TIERS_CENTS.iter().enumerate() {
                     let p = BANDIT_EXPLORE_FLOOR * uniform
                         + if tier == winner {
                             1.0 - BANDIT_EXPLORE_FLOOR
                         } else {
                             0.0
                         };
-                    m.insert(tier, p);
+                    fb[s_idx][t_idx] = clamp_prob(p);
                 }
-                fb.insert(seg, m);
             }
+            (fb, fb_mu)
         } else {
-            fb = segment_policy_probs(&prior_pol);
-        }
+            let prior_pol = BanditPolicy::default_prior("ope-prior");
+            (
+                segment_policy_probs(&prior_pol),
+                segment_reward_means(&prior_pol),
+            )
+        };
         (
-            false,
-            HashMap::new(),
-            HashMap::new(),
-            fb,
-            HashMap::new(),
-            HashMap::new(),
-            fb_mu,
+            false, zero_table, zero_table, fb, zero_table, zero_table, fb_mu,
         )
     };
 
     let reward_model_for = |idx: usize, seg: SegmentKey, tier: i64| -> f64 {
-        let map = if use_cross_fit {
+        let Some(t_idx) = tier_index(tier) else {
+            return 0.0;
+        };
+        let table = if use_cross_fit {
             if idx.is_multiple_of(2) {
                 &fold_0_mu
             } else {
@@ -917,10 +1027,7 @@ fn compute_off_policy_eval<'a>(
         } else {
             &fallback_mu
         };
-        map.get(&seg)
-            .and_then(|arms| arms.get(&tier))
-            .copied()
-            .unwrap_or(0.0)
+        table[segment_index(seg)][t_idx]
     };
 
     let evaluate = |key: &str,
@@ -954,13 +1061,19 @@ fn compute_off_policy_eval<'a>(
         let mut sum_w2 = 0.0_f64;
         let mut sum_wr = 0.0_f64;
         let mut sum_dr = 0.0_f64;
+        let mut weights = Vec::with_capacity(n);
         let mut dr_scores = Vec::with_capacity(n);
         let mut matched = 0_usize;
         let mut max_w = 0.0_f64;
 
         for (idx, &(o, _, r)) in valid.iter().enumerate() {
-            let pi_obs = target_prob_for_tier(idx, o, o.discount_cents).clamp(0.0, 1.0);
-            let w = pi_obs / o.propensity_score;
+            let pi_obs = clamp_prob(target_prob_for_tier(idx, o, o.discount_cents));
+            let w_raw = pi_obs / o.propensity_score;
+            let w = if w_raw.is_finite() && w_raw >= 0.0 {
+                w_raw
+            } else {
+                0.0
+            };
             if w > 0.0 {
                 matched += 1;
             }
@@ -974,12 +1087,13 @@ fn compute_off_policy_eval<'a>(
             // Doubly Robust (AIPW) influence score: sum_d pi(d|s) * mu_hat(s, d) + w * (r - mu_hat(s, a))
             let mut direct_ev = 0.0_f64;
             for &tier in &DISCOUNT_TIERS_CENTS {
-                let pi_d = target_prob_for_tier(idx, o, tier).clamp(0.0, 1.0);
+                let pi_d = clamp_prob(target_prob_for_tier(idx, o, tier));
                 direct_ev += pi_d * reward_model_for(idx, o.segment_key, tier);
             }
             let mu_obs = reward_model_for(idx, o.segment_key, o.discount_cents);
             let psi = direct_ev + w * (r - mu_obs);
             sum_dr += psi;
+            weights.push(w);
             dr_scores.push(psi);
         }
 
@@ -992,15 +1106,13 @@ fn compute_off_policy_eval<'a>(
         let mut ips_ss = 0.0_f64;
         let mut snips_num = 0.0_f64;
         let mut dr_ss = 0.0_f64;
-        for (idx, &(o, _, r)) in valid.iter().enumerate() {
-            let w =
-                target_prob_for_tier(idx, o, o.discount_cents).clamp(0.0, 1.0) / o.propensity_score;
+        for ((&(_, _, r), &w), &psi) in valid.iter().zip(weights.iter()).zip(dr_scores.iter()) {
             let wr = w * r;
             let d_ips = wr - ips;
             ips_ss += d_ips * d_ips;
-            let d_snips = r - snips;
-            snips_num += w * w * d_snips * d_snips;
-            let d_dr = dr_scores[idx] - dr;
+            let snips_term = w * (r - snips);
+            snips_num += snips_term * snips_term;
+            let d_dr = psi - dr;
             dr_ss += d_dr * d_dr;
         }
         let ips_se = if n > 1 {
@@ -1008,72 +1120,48 @@ fn compute_off_policy_eval<'a>(
         } else {
             0.0
         };
-        let ips_ci_low = ips - Z_95 * ips_se;
-        let ips_ci_high = ips + Z_95 * ips_se;
+        let (ips_ev_cents, ips_ci_low_cents, ips_ci_high_cents) =
+            finite_ev_and_ci(ips, ips_se, Z_95);
 
         let snips_se = if sum_w > 0.0 {
             snips_num.sqrt() / sum_w
         } else {
             0.0
         };
-        let snips_ci_low = snips - Z_95 * snips_se;
-        let snips_ci_high = snips + Z_95 * snips_se;
+        let (snips_ev_cents, snips_ci_low_cents, snips_ci_high_cents) =
+            finite_ev_and_ci(snips, snips_se, Z_95);
 
         let dr_se = if n > 1 {
             (dr_ss / ((n - 1) as f64) / nf).sqrt()
         } else {
             0.0
         };
-        let dr_ci_low = dr - Z_95 * dr_se;
-        let dr_ci_high = dr + Z_95 * dr_se;
+        let (dr_ev_cents, dr_ci_low_cents, dr_ci_high_cents) = finite_ev_and_ci(dr, dr_se, Z_95);
 
         let ess = if sum_w2 > 0.0 {
             (sum_w * sum_w) / sum_w2
         } else {
             0.0
         };
+        let mean_w = sum_w / nf;
 
         OffPolicyEstimate {
             policy_key: key.to_string(),
             label: label.to_string(),
             discount_cents,
-            ips_ev_cents: if ips.is_finite() { ips } else { 0.0 },
-            ips_ci_low_cents: if ips_ci_low.is_finite() {
-                ips_ci_low
-            } else {
-                0.0
-            },
-            ips_ci_high_cents: if ips_ci_high.is_finite() {
-                ips_ci_high
-            } else {
-                0.0
-            },
-            snips_ev_cents: if snips.is_finite() { snips } else { 0.0 },
-            snips_ci_low_cents: if snips_ci_low.is_finite() {
-                snips_ci_low
-            } else {
-                0.0
-            },
-            snips_ci_high_cents: if snips_ci_high.is_finite() {
-                snips_ci_high
-            } else {
-                0.0
-            },
-            dr_ev_cents: if dr.is_finite() { dr } else { 0.0 },
-            dr_ci_low_cents: if dr_ci_low.is_finite() {
-                dr_ci_low
-            } else {
-                0.0
-            },
-            dr_ci_high_cents: if dr_ci_high.is_finite() {
-                dr_ci_high
-            } else {
-                0.0
-            },
+            ips_ev_cents,
+            ips_ci_low_cents,
+            ips_ci_high_cents,
+            snips_ev_cents,
+            snips_ci_low_cents,
+            snips_ci_high_cents,
+            dr_ev_cents,
+            dr_ci_low_cents,
+            dr_ci_high_cents,
             effective_sample_size: if ess.is_finite() { ess } else { 0.0 },
             matched_observations: matched,
-            mean_weight: sum_w / nf,
-            max_weight: max_w,
+            mean_weight: if mean_w.is_finite() { mean_w } else { 0.0 },
+            max_weight: if max_w.is_finite() { max_w } else { 0.0 },
             lift_vs_best_static_cents: 0.0,
         }
     };
@@ -1110,8 +1198,11 @@ fn compute_off_policy_eval<'a>(
             "Current Bandit Policy",
             None,
             &|idx, o, tier| {
-                let map = if use_cross_fit {
-                    if idx % 2 == 0 {
+                let Some(t_idx) = tier_index(tier) else {
+                    return 0.0;
+                };
+                let table = if use_cross_fit {
+                    if idx.is_multiple_of(2) {
                         &fold_0_probs
                     } else {
                         &fold_1_probs
@@ -1119,34 +1210,39 @@ fn compute_off_policy_eval<'a>(
                 } else {
                     &fallback_probs
                 };
-                map.get(&o.segment_key)
-                    .and_then(|arms| arms.get(&tier))
-                    .copied()
-                    .unwrap_or(uniform)
+                table[segment_index(o.segment_key)][t_idx]
             },
         ),
     ];
 
     let mut best_static_policy_key = "always_300".to_string();
+    let mut best_static_dr_cents = f64::NEG_INFINITY;
     let mut best_static_snips_cents = f64::NEG_INFINITY;
     for p in policies.iter().take(3) {
+        if p.dr_ev_cents > best_static_dr_cents {
+            best_static_dr_cents = p.dr_ev_cents;
+            best_static_policy_key.clone_from(&p.policy_key);
+        }
         if p.snips_ev_cents > best_static_snips_cents {
             best_static_snips_cents = p.snips_ev_cents;
-            best_static_policy_key = p.policy_key.clone();
         }
+    }
+    if !best_static_dr_cents.is_finite() {
+        best_static_dr_cents = 0.0;
     }
     if !best_static_snips_cents.is_finite() {
         best_static_snips_cents = 0.0;
     }
 
     for p in &mut policies {
-        p.lift_vs_best_static_cents = p.snips_ev_cents - best_static_snips_cents;
+        let lift = p.dr_ev_cents - best_static_dr_cents;
+        p.lift_vs_best_static_cents = if lift.is_finite() { lift } else { 0.0 };
     }
 
     let estimator_note = if use_cross_fit {
-        "Exact logged conditional 1/p IPS, Swaminathan-Joachims SNIPS, and 2-fold cross-fitted Doubly Robust (AIPW) with 95% CIs.".to_string()
+        "Monte Carlo conditional 1/p IPS, Swaminathan-Joachims SNIPS, and 2-fold cross-fitted Doubly Robust (AIPW) with 95% CIs.".to_string()
     } else {
-        "Exact logged conditional 1/p IPS, Swaminathan-Joachims SNIPS, and Doubly Robust (AIPW) with 95% CIs; <100 mature offers uses latest snapshot/prior.".to_string()
+        "Monte Carlo conditional 1/p IPS, Swaminathan-Joachims SNIPS, and Doubly Robust (AIPW) with 95% CIs; <100 mature offers uses latest snapshot/prior.".to_string()
     };
 
     OffPolicyEval {
@@ -1161,20 +1257,19 @@ fn compute_off_policy_eval<'a>(
 /// MOVER-Wilson 95% confidence interval for an equally weighted stratified mean across discount tiers.
 /// Returns `(estimate, lower_95, upper_95)`.
 fn stratified_mover_wilson(tier_counts: &[(usize, usize)]) -> (f64, f64, f64) {
-    let populated: Vec<(usize, usize)> = tier_counts
-        .iter()
-        .copied()
-        .filter(|&(_, n)| n > 0)
-        .collect();
-    if populated.is_empty() {
+    let populated_count = tier_counts.iter().filter(|&&(_, n)| n > 0).count();
+    if populated_count == 0 {
         return (0.0, 0.0, 0.0);
     }
-    let w = 1.0 / (populated.len() as f64);
+    let w = 1.0 / (populated_count as f64);
     let mut est = 0.0;
     let mut lower_var = 0.0;
     let mut upper_var = 0.0;
 
-    for (k, n) in populated {
+    for &(k, n) in tier_counts {
+        if n == 0 {
+            continue;
+        }
         if let Some(wi) = wilson_95(k, n) {
             est += w * wi.rate;
             lower_var += (w * (wi.rate - wi.low)).powi(2);
@@ -1232,35 +1327,37 @@ fn stratified_two_sided_p(grp: &[(usize, usize)], comp: &[(usize, usize)]) -> f6
     }
 }
 
-/// Benjamini-Hochberg (1995) step-up FDR q-values over all tested rows (`mature_random_n > 0`).
-fn apply_benjamini_hochberg_fdr(rows: &mut [IntentSignalRow]) {
-    let mut tested: Vec<usize> = rows
+/// Benjamini-Hochberg (1995) step-up FDR q-values over eligible tested rows
+/// (`mature_random_n >= 15 && comp_random_n > 0`).
+fn apply_benjamini_hochberg_fdr(rows: &mut [IntentSignalRow], comp_random_ns: &[usize]) {
+    let tested: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.mature_random_n > 0)
+        .filter(|&(idx, r)| {
+            r.mature_random_n >= 15 && comp_random_ns.get(idx).is_some_and(|&n| n > 0)
+        })
         .map(|(idx, _)| idx)
         .collect();
-    let m = tested.len();
-    if m == 0 {
+    if tested.is_empty() {
         return;
     }
-    tested.sort_by(|&a, &b| {
-        rows[a]
-            .p_value
-            .partial_cmp(&rows[b].p_value)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mf = m as f64;
-    let mut running_min = 1.0_f64;
-    for rev_i in (0..m).rev() {
-        let rank = (rev_i + 1) as f64;
-        let idx = tested[rev_i];
-        let raw_q = (rows[idx].p_value * mf / rank).clamp(0.0, 1.0);
-        running_min = running_min.min(raw_q);
-        rows[idx].fdr_q_value = running_min;
-        rows[idx].fdr_significant = rows[idx].mature_random_n >= 15 && running_min <= 0.05;
+    let p_values: Vec<f64> = tested.iter().map(|&idx| rows[idx].p_value).collect();
+    let q_values = causal_engine::benjamini_hochberg(&p_values);
+    for (idx, q) in tested.into_iter().zip(q_values) {
+        if let Some(row) = rows.get_mut(idx) {
+            row.fdr_q_value = q;
+            row.fdr_significant = q <= 0.05;
+        }
     }
+}
+
+#[derive(Default, Clone, Copy)]
+struct IntentOptionCounts {
+    all_n: usize,
+    all_k: usize,
+    bandit_n: usize,
+    bandit_disc_sum: i64,
+    rand_tiers: [(usize, usize); NUM_TIERS], // (k, n)
 }
 
 fn compute_intent_leaderboard<'a>(
@@ -1289,70 +1386,74 @@ fn compute_intent_leaderboard<'a>(
         .collect();
 
     let mut rows = Vec::with_capacity(40);
+    let mut comp_random_ns = Vec::with_capacity(40);
     let uniform_avg_discount =
         DISCOUNT_TIERS_CENTS.iter().sum::<i64>() as f64 / DISCOUNT_TIERS_CENTS.len() as f64;
 
     for q in &questions {
-        // Eligible offers for this question:
+        // Eligible offers for this question (accumulated in 1 pass instead of 1 per option):
         // - For core steps (step != 1): any mature offer that has an answer for `q.step_index`.
         // - For Q2 adaptive branches (step == 1): mature offers whose Q1 routed them to `q.branch_key`.
-        let eligible: Vec<(&RecordOffer, bool, usize)> = mature_offers
-            .iter()
-            .filter_map(|&(o, conv)| {
-                if q.step_index == 1 {
-                    let q1_ans = *o.answers.get(&0)?;
-                    if branch_key_for_q1(q1_ans) != q.branch_key {
-                        return None;
-                    }
+        let mut opt_counts = vec![IntentOptionCounts::default(); q.options.len()];
+        let mut total_rand_tiers = [(0_usize, 0_usize); NUM_TIERS]; // (k, n)
+
+        for &(o, conv) in &mature_offers {
+            if q.step_index == 1 {
+                let Some(&q1_ans) = o.answers.get(&0) else {
+                    continue;
+                };
+                if branch_key_for_q1(q1_ans) != q.branch_key {
+                    continue;
                 }
-                let ans = *o.answers.get(&q.step_index)?;
-                Some((o, conv, ans))
-            })
-            .collect();
-
-        for opt in &q.options {
-            let mut all_n = 0_usize;
-            let mut all_k = 0_usize;
-            let mut bandit_n = 0_usize;
-            let mut bandit_disc_sum = 0_i64;
-
-            let mut grp_rand_tiers = [(0_usize, 0_usize); 3]; // (k, n)
-            let mut comp_rand_tiers = [(0_usize, 0_usize); 3]; // (k, n) for complement in eligible population
-
-            for &(o, conv, ans) in &eligible {
-                let is_target = ans == opt.index;
-                if is_target {
-                    all_n += 1;
+            }
+            let Some(&ans) = o.answers.get(&q.step_index) else {
+                continue;
+            };
+            let opt_pos = if q.options.get(ans).is_some_and(|opt| opt.index == ans) {
+                Some(ans)
+            } else {
+                q.options.iter().position(|opt| opt.index == ans)
+            };
+            if let Some(pos) = opt_pos {
+                let entry = &mut opt_counts[pos];
+                entry.all_n += 1;
+                if conv {
+                    entry.all_k += 1;
+                }
+                if o.arm != "random_holdout" {
+                    entry.bandit_n += 1;
+                    entry.bandit_disc_sum = entry.bandit_disc_sum.saturating_add(o.discount_cents);
+                }
+            }
+            if o.arm == "random_holdout" {
+                if let Some(t_idx) = tier_index(o.discount_cents) {
+                    total_rand_tiers[t_idx].1 += 1;
                     if conv {
-                        all_k += 1;
+                        total_rand_tiers[t_idx].0 += 1;
                     }
-                    if o.arm != "random_holdout" {
-                        bandit_n += 1;
-                        bandit_disc_sum += o.discount_cents;
-                    }
-                }
-                if o.arm == "random_holdout" {
-                    if let Some(pos) = DISCOUNT_TIERS_CENTS
-                        .iter()
-                        .position(|&d| d == o.discount_cents)
-                    {
-                        if is_target {
-                            grp_rand_tiers[pos].1 += 1;
-                            if conv {
-                                grp_rand_tiers[pos].0 += 1;
-                            }
-                        } else {
-                            comp_rand_tiers[pos].1 += 1;
-                            if conv {
-                                comp_rand_tiers[pos].0 += 1;
-                            }
+                    if let Some(pos) = opt_pos {
+                        opt_counts[pos].rand_tiers[t_idx].1 += 1;
+                        if conv {
+                            opt_counts[pos].rand_tiers[t_idx].0 += 1;
                         }
                     }
                 }
             }
+        }
 
-            let naive_rate = if all_n > 0 {
-                all_k as f64 / all_n as f64
+        for (opt, counts) in q.options.iter().zip(opt_counts.iter()) {
+            let grp_rand_tiers = counts.rand_tiers;
+            let mut comp_rand_tiers = [(0_usize, 0_usize); NUM_TIERS];
+            for ((comp, &tot), &grp) in comp_rand_tiers
+                .iter_mut()
+                .zip(total_rand_tiers.iter())
+                .zip(grp_rand_tiers.iter())
+            {
+                *comp = (tot.0.saturating_sub(grp.0), tot.1.saturating_sub(grp.1));
+            }
+
+            let naive_rate = if counts.all_n > 0 {
+                counts.all_k as f64 / counts.all_n as f64
             } else {
                 0.0
             };
@@ -1360,20 +1461,34 @@ fn compute_intent_leaderboard<'a>(
             let comp_random_n: usize = comp_rand_tiers.iter().map(|&(_, n)| n).sum();
 
             let grp_est = stratified_mover_wilson(&grp_rand_tiers);
-            let comp_est = stratified_mover_wilson(&comp_rand_tiers);
-            let (lift_pp, ci_low_pp, ci_high_pp) = if mature_random_n > 0 && comp_random_n > 0 {
-                mover_diff_pp(grp_est, comp_est)
+            let mut common_grp_buf = [(0_usize, 0_usize); NUM_TIERS];
+            let mut common_comp_buf = [(0_usize, 0_usize); NUM_TIERS];
+            let mut common_len = 0_usize;
+            for (&g, &c) in grp_rand_tiers.iter().zip(comp_rand_tiers.iter()) {
+                if g.1 > 0 && c.1 > 0 {
+                    common_grp_buf[common_len] = g;
+                    common_comp_buf[common_len] = c;
+                    common_len += 1;
+                }
+            }
+            let common_grp = &common_grp_buf[..common_len];
+            let common_comp = &common_comp_buf[..common_len];
+            let (lift_pp, ci_low_pp, ci_high_pp) = if !common_grp.is_empty() {
+                let common_grp_est = stratified_mover_wilson(common_grp);
+                let common_comp_est = stratified_mover_wilson(common_comp);
+                mover_diff_pp(common_grp_est, common_comp_est)
             } else {
                 (0.0, 0.0, 0.0)
             };
-            let p_value = stratified_two_sided_p(&grp_rand_tiers, &comp_rand_tiers);
+            let p_value = stratified_two_sided_p(common_grp, common_comp);
 
-            let avg_discount_bandit_cents = if bandit_n > 0 {
-                bandit_disc_sum as f64 / bandit_n as f64
+            let avg_discount_bandit_cents = if counts.bandit_n > 0 {
+                counts.bandit_disc_sum as f64 / counts.bandit_n as f64
             } else {
                 uniform_avg_discount
             };
 
+            comp_random_ns.push(comp_random_n);
             rows.push(IntentSignalRow {
                 step_index: q.step_index,
                 question_key: q.key.clone(),
@@ -1390,7 +1505,7 @@ fn compute_intent_leaderboard<'a>(
                 p_value,
                 fdr_q_value: 1.0,
                 fdr_significant: false,
-                sample_n: all_n,
+                sample_n: counts.all_n,
                 mature_random_n,
                 avg_discount_bandit_cents,
                 naive_misleading: false,
@@ -1399,23 +1514,17 @@ fn compute_intent_leaderboard<'a>(
         }
     }
 
-    // Benjamini-Hochberg (1995) step-up FDR adjustment across all tested answer options.
-    apply_benjamini_hochberg_fdr(&mut rows);
+    // Benjamini-Hochberg (1995) step-up FDR adjustment across all eligible tested answer options.
+    apply_benjamini_hochberg_fdr(&mut rows, &comp_random_ns);
 
     // Detect rank shifts between naive ordering and de-confounded ordering to flag confounded rows
     let mut naive_order: Vec<usize> = (0..rows.len()).collect();
-    naive_order.sort_by(|&a, &b| {
-        rows[b]
-            .naive_rate
-            .partial_cmp(&rows[a].naive_rate)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    naive_order.sort_by(|&a, &b| rows[b].naive_rate.total_cmp(&rows[a].naive_rate));
     let mut deconf_order: Vec<usize> = (0..rows.len()).collect();
     deconf_order.sort_by(|&a, &b| {
         rows[b]
             .deconfounded_rate
-            .partial_cmp(&rows[a].deconfounded_rate)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&rows[a].deconfounded_rate)
     });
 
     let mut naive_rank = vec![0_usize; rows.len()];
@@ -1460,13 +1569,8 @@ fn compute_intent_leaderboard<'a>(
     // Sort leaderboard by de-confounded conversion rate descending (highest true buyer intent first)
     rows.sort_by(|a, b| {
         b.deconfounded_rate
-            .partial_cmp(&a.deconfounded_rate)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                b.lift_pp
-                    .partial_cmp(&a.lift_pp)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .total_cmp(&a.deconfounded_rate)
+            .then_with(|| b.lift_pp.total_cmp(&a.lift_pp))
     });
 
     rows
@@ -1618,9 +1722,11 @@ fn compute_funnel_dropoff(
         for e in exps {
             if let Some(ans_ts) = e.answered_at {
                 answered += 1;
-                let lat = e.latency_ms.unwrap_or((ans_ts - e.shown_at).max(0));
+                let lat = e
+                    .latency_ms
+                    .unwrap_or_else(|| ans_ts.saturating_sub(e.shown_at).max(0));
                 latencies.push(lat);
-            } else if now_ms - e.shown_at > DROP_IDLE_MS {
+            } else if now_ms.saturating_sub(e.shown_at) > DROP_IDLE_MS {
                 dropped += 1;
             } else {
                 pending += 1;
@@ -1639,8 +1745,8 @@ fn compute_funnel_dropoff(
         } else {
             0.0
         };
-        let dropoff_rate = if shown > 0 {
-            dropped as f64 / shown as f64
+        let dropoff_rate = if resolved > 0 {
+            dropped as f64 / resolved as f64
         } else {
             0.0
         };
@@ -1666,16 +1772,32 @@ fn compute_funnel_dropoff(
 }
 
 fn median_i64(values: &mut [i64]) -> i64 {
-    if values.is_empty() {
+    let len = values.len();
+    if len == 0 {
         return 0;
     }
-    values.sort_unstable();
-    let mid = values.len() / 2;
-    if values.len() % 2 == 1 {
-        values[mid]
+    let mid = len / 2;
+    let (lower, &mut upper_mid, _) = values.select_nth_unstable(mid);
+    if len.is_multiple_of(2) {
+        let lower_mid = lower.iter().copied().max().unwrap_or(upper_mid);
+        lower_mid + (upper_mid.abs_diff(lower_mid) / 2) as i64
     } else {
-        (values[mid - 1] + values[mid]) / 2
+        upper_mid
     }
+}
+
+#[derive(Default)]
+struct AdBucket {
+    visits: usize,
+    quiz_completed: usize,
+    offers: usize,
+    discount_sum: i64,
+    intent_sum: f64,
+    orders: usize,
+    net_revenue_cents: i64,
+    advisor_calls: usize,
+    system_orders: usize,
+    system_revenue_cents: i64,
 }
 
 fn compute_ad_attribution(
@@ -1685,19 +1807,19 @@ fn compute_ad_attribution(
     orders: &[RecordOrder],
     hot_lead_model: &crate::hot_leads::HotLeadModel,
 ) -> Vec<AdAttributionRow> {
-    // Map visit_id -> (source, campaign, ad_id)
-    let mut visit_key_map: HashMap<&str, (String, String, String)> = HashMap::new();
-    let mut ad_visits: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    const DEFAULT_AD_KEY: (&str, &str, &str) = ("direct", "organic", "none");
+
+    // Map visit_id -> (source, campaign, ad_id) without cloning Strings
+    let mut visit_key_map: HashMap<&str, (&str, &str, &str)> = HashMap::with_capacity(visits.len());
+    let mut buckets: BTreeMap<(&str, &str, &str), AdBucket> = BTreeMap::new();
 
     for v in visits {
         let key = (
-            v.utm_source.clone().unwrap_or_else(|| "direct".to_string()),
-            v.utm_campaign
-                .clone()
-                .unwrap_or_else(|| "organic".to_string()),
-            v.ad_id.clone().unwrap_or_else(|| "none".to_string()),
+            v.utm_source.as_deref().unwrap_or("direct"),
+            v.utm_campaign.as_deref().unwrap_or("organic"),
+            v.ad_id.as_deref().unwrap_or("none"),
         );
-        *ad_visits.entry(key.clone()).or_insert(0) += 1;
+        buckets.entry(key).or_default().visits += 1;
         visit_key_map.insert(v.visit_id.as_str(), key);
     }
 
@@ -1708,33 +1830,38 @@ fn compute_ad_attribution(
             completed_visits.insert(e.visit_id.as_str());
         }
     }
-    let mut ad_completed: HashMap<(String, String, String), usize> = HashMap::new();
     for vid in completed_visits {
-        if let Some(key) = visit_key_map.get(vid) {
-            *ad_completed.entry(key.clone()).or_insert(0) += 1;
+        if let Some(&key) = visit_key_map.get(vid) {
+            if let Some(bucket) = buckets.get_mut(&key) {
+                bucket.quiz_completed += 1;
+            }
         }
     }
 
     // Offers, discounts, and deconfounded quiz intent scores per ad key
-    let mut ad_offers: HashMap<(String, String, String), usize> = HashMap::new();
-    let mut ad_discount_sum: HashMap<(String, String, String), i64> = HashMap::new();
-    let mut ad_intent_sum: HashMap<(String, String, String), f64> = HashMap::new();
-    let mut global_intent_sum = 0.0;
+    let mut global_intent_sum = 0.0_f64;
     let mut global_intent_n = 0_usize;
 
     for o in offers {
-        let key = visit_key_map
-            .get(o.visit_id.as_str())
-            .cloned()
-            .unwrap_or_else(|| ("direct".into(), "organic".into(), "none".into()));
-        *ad_offers.entry(key.clone()).or_insert(0) += 1;
-        *ad_discount_sum.entry(key.clone()).or_insert(0) += o.discount_cents;
-
         // De-confounded underlying quiz buyer propensity (no live events or discount bias)
         let quiz_prob = hot_lead_model.quiz_only_propensity(&o.answers);
-        *ad_intent_sum.entry(key).or_insert(0.0) += quiz_prob;
+        let quiz_prob = if quiz_prob.is_finite() {
+            quiz_prob
+        } else {
+            0.0
+        };
         global_intent_sum += quiz_prob;
         global_intent_n += 1;
+
+        let key = visit_key_map
+            .get(o.visit_id.as_str())
+            .copied()
+            .unwrap_or(DEFAULT_AD_KEY);
+        if let Some(bucket) = buckets.get_mut(&key) {
+            bucket.offers += 1;
+            bucket.discount_sum = bucket.discount_sum.saturating_add(o.discount_cents);
+            bucket.intent_sum += quiz_prob;
+        }
     }
 
     let global_avg_intent = if global_intent_n > 0 {
@@ -1744,75 +1871,278 @@ fn compute_ad_attribution(
     };
 
     // Orders & downstream Orion system outcomes per ad key
-    let mut ad_orders: HashMap<(String, String, String), usize> = HashMap::new();
-    let mut ad_net_rev: HashMap<(String, String, String), i64> = HashMap::new();
-    let mut ad_calls: HashMap<(String, String, String), usize> = HashMap::new();
-    let mut ad_sys_orders: HashMap<(String, String, String), usize> = HashMap::new();
-    let mut ad_sys_rev: HashMap<(String, String, String), i64> = HashMap::new();
-
     for ord in orders {
         let key = visit_key_map
             .get(ord.visit_id.as_str())
-            .cloned()
-            .unwrap_or_else(|| ("direct".into(), "organic".into(), "none".into()));
-        *ad_orders.entry(key.clone()).or_insert(0) += 1;
-        *ad_net_rev.entry(key.clone()).or_insert(0) += ord.net_paid_cents;
-        if ord.advisor_call_booked {
-            *ad_calls.entry(key.clone()).or_insert(0) += 1;
-        }
-        if ord.system_ordered {
-            *ad_sys_orders.entry(key.clone()).or_insert(0) += 1;
-            *ad_sys_rev.entry(key).or_insert(0) += ord.system_revenue_cents;
+            .copied()
+            .unwrap_or(DEFAULT_AD_KEY);
+        if let Some(bucket) = buckets.get_mut(&key) {
+            bucket.orders += 1;
+            bucket.net_revenue_cents = bucket.net_revenue_cents.saturating_add(ord.net_paid_cents);
+            if ord.advisor_call_booked {
+                bucket.advisor_calls += 1;
+            }
+            if ord.system_ordered {
+                bucket.system_orders += 1;
+                bucket.system_revenue_cents = bucket
+                    .system_revenue_cents
+                    .saturating_add(ord.system_revenue_cents);
+            }
         }
     }
 
-    let mut rows = Vec::with_capacity(ad_visits.len());
-    for (key, v_count) in ad_visits {
-        let offers_n = *ad_offers.get(&key).unwrap_or(&0);
-        let orders_n = *ad_orders.get(&key).unwrap_or(&0);
-        let disc_sum = *ad_discount_sum.get(&key).unwrap_or(&0);
-        let net_rev = *ad_net_rev.get(&key).unwrap_or(&0);
-        let avg_discount_cents = if offers_n > 0 {
-            disc_sum as f64 / offers_n as f64
+    let mut rows = Vec::with_capacity(buckets.len());
+    for ((source, campaign, ad_id), bucket) in buckets {
+        let avg_discount_cents = if bucket.offers > 0 {
+            bucket.discount_sum as f64 / bucket.offers as f64
         } else {
             0.0
         };
-        let net_rev_per_visitor_cents = if v_count > 0 {
-            net_rev as f64 / v_count as f64
+        let net_rev_per_visitor_cents = if bucket.visits > 0 {
+            bucket.net_revenue_cents as f64 / bucket.visits as f64
         } else {
             0.0
         };
-        let intent_index = if offers_n > 0 {
-            let ad_avg = *ad_intent_sum.get(&key).unwrap_or(&0.0) / offers_n as f64;
+        let intent_index = if bucket.offers > 0 {
+            let ad_avg = bucket.intent_sum / bucket.offers as f64;
             (ad_avg / global_avg_intent) * 100.0
         } else {
             100.0
         };
 
         rows.push(AdAttributionRow {
-            source: key.0.clone(),
-            campaign: key.1.clone(),
-            ad_id: key.2.clone(),
-            visits: v_count,
-            quiz_completed: *ad_completed.get(&key).unwrap_or(&0),
-            offers: offers_n,
-            orders: orders_n,
+            source: source.to_string(),
+            campaign: campaign.to_string(),
+            ad_id: ad_id.to_string(),
+            visits: bucket.visits,
+            quiz_completed: bucket.quiz_completed,
+            offers: bucket.offers,
+            orders: bucket.orders,
             avg_discount_cents,
-            net_revenue_cents: net_rev,
+            net_revenue_cents: bucket.net_revenue_cents,
             net_rev_per_visitor_cents,
             intent_index,
-            simulated_advisor_calls: *ad_calls.get(&key).unwrap_or(&0),
-            simulated_system_orders: *ad_sys_orders.get(&key).unwrap_or(&0),
-            simulated_system_rev_cents: *ad_sys_rev.get(&key).unwrap_or(&0),
+            simulated_advisor_calls: bucket.advisor_calls,
+            simulated_system_orders: bucket.system_orders,
+            simulated_system_rev_cents: bucket.system_revenue_cents,
         });
     }
 
     // Sort by net revenue per visitor descending
     rows.sort_by(|a, b| {
         b.net_rev_per_visitor_cents
-            .partial_cmp(&a.net_rev_per_visitor_cents)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&a.net_rev_per_visitor_cents)
     });
 
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn median_i64_handles_empty_odd_even_and_extremes() {
+        let mut empty: [i64; 0] = [];
+        assert_eq!(median_i64(&mut empty), 0);
+
+        let mut single = [42];
+        assert_eq!(median_i64(&mut single), 42);
+
+        let mut odd = [9, 1, 5, 3, 7];
+        assert_eq!(median_i64(&mut odd), 5);
+
+        let mut even = [100, 1, 50, 20];
+        assert_eq!(median_i64(&mut even), 35);
+
+        let mut max_pair = [i64::MAX, i64::MAX];
+        assert_eq!(median_i64(&mut max_pair), i64::MAX);
+
+        let mut near_max = [i64::MAX, i64::MAX - 2];
+        assert_eq!(median_i64(&mut near_max), i64::MAX - 1);
+
+        let mut min_pair = [i64::MIN, i64::MIN];
+        assert_eq!(median_i64(&mut min_pair), i64::MIN);
+
+        let mut span = [i64::MAX, i64::MIN];
+        assert_eq!(median_i64(&mut span), -1);
+    }
+
+    #[test]
+    fn segment_tables_match_policy_allocation_summary() {
+        let obs = [
+            OfferObservation {
+                segment: SegmentKey::HighIntentLowFriction,
+                discount_cents: 300,
+                converted_7d: true,
+            },
+            OfferObservation {
+                segment: SegmentKey::PriceSensitiveReady,
+                discount_cents: 1000,
+                converted_7d: true,
+            },
+            OfferObservation {
+                segment: SegmentKey::CuriousBrowser,
+                discount_cents: 600,
+                converted_7d: false,
+            },
+        ];
+        let policy = refit_from_observations(&obs, "v-test");
+        let summary = policy_allocation_summary(&policy);
+        let mu_table = segment_reward_means(&policy);
+        let prob_table = segment_policy_probs(&policy);
+
+        for row in summary {
+            let s_idx = segment_index(row.segment);
+            for (t_idx, &tier) in DISCOUNT_TIERS_CENTS.iter().enumerate() {
+                if let Some(&expected_mu) = row.arm_expected_profits_cents.get(&tier) {
+                    assert!((mu_table[s_idx][t_idx] - expected_mu).abs() < 1e-12);
+                }
+                if let Some(&expected_p) = row.arm_win_probabilities.get(&tier) {
+                    assert!((prob_table[s_idx][t_idx] - expected_p).abs() < 1e-12);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ope_out_of_tier_discount_gets_zero_weight_and_ci_bounds_hold() {
+        let (ev, low, high) = finite_ev_and_ci(250.0, f64::INFINITY, 1.96);
+        assert!(ev.is_finite() && low.is_finite() && high.is_finite());
+        assert!(low <= ev && ev <= high);
+        assert!((ev - 250.0).abs() < 1e-12);
+
+        let (ev_nan, low_nan, high_nan) = finite_ev_and_ci(f64::NAN, f64::NAN, 1.96);
+        assert!(ev_nan.is_finite() && low_nan.is_finite() && high_nan.is_finite());
+        assert!(low_nan <= ev_nan && ev_nan <= high_nan);
+
+        let (ev_max, low_max, high_max) = finite_ev_and_ci(f64::MAX, 1e307, 1.96);
+        assert!(ev_max.is_finite() && low_max.is_finite() && high_max.is_finite());
+        assert!(low_max <= ev_max && ev_max <= high_max);
+
+        let offer = RecordOffer {
+            offer_id: "off-out-of-tier".to_string(),
+            attempt_id: "att-1".to_string(),
+            visit_id: "vis-1".to_string(),
+            person_id: "per-1".to_string(),
+            email: "a@example.com".to_string(),
+            offer_code: "CODE500".to_string(),
+            arm: "bandit".to_string(),
+            discount_cents: 500,
+            list_price_cents: TEST_PRICE_CENTS,
+            final_price_cents: TEST_PRICE_CENTS - 500,
+            propensity_score: 0.25,
+            policy_version: "v1".to_string(),
+            segment_key: SegmentKey::HighIntentLowFriction,
+            answers: BTreeMap::new(),
+            offered_at: 0,
+            reminder_opt_in: false,
+            unsubscribed: false,
+            reminder_status: "none".to_string(),
+            is_retake_return: false,
+            is_synthetic: false,
+        };
+        let offers = [offer];
+        let ope = compute_off_policy_eval(&offers, &|_| true, &|_| None, &[]);
+        for est in &ope.policies {
+            assert!(est.ips_ev_cents.is_finite());
+            assert!(est.ips_ci_low_cents <= est.ips_ev_cents);
+            assert!(est.ips_ev_cents <= est.ips_ci_high_cents);
+            assert!(est.snips_ev_cents.is_finite());
+            assert!(est.snips_ci_low_cents <= est.snips_ev_cents);
+            assert!(est.snips_ev_cents <= est.snips_ci_high_cents);
+            assert!(est.dr_ev_cents.is_finite());
+            assert!(est.dr_ci_low_cents <= est.dr_ev_cents);
+            assert!(est.dr_ev_cents <= est.dr_ci_high_cents);
+            assert!(est.mean_weight.is_finite());
+            assert!(est.max_weight.is_finite());
+            assert_eq!(est.matched_observations, 0);
+            assert!(est.mean_weight.abs() < 1e-12);
+            assert!(est.max_weight.abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn extreme_timestamps_do_not_overflow_report() {
+        let visits = [RecordVisit {
+            visit_id: "v1".to_string(),
+            visitor_id: "u1".to_string(),
+            started_at: i64::MIN,
+            utm_source: Some("meta".to_string()),
+            utm_medium: None,
+            utm_campaign: Some("c1".to_string()),
+            utm_content: None,
+            ad_id: Some("ad1".to_string()),
+            referrer: None,
+            is_synthetic: false,
+        }];
+        let exposures = [RecordExposure {
+            attempt_id: "a1".to_string(),
+            visit_id: "v1".to_string(),
+            visitor_id: "u1".to_string(),
+            step_index: 0,
+            question_key: "q1_disruption".to_string(),
+            branch_key: "core".to_string(),
+            shown_at: i64::MIN,
+            answered_at: Some(i64::MAX),
+            answer_index: Some(0),
+            latency_ms: None,
+            is_synthetic: false,
+        }];
+        let offers = [RecordOffer {
+            offer_id: "o1".to_string(),
+            attempt_id: "a1".to_string(),
+            visit_id: "v1".to_string(),
+            person_id: "p1".to_string(),
+            email: "e@example.com".to_string(),
+            offer_code: "CODE300".to_string(),
+            arm: "random_holdout".to_string(),
+            discount_cents: 300,
+            list_price_cents: TEST_PRICE_CENTS,
+            final_price_cents: TEST_PRICE_CENTS - 300,
+            propensity_score: 1.0 / 3.0,
+            policy_version: "v1".to_string(),
+            segment_key: SegmentKey::HighIntentLowFriction,
+            answers: BTreeMap::new(),
+            offered_at: i64::MIN,
+            reminder_opt_in: false,
+            unsubscribed: false,
+            reminder_status: "none".to_string(),
+            is_retake_return: false,
+            is_synthetic: false,
+        }];
+        let orders = [RecordOrder {
+            order_id: "ord1".to_string(),
+            offer_id: "o1".to_string(),
+            person_id: "p1".to_string(),
+            visit_id: "v1".to_string(),
+            offer_code: "CODE300".to_string(),
+            list_price_cents: TEST_PRICE_CENTS,
+            discount_cents: 300,
+            net_paid_cents: TEST_PRICE_CENTS - 300,
+            cogs_cents: ESTIMATED_COGS_CENTS,
+            ordered_at: i64::MAX,
+            advisor_call_booked: false,
+            system_ordered: false,
+            system_revenue_cents: 0,
+            is_synthetic: false,
+        }];
+
+        let report = compute_team_report(
+            "live",
+            i64::MAX,
+            &visits,
+            &exposures,
+            &offers,
+            &orders,
+            &[],
+            &[],
+        );
+        assert_eq!(report.kpis.mature_offers, 1);
+        assert_eq!(report.kpis.orders_7d, 0);
+        assert_eq!(report.ad_attribution.len(), 1);
+        assert_eq!(report.ad_attribution[0].visits, 1);
+        assert_eq!(report.ad_attribution[0].offers, 1);
+        assert_eq!(report.ad_attribution[0].orders, 1);
+    }
 }

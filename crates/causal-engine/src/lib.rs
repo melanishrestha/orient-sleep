@@ -49,6 +49,9 @@ pub fn wilson_95(k: usize, n: usize) -> Option<WilsonInterval> {
 
 /// Abramowitz & Stegun 7.1.26 complementary error function approximation (max error < 1.5e-7).
 pub fn erfc_approx(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
     if !x.is_finite() {
         return if x.is_sign_positive() { 0.0 } else { 2.0 };
     }
@@ -76,16 +79,18 @@ pub struct SrmCheck {
     pub chi_square: f64,
     pub p_value: f64,
     pub passed: bool,
+    pub total_n: usize,
+    pub is_alert: bool,
     pub observed: Vec<usize>,
     pub expected_ratios: Vec<f64>,
 }
 
 /// Chi-square Sample Ratio Mismatch check (`df = k - 1`, fails when `p < 0.01`).
 pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
-    let total: usize = observed.iter().sum();
+    let total_n: usize = observed.iter().sum();
     let invalid_ratios = expected_ratios.iter().any(|r| !r.is_finite() || *r < 0.0);
     let ratio_sum: f64 = expected_ratios.iter().sum();
-    if total < 20
+    if total_n < 20
         || observed.len() != expected_ratios.len()
         || observed.len() < 2
         || invalid_ratios
@@ -96,6 +101,8 @@ pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
             chi_square: 0.0,
             p_value: 1.0,
             passed: true,
+            total_n,
+            is_alert: false,
             observed: observed.to_vec(),
             expected_ratios: expected_ratios.to_vec(),
         };
@@ -103,7 +110,7 @@ pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
 
     let mut chi2 = 0.0_f64;
     for (&obs, &r) in observed.iter().zip(expected_ratios.iter()) {
-        let exp = (total as f64) * (r / ratio_sum);
+        let exp = (total_n as f64) * (r / ratio_sum);
         if exp > 0.0 {
             let diff = (obs as f64) - exp;
             chi2 += (diff * diff) / exp;
@@ -112,6 +119,8 @@ pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
                 chi_square: f64::MAX,
                 p_value: 0.0,
                 passed: false,
+                total_n,
+                is_alert: total_n >= 20,
                 observed: observed.to_vec(),
                 expected_ratios: expected_ratios.to_vec(),
             };
@@ -119,6 +128,7 @@ pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
     }
 
     if !chi2.is_finite() || chi2 < 0.0 {
+        let passed = !chi2.is_sign_positive();
         return SrmCheck {
             chi_square: if chi2.is_sign_positive() {
                 f64::MAX
@@ -126,7 +136,9 @@ pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
                 0.0
             },
             p_value: if chi2.is_sign_positive() { 0.0 } else { 1.0 },
-            passed: !chi2.is_sign_positive(),
+            passed,
+            total_n,
+            is_alert: !passed && total_n >= 20,
             observed: observed.to_vec(),
             expected_ratios: expected_ratios.to_vec(),
         };
@@ -147,10 +159,13 @@ pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
     } else {
         0.0
     };
+    let passed = p_value >= 0.01;
     SrmCheck {
         chi_square: chi2,
         p_value,
-        passed: p_value >= 0.01,
+        passed,
+        total_n,
+        is_alert: !passed && total_n >= 20,
         observed: observed.to_vec(),
         expected_ratios: expected_ratios.to_vec(),
     }
@@ -299,11 +314,49 @@ pub fn sample_standard_normal<R: Rng>(rng: &mut R) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
 }
 
+fn sanitize_unit_prob(p: f64) -> f64 {
+    if p.is_finite() {
+        p.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 pub fn sample_beta<R: Rng>(rng: &mut R, alpha: f64, beta: f64) -> f64 {
+    if alpha.is_nan() || beta.is_nan() {
+        return 0.5;
+    }
+    if !alpha.is_finite() || !beta.is_finite() {
+        let a_pos_inf = alpha.is_infinite() && alpha.is_sign_positive();
+        let b_pos_inf = beta.is_infinite() && beta.is_sign_positive();
+        return match (a_pos_inf, b_pos_inf) {
+            (true, true) => 0.5,
+            (true, false) => 1.0,
+            (false, true) => 0.0,
+            (false, false) => {
+                if alpha.is_infinite() && beta > 0.0 {
+                    0.0
+                } else if beta.is_infinite() && alpha > 0.0 {
+                    1.0
+                } else {
+                    0.5
+                }
+            }
+        };
+    }
     let x = sample_gamma(rng, alpha.max(1e-3));
     let y = sample_gamma(rng, beta.max(1e-3));
     let s = x + y;
-    if !s.is_finite() || s <= 0.0 {
+    if !s.is_finite() {
+        let hx = 0.5 * x;
+        let hy = 0.5 * y;
+        let hs = hx + hy;
+        if !hs.is_finite() || hs <= 0.0 {
+            0.5
+        } else {
+            (hx / hs).clamp(0.0, 1.0)
+        }
+    } else if s <= 0.0 {
         0.5
     } else {
         (x / s).clamp(0.0, 1.0)
@@ -373,8 +426,8 @@ impl ContextualBanditEngine {
     ) -> Self {
         let mut engine = Self {
             policy_version: policy_version.into(),
-            holdout_prob: holdout_prob.clamp(0.0, 1.0),
-            explore_floor: explore_floor.clamp(0.0, 1.0),
+            holdout_prob: sanitize_unit_prob(holdout_prob),
+            explore_floor: sanitize_unit_prob(explore_floor),
             min_reward_cents,
             contexts,
             win_probs_cache: BTreeMap::new(),
@@ -401,7 +454,7 @@ impl ContextualBanditEngine {
             seed ^= arm.beta.to_bits().rotate_right(7);
         }
         let mut mc = StdRng::seed_from_u64(seed);
-        let draws = 400_usize;
+        let draws = 4000_usize;
         let mut wins = vec![0_usize; eligible.len()];
         for _ in 0..draws {
             let mut best_i = 0;
@@ -455,8 +508,10 @@ impl ContextualBanditEngine {
         }
         let k = eligible.len();
         let unif_p = 1.0 / (k as f64);
+        let holdout_prob = sanitize_unit_prob(self.holdout_prob);
+        let explore_floor = sanitize_unit_prob(self.explore_floor);
 
-        if rng.gen_range(0.0_f64..1.0_f64) < self.holdout_prob {
+        if rng.gen_range(0.0_f64..1.0_f64) < holdout_prob {
             let idx = rng.gen_range(0..k);
             let chosen = eligible.get(idx)?;
             return Some(EngineDecision {
@@ -469,7 +524,7 @@ impl ContextualBanditEngine {
             });
         }
 
-        let (chosen, is_explore) = if rng.gen_range(0.0_f64..1.0_f64) < self.explore_floor {
+        let (chosen, is_explore) = if rng.gen_range(0.0_f64..1.0_f64) < explore_floor {
             let idx = rng.gen_range(0..k);
             (*eligible.get(idx)?, true)
         } else {
@@ -492,8 +547,12 @@ impl ContextualBanditEngine {
                 .copied()
                 .unwrap_or(unif_p)
         };
-        let propensity =
-            (self.explore_floor * unif_p + (1.0 - self.explore_floor) * p_ts).clamp(0.01, 1.0);
+        let raw_propensity = explore_floor * unif_p + (1.0 - explore_floor) * p_ts;
+        let propensity = if raw_propensity.is_finite() {
+            raw_propensity.clamp(0.01, 1.0)
+        } else {
+            unif_p.clamp(0.01, 1.0)
+        };
         Some(EngineDecision {
             channel: "bandit".to_string(),
             context_id: context_id.to_string(),
@@ -566,34 +625,51 @@ where
         };
     }
 
-    // Collect distinct arms per context for DR direct-method expectation.
-    let mut context_arms: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
-    for ev in events {
-        let list = context_arms.entry(ev.context_id.as_str()).or_default();
-        if !list.contains(&ev.arm_id) {
-            list.push(ev.arm_id);
+    // 2-fold cross-fitted empirical mean reward model q_hat(context, arm).
+    let mut fold_aggs = [
+        BTreeMap::<(&str, i64), (f64, usize)>::new(),
+        BTreeMap::<(&str, i64), (f64, usize)>::new(),
+    ];
+    for (i, ev) in events.iter().enumerate() {
+        if !ev.reward_cents.is_finite() {
+            continue;
+        }
+        let train_fold = 1 - (i % 2);
+        if let Some(agg) = fold_aggs.get_mut(train_fold) {
+            let e = agg
+                .entry((ev.context_id.as_str(), ev.arm_id))
+                .or_insert((0.0, 0));
+            e.0 += ev.reward_cents;
+            e.1 += 1;
         }
     }
-
-    // 2-fold cross-fitted empirical mean reward model q_hat(context, arm).
     let mut fold_means = [
         BTreeMap::<(&str, i64), f64>::new(),
         BTreeMap::<(&str, i64), f64>::new(),
     ];
-    for (fold, means) in fold_means.iter_mut().enumerate() {
-        let mut agg: BTreeMap<(&str, i64), (f64, usize)> = BTreeMap::new();
-        for (i, ev) in events.iter().enumerate() {
-            if i % 2 != fold {
-                let e = agg
-                    .entry((ev.context_id.as_str(), ev.arm_id))
-                    .or_insert((0.0, 0));
-                e.0 += ev.reward_cents;
-                e.1 += 1;
-            }
-        }
+    for (agg, means) in fold_aggs.into_iter().zip(fold_means.iter_mut()) {
         for (k, (sum, cnt)) in agg {
             if cnt > 0 {
-                means.insert(k, sum / cnt as f64);
+                let mean = sum / cnt as f64;
+                if mean.is_finite() {
+                    means.insert(k, mean);
+                }
+            }
+        }
+    }
+
+    // Precompute DR direct-method expectation per (fold, context_id) outside the event loop.
+    let mut fold_dm_vals = [BTreeMap::<&str, f64>::new(), BTreeMap::<&str, f64>::new()];
+    for (means, dm_map) in fold_means.iter().zip(fold_dm_vals.iter_mut()) {
+        for (&(ctx, arm_id), &q_hat) in means {
+            let term = sanitize_unit_prob(target_prob(ctx, arm_id)) * q_hat;
+            if term.is_finite() {
+                *dm_map.entry(ctx).or_insert(0.0) += term;
+            }
+        }
+        for val in dm_map.values_mut() {
+            if !val.is_finite() {
+                *val = 0.0;
             }
         }
     }
@@ -604,37 +680,66 @@ where
     let mut dr_sum = 0.0_f64;
 
     for (i, ev) in events.iter().enumerate() {
-        let p_log = ev.propensity_score.clamp(0.05, 1.0);
-        let pi = target_prob(&ev.context_id, ev.arm_id).clamp(0.0, 1.0);
-        let w = (pi / p_log).min(20.0);
+        let pi = sanitize_unit_prob(target_prob(&ev.context_id, ev.arm_id));
+        let w = if ev.propensity_score.is_finite() && ev.propensity_score > 0.0 {
+            let p_log = ev.propensity_score.clamp(1e-3, 1.0);
+            let raw_w = pi / p_log;
+            if raw_w.is_finite() {
+                raw_w.min(1000.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let reward = if ev.reward_cents.is_finite() {
+            ev.reward_cents
+        } else {
+            0.0
+        };
+
         w_sum += w;
         w2_sum += w * w;
-        ips_sum += w * ev.reward_cents;
-
-        let dm = fold_means.get(i % 2);
-        let mut dm_val = 0.0_f64;
-        if let Some(arms) = context_arms.get(ev.context_id.as_str()) {
-            for &a in arms {
-                let q_hat = dm
-                    .and_then(|m| m.get(&(ev.context_id.as_str(), a)).copied())
-                    .unwrap_or(0.0);
-                dm_val += target_prob(&ev.context_id, a).clamp(0.0, 1.0) * q_hat;
-            }
+        let ips_term = w * reward;
+        if ips_term.is_finite() {
+            ips_sum += ips_term;
         }
-        let q_obs = dm
+
+        let fold = i % 2;
+        let dm_val = fold_dm_vals
+            .get(fold)
+            .and_then(|m| m.get(ev.context_id.as_str()).copied())
+            .unwrap_or(0.0);
+        let q_obs = fold_means
+            .get(fold)
             .and_then(|m| m.get(&(ev.context_id.as_str(), ev.arm_id)).copied())
             .unwrap_or(0.0);
-        dr_sum += dm_val + w * (ev.reward_cents - q_obs);
+        let dr_term = dm_val + w * (reward - q_obs);
+        if dr_term.is_finite() {
+            dr_sum += dr_term;
+        }
     }
 
-    let ips_cents = ips_sum / n as f64;
-    let snips_cents = if w_sum > 1e-9 { ips_sum / w_sum } else { 0.0 };
-    let dr_aipw_cents = dr_sum / n as f64;
-    let kish_ess = if w2_sum > 1e-9 {
+    let ips_raw = ips_sum / n as f64;
+    let ips_cents = if ips_raw.is_finite() { ips_raw } else { 0.0 };
+    let snips_raw = if w_sum.is_finite() && w_sum > 1e-9 {
+        ips_sum / w_sum
+    } else {
+        0.0
+    };
+    let snips_cents = if snips_raw.is_finite() {
+        snips_raw
+    } else {
+        0.0
+    };
+    let dr_raw = dr_sum / n as f64;
+    let dr_aipw_cents = if dr_raw.is_finite() { dr_raw } else { 0.0 };
+    let kish_raw = if w_sum.is_finite() && w2_sum.is_finite() && w2_sum > 1e-9 {
         (w_sum * w_sum) / w2_sum
     } else {
         0.0
     };
+    let kish_ess = if kish_raw.is_finite() { kish_raw } else { 0.0 };
 
     OffPolicySummary {
         ips_cents,
@@ -723,6 +828,10 @@ mod tests {
             30,
         );
         assert!(ok.allowed);
+        assert_eq!(ok.arm_srm.total_n, 1000);
+        assert!(!ok.arm_srm.is_alert);
+        assert_eq!(ok.holdout_srm.total_n, 305);
+        assert!(!ok.holdout_srm.is_alert);
 
         let arm_bad = SrmPromotionGate::evaluate(
             &[150, 850],
@@ -733,6 +842,10 @@ mod tests {
         );
         assert!(!arm_bad.allowed);
         assert!(!arm_bad.arm_srm.passed);
+        assert_eq!(arm_bad.arm_srm.total_n, 1000);
+        assert!(arm_bad.arm_srm.is_alert);
+        assert_eq!(arm_bad.holdout_srm.total_n, 150);
+        assert!(!arm_bad.holdout_srm.is_alert);
 
         let holdout_bad = SrmPromotionGate::evaluate(
             &[300, 700],
@@ -743,6 +856,18 @@ mod tests {
         );
         assert!(!holdout_bad.allowed);
         assert!(!holdout_bad.holdout_srm.passed);
+        assert_eq!(holdout_bad.holdout_srm.total_n, 300);
+        assert!(holdout_bad.holdout_srm.is_alert);
+
+        let warming = srm_chi_square(&[19, 0], &[0.5, 0.5]);
+        assert!(warming.passed);
+        assert_eq!(warming.total_n, 19);
+        assert!(!warming.is_alert);
+
+        let impossible = srm_chi_square(&[20, 0], &[0.0, 1.0]);
+        assert!(!impossible.passed);
+        assert_eq!(impossible.total_n, 20);
+        assert!(impossible.is_alert);
     }
 
     #[test]
@@ -869,5 +994,303 @@ mod tests {
             assert!((0.0..=1.0).contains(&q));
         }
         assert!(qs[0] <= qs[3] && qs[3] <= qs[1] && qs[1] <= qs[2]);
+    }
+
+    #[test]
+    fn counterfactual_ope_preserves_explore_floor_propensity_weights() {
+        let p_floor = 0.10 / 3.0;
+        let events = [
+            LoggedBanditEvent {
+                context_id: "c1".to_string(),
+                arm_id: 1,
+                propensity_score: p_floor,
+                reward_cents: 100.0,
+            },
+            LoggedBanditEvent {
+                context_id: "c1".to_string(),
+                arm_id: 1,
+                propensity_score: p_floor,
+                reward_cents: 100.0,
+            },
+        ];
+        let ope =
+            evaluate_policy_counterfactual(&events, |_ctx, arm| if arm == 1 { 1.0 } else { 0.0 });
+        assert!(
+            (ope.ips_cents - 3000.0).abs() < 1e-6,
+            "Expected unbiased explore-floor IPS=3000.0, got {}",
+            ope.ips_cents
+        );
+        assert!((ope.snips_cents - 100.0).abs() < 1e-6);
+        assert!((ope.dr_aipw_cents - 100.0).abs() < 1e-6);
+
+        let extreme = [LoggedBanditEvent {
+            context_id: "c1".to_string(),
+            arm_id: 1,
+            propensity_score: 1e-6,
+            reward_cents: 1.0,
+        }];
+        let ope_cap =
+            evaluate_policy_counterfactual(&extreme, |_ctx, arm| if arm == 1 { 1.0 } else { 0.0 });
+        assert!(
+            (ope_cap.ips_cents - 1000.0).abs() < 1e-6,
+            "Expected weight cap 1000.0, got {}",
+            ope_cap.ips_cents
+        );
+    }
+
+    #[test]
+    fn erfc_approx_propagates_nan_and_preserves_infinities() {
+        assert!(erfc_approx(f64::NAN).is_nan());
+        assert!(erfc_approx(-f64::NAN).is_nan());
+        assert!(erfc_approx(f64::INFINITY).abs() < 1e-12);
+        assert!((erfc_approx(f64::NEG_INFINITY) - 2.0).abs() < 1e-12);
+        assert!((erfc_approx(0.0) - 1.0).abs() < 1e-6);
+        assert!((erfc_approx(1.0) - 0.157_299_2).abs() < 1e-5);
+        assert!((erfc_approx(-1.0) - 1.842_700_8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn contextual_bandit_engine_sanitizes_non_finite_probabilities() {
+        let mut contexts = BTreeMap::new();
+        contexts.insert(
+            "ctx".to_string(),
+            vec![
+                BanditArmSpec {
+                    arm_id: 300,
+                    unit_reward_cents: 1100.0,
+                    alpha: 2.0,
+                    beta: 5.0,
+                },
+                BanditArmSpec {
+                    arm_id: 600,
+                    unit_reward_cents: 800.0,
+                    alpha: 3.0,
+                    beta: 4.0,
+                },
+            ],
+        );
+
+        let nan_engine =
+            ContextualBanditEngine::new("v_nan", f64::NAN, f64::NAN, 400.0, contexts.clone());
+        assert!(nan_engine.holdout_prob.is_finite());
+        assert!(nan_engine.holdout_prob.abs() < 1e-12);
+        assert!(nan_engine.explore_floor.is_finite());
+        assert!(nan_engine.explore_floor.abs() < 1e-12);
+
+        let inf_engine = ContextualBanditEngine::new(
+            "v_inf",
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            400.0,
+            contexts.clone(),
+        );
+        assert!(inf_engine.holdout_prob.is_finite());
+        assert!(inf_engine.holdout_prob.abs() < 1e-12);
+        assert!(inf_engine.explore_floor.is_finite());
+        assert!(inf_engine.explore_floor.abs() < 1e-12);
+
+        let clamped_engine = ContextualBanditEngine::new("v_clamp", -0.5, 2.5, 400.0, contexts);
+        assert!(clamped_engine.holdout_prob.abs() < 1e-12);
+        assert!((clamped_engine.explore_floor - 1.0).abs() < 1e-12);
+
+        let mut rng = StdRng::seed_from_u64(77);
+        for _ in 0..20 {
+            let decision = nan_engine.decide(&mut rng, "ctx");
+            assert!(decision.is_some());
+            if let Some(dec) = decision {
+                assert!(dec.propensity_score.is_finite());
+                assert!((0.01..=1.0).contains(&dec.propensity_score));
+            }
+        }
+    }
+
+    #[test]
+    fn sample_beta_handles_non_finite_and_extreme_parameters() {
+        let mut rng = StdRng::seed_from_u64(123);
+
+        let pos_inf_alpha = sample_beta(&mut rng, f64::INFINITY, 1.0);
+        assert!(
+            (pos_inf_alpha - 1.0).abs() < 1e-12,
+            "Expected Beta(+Inf, 1.0) == 1.0, got {pos_inf_alpha}"
+        );
+
+        let pos_inf_beta = sample_beta(&mut rng, 1.0, f64::INFINITY);
+        assert!(
+            pos_inf_beta.abs() < 1e-12,
+            "Expected Beta(1.0, +Inf) == 0.0, got {pos_inf_beta}"
+        );
+
+        let both_pos_inf = sample_beta(&mut rng, f64::INFINITY, f64::INFINITY);
+        assert!((both_pos_inf - 0.5).abs() < 1e-12);
+
+        for (a, b) in [
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (f64::NAN, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::NEG_INFINITY),
+        ] {
+            let s = sample_beta(&mut rng, a, b);
+            assert!(s.is_finite() && (s - 0.5).abs() < 1e-12);
+        }
+
+        assert!(sample_beta(&mut rng, f64::NEG_INFINITY, 1.0).abs() < 1e-12);
+        assert!((sample_beta(&mut rng, 1.0, f64::NEG_INFINITY) - 1.0).abs() < 1e-12);
+        assert!((sample_beta(&mut rng, f64::INFINITY, f64::NEG_INFINITY) - 1.0).abs() < 1e-12);
+        assert!(sample_beta(&mut rng, f64::NEG_INFINITY, f64::INFINITY).abs() < 1e-12);
+
+        let huge_finite = sample_beta(&mut rng, 1.5e308, 0.5e308);
+        assert!(huge_finite.is_finite());
+        assert!((huge_finite - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn counterfactual_ope_guards_non_finite_inputs_and_precomputes_dm() {
+        use std::cell::Cell;
+
+        // (a) Non-finite / non-positive propensity scores must never inflate to max weight 1000.
+        let bad_propensity = [
+            LoggedBanditEvent {
+                context_id: "c1".to_string(),
+                arm_id: 1,
+                propensity_score: f64::NAN,
+                reward_cents: 100.0,
+            },
+            LoggedBanditEvent {
+                context_id: "c1".to_string(),
+                arm_id: 1,
+                propensity_score: f64::INFINITY,
+                reward_cents: 100.0,
+            },
+            LoggedBanditEvent {
+                context_id: "c1".to_string(),
+                arm_id: 1,
+                propensity_score: f64::NEG_INFINITY,
+                reward_cents: 100.0,
+            },
+            LoggedBanditEvent {
+                context_id: "c1".to_string(),
+                arm_id: 1,
+                propensity_score: 0.0,
+                reward_cents: 100.0,
+            },
+        ];
+        let ope_bad_p = evaluate_policy_counterfactual(&bad_propensity, |_ctx, _arm| 1.0);
+        assert!(ope_bad_p.ips_cents.is_finite() && ope_bad_p.ips_cents.abs() < 1e-12);
+        assert!(ope_bad_p.snips_cents.is_finite() && ope_bad_p.snips_cents.abs() < 1e-12);
+        assert!(ope_bad_p.dr_aipw_cents.is_finite());
+        assert!((ope_bad_p.dr_aipw_cents - 100.0).abs() < 1e-6);
+        assert!(ope_bad_p.kish_ess.is_finite() && ope_bad_p.kish_ess.abs() < 1e-12);
+
+        // (b) Non-finite target_prob must sanitize to 0.0 rather than leaking NaN or max weight.
+        let valid_events = [
+            LoggedBanditEvent {
+                context_id: "c1".to_string(),
+                arm_id: 1,
+                propensity_score: 0.5,
+                reward_cents: 100.0,
+            },
+            LoggedBanditEvent {
+                context_id: "c1".to_string(),
+                arm_id: 2,
+                propensity_score: 0.5,
+                reward_cents: 200.0,
+            },
+            LoggedBanditEvent {
+                context_id: "c1".to_string(),
+                arm_id: 3,
+                propensity_score: 0.5,
+                reward_cents: 300.0,
+            },
+        ];
+        let ope_bad_pi = evaluate_policy_counterfactual(&valid_events, |_ctx, arm| match arm {
+            1 => f64::NAN,
+            2 => f64::INFINITY,
+            _ => f64::NEG_INFINITY,
+        });
+        assert!(ope_bad_pi.ips_cents.is_finite() && ope_bad_pi.ips_cents.abs() < 1e-12);
+        assert!(ope_bad_pi.snips_cents.is_finite() && ope_bad_pi.snips_cents.abs() < 1e-12);
+        assert!(ope_bad_pi.dr_aipw_cents.is_finite() && ope_bad_pi.dr_aipw_cents.abs() < 1e-12);
+        assert!(ope_bad_pi.kish_ess.is_finite() && ope_bad_pi.kish_ess.abs() < 1e-12);
+
+        // (c) Non-finite reward_cents must not poison fold_means, IPS, SNIPS, or DR sums.
+        let bad_rewards = [
+            LoggedBanditEvent {
+                context_id: "c1".to_string(),
+                arm_id: 1,
+                propensity_score: 0.5,
+                reward_cents: 100.0,
+            },
+            LoggedBanditEvent {
+                context_id: "c1".to_string(),
+                arm_id: 1,
+                propensity_score: 0.5,
+                reward_cents: f64::NAN,
+            },
+            LoggedBanditEvent {
+                context_id: "c1".to_string(),
+                arm_id: 1,
+                propensity_score: 0.5,
+                reward_cents: f64::INFINITY,
+            },
+            LoggedBanditEvent {
+                context_id: "c1".to_string(),
+                arm_id: 1,
+                propensity_score: 0.5,
+                reward_cents: f64::NEG_INFINITY,
+            },
+        ];
+        let ope_bad_r =
+            evaluate_policy_counterfactual(
+                &bad_rewards,
+                |_ctx, arm| {
+                    if arm == 1 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                },
+            );
+        assert!(ope_bad_r.ips_cents.is_finite());
+        assert!(ope_bad_r.snips_cents.is_finite());
+        assert!(ope_bad_r.dr_aipw_cents.is_finite());
+        assert!(ope_bad_r.kish_ess.is_finite());
+        assert!((ope_bad_r.ips_cents - 50.0).abs() < 1e-6);
+
+        // (d) Verify dm_val is precomputed per (fold, context_id) outside the event loop
+        // and reproduces exact analytical IPS, SNIPS, and DR estimates.
+        let mut multi_events = Vec::new();
+        for _ in 0..6 {
+            for (arm_id, reward_cents) in [
+                (1, 100.0),
+                (2, 200.0),
+                (3, 300.0),
+                (1, 100.0),
+                (2, 200.0),
+                (3, 300.0),
+            ] {
+                multi_events.push(LoggedBanditEvent {
+                    context_id: "c1".to_string(),
+                    arm_id,
+                    propensity_score: 1.0 / 3.0,
+                    reward_cents,
+                });
+            }
+        }
+        let target_calls = Cell::new(0_usize);
+        let ope_multi = evaluate_policy_counterfactual(&multi_events, |_ctx, arm| {
+            target_calls.set(target_calls.get() + 1);
+            match arm {
+                1 => 0.5,
+                2 => 0.3,
+                3 => 0.2,
+                _ => 0.0,
+            }
+        });
+        // 2 folds * 3 arms for dm_val precomputation + 36 event lookups = 42 calls
+        // (vs 36 + 36 * 3 = 144 calls if dm_val were recomputed inside the event loop).
+        assert_eq!(target_calls.get(), 42);
+        assert!((ope_multi.ips_cents - 170.0).abs() < 1e-6);
+        assert!((ope_multi.snips_cents - 170.0).abs() < 1e-6);
+        assert!((ope_multi.dr_aipw_cents - 170.0).abs() < 1e-6);
     }
 }

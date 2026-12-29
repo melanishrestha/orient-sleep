@@ -15,6 +15,7 @@ interface ApplyLookupResponse {
   valid?: boolean;
   reason?: string;
   error?: string;
+  message?: string;
   code?: string;
   offer_id?: string;
   list_price_cents?: number;
@@ -30,6 +31,7 @@ const STORAGE_KEYS = {
   brief: 'orient_sleep_brief',
   email: 'orient_sleep_email',
   offer: 'orient_sleep_offer',
+  receipt: 'orient_sleep_receipt',
 };
 
 function formatDollars(cents: number): string {
@@ -51,6 +53,19 @@ function loadStoredBrief(): SleepBrief | null {
     return raw ? (JSON.parse(raw) as SleepBrief) : null;
   } catch {
     return null;
+  }
+}
+
+function hasStoredReceiptForCode(code: string): boolean {
+  try {
+    const raw = sessionStorage.getItem(STORAGE_KEYS.receipt);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { code?: string };
+    return Boolean(
+      parsed.code && parsed.code.toUpperCase() === code.toUpperCase()
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -122,22 +137,25 @@ export function OfferPage() {
           data.final_price_cents ??
           nested?.final_price_cents ??
           Math.max(0, listPrice - discount);
-        const isRedeemed = Boolean(data.redeemed ?? nested?.redeemed);
+        const reasonText = (
+          data.reason ||
+          data.error ||
+          data.message ||
+          ''
+        ).trim();
+        const isRedeemed =
+          Boolean(data.redeemed ?? nested?.redeemed) ||
+          res.status === 409 ||
+          /redeem|already used/i.test(reasonText);
 
         if (!res.ok && !isRedeemed && discount === 0) {
           throw new Error(
-            data.reason ||
-              data.error ||
-              `We couldn't find code ${queryCode}.`
+            reasonText || `We couldn't find code ${queryCode}.`
           );
         }
 
         if (data.valid === false && !isRedeemed && discount === 0) {
-          throw new Error(
-            data.reason ||
-              data.error ||
-              `Code ${queryCode} is not valid.`
-          );
+          throw new Error(reasonText || `Code ${queryCode} is not valid.`);
         }
 
         const hydrated: StoredOffer = {
@@ -151,7 +169,7 @@ export function OfferPage() {
           propensity_score: nested?.propensity_score ?? 1,
           is_retake_return: false,
           redeemed: isRedeemed,
-          email_status: 'sent',
+          email_status: nested?.email_status ?? 'sent',
           email: data.email || email || undefined,
         };
 
@@ -236,11 +254,14 @@ export function OfferPage() {
     <div className="os-page">
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
-          <Link to="/" className="os-brand-mark">
-            <span className="os-brand-dot" aria-hidden="true" />
-            <span className="os-brand-name">Orient Sleep</span>
+          <Link to="/" className="os-brand-mark" aria-label="Orient Sleep home">
+            <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
+              <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
+              <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
+            </svg>
+            <span className="cos-wordmark">orient</span>
             <span className="os-brand-sep"> · </span>
-            <span className="os-brand-sub">Your Personal Credit</span>
+            <span className="os-brand-sub">Your Code</span>
           </Link>
           <Link to="/result" className="os-team-link">
             ← Sleep Brief
@@ -251,17 +272,17 @@ export function OfferPage() {
       <main className="os-container-brief">
         {hydrating && (
           <div className="os-surface-card" style={{ textAlign: 'center' }}>
-            <p className="os-eyebrow">RESTORING YOUR PERSONAL CODE…</p>
+            <p className="os-eyebrow">LOADING YOUR CODE…</p>
           </div>
         )}
 
         {!hydrating && !offer && (
           <div className="os-surface-card">
-            <p className="os-eyebrow">PERSONAL OFFER</p>
+            <p className="os-eyebrow">SINGLE-USE KIT CODE</p>
             <h1 className="os-serif-md">
               {lookupError
-                ? 'We could not restore that credit code.'
-                : 'Complete the Night Audit to unlock your personal credit.'}
+                ? 'Could not load that code.'
+                : 'Take the 45-second quiz for your $25 kit code.'}
             </h1>
             {lookupError && (
               <div className="os-banner os-banner-error" role="alert">
@@ -269,25 +290,28 @@ export function OfferPage() {
               </div>
             )}
             <Link to="/quiz" className="os-btn-primary">
-              Start the 45-Second Night Audit →
+              Start the 45-Second Quiz →
             </Link>
           </div>
         )}
 
         {!hydrating && offer && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             {offer.is_retake_return && (
               <div className="os-banner os-banner-info" role="status">
                 <span>
-                  Welcome back — we recognized your email and kept your original
-                  personal code and credit locked so your pricing never jumps
-                  around.
+                  Welcome back — your original code and price stay locked to
+                  this email.
                 </span>
               </div>
             )}
 
             {/* Code Vault Card */}
-            <section className="os-code-vault" aria-label="Personal discount code">
+            <section
+              className="os-code-vault"
+              aria-label="Single-use discount code"
+              style={{ padding: '20px 22px', gap: 14 }}
+            >
               <div
                 style={{
                   display: 'flex',
@@ -298,7 +322,7 @@ export function OfferPage() {
                 }}
               >
                 <p className="os-eyebrow os-eyebrow-dark">
-                  SINGLE-USE NIGHT AUDIT CREDIT
+                  SINGLE-USE CODE · $25 KIT
                 </p>
                 {offer.redeemed && (
                   <span
@@ -317,8 +341,11 @@ export function OfferPage() {
                 className="os-serif-lg"
                 style={{ color: 'var(--ink-on-dark)' }}
               >
-                You unlocked {formatDollars(offer.discount_cents)} off the
-                Sleep Disruption Test.
+                {offer.redeemed
+                  ? 'Code already redeemed'
+                  : offer.discount_cents > 0
+                    ? `${formatDollars(offer.discount_cents)} off the $25 kit.`
+                    : 'Your $25 kit code.'}
               </h1>
 
               <div className="os-code-row">
@@ -335,51 +362,105 @@ export function OfferPage() {
               <p
                 style={{
                   margin: 0,
-                  fontSize: 13.5,
+                  fontSize: 13,
                   color: 'var(--ink-on-dark-muted)',
                 }}
               >
-                We’ll pre-fill this code at checkout. It is single-use and only
-                redeemed once your order completes.
+                {offer.redeemed
+                  ? 'This single-use Night Audit credit has already been redeemed on a completed order and cannot be applied again.'
+                  : 'Auto-applied at checkout — or copy to save for later.'}
               </p>
             </section>
 
             {/* Transparent Pricing Math & Checkout CTA */}
-            <section className="os-surface-card" style={{ marginTop: 0 }}>
-              <p className="os-eyebrow">TRANSPARENT PRICING BREAKDOWN</p>
+            <section
+              className="os-surface-card"
+              style={{ marginTop: 0, padding: '20px 22px', gap: 14 }}
+            >
+              {offer.redeemed ? (
+                <>
+                  <p className="os-eyebrow">CREDIT STATUS</p>
+                  <div className="os-banner os-banner-warn" role="status">
+                    Code <strong className="mono">{offer.code}</strong> has already
+                    been redeemed. Single-use Night Audit credits can only be applied
+                    once.
+                  </div>
+                  <div className="os-price-rows">
+                    <div className="os-price-row">
+                      <span>Orient Sleep Disruption Test (1-night patch + advisor)</span>
+                      <span className="mono">
+                        {formatDollars(offer.list_price_cents)}
+                      </span>
+                    </div>
+                    <div className="os-price-row">
+                      <span>
+                        Personal Night Audit credit{' '}
+                        <span className="mono">({offer.code})</span>
+                      </span>
+                      <span style={{ color: 'var(--ink-muted)', fontWeight: 500 }}>
+                        Code already redeemed
+                      </span>
+                    </div>
+                  </div>
+                  {hasStoredReceiptForCode(offer.code) ? (
+                    <Link to="/receipt" className="os-btn-primary">
+                      View Order Receipt →
+                    </Link>
+                  ) : (
+                    <Link to="/" className="os-btn-secondary">
+                      Back to Orient Sleep →
+                    </Link>
+                  )}
+                </>
+              ) : (
+                <>
+                  <p className="os-eyebrow">ORDER BREAKDOWN</p>
 
-              <div className="os-price-rows">
-                <div className="os-price-row">
-                  <span>Orient Sleep Disruption Test (1-night patch + advisor)</span>
-                  <span className="mono">
-                    {formatDollars(offer.list_price_cents)}
-                  </span>
-                </div>
-                <div className="os-price-row os-price-row-discount">
-                  <span>
-                    Personal Night Audit credit{' '}
-                    <span className="mono">({offer.code})</span>
-                  </span>
-                  <span className="mono">
-                    -{formatDollars(offer.discount_cents)}
-                  </span>
-                </div>
-                <div className="os-price-divider" />
-                <div className="os-price-row os-price-row-total">
-                  <span>Your total today</span>
-                  <span className="mono">
-                    {formatDollars(offer.final_price_cents)}
-                  </span>
-                </div>
-              </div>
+                  <div className="os-price-rows">
+                    <div className="os-price-row">
+                      <span>Sleep Test kit (1-night patch + 30-min advisor)</span>
+                      <span className="mono">
+                        {formatDollars(offer.list_price_cents)}
+                      </span>
+                    </div>
+                    <div className="os-price-row os-price-row-discount">
+                      <span>
+                        Code <span className="mono">({offer.code})</span>
+                      </span>
+                      <span className="mono">
+                        -{formatDollars(offer.discount_cents)}
+                      </span>
+                    </div>
+                    <div className="os-price-divider" />
+                    <div className="os-price-row os-price-row-total">
+                      <span>Total due</span>
+                      <span className="mono">
+                        {formatDollars(offer.final_price_cents)}
+                      </span>
+                    </div>
+                  </div>
 
-              <button
-                type="button"
-                className="os-btn-primary"
-                onClick={handleProceedToCheckout}
-              >
-                Continue to Checkout →
-              </button>
+                  <button
+                    type="button"
+                    className="os-btn-primary"
+                    onClick={handleProceedToCheckout}
+                  >
+                    Continue to Test Checkout ({formatDollars(offer.final_price_cents)}) →
+                  </button>
+
+                  <p
+                    style={{
+                      margin: 0,
+                      fontSize: 12.5,
+                      lineHeight: 1.5,
+                      color: 'var(--ink-muted)',
+                    }}
+                  >
+                    Stripe test mode — no real charge. Canceling or declining
+                    keeps your code active.
+                  </p>
+                </>
+              )}
 
               {/* Email delivery status */}
               <div className="os-email-status-bar">
@@ -392,15 +473,26 @@ export function OfferPage() {
                         ? 'os-status-led-preview'
                         : 'os-status-led-warn'
                     }`}
+                    style={
+                      isEmailFailed
+                        ? { background: 'var(--delta-bad)' }
+                        : undefined
+                    }
                     aria-hidden="true"
                   />
-                  <span>
+                  <span
+                    style={
+                      isEmailFailed
+                        ? { color: 'var(--status-red-ink)', fontWeight: 500 }
+                        : undefined
+                    }
+                  >
                     {isEmailSent
                       ? `Sent to ${email || 'your email'}`
                       : isLocalPreview
                       ? `Email Preview${email ? ` (${email})` : ''}`
                       : isEmailFailed
-                      ? `Email Copy${email ? ` (${email})` : ''}`
+                      ? `Email delivery failed${email ? ` (${email})` : ''}`
                       : `Email status: ${offer.email_status}`}
                   </span>
                 </div>
@@ -417,20 +509,58 @@ export function OfferPage() {
                 )}
               </div>
 
+              {isEmailFailed && (
+                <div
+                  className="os-banner os-banner-error"
+                  role="alert"
+                  style={{ border: '1px solid rgba(153, 62, 75, 0.24)' }}
+                >
+                  <strong>
+                    We couldn&rsquo;t deliver your email
+                    {email ? ` to ${email}` : ''}.
+                  </strong>{' '}
+                  {offer.redeemed ? (
+                    <>You can still view a local copy of your message below.</>
+                  ) : (
+                    <>
+                      Your personal code{' '}
+                      <strong className="mono">{offer.code}</strong> is still
+                      active above — copy it now or continue straight to
+                      checkout so you don&rsquo;t lose it.
+                    </>
+                  )}
+                </div>
+              )}
+
               {showPreview && !isEmailSent && (
                 <div className="os-email-preview-box">
                   <div className="os-email-preview-meta">
                     <div className="os-email-preview-meta-top">
                       <span>From: Orient Sleep &lt;noreply@orientsleep.com&gt;</span>
                       {hasHtmlPreview && (
-                        <span className="os-pill-neutral">Email Copy</span>
+                        <span
+                          className="os-pill-neutral"
+                          style={
+                            isEmailFailed
+                              ? {
+                                  background: 'var(--status-red-bg)',
+                                  borderColor: 'rgba(153, 62, 75, 0.24)',
+                                  color: 'var(--status-red-ink)',
+                                }
+                              : undefined
+                          }
+                        >
+                          {isEmailFailed ? 'Delivery Failed · Local Copy' : 'Email Copy'}
+                        </span>
                       )}
                     </div>
                     <span>To: {email || 'guest@example.com'}</span>
                     <span>
                       Subject:{' '}
                       {offer.email_preview_subject ||
-                        `Your ${formatDollars(offer.discount_cents)} Orient Sleep Test Code (${offer.code})`}
+                        (offer.redeemed
+                          ? `Your Orient Sleep Test Code (${offer.code})`
+                          : `Your ${formatDollars(offer.discount_cents)} Orient Sleep Test Code (${offer.code})`)}
                     </span>
                   </div>
 
@@ -473,19 +603,28 @@ export function OfferPage() {
                       ) : (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                           <p style={{ margin: 0, fontWeight: 500 }}>
-                            {brief?.headline ||
-                              'Your Overnight Thermal Sleep Brief & Personal Code'}
+                            {brief?.headline || 'Your Sleep Brief & code'}
                           </p>
                           <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>
-                            Use code <strong className="mono">{offer.code}</strong>{' '}
-                            to save{' '}
-                            <strong>{formatDollars(offer.discount_cents)}</strong>{' '}
-                            on the $25.00 Orient Sleep Disruption Test — bringing
-                            your total to{' '}
-                            <strong>
-                              {formatDollars(offer.final_price_cents)}
-                            </strong>
-                            .
+                            {offer.redeemed ? (
+                              <>
+                                Code <strong className="mono">{offer.code}</strong>{' '}
+                                has already been redeemed on a completed Orient
+                                Sleep Disruption Test order.
+                              </>
+                            ) : (
+                              <>
+                                Code{' '}
+                                <strong className="mono">{offer.code}</strong>{' '}
+                                takes{' '}
+                                <strong>{formatDollars(offer.discount_cents)}</strong>{' '}
+                                off the $25 kit (
+                                <strong>
+                                  {formatDollars(offer.final_price_cents)}
+                                </strong>{' '}
+                                total).
+                              </>
+                            )}
                           </p>
                           <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ink-muted)' }}>
                             Resume link:{' '}
@@ -495,7 +634,7 @@ export function OfferPage() {
                           </p>
                           {offer.unsubscribe_token && (
                             <p style={{ margin: 0, fontSize: 12, color: 'var(--ink-muted)' }}>
-                              Prefer no 48-hour reminder?{' '}
+                              No 48-hour reminder?{' '}
                               <Link to={`/unsubscribe/${offer.unsubscribe_token}`}>
                                 One-click unsubscribe
                               </Link>

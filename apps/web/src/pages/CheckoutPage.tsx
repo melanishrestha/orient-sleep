@@ -147,20 +147,26 @@ export function CheckoutPage() {
   const initialOffer = loadStoredOffer();
   const queryCode = searchParams.get('code')?.trim().toUpperCase() || '';
   const initialCode = queryCode || initialOffer?.code || '';
+  const matchingInitialOffer =
+    initialOffer &&
+    !initialOffer.redeemed &&
+    (!queryCode || initialOffer.code.toUpperCase() === queryCode)
+      ? initialOffer
+      : null;
 
   const [codeInput, setCodeInput] = useState<string>(initialCode);
   const [appliedCode, setAppliedCode] = useState<string>(
-    initialOffer && !initialOffer.redeemed ? initialOffer.code : ''
+    matchingInitialOffer ? matchingInitialOffer.code : ''
   );
   const [listPriceCents, setListPriceCents] = useState<number>(
-    initialOffer?.list_price_cents ?? LIST_PRICE_DEFAULT
+    matchingInitialOffer?.list_price_cents ?? LIST_PRICE_DEFAULT
   );
   const [discountCents, setDiscountCents] = useState<number>(
-    initialOffer && !initialOffer.redeemed ? initialOffer.discount_cents : 0
+    matchingInitialOffer ? matchingInitialOffer.discount_cents : 0
   );
   const [finalPriceCents, setFinalPriceCents] = useState<number>(
-    initialOffer && !initialOffer.redeemed
-      ? initialOffer.final_price_cents
+    matchingInitialOffer
+      ? matchingInitialOffer.final_price_cents
       : LIST_PRICE_DEFAULT
   );
 
@@ -183,10 +189,10 @@ export function CheckoutPage() {
     if (!normalized) {
       setAppliedCode('');
       setDiscountCents(0);
-      setFinalPriceCents(LIST_PRICE_DEFAULT);
+      setFinalPriceCents(listPriceCents);
       setCodeFeedback({
         kind: 'error',
-        text: 'Enter a discount code before applying.',
+        text: 'Enter a code, then click Apply.',
       });
       return;
     }
@@ -228,9 +234,7 @@ export function CheckoutPage() {
         setFinalPriceCents(listPriceCents);
         setCodeFeedback({
           kind: 'warn',
-          text:
-            reasonText ||
-            `Code ${normalized} has already been redeemed and cannot be used again.`,
+          text: reasonText || `${normalized} was already used (single-use).`,
         });
         return;
       }
@@ -241,12 +245,10 @@ export function CheckoutPage() {
       if (!isValid) {
         setAppliedCode('');
         setDiscountCents(0);
-        setFinalPriceCents(LIST_PRICE_DEFAULT);
+        setFinalPriceCents(listPriceCents);
         setCodeFeedback({
           kind: 'error',
-          text:
-            reasonText ||
-            `Code ${normalized} was not recognized. Check spelling and try again.`,
+          text: reasonText || `${normalized} not found. Check spelling.`,
         });
         return;
       }
@@ -268,9 +270,9 @@ export function CheckoutPage() {
       setApplyPulseKey((k) => k + 1);
       setCodeFeedback({
         kind: 'success',
-        text: `✓ Code ${confirmedCode} applied — saves ${formatDollars(
-          discount
-        )}. Validated without burning your single-use code.`,
+        text: `✓ ${confirmedCode} applied${
+          discount > 0 ? ` (-${formatDollars(discount)})` : ''
+        } · Unused until paid.`,
       });
     } catch (err) {
       setCodeFeedback({
@@ -278,7 +280,7 @@ export function CheckoutPage() {
         text:
           err instanceof Error
             ? err.message
-            : 'Unable to validate discount code right now.',
+            : 'Could not verify code. Try again.',
       });
     } finally {
       setApplying(false);
@@ -312,7 +314,9 @@ export function CheckoutPage() {
       void applyCode(initialCode);
     }
     if (searchParams.get('canceled') === '1') {
-      setPaymentError('Stripe test checkout was canceled — your single-use code was NOT used.');
+      setPaymentError(
+        'Checkout canceled. No charge — your code is still valid.'
+      );
     }
     // Run once on mount for prefilled code
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -325,13 +329,28 @@ export function CheckoutPage() {
 
   async function handleCompleteCheckout(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (paying) return;
+    if (paying || applying) return;
 
-    const activeCode = (appliedCode || codeInput).replace(/\s+/g, '').toUpperCase();
-    if (!activeCode) {
-      setPaymentError('Please apply your personal discount code before checking out.');
+    const normalizedInput = codeInput.replace(/\s+/g, '').toUpperCase();
+    if (!normalizedInput) {
+      setPaymentError(
+        'Enter your discount code and click Apply before checking out.'
+      );
       return;
     }
+
+    if (!appliedCode || normalizedInput !== appliedCode) {
+      setCodeFeedback({
+        kind: 'warn',
+        text: `Code ${normalizedInput} isn’t applied yet. Click Apply to verify it and update your total.`,
+      });
+      setPaymentError(
+        `Click Apply to verify ${normalizedInput} before checking out.`
+      );
+      return;
+    }
+
+    const activeCode = appliedCode;
 
     const attemptId = sessionStorage.getItem(STORAGE_KEYS.attemptId) || '';
 
@@ -350,14 +369,18 @@ export function CheckoutPage() {
           error?: string;
         };
         if (!res.ok || !data.url) {
-          setPaymentError(data.error || `Unable to start Stripe Test Checkout (${res.status}).`);
+          setPaymentError(
+            data.error || `Could not start Stripe test checkout (${res.status}).`
+          );
           return;
         }
         window.location.assign(data.url);
         return;
       } catch (err) {
         setPaymentError(
-          err instanceof Error ? err.message : 'Unable to connect to Stripe Test Checkout.'
+          err instanceof Error
+            ? err.message
+            : 'Could not reach Stripe test checkout. Try again.'
         );
       } finally {
         setPaying(false);
@@ -367,7 +390,7 @@ export function CheckoutPage() {
 
     const digits = cardNumber.replace(/\D/g, '');
     if (digits.length < 4) {
-      setPaymentError('Choose one of the simulated test cards above.');
+      setPaymentError('Select a test card above.');
       return;
     }
 
@@ -471,7 +494,7 @@ export function CheckoutPage() {
       setPaymentError(
         err instanceof Error
           ? err.message
-          : 'Checkout could not be completed. Your code was not burned.'
+          : 'Test checkout failed. No charge — your code is still valid.'
       );
     } finally {
       setPaying(false);
@@ -481,39 +504,63 @@ export function CheckoutPage() {
   const digits = cardNumber.replace(/\D/g, '');
   const isSuccessChip = digits.endsWith('4242');
   const isDeclineChip = digits.endsWith('0002') || digits.startsWith('4000');
+  const normalizedCodeInput = codeInput.replace(/\s+/g, '').toUpperCase();
   const isCurrentCodeApplied =
-    Boolean(appliedCode) &&
-    codeInput.replace(/\s+/g, '').toUpperCase() === appliedCode;
+    Boolean(appliedCode) && normalizedCodeInput === appliedCode;
+  const hasUnappliedCode =
+    Boolean(normalizedCodeInput) && !isCurrentCodeApplied && !applying;
 
   return (
     <div className="os-page">
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
-          <Link to="/offer" className="os-btn-ghost" style={{ marginLeft: -8 }}>
-            ← Back to Offer
+          <Link to="/" className="os-brand-mark" aria-label="Orient Sleep home">
+            <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
+              <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
+              <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
+            </svg>
+            <span className="cos-wordmark">orient</span>
+            <span className="os-brand-sep" aria-hidden="true">·</span>
+            <span className="os-brand-sub">Checkout</span>
           </Link>
-          <span className="os-pill-neutral">Test-Mode Checkout</span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+            <Link to="/offer" className="os-team-link">
+              ← Offer
+            </Link>
+            <span className="os-pill-neutral" style={{ whiteSpace: 'nowrap' }}>
+              Test mode
+            </span>
+          </div>
         </div>
       </header>
 
       <main className="os-container-brief">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <div>
-            <p className="os-eyebrow">ORIENT SLEEP DISRUPTION TEST</p>
+            <p className="os-eyebrow">ORIENT $25 SLEEP TEST</p>
             <h1 className="os-serif-lg" style={{ marginTop: 8 }}>
-              Complete your test-mode order.
+              Test checkout.
             </h1>
+            <p
+              style={{
+                margin: '8px 0 0',
+                fontSize: 14,
+                lineHeight: 1.5,
+                color: 'var(--ink-secondary)',
+              }}
+            >
+              Single-use code redeems only on payment.
+            </p>
           </div>
 
           {/* Order Summary */}
           <section className="os-surface-card" style={{ marginTop: 0 }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <strong style={{ fontSize: 15.5 }}>
-                Orient Sleep Disruption Test Kit
+                Orient $25 Sleep Test Kit
               </strong>
               <span style={{ fontSize: 13.5, color: 'var(--ink-secondary)' }}>
-                Wire-free 1-night underarm thermal patch · Morning Temperature
-                Sleep Report · 30-min 1:1 Orient Sleep Advisor call
+                1-night patch · Thermal curve · 30-min advisor call
               </span>
             </div>
 
@@ -521,7 +568,7 @@ export function CheckoutPage() {
 
             <div className="os-price-rows">
               <div className="os-price-row">
-                <span>Test kit list price</span>
+                <span>Test kit (one-time)</span>
                 <span className="mono">{formatDollars(listPriceCents)}</span>
               </div>
               {discountCents > 0 && appliedCode && (
@@ -539,7 +586,7 @@ export function CheckoutPage() {
               )}
               <div className="os-price-divider" />
               <div className="os-price-row os-price-row-total">
-                <span>Total due (test mode)</span>
+                <span>Total (test mode)</span>
                 <span className="mono">{formatDollars(finalPriceCents)}</span>
               </div>
             </div>
@@ -556,10 +603,21 @@ export function CheckoutPage() {
                 flexWrap: 'wrap',
               }}
             >
-              <p className="os-eyebrow">DISCOUNT CODE</p>
-              {isCurrentCodeApplied && (
-                <span className="os-pill-emerald">✓ Validated · Not burned</span>
-              )}
+              <p className="os-eyebrow">SINGLE-USE CODE</p>
+              {isCurrentCodeApplied ? (
+                <span className="os-pill-emerald">✓ Applied · Unused</span>
+              ) : hasUnappliedCode ? (
+                <span
+                  className="os-pill-neutral"
+                  style={{
+                    background: 'var(--status-amber-bg)',
+                    borderColor: 'rgba(129, 80, 22, 0.25)',
+                    color: 'var(--status-amber-ink)',
+                  }}
+                >
+                  Not yet applied
+                </span>
+              ) : null}
             </div>
             <form onSubmit={handleApplySubmit} className="os-inline-form">
               <input
@@ -569,8 +627,27 @@ export function CheckoutPage() {
                 placeholder="ORION-XXXXXX"
                 value={codeInput}
                 onChange={(e) => {
-                  setCodeInput(e.target.value.replace(/\s+/g, '').toUpperCase());
-                  if (codeFeedback) setCodeFeedback(null);
+                  const nextCode = e.target.value
+                    .replace(/\s+/g, '')
+                    .toUpperCase();
+                  setCodeInput(nextCode);
+                  if (appliedCode && nextCode !== appliedCode) {
+                    setAppliedCode('');
+                    setDiscountCents(0);
+                    setFinalPriceCents(listPriceCents);
+                    setDeclinedPreserved(null);
+                    setCodeFeedback(
+                      nextCode
+                        ? null
+                        : {
+                            kind: 'warn',
+                            text: 'Code cleared. Enter a code and click Apply before checking out.',
+                          }
+                    );
+                  } else if (codeFeedback) {
+                    setCodeFeedback(null);
+                  }
+                  if (paymentError) setPaymentError(null);
                 }}
                 onBlur={() =>
                   setCodeInput((v) => v.replace(/\s+/g, '').toUpperCase())
@@ -592,7 +669,7 @@ export function CheckoutPage() {
               </button>
             </form>
 
-            {codeFeedback && (
+            {codeFeedback ? (
               <div
                 className={`os-banner ${
                   codeFeedback.kind === 'success'
@@ -605,7 +682,13 @@ export function CheckoutPage() {
               >
                 {codeFeedback.text}
               </div>
-            )}
+            ) : hasUnappliedCode ? (
+              <div className="os-banner os-banner-warn" role="status">
+                Code <strong className="mono">{normalizedCodeInput}</strong>{' '}
+                isn&rsquo;t applied yet. Click <strong>Apply</strong> to verify
+                it and update your total.
+              </div>
+            ) : null}
           </section>
 
           {/* Payment Section: Official Stripe Test Checkout or Built-in Simulator */}
@@ -621,28 +704,27 @@ export function CheckoutPage() {
             >
               <p className="os-eyebrow">
                 {checkoutMode === 'loading'
-                  ? 'PREPARING CHECKOUT'
+                  ? 'LOADING'
                   : checkoutMode === 'stripe-test'
                     ? 'STRIPE TEST CHECKOUT'
-                    : 'SIMULATED TEST CARD'}
+                    : 'TEST CARD SIMULATOR'}
               </p>
-              <span className="os-pill-neutral">Test mode · No real charge</span>
+              <span className="os-pill-neutral">No real charge</span>
             </div>
 
             {checkoutMode === 'loading' ? (
-              <p style={{ margin: '12px 0 0', fontSize: 13.5, color: 'var(--ink-muted)' }}>
-                Loading checkout configuration…
+              <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ink-muted)' }}>
+                Loading checkout…
               </p>
             ) : checkoutMode === 'stripe-test' ? (
               <form
                 onSubmit={handleCompleteCheckout}
-                style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 12 }}
+                style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
               >
                 <p style={{ margin: 0, fontSize: 14, lineHeight: 1.55, color: 'var(--ink-secondary)' }}>
-                  You&rsquo;ll continue to Stripe&rsquo;s official <strong>Test-Mode</strong>{' '}
-                  Checkout with your single-use credit pre-applied. Use test card{' '}
-                  <strong className="mono">4242 4242 4242 4242</strong> — no real charge is
-                  processed and canceling keeps your code valid.
+                  Use test card <strong className="mono">4242 4242 4242 4242</strong>{' '}
+                  (any future expiry &amp; CVC). No real card charged. Nothing ships.
+                  Canceling keeps your code unused.
                 </p>
 
                 {paymentError && (
@@ -651,15 +733,19 @@ export function CheckoutPage() {
                   </div>
                 )}
 
-                <button type="submit" className="os-btn-primary" disabled={paying}>
+                <button
+                  type="submit"
+                  className="os-btn-primary"
+                  disabled={paying || applying}
+                >
                   {paying
-                    ? 'Creating Stripe Test Session…'
-                    : `Continue to Stripe Test Checkout (${formatDollars(finalPriceCents)}) →`}
+                    ? 'Opening Stripe…'
+                    : `Continue to Stripe Test (${formatDollars(finalPriceCents)}) →`}
                 </button>
               </form>
             ) : (
               <>
-                <div className="os-card-chips" role="group" aria-label="1-tap test card presets">
+                <div className="os-card-chips" role="group" aria-label="Test card presets">
                   <button
                     type="button"
                     aria-pressed={isSuccessChip}
@@ -682,7 +768,7 @@ export function CheckoutPage() {
                     </span>
                     <span className="os-card-chip-num">{CARD_SUCCESS}</span>
                     <span className="os-card-chip-note">
-                      Approves payment &amp; redeems code once
+                      Approves &amp; redeems code
                     </span>
                   </button>
 
@@ -701,14 +787,14 @@ export function CheckoutPage() {
                         4000 · Decline
                       </span>
                       {isDeclineChip && (
-                        <span className="os-card-chip-check" style={{ color: 'var(--accent-ember)' }}>
+                        <span className="os-card-chip-check" style={{ color: 'var(--status-amber-ink)' }}>
                           ✓ Selected
                         </span>
                       )}
                     </span>
                     <span className="os-card-chip-num">{CARD_DECLINE}</span>
                     <span className="os-card-chip-note">
-                      Declines card without burning your code
+                      Declines · code stays unused
                     </span>
                   </button>
                 </div>
@@ -770,15 +856,16 @@ export function CheckoutPage() {
                           Card declined — {declinedPreserved.reason}
                         </span>
                         <span className="os-pill-emerald">
-                          ✓ Code {declinedPreserved.code} Preserved
+                          ✓ Code {declinedPreserved.code} still valid
                         </span>
                       </div>
                       <p className="os-decline-shield-body">
-                        Your discount code <strong className="mono">{declinedPreserved.code}</strong>{' '}
-                        was <strong>not burned</strong> and your{' '}
-                        <strong>{formatDollars(discountCents)}</strong> credit is still active.
-                        Switch to the <strong className="mono">4242</strong> approve card to complete
-                        test checkout.
+                        <strong className="mono">{declinedPreserved.code}</strong>
+                        {discountCents > 0 ? (
+                          <> (<strong>-{formatDollars(discountCents)}</strong>)</>
+                        ) : null}{' '}
+                        was <strong>not redeemed</strong>. Switch to{' '}
+                        <strong className="mono">4242</strong> to finish.
                       </p>
                       <button
                         type="button"
@@ -788,7 +875,7 @@ export function CheckoutPage() {
                           setDeclinedPreserved(null);
                         }}
                       >
-                        Switch to 4242 · Approve Card →
+                        Use 4242 · Approve →
                       </button>
                     </div>
                   )}
@@ -802,13 +889,13 @@ export function CheckoutPage() {
                   <button
                     type="submit"
                     className="os-btn-primary"
-                    disabled={paying}
+                    disabled={paying || applying}
                   >
                     {paying
-                      ? 'Processing test payment…'
+                      ? 'Processing…'
                       : isDeclineChip
-                        ? `Test Decline (${formatDollars(finalPriceCents)} · Code Preserved) →`
-                        : `Pay ${formatDollars(finalPriceCents)} (Test Mode) →`}
+                        ? `Test decline (${formatDollars(finalPriceCents)} · code stays valid) →`
+                        : `Pay ${formatDollars(finalPriceCents)} (test mode) →`}
                   </button>
                 </form>
               </>

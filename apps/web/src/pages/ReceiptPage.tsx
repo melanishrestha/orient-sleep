@@ -12,14 +12,52 @@ interface StoredReceipt {
   payment_ref: string;
   payment_mode: string;
   purchased_at: number;
-  attribution: {
-    utm_source: string;
-    utm_medium: string;
-    utm_campaign: string;
-    utm_content: string;
-    ad_id: string;
+  attribution?: {
+    utm_source?: string;
+    utm_medium?: string;
+    utm_campaign?: string;
+    utm_content?: string;
+    ad_id?: string;
   };
 }
+
+interface StripeStatusResponse {
+  ok?: boolean;
+  status?: string;
+  receipt?: StoredReceipt | null;
+  error?: string;
+  message?: string;
+}
+
+type StripeFetchState =
+  | { kind: 'idle' }
+  | {
+      kind: 'loading';
+      sessionId: string;
+      attempt: number;
+      paymentStatus: string | null;
+    }
+  | {
+      kind: 'resolved';
+      sessionId: string;
+      receipt: StoredReceipt;
+    }
+  | {
+      kind: 'error';
+      sessionId: string;
+      message: string;
+      isPendingTimeout: boolean;
+      canRetry: boolean;
+    };
+
+const MAX_STRIPE_POLL_ATTEMPTS = 5;
+const STRIPE_POLL_DELAY_MS = 1200;
+
+const STORAGE_KEYS = {
+  email: 'orient_sleep_email',
+  offer: 'orient_sleep_offer',
+  receipt: 'orient_sleep_receipt',
+} as const;
 
 const SESSION_KEYS = [
   'orient_sleep_visitor_id',
@@ -28,71 +66,327 @@ const SESSION_KEYS = [
   'orient_sleep_answers',
   'orient_sleep_step',
   'orient_sleep_brief',
-  'orient_sleep_email',
-  'orient_sleep_offer',
-  'orient_sleep_receipt',
+  STORAGE_KEYS.email,
+  STORAGE_KEYS.offer,
+  STORAGE_KEYS.receipt,
 ];
 
 function formatDollars(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
 }
 
+function safeSetSessionItem(key: string, value: string): void {
+  try {
+    sessionStorage.setItem(key, value);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function safeRemoveSessionItem(key: string): void {
+  try {
+    sessionStorage.removeItem(key);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function loadStoredReceipt(): StoredReceipt | null {
   try {
-    const raw = sessionStorage.getItem('orient_sleep_receipt');
+    const raw = sessionStorage.getItem(STORAGE_KEYS.receipt);
     return raw ? (JSON.parse(raw) as StoredReceipt) : null;
   } catch {
     return null;
   }
 }
 
+function markStoredOfferRedeemed(redeemedCode: string): void {
+  try {
+    const raw = sessionStorage.getItem(STORAGE_KEYS.offer);
+    if (!raw) return;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    const record = parsed as Record<string, unknown>;
+    const storedCode =
+      typeof record['code'] === 'string'
+        ? record['code'].trim().toUpperCase()
+        : '';
+    const targetCode = redeemedCode.trim().toUpperCase();
+    if (!storedCode || !targetCode || storedCode === targetCode) {
+      sessionStorage.setItem(
+        STORAGE_KEYS.offer,
+        JSON.stringify({ ...record, redeemed: true })
+      );
+    }
+  } catch {
+    // ignore storage or JSON parse errors
+  }
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve(false);
+      return;
+    }
+    let timer = 0;
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve(false);
+    };
+    timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export function ReceiptPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const [receipt, setReceipt] = useState<StoredReceipt | null>(() => loadStoredReceipt());
+  const sessionId = searchParams.get('session_id')?.trim() || '';
+  const hasSessionId = sessionId.length > 0;
+
+  const [storedReceipt, setStoredReceipt] = useState<StoredReceipt | null>(() =>
+    hasSessionId ? null : loadStoredReceipt()
+  );
+  const [retryNonce, setRetryNonce] = useState<number>(0);
+  const [stripeState, setStripeState] = useState<StripeFetchState>(() => {
+    if (!hasSessionId) {
+      return { kind: 'idle' };
+    }
+    if (!sessionId.startsWith('cs_test_')) {
+      return {
+        kind: 'error',
+        sessionId,
+        message:
+          'Invalid Stripe test session ID. Expected a cs_test_... checkout session.',
+        isPendingTimeout: false,
+        canRetry: false,
+      };
+    }
+    return {
+      kind: 'loading',
+      sessionId,
+      attempt: 1,
+      paymentStatus: null,
+    };
+  });
 
   useEffect(() => {
-    const sid = searchParams.get('session_id')?.trim();
-    if (!sid || !sid.startsWith('cs_test_')) return;
-    let cancelled = false;
-    fetch(`/api/checkout/stripe-status?session_id=${encodeURIComponent(sid)}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { ok?: boolean; receipt?: StoredReceipt } | null) => {
-        if (!cancelled && data?.ok && data.receipt) {
-          sessionStorage.setItem('orient_sleep_receipt', JSON.stringify(data.receipt));
-          setReceipt(data.receipt);
+    if (!sessionId) {
+      setStripeState((prev) =>
+        prev.kind === 'idle' ? prev : { kind: 'idle' }
+      );
+      const latest = loadStoredReceipt();
+      setStoredReceipt((prev) =>
+        prev?.order_id === latest?.order_id &&
+        prev?.payment_ref === latest?.payment_ref
+          ? prev
+          : latest
+      );
+      return;
+    }
+
+    if (!sessionId.startsWith('cs_test_')) {
+      setStripeState({
+        kind: 'error',
+        sessionId,
+        message:
+          'Invalid Stripe test session ID. Expected a cs_test_... checkout session.',
+        isPendingTimeout: false,
+        canRetry: false,
+      });
+      return;
+    }
+
+    const existingStored = loadStoredReceipt();
+    if (existingStored && existingStored.payment_ref !== sessionId) {
+      safeRemoveSessionItem(STORAGE_KEYS.receipt);
+      setStoredReceipt(null);
+    }
+
+    const controller = new AbortController();
+
+    async function pollStripeStatus(): Promise<void> {
+      setStripeState({
+        kind: 'loading',
+        sessionId,
+        attempt: 1,
+        paymentStatus: null,
+      });
+
+      for (let attempt = 1; attempt <= MAX_STRIPE_POLL_ATTEMPTS; attempt += 1) {
+        let res: Response;
+        try {
+          res = await fetch(
+            `/api/checkout/stripe-status?session_id=${encodeURIComponent(sessionId)}`,
+            {
+              cache: 'no-store',
+              signal: controller.signal,
+            }
+          );
+        } catch (err: unknown) {
+          if (controller.signal.aborted) return;
+          const detail =
+            err instanceof Error && err.message.trim()
+              ? ` (${err.message.trim()})`
+              : '';
+          setStripeState({
+            kind: 'error',
+            sessionId,
+            message: `Unable to reach Orient Sleep to verify your Stripe test payment${detail}. Please retry.`,
+            isPendingTimeout: false,
+            canRetry: true,
+          });
+          return;
         }
-      })
-      .catch(() => {});
+
+        if (controller.signal.aborted) return;
+
+        let data: StripeStatusResponse | null = null;
+        try {
+          data = (await res.json()) as StripeStatusResponse;
+        } catch {
+          data = null;
+        }
+
+        if (controller.signal.aborted) return;
+
+        if (res.status === 202) {
+          const paymentStatus = data?.status?.trim() || 'processing';
+          if (attempt < MAX_STRIPE_POLL_ATTEMPTS) {
+            setStripeState({
+              kind: 'loading',
+              sessionId,
+              attempt: attempt + 1,
+              paymentStatus,
+            });
+            const shouldContinue = await sleep(
+              STRIPE_POLL_DELAY_MS,
+              controller.signal
+            );
+            if (!shouldContinue || controller.signal.aborted) return;
+            continue;
+          }
+
+          setStripeState({
+            kind: 'error',
+            sessionId,
+            message:
+              paymentStatus === 'unpaid'
+                ? `Stripe still reports this test checkout as unpaid after ${MAX_STRIPE_POLL_ATTEMPTS} checks. If you just completed payment, retry in a moment — otherwise return to checkout.`
+                : `Stripe is still finalizing this test payment (${paymentStatus}) after ${MAX_STRIPE_POLL_ATTEMPTS} checks. Click Retry to check again.`,
+            isPendingTimeout: true,
+            canRetry: true,
+          });
+          return;
+        }
+
+        if (res.ok && data?.ok && data.receipt) {
+          const confirmed = data.receipt;
+          safeSetSessionItem(STORAGE_KEYS.receipt, JSON.stringify(confirmed));
+          if (confirmed.email) {
+            safeSetSessionItem(STORAGE_KEYS.email, confirmed.email);
+          }
+          markStoredOfferRedeemed(confirmed.code);
+          setStoredReceipt(confirmed);
+          setStripeState({
+            kind: 'resolved',
+            sessionId,
+            receipt: confirmed,
+          });
+          return;
+        }
+
+        const serverMessage = (data?.error || data?.message || '').trim();
+        setStripeState({
+          kind: 'error',
+          sessionId,
+          message:
+            serverMessage ||
+            `Could not confirm your Stripe test order (HTTP ${res.status}). Please retry.`,
+          isPendingTimeout: false,
+          canRetry: true,
+        });
+        return;
+      }
+    }
+
+    void pollStripeStatus();
+
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [searchParams]);
+  }, [sessionId, retryNonce]);
 
   function handleStartNewVisit() {
     for (const key of SESSION_KEYS) {
-      sessionStorage.removeItem(key);
+      safeRemoveSessionItem(key);
     }
     navigate('/');
   }
 
-  const teamHref = receipt?.email
-    ? `/team?email=${encodeURIComponent(receipt.email)}`
+  function handleRetryStripeStatus() {
+    if (!sessionId || !sessionId.startsWith('cs_test_')) return;
+    setStripeState({
+      kind: 'loading',
+      sessionId,
+      attempt: 1,
+      paymentStatus: null,
+    });
+    setRetryNonce((n) => n + 1);
+  }
+
+  const matchedStripeState =
+    hasSessionId &&
+    stripeState.kind !== 'idle' &&
+    stripeState.sessionId === sessionId
+      ? stripeState
+      : null;
+
+  const activeReceipt: StoredReceipt | null = hasSessionId
+    ? matchedStripeState?.kind === 'resolved'
+      ? matchedStripeState.receipt
+      : null
+    : storedReceipt;
+
+  const stripeError =
+    matchedStripeState?.kind === 'error' ? matchedStripeState : null;
+
+  const stripeLoading = hasSessionId && !activeReceipt && !stripeError;
+  const loadingAttempt =
+    matchedStripeState?.kind === 'loading' ? matchedStripeState.attempt : 1;
+  const loadingPaymentStatus =
+    matchedStripeState?.kind === 'loading'
+      ? matchedStripeState.paymentStatus
+      : null;
+
+  const teamHref = activeReceipt?.email
+    ? `/team?email=${encodeURIComponent(activeReceipt.email)}`
     : '/team';
 
-  const sourceLabel = receipt?.attribution.utm_source || 'direct';
-  const campaignLabel = receipt?.attribution.utm_campaign || 'none';
-  const adLabel = receipt?.attribution.ad_id || 'none';
+  const rawSource = activeReceipt?.attribution?.utm_source?.trim() || '';
+  const sourceLabel = rawSource && rawSource !== 'none' ? rawSource : 'direct';
+  const campaignLabel = activeReceipt?.attribution?.utm_campaign?.trim() || '';
+  const adLabel = activeReceipt?.attribution?.ad_id?.trim() || '';
+  const attributionPill = [sourceLabel, campaignLabel, adLabel]
+    .filter((part) => part.length > 0 && part !== 'none')
+    .join(' · ');
 
   return (
     <div className="os-page">
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
           <Link to="/" className="os-brand-mark">
-            <span className="os-brand-dot" aria-hidden="true" />
-            <span className="os-brand-name">Orient Sleep</span>
+            <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
+              <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
+              <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
+            </svg>
+            <span className="cos-wordmark">orient</span>
             <span className="os-brand-sep"> · </span>
-            <span className="os-brand-sub">Order Receipt</span>
+            <span className="os-brand-sub">Receipt</span>
           </Link>
           <Link to={teamHref} className="os-team-link">
             Team Insights →
@@ -101,13 +395,130 @@ export function ReceiptPage() {
       </header>
 
       <main className="os-container-brief">
-        {!receipt ? (
-          <div className="os-surface-card">
+        {stripeLoading ? (
+          <section
+            className="os-surface-card"
+            role="status"
+            aria-live="polite"
+            aria-busy="true"
+            style={{ marginTop: 0, gap: 16 }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span
+                className="os-pill-neutral"
+                style={{
+                  background: 'var(--status-blue-bg)',
+                  borderColor: 'transparent',
+                  color: 'var(--status-blue-ink)',
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  style={{
+                    width: 7,
+                    height: 7,
+                    borderRadius: '50%',
+                    background: 'var(--report-blue)',
+                  }}
+                />
+                {loadingAttempt > 1 || loadingPaymentStatus
+                  ? `Finalizing payment · Check ${loadingAttempt} of ${MAX_STRIPE_POLL_ATTEMPTS}`
+                  : 'Verifying Stripe test session'}
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <p className="os-eyebrow">CONFIRMING TEST ORDER</p>
+              <h1 className="os-serif-md">
+                {loadingPaymentStatus
+                  ? 'Finalizing your Stripe test payment…'
+                  : 'Confirming your Stripe test order…'}
+              </h1>
+              <p
+                style={{
+                  margin: 0,
+                  color: 'var(--ink-secondary)',
+                  fontSize: 14.5,
+                  lineHeight: 1.58,
+                }}
+              >
+                {loadingPaymentStatus
+                  ? `Stripe reports "${loadingPaymentStatus}" — checking again automatically.`
+                  : 'Checking your Stripe test payment and recording your single-use code.'}
+              </p>
+            </div>
+          </section>
+        ) : stripeError ? (
+          <section
+            className="os-surface-card"
+            style={{ marginTop: 0, gap: 16 }}
+          >
+            <p className="os-eyebrow">STRIPE VERIFICATION</p>
+            <h1 className="os-serif-md">
+              {stripeError.isPendingTimeout
+                ? 'Still waiting on Stripe test confirmation.'
+                : 'Could not confirm your Stripe test order.'}
+            </h1>
+            <div
+              className={
+                stripeError.isPendingTimeout
+                  ? 'os-banner os-banner-warn'
+                  : 'os-banner os-banner-error'
+              }
+              role="alert"
+            >
+              {stripeError.message}
+            </div>
+            {stripeError.canRetry && (
+              <p
+                style={{
+                  margin: 0,
+                  color: 'var(--ink-secondary)',
+                  fontSize: 13.5,
+                  lineHeight: 1.55,
+                }}
+              >
+                If your test payment went through, retrying loads your receipt
+                without charging you again.
+              </p>
+            )}
+            <div className="os-actions-stack">
+              {stripeError.canRetry && (
+                <button
+                  type="button"
+                  className="os-btn-primary"
+                  onClick={handleRetryStripeStatus}
+                >
+                  Retry Verification →
+                </button>
+              )}
+              <Link to="/checkout" className="os-btn-secondary">
+                Return to Checkout
+              </Link>
+              <button
+                type="button"
+                className="os-btn-ghost"
+                style={{ justifyContent: 'center' }}
+                onClick={handleStartNewVisit}
+              >
+                Start a New Visit
+              </button>
+            </div>
+          </section>
+        ) : !activeReceipt ? (
+          <section className="os-surface-card" style={{ marginTop: 0 }}>
             <p className="os-eyebrow">RECEIPT</p>
-            <h1 className="os-serif-md">No recent test order in this session.</h1>
-            <p style={{ margin: 0, color: 'var(--ink-secondary)', fontSize: 14.5 }}>
-              Start a fresh Night Audit to walk through the complete storefront,
-              personal code, and test-mode checkout flow.
+            <h1 className="os-serif-md">No test order in this session.</h1>
+            <p style={{ margin: 0, color: 'var(--ink-secondary)', fontSize: 14 }}>
+              Finish the 45-second quiz to unlock a $25 kit test checkout.
             </p>
             <button
               type="button"
@@ -116,128 +527,207 @@ export function ReceiptPage() {
             >
               Start a New Visit →
             </button>
-          </div>
+          </section>
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-            <section
-              className="os-surface-card"
-              style={{ marginTop: 0, gap: 20 }}
+          <section
+            className="os-surface-card"
+            style={{ marginTop: 0, gap: 18 }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
                 <span className="os-receipt-check" aria-hidden="true">
                   <svg
-                    width="24"
-                    height="24"
+                    width="22"
+                    height="22"
                     viewBox="0 0 24 24"
                     fill="none"
                     stroke="currentColor"
-                    strokeWidth="2.2"
+                    strokeWidth="2.3"
                     strokeLinecap="round"
                     strokeLinejoin="round"
                   >
                     <polyline points="20 6 9 17 4 12" />
                   </svg>
                 </span>
-                <span className="os-pill-emerald">
-                  Single-use code redeemed
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  <p className="os-eyebrow">TEST ORDER CONFIRMED</p>
+                  <h1 className="os-serif-md">Sleep Test Kit reserved.</h1>
+                </div>
+              </div>
+              <span className="os-pill-emerald">
+                {activeReceipt.code ? 'Code redeemed' : 'No real charge'}
+              </span>
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'flex-end',
+                justifyContent: 'space-between',
+                gap: 16,
+                flexWrap: 'wrap',
+                padding: '14px 16px',
+                borderRadius: 'var(--radius-md)',
+                background: 'var(--color-zinc-50)',
+                border: '1px solid var(--border-stone)',
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span className="os-eyebrow">$25 KIT · NET PAID (TEST)</span>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'baseline',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: 'clamp(1.6rem, 3vw, 2rem)',
+                      fontWeight: 600,
+                      lineHeight: 1.05,
+                      letterSpacing: '-0.03em',
+                      color: 'var(--ink-primary)',
+                    }}
+                  >
+                    {formatDollars(activeReceipt.net_cents)}
+                  </span>
+                  {activeReceipt.discount_cents > 0 && (
+                    <>
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: 13.5,
+                          color: 'var(--ink-muted)',
+                          textDecoration: 'line-through',
+                        }}
+                      >
+                        {formatDollars(activeReceipt.gross_cents)}
+                      </span>
+                      <span className="os-pill-emerald">
+                        -{formatDollars(activeReceipt.discount_cents)}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 3,
+                }}
+              >
+                <span className="os-eyebrow">ORDER ID</span>
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 600,
+                    color: 'var(--ink-primary)',
+                    overflowWrap: 'anywhere',
+                  }}
+                >
+                  {activeReceipt.order_id}
+                </span>
+              </div>
+            </div>
+
+            <div className="os-price-rows">
+              {activeReceipt.code ? (
+                <div className="os-price-row os-price-row-discount">
+                  <span>Applied code</span>
+                  <span
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span className="os-pill-emerald">{activeReceipt.code}</span>
+                    {activeReceipt.discount_cents > 0 && (
+                      <span className="mono">
+                        -{formatDollars(activeReceipt.discount_cents)}
+                      </span>
+                    )}
+                  </span>
+                </div>
+              ) : activeReceipt.discount_cents > 0 ? (
+                <div className="os-price-row os-price-row-discount">
+                  <span>Discount</span>
+                  <span className="mono">
+                    -{formatDollars(activeReceipt.discount_cents)}
+                  </span>
+                </div>
+              ) : (
+                <div className="os-price-row">
+                  <span>Applied code</span>
+                  <span className="mono">None</span>
+                </div>
+              )}
+
+              {activeReceipt.email && (
+                <div className="os-price-row">
+                  <span>Email</span>
+                  <span className="mono" style={{ color: 'var(--ink-primary)' }}>
+                    {activeReceipt.email}
+                  </span>
+                </div>
+              )}
+
+              <div className="os-price-row">
+                <span>Ad attribution</span>
+                <span
+                  className="os-pill-neutral"
+                  style={{ maxWidth: '100%', overflowWrap: 'anywhere' }}
+                >
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: '50%',
+                      background: 'var(--report-blue)',
+                      flexShrink: 0,
+                    }}
+                  />
+                  {attributionPill}
                 </span>
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <p className="os-eyebrow">TEST-MODE CONFIRMATION</p>
-                <h1 className="os-serif-lg">
-                  Your Sleep Disruption Test is reserved.
-                </h1>
-                <p
-                  style={{
-                    margin: 0,
-                    fontSize: 14.5,
-                    color: 'var(--ink-secondary)',
-                    lineHeight: 1.58,
-                  }}
-                >
-                  Your one-night wire-free thermal patch and 30-minute Orient
-                  Sleep Advisor review have been recorded in test mode.
-                </p>
+              <div className="os-price-row">
+                <span>Mode</span>
+                <span className="mono">Test mode · No real charge</span>
               </div>
+            </div>
 
-              <div className="os-price-divider" />
+            <div className="os-price-divider" />
 
-              <div className="os-price-rows">
-                <div className="os-price-row">
-                  <span>Order ID</span>
-                  <span className="mono" style={{ color: 'var(--ink-primary)' }}>
-                    {receipt.order_id}
-                  </span>
-                </div>
-
-                {receipt.email && (
-                  <div className="os-price-row">
-                    <span>Email</span>
-                    <span className="mono" style={{ color: 'var(--ink-primary)' }}>
-                      {receipt.email}
-                    </span>
-                  </div>
-                )}
-
-                <div className="os-price-row">
-                  <span>Test kit list price</span>
-                  <span className="mono">
-                    {formatDollars(receipt.gross_cents)}
-                  </span>
-                </div>
-
-                <div className="os-price-row os-price-row-discount">
-                  <span>
-                    Discount applied{' '}
-                    <span className="mono">({receipt.code})</span>
-                  </span>
-                  <span className="mono">
-                    -{formatDollars(receipt.discount_cents)}
-                  </span>
-                </div>
-
-                <div className="os-price-divider" />
-
-                <div className="os-price-row os-price-row-total">
-                  <span>Amount paid</span>
-                  <span className="mono">
-                    {formatDollars(receipt.net_cents)}
-                  </span>
-                </div>
-              </div>
-
-              <div className="os-price-divider" />
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <p className="os-eyebrow">CAPTURED AD ATTRIBUTION</p>
-                <div className="os-attr-strip">
-                  <span className="os-pill-neutral">
-                    source · {sourceLabel}
-                  </span>
-                  <span className="os-pill-neutral">
-                    campaign · {campaignLabel}
-                  </span>
-                  <span className="os-pill-neutral">
-                    ad · {adLabel}
-                  </span>
-                </div>
-              </div>
-
-              <div className="os-actions-stack">
-                <Link to={teamHref} className="os-btn-primary">
-                  Inspect {receipt.email || 'this order'} in Team Insights →
-                </Link>
-                <button
-                  type="button"
-                  className="os-btn-secondary"
-                  onClick={handleStartNewVisit}
-                >
-                  Start a New Visit
-                </button>
-              </div>
-            </section>
-          </div>
+            <div className="os-actions-stack">
+              <Link to={teamHref} className="os-btn-primary">
+                Inspect Live Trace in /team →
+              </Link>
+              <button
+                type="button"
+                className="os-btn-secondary"
+                onClick={handleStartNewVisit}
+              >
+                Start a New Visit
+              </button>
+            </div>
+          </section>
         )}
       </main>
     </div>

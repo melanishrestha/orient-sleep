@@ -8,6 +8,7 @@ use orion_core::{
     ESTIMATED_COGS_CENTS, TOTAL_QUIZ_STEPS,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use causal_engine::{cross_validate_logistic, CalibrationMetrics, LogisticModel, SparseExample};
@@ -15,6 +16,21 @@ pub use causal_engine::{logit, sigmoid};
 
 const DOWNSTREAM_SHRINKAGE_M: f64 = 10.0;
 const HOT_LEAD_L2_LAMBDA: f64 = 4.0;
+
+#[allow(clippy::identity_op)]
+const EV_CHECKOUT: u8 = 1 << 0;
+const EV_CODE_APPLIED: u8 = 1 << 1;
+const EV_CLICKED: u8 = 1 << 2;
+const EV_OPENED: u8 = 1 << 3;
+const EV_RETAKE: u8 = 1 << 4;
+
+const BEHAVIORAL_SIGNALS: [(u8, &str, f64); 5] = [
+    (EV_CHECKOUT, "Started checkout", 1.15),
+    (EV_CODE_APPLIED, "Applied offer code", 0.85),
+    (EV_CLICKED, "Clicked Sleep Brief email", 0.65),
+    (EV_OPENED, "Opened Sleep Brief email", 0.35),
+    (EV_RETAKE, "Returned & retook quiz", 0.45),
+];
 
 /// Conservative prior expected advisory pipeline value per booked 1:1 Sleep Advisor call ($15.00).
 pub const ADVISOR_CALL_VALUE_CENTS: f64 = 1_500.0;
@@ -27,6 +43,25 @@ const PRIOR_ADVISOR_CALL_RATE: f64 = 0.66;
 const PRIOR_SYSTEM_UPGRADE_RATE_GIVEN_CALL: f64 = 0.26;
 const PRIOR_UNSUB_RATE: f64 = 0.05;
 
+fn event_bit(event_type: &str) -> u8 {
+    match event_type {
+        "checkout_started" => EV_CHECKOUT,
+        "code_applied" => EV_CODE_APPLIED,
+        "email_clicked" => EV_CLICKED,
+        "email_opened" => EV_OPENED,
+        "retake_detected" => EV_RETAKE,
+        _ => 0,
+    }
+}
+
+fn ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HotLeadModel {
     pub trained_sample_n: usize,
@@ -34,7 +69,7 @@ pub struct HotLeadModel {
     pub calibrated_intercept: f64,
     pub calibration: CalibrationMetrics,
     /// `(step_index, branch_key, answer_index) -> (delta_logit, human_label)`
-    pub quiz_weights: BTreeMap<(usize, String, usize), (f64, String)>,
+    pub quiz_weights: BTreeMap<(usize, Cow<'static, str>, usize), (f64, String)>,
     /// `utm_source -> (delta_logit, human_label)`
     pub ad_source_weights: BTreeMap<String, (f64, String)>,
     /// `discount_cents -> delta_logit`
@@ -52,26 +87,39 @@ pub struct HotLeadModel {
 }
 
 fn friendly_source_label(source: &str) -> String {
-    match source.to_lowercase().as_str() {
-        "google" => "Google high-intent search".to_string(),
-        "youtube" => "YouTube deep-dive viewer".to_string(),
-        "instagram" => "Instagram thermal campaign".to_string(),
-        "tiktok" => "TikTok discovery visitor".to_string(),
-        other => format!("{} referral", other),
+    if source.eq_ignore_ascii_case("google") {
+        "Google high-intent search".to_string()
+    } else if source.eq_ignore_ascii_case("youtube") {
+        "YouTube deep-dive viewer".to_string()
+    } else if source.eq_ignore_ascii_case("instagram") {
+        "Instagram thermal campaign".to_string()
+    } else if source.eq_ignore_ascii_case("tiktok") {
+        "TikTok discovery visitor".to_string()
+    } else {
+        format!("{} referral", source.to_ascii_lowercase())
     }
 }
 
 impl HotLeadModel {
-    /// Fallback prior model used only when the randomized mature cohort has < 30 observations.
+    /// Fallback prior model used when the randomized mature cohort has < 30 observations or < 3 positives/negatives.
     pub fn prior_fallback() -> Self {
         let mut quiz_weights = BTreeMap::new();
-        quiz_weights.insert((6, "core".into(), 0), (0.55, "This week".into()));
-        quiz_weights.insert((6, "core".into(), 1), (0.15, "This month".into()));
-        quiz_weights.insert((6, "core".into(), 3), (-0.65, "Researching".into()));
-        quiz_weights.insert((5, "core".into(), 3), (0.45, "No barrier".into()));
-        quiz_weights.insert((4, "core".into(), 1), (0.35, "Wearable owner".into()));
-        quiz_weights.insert((2, "core".into(), 1), (0.30, "Opposite-temp couple".into()));
-        quiz_weights.insert((3, "core".into(), 3), (0.20, "6–7 nights/wk".into()));
+        quiz_weights.insert((6, Cow::Borrowed("core"), 0), (0.55, "This week".into()));
+        quiz_weights.insert((6, Cow::Borrowed("core"), 1), (0.15, "This month".into()));
+        quiz_weights.insert((6, Cow::Borrowed("core"), 3), (-0.65, "Researching".into()));
+        quiz_weights.insert((5, Cow::Borrowed("core"), 3), (0.45, "No barrier".into()));
+        quiz_weights.insert(
+            (4, Cow::Borrowed("core"), 1),
+            (0.35, "Wearable owner".into()),
+        );
+        quiz_weights.insert(
+            (2, Cow::Borrowed("core"), 1),
+            (0.30, "Opposite-temp couple".into()),
+        );
+        quiz_weights.insert(
+            (3, Cow::Borrowed("core"), 3),
+            (0.20, "6–7 nights/wk".into()),
+        );
 
         let mut ad_source_weights = BTreeMap::new();
         ad_source_weights.insert("google".into(), (0.25, friendly_source_label("google")));
@@ -104,12 +152,12 @@ impl HotLeadModel {
         let mut z = self.calibrated_intercept;
         let q1_branch = answers
             .get(&0)
-            .map(|&a| branch_key_for_q1(a))
-            .unwrap_or("heat_trap");
+            .copied()
+            .map_or("heat_trap", branch_key_for_q1);
 
         for (&step, &ans) in answers {
             let branch = if step == 1 { q1_branch } else { "core" };
-            if let Some((w, _)) = self.quiz_weights.get(&(step, branch.to_string(), ans)) {
+            if let Some((w, _)) = self.quiz_weights.get(&(step, Cow::Borrowed(branch), ans)) {
                 z += w;
             }
         }
@@ -144,71 +192,68 @@ pub fn train_hot_lead_model(
 
     let training: Vec<(&RecordOffer, bool, Option<&str>)> = offers
         .iter()
-        .filter(|o| o.arm == "random_holdout" && (now_ms - o.offered_at) >= SEVEN_DAYS_MS)
+        .filter(|o| {
+            o.arm == "random_holdout" && now_ms.saturating_sub(o.offered_at) >= SEVEN_DAYS_MS
+        })
         .map(|o| {
             let conv = order_ts_by_offer
                 .get(o.offer_id.as_str())
-                .map(|&ts| ts >= o.offered_at && (ts - o.offered_at) <= SEVEN_DAYS_MS)
-                .unwrap_or(false);
+                .is_some_and(|&ts| {
+                    ts >= o.offered_at && ts.saturating_sub(o.offered_at) <= SEVEN_DAYS_MS
+                });
             let src = visit_source.get(o.visit_id.as_str()).copied();
             (o, conv, src)
         })
         .collect();
 
-    if training.len() < 30 {
-        let pos = training.iter().filter(|&&(_, c, _)| c).count();
+    let n_total = training.len();
+    let positives = training.iter().filter(|&&(_, c, _)| c).count();
+    if n_total < 30 || positives < 3 || (n_total - positives) < 3 {
         let mut fallback = HotLeadModel::prior_fallback();
-        let rate = if training.is_empty() {
+        let rate = if n_total == 0 {
             0.14
         } else {
-            pos as f64 / training.len() as f64
+            positives as f64 / n_total as f64
         };
-        fallback.calibration = CalibrationMetrics::cold_start(training.len(), pos, rate);
+        fallback.calibration = CalibrationMetrics::cold_start(n_total, positives, rate);
         return fallback;
     }
 
-    let n_total = training.len();
-    let k_total = training.iter().filter(|&&(_, c, _)| c).count();
-    let base_rate = ((k_total as f64) + 2.0) / ((n_total as f64) + 20.0);
+    let base_rate = ((positives as f64) + 2.0) / ((n_total as f64) + 20.0);
 
     // Deterministic feature dictionary: quiz options + normalized ad sources + discount tiers.
-    let mut tag_map: BTreeMap<(usize, String, usize), String> = BTreeMap::new();
-    let mut quiz_feat_idx: BTreeMap<(usize, String, usize), usize> = BTreeMap::new();
+    let mut quiz_feat_idx: BTreeMap<(usize, &'static str, usize), (usize, String)> =
+        BTreeMap::new();
     let mut next_idx = 0_usize;
 
     if let Some(q1) = question_for_step(0, None) {
         for opt in q1.options {
-            let k = (0, "core".to_string(), opt.index);
-            tag_map.insert(k.clone(), opt.short_tag);
-            quiz_feat_idx.insert(k, next_idx);
+            quiz_feat_idx.insert((0, "core", opt.index), (next_idx, opt.short_tag));
             next_idx += 1;
         }
     }
     for b in all_branch_keys() {
         let q2 = q2_for_branch(b);
         for opt in q2.options {
-            let k = (1, b.to_string(), opt.index);
-            tag_map.insert(k.clone(), opt.short_tag);
-            quiz_feat_idx.insert(k, next_idx);
+            quiz_feat_idx.insert((1, b, opt.index), (next_idx, opt.short_tag));
             next_idx += 1;
         }
     }
     for step in 2..TOTAL_QUIZ_STEPS {
         if let Some(q) = question_for_step(step, None) {
             for opt in q.options {
-                let k = (step, "core".to_string(), opt.index);
-                tag_map.insert(k.clone(), opt.short_tag);
-                quiz_feat_idx.insert(k, next_idx);
+                quiz_feat_idx.insert((step, "core", opt.index), (next_idx, opt.short_tag));
                 next_idx += 1;
             }
         }
     }
 
-    let mut src_feat_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut src_feat_idx: BTreeMap<Cow<'_, str>, usize> = BTreeMap::new();
     for &(_, _, src_opt) in &training {
         if let Some(src) = src_opt {
-            let key = src.to_lowercase();
-            if let std::collections::btree_map::Entry::Vacant(e) = src_feat_idx.entry(key) {
+            if let std::collections::btree_map::Entry::Vacant(e) =
+                src_feat_idx.entry(ascii_lowercase_cow(src))
+            {
                 e.insert(next_idx);
                 next_idx += 1;
             }
@@ -228,20 +273,16 @@ pub fn train_hot_lead_model(
         let q1_branch = o
             .answers
             .get(&0)
-            .map(|&a| branch_key_for_q1(a))
-            .unwrap_or("heat_trap");
+            .copied()
+            .map_or("heat_trap", branch_key_for_q1);
         for (&step, &ans) in &o.answers {
-            let branch = if step == 1 {
-                q1_branch.to_string()
-            } else {
-                "core".to_string()
-            };
-            if let Some(&idx) = quiz_feat_idx.get(&(step, branch, ans)) {
-                feats.push(idx);
+            let branch = if step == 1 { q1_branch } else { "core" };
+            if let Some((idx, _)) = quiz_feat_idx.get(&(step, branch, ans)) {
+                feats.push(*idx);
             }
         }
         if let Some(src) = src_opt {
-            if let Some(&idx) = src_feat_idx.get(&src.to_lowercase()) {
+            if let Some(&idx) = src_feat_idx.get(&ascii_lowercase_cow(src)) {
                 feats.push(idx);
             }
         }
@@ -260,24 +301,21 @@ pub fn train_hot_lead_model(
     let calibration = cross_validate_logistic(n_features, &sparse_examples, HOT_LEAD_L2_LAMBDA, 5);
 
     let mut quiz_weights = BTreeMap::new();
-    for (k, idx) in &quiz_feat_idx {
-        let w = trained.weights.get(*idx).copied().unwrap_or(0.0);
-        let label = tag_map
-            .get(k)
-            .cloned()
-            .unwrap_or_else(|| format!("Step {} option {}", k.0 + 1, k.2));
-        quiz_weights.insert(k.clone(), (w, label));
+    for ((step, branch, opt_idx), (idx, label)) in quiz_feat_idx {
+        let w = trained.weights.get(idx).copied().unwrap_or(0.0);
+        quiz_weights.insert((step, Cow::Borrowed(branch), opt_idx), (w, label));
     }
 
     let mut ad_source_weights = BTreeMap::new();
-    for (src, idx) in &src_feat_idx {
-        let w = trained.weights.get(*idx).copied().unwrap_or(0.0);
-        ad_source_weights.insert(src.clone(), (w, friendly_source_label(src)));
+    for (src, idx) in src_feat_idx {
+        let w = trained.weights.get(idx).copied().unwrap_or(0.0);
+        let label = friendly_source_label(src.as_ref());
+        ad_source_weights.insert(src.into_owned(), (w, label));
     }
 
     let mut discount_weights = BTreeMap::new();
-    for (&d, idx) in &disc_feat_idx {
-        let w = trained.weights.get(*idx).copied().unwrap_or(0.0);
+    for (d, idx) in disc_feat_idx {
+        let w = trained.weights.get(idx).copied().unwrap_or(0.0);
         discount_weights.insert(d, w);
     }
 
@@ -308,10 +346,12 @@ pub fn train_hot_lead_model(
     let mut advisor_rate_by_source = BTreeMap::new();
     let mut system_rate_by_source = BTreeMap::new();
     if total_calls > 0 {
-        let mut src_orders: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+        let mut src_orders: BTreeMap<Cow<'_, str>, (usize, usize, usize)> = BTreeMap::new();
         for ord in orders {
             if let Some(&src) = visit_source.get(ord.visit_id.as_str()) {
-                let entry = src_orders.entry(src.to_lowercase()).or_insert((0, 0, 0));
+                let entry = src_orders
+                    .entry(ascii_lowercase_cow(src))
+                    .or_insert((0, 0, 0));
                 entry.0 += 1;
                 if ord.advisor_call_booked {
                     entry.1 += 1;
@@ -326,8 +366,9 @@ pub fn train_hot_lead_model(
                 / ((n_ord as f64) + DOWNSTREAM_SHRINKAGE_M);
             let p_sys = ((n_sys as f64) + DOWNSTREAM_SHRINKAGE_M * system_upgrade_rate_given_call)
                 / ((n_call as f64) + DOWNSTREAM_SHRINKAGE_M);
-            advisor_rate_by_source.insert(src.clone(), p_call.clamp(0.0, 1.0));
-            system_rate_by_source.insert(src, p_sys.clamp(0.0, 1.0));
+            let src_owned = src.into_owned();
+            advisor_rate_by_source.insert(src_owned.clone(), p_call.clamp(0.0, 1.0));
+            system_rate_by_source.insert(src_owned, p_sys.clamp(0.0, 1.0));
         }
     }
 
@@ -369,12 +410,13 @@ pub fn score_hot_leads(
 
     let mut unsubscribed_people: HashSet<(&str, bool)> = HashSet::new();
     let mut unsubscribed_offers: HashSet<(&str, bool)> = HashSet::new();
-    let mut events_by_person: HashMap<(&str, bool), HashSet<&str>> = HashMap::new();
-    let mut events_by_offer: HashMap<(&str, bool), HashSet<&str>> = HashMap::new();
+    let mut events_by_person: HashMap<(&str, bool), u8> = HashMap::new();
+    let mut events_by_offer: HashMap<(&str, bool), u8> = HashMap::new();
 
     for ev in events {
+        let ev_type = ev.event_type.as_str();
         let is_unsub_ev = matches!(
-            ev.event_type.as_str(),
+            ev_type,
             "unsubscribe" | "unsubscribed" | "email_complained" | "email_bounced"
         );
         if is_unsub_ev {
@@ -385,33 +427,34 @@ pub fn score_hot_leads(
                 unsubscribed_offers.insert((oid.as_str(), ev.is_synthetic));
             }
         }
-        if let Some(ref pid) = ev.person_id {
-            events_by_person
-                .entry((pid.as_str(), ev.is_synthetic))
-                .or_default()
-                .insert(ev.event_type.as_str());
-        }
-        if let Some(ref oid) = ev.offer_id {
-            events_by_offer
-                .entry((oid.as_str(), ev.is_synthetic))
-                .or_default()
-                .insert(ev.event_type.as_str());
+        let bit = event_bit(ev_type);
+        if bit != 0 {
+            if let Some(ref pid) = ev.person_id {
+                *events_by_person
+                    .entry((pid.as_str(), ev.is_synthetic))
+                    .or_insert(0) |= bit;
+            }
+            if let Some(ref oid) = ev.offer_id {
+                *events_by_offer
+                    .entry((oid.as_str(), ev.is_synthetic))
+                    .or_insert(0) |= bit;
+            }
         }
     }
 
-    let visit_source: HashMap<(&str, bool), String> = visits
+    let visit_source: HashMap<(&str, bool), &str> = visits
         .iter()
         .filter_map(|v| {
             v.utm_source
                 .as_deref()
-                .map(|s| ((v.visit_id.as_str(), v.is_synthetic), s.to_lowercase()))
+                .map(|s| ((v.visit_id.as_str(), v.is_synthetic), s))
         })
         .collect();
 
     // Keep latest eligible offer per (person_id, is_synthetic) from TODAY (last 24 hours)
     let mut latest_today_by_person: HashMap<(&str, bool), &RecordOffer> = HashMap::new();
     for offer in offers {
-        if offer.offered_at > now_ms || (now_ms - offer.offered_at) > ONE_DAY_MS {
+        if offer.offered_at > now_ms || now_ms.saturating_sub(offer.offered_at) > ONE_DAY_MS {
             continue;
         }
         let synth = offer.is_synthetic;
@@ -442,30 +485,32 @@ pub fn score_hot_leads(
     for offer in latest_today_by_person.into_values() {
         let synth = offer.is_synthetic;
         let mut total_logit = model.calibrated_intercept;
-        let mut contributors: Vec<(String, f64)> = Vec::new();
+        let mut contributors: Vec<(Cow<'_, str>, f64)> = Vec::with_capacity(14);
 
         // 1. Quiz feature log-odds
         let q1_branch = offer
             .answers
             .get(&0)
-            .map(|&a| branch_key_for_q1(a))
-            .unwrap_or("heat_trap");
+            .copied()
+            .map_or("heat_trap", branch_key_for_q1);
         for (&step, &ans) in &offer.answers {
             let branch = if step == 1 { q1_branch } else { "core" };
-            if let Some((w, label)) = model.quiz_weights.get(&(step, branch.to_string(), ans)) {
+            if let Some((w, label)) = model.quiz_weights.get(&(step, Cow::Borrowed(branch), ans)) {
                 total_logit += *w;
-                contributors.push((label.clone(), *w));
+                contributors.push((Cow::Borrowed(label.as_str()), *w));
             }
         }
 
         // 2. Ad source log-odds (case-normalized, scope-isolated)
-        let src_opt = visit_source
+        let src_cow = visit_source
             .get(&(offer.visit_id.as_str(), synth))
-            .map(String::as_str);
+            .copied()
+            .map(ascii_lowercase_cow);
+        let src_opt = src_cow.as_deref();
         if let Some(src) = src_opt {
             if let Some((w, label)) = model.ad_source_weights.get(src) {
                 total_logit += *w;
-                contributors.push((label.clone(), *w));
+                contributors.push((Cow::Borrowed(label.as_str()), *w));
             }
         }
 
@@ -474,36 +519,28 @@ pub fn score_hot_leads(
             total_logit += dw;
             if dw.abs() >= 0.08 {
                 let d_dollars = offer.discount_cents / 100;
-                contributors.push((format!("${} off offer tier", d_dollars), dw));
+                contributors.push((Cow::Owned(format!("${d_dollars} off offer tier")), dw));
             }
         }
 
         // 4. Live behavioral boosts (scope-isolated)
-        let has_event = |ev_name: &str| -> bool {
-            events_by_offer
-                .get(&(offer.offer_id.as_str(), synth))
-                .map(|s| s.contains(ev_name))
-                .unwrap_or(false)
-                || events_by_person
-                    .get(&(offer.person_id.as_str(), synth))
-                    .map(|s| s.contains(ev_name))
-                    .unwrap_or(false)
-        };
+        let offer_bits = events_by_offer
+            .get(&(offer.offer_id.as_str(), synth))
+            .copied()
+            .unwrap_or(0);
+        let person_bits = events_by_person
+            .get(&(offer.person_id.as_str(), synth))
+            .copied()
+            .unwrap_or(0);
+        let mut ev_bits = offer_bits | person_bits;
+        if offer.is_retake_return {
+            ev_bits |= EV_RETAKE;
+        }
 
-        let behavioral_signals: [(&str, &str, f64); 5] = [
-            ("checkout_started", "Started checkout", 1.15),
-            ("code_applied", "Applied offer code", 0.85),
-            ("email_clicked", "Clicked Sleep Brief email", 0.65),
-            ("email_opened", "Opened Sleep Brief email", 0.35),
-            ("retake_detected", "Returned & retook quiz", 0.45),
-        ];
-
-        for (ev_key, label, boost) in behavioral_signals {
-            let active =
-                has_event(ev_key) || (ev_key == "retake_detected" && offer.is_retake_return);
-            if active {
+        for (bit, label, boost) in BEHAVIORAL_SIGNALS {
+            if (ev_bits & bit) != 0 {
                 total_logit += boost;
-                contributors.push((label.to_string(), boost));
+                contributors.push((Cow::Borrowed(label), boost));
             }
         }
 
@@ -520,13 +557,16 @@ pub fn score_hot_leads(
         let p_advisor = buy_probability * p_call_given_order;
         let p_system = p_advisor * p_sys_given_call;
         let p_unsub = if !offer.reminder_opt_in {
-            (model.unsub_rate * 1.6).clamp(0.0, 1.0)
-        } else if has_event("email_clicked") || has_event("checkout_started") {
+            0.0
+        } else if (ev_bits & (EV_CLICKED | EV_CHECKOUT)) != 0 {
             (model.unsub_rate * 0.5).clamp(0.0, 1.0)
         } else {
             model.unsub_rate.clamp(0.0, 1.0)
         };
-        let net_test_margin_cents = (offer.final_price_cents - ESTIMATED_COGS_CENTS).max(0) as f64;
+        let net_test_margin_cents = offer
+            .final_price_cents
+            .saturating_sub(ESTIMATED_COGS_CENTS)
+            .max(0) as f64;
         let expected_test_margin_cents =
             (buy_probability * net_test_margin_cents - p_unsub * UNSUB_PENALTY_CENTS).max(0.0);
         let system_margin_cents = (SYSTEM_PRICE_CENTS as f64) * SYSTEM_MARGIN_RATE;
@@ -536,22 +576,26 @@ pub fn score_hot_leads(
             - p_unsub * UNSUB_PENALTY_CENTS)
             .max(0.0);
 
-        let mut chips: Vec<LeadReasonChip> = contributors
+        let mut ranked_chips: Vec<(Cow<'_, str>, f64)> = contributors
             .into_iter()
             .map(|(label, w)| {
                 let p_without = sigmoid(total_logit - w).clamp(0.01, 0.99);
                 let delta_pp = (buy_probability - p_without) * 100.0;
-                LeadReasonChip { label, delta_pp }
+                (label, delta_pp)
             })
-            .filter(|c| c.delta_pp >= 1.0)
+            .filter(|(_, delta_pp)| *delta_pp >= 1.0)
             .collect();
 
-        chips.sort_by(|a, b| {
-            b.delta_pp
-                .partial_cmp(&a.delta_pp)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        chips.truncate(4);
+        ranked_chips.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked_chips.truncate(4);
+
+        let mut chips: Vec<LeadReasonChip> = ranked_chips
+            .into_iter()
+            .map(|(label, delta_pp)| LeadReasonChip {
+                label: label.into_owned(),
+                delta_pp,
+            })
+            .collect();
 
         if chips.is_empty() {
             chips.push(LeadReasonChip {
@@ -565,7 +609,7 @@ pub fn score_hot_leads(
             email: offer.email.clone(),
             offer_code: offer.offer_code.clone(),
             arm: offer.arm.clone(),
-            source: src_opt.unwrap_or("direct").to_string(),
+            source: src_cow.map_or_else(|| "direct".to_string(), Cow::into_owned),
             reminder_opt_in: offer.reminder_opt_in,
             discount_cents: offer.discount_cents,
             buy_probability,
@@ -581,13 +625,8 @@ pub fn score_hot_leads(
     // Rank highest buy probability first, breaking ties by expected LTV then most recent offer
     leads.sort_by(|a, b| {
         b.buy_probability
-            .partial_cmp(&a.buy_probability)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                b.expected_ltv_cents
-                    .partial_cmp(&a.expected_ltv_cents)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .total_cmp(&a.buy_probability)
+            .then_with(|| b.expected_ltv_cents.total_cmp(&a.expected_ltv_cents))
             .then_with(|| b.offered_at.cmp(&a.offered_at))
     });
 

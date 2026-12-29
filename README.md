@@ -18,7 +18,8 @@ cargo test --manifest-path crates/Cargo.toml --profile gate-test
 # 2. Fast Cosene autoresearch offline replay & calibration benchmark (<50ms)
 cargo run --manifest-path crates/Cargo.toml --release -p causal-engine --bin eval
 
-# 3. Strict TypeScript React SPA + Worker bundle + 10-check isolated D1 suite
+# 3. Rebuild WASM (required after any Rust edit) + React SPA + Worker bundle + 10-check isolated D1 suite
+npm --prefix apps/worker run build:wasm
 npm --prefix apps/web run build
 npm --prefix apps/worker run typecheck
 npm --prefix apps/worker run dry-run
@@ -29,6 +30,6 @@ python3 infra/verify_worker.py
 - `CHECKOUT_MODE`: `"stripe-test"` (official Stripe Test-Mode Checkout, `sk_test_` / `livemode: false` only; built-in simulator blocked in prod).
 - `MAIL_MODE`: `"resend"` (delivers from `noreply@orientsleep.com`; inbound replies rejected by Worker `email()` handler) or `"preview"` locally.
 - `RESULT_WRITER`: `"claude"` (zero-PII Sleep Brief via `claude-sonnet-4-6` with deterministic fallback) or `"rules_fallback"`.
-- Secrets: `TEAM_KEY` (required Bearer/`X-Team-Key` for `/api/team/*`), `STRIPE_TEST_SECRET_KEY`, `STRIPE_TEST_WEBHOOK_SECRET`, `RESEND_API_KEY`, `ANTHROPIC_API_KEY`.
+- Secrets: `TEAM_KEY` (required Bearer/`X-Team-Key` for `/api/team/*`), `STRIPE_TEST_SECRET_KEY`, `STRIPE_TEST_WEBHOOK_SECRET`, `RESEND_API_KEY`, `ANTHROPIC_API_KEY`. Optional: `RESEND_WEBHOOK_SECRET` (enables signed Resend delivery webhooks), `TURNSTILE_SITE_KEY` + `TURNSTILE_SECRET_KEY` (both required to enable Cloudflare Turnstile on `/api/offer/claim`).
 
 See [`AGENTS.md`](AGENTS.md) for invariants and engineering rules.

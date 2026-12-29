@@ -1,5 +1,5 @@
 # Cloudflare Pages security, indexing hygiene, and caching headers
-# Copied automatically from frontend/public/_headers -> frontend/dist/_headers by Vite
+# Copied automatically from apps/web/public/_headers -> apps/web/dist/_headers by Vite
 
 /*
   X-Robots-Tag: noindex, nofollow, noarchive

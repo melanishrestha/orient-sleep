@@ -2,6 +2,7 @@ import { randomHex, randomSeedPair } from "./crypto";
 import {
   emailSubject,
   IntegrationSecrets,
+  isEmailLive,
   processTestPayment,
   renderEmailPlainText,
   renderEmailPreviewHtml,
@@ -220,188 +221,217 @@ export async function recordAnswer(
   req: { attempt_id: string; step_index: number; answer_index: number; latency_ms?: number | null }
 ) {
   const ts = nowMs();
-  const [attRes, lockRes, expRes] = await db.batch([
-    db
-      .prepare(
-        `SELECT id, visitor_id, person_id, answers_json, branch_key, completed_at
-         FROM v2_quiz_attempts WHERE id = ?1 AND is_synthetic = 0`
-      )
-      .bind(req.attempt_id),
-    db
-      .prepare("SELECT id FROM v2_offers WHERE first_attempt_id = ?1 AND is_synthetic = 0")
-      .bind(req.attempt_id),
-    db
-      .prepare("SELECT question_key, shown_at FROM v2_question_exposures WHERE attempt_id = ?1")
-      .bind(req.attempt_id),
-  ]);
+  const maxCasRetries = 3;
 
-  const attempt = attRes?.results?.[0] as
-    | {
-        id: string;
-        visitor_id: string;
-        person_id: string | null;
-        answers_json: string;
-        branch_key: string | null;
-        completed_at: number | null;
-      }
-    | undefined;
-  if (!attempt) throw new HttpError(404, "Quiz attempt not found.", "not_found");
-  if ((lockRes?.results?.length ?? 0) > 0) {
-    throw new HttpError(409, "Quiz answers are locked after an offer has been claimed.", "conflict");
-  }
-
-  const validated = wrapWasm<{
-    answers: Record<number, number>;
-    step_index: number;
-    question_key: string;
-    branch_key: string;
-    answer_index: number;
-    answered_count: number;
-    total_steps: number;
-    completed: boolean;
-    branch_changed: boolean;
-    pruned_q2_key: string | null;
-    bypassed_q2_keys: string[];
-    next_question: { step_index: number; key: string; branch_key: string } | null;
-  }>("validate_answer", {
-    current_answers: parseAnswersMap(attempt.answers_json),
-    step_index: req.step_index,
-    answer_index: req.answer_index,
-  });
-
-  const shownMap = new Map<string, number>();
-  for (const r of (expRes?.results ?? []) as Array<{ question_key: string; shown_at: number | null }>) {
-    if (r.shown_at !== null) shownMap.set(r.question_key, r.shown_at);
-  }
-  const shownAt = shownMap.get(validated.question_key) ?? ts;
-  const latencyMs =
-    typeof req.latency_ms === "number" && Number.isFinite(req.latency_ms) && req.latency_ms >= 0
-      ? Math.min(Math.round(req.latency_ms), 3_600_000)
-      : Math.max(0, ts - shownAt);
-
-  const completedAt = validated.completed ? (attempt.completed_at ?? ts) : null;
-  const expBranch = req.step_index === 1 ? validated.branch_key : "core";
-  const stmts: D1PreparedStatement[] = [
-    db
-      .prepare(
-        `UPDATE v2_quiz_attempts
-         SET answers_json = ?1, branch_key = ?2, completed_at = ?3, last_active_at = ?4
-         WHERE id = ?5`
-      )
-      .bind(JSON.stringify(validated.answers), validated.branch_key, completedAt, ts, attempt.id),
-  ];
-
-  if (validated.branch_changed && validated.pruned_q2_key) {
-    stmts.push(
+  for (let casAttempt = 0; casAttempt < maxCasRetries; casAttempt++) {
+    const [attRes, lockRes, expRes] = await db.batch([
       db
-        .prepare("DELETE FROM v2_question_exposures WHERE attempt_id = ?1 AND question_key = ?2")
-        .bind(attempt.id, validated.pruned_q2_key)
-    );
-  }
+        .prepare(
+          `SELECT id, visitor_id, person_id, answers_json, branch_key, completed_at
+           FROM v2_quiz_attempts WHERE id = ?1 AND is_synthetic = 0`
+        )
+        .bind(req.attempt_id),
+      db
+        .prepare("SELECT id FROM v2_offers WHERE first_attempt_id = ?1 AND is_synthetic = 0")
+        .bind(req.attempt_id),
+      db
+        .prepare("SELECT question_key, shown_at FROM v2_question_exposures WHERE attempt_id = ?1")
+        .bind(req.attempt_id),
+    ]);
 
-  stmts.push(
-    db
-      .prepare(
-        `INSERT INTO v2_question_exposures
-         (attempt_id, step_index, question_key, branch_key, state, answer_index, shown_at, answered_at, latency_ms, is_synthetic)
-         VALUES (?1, ?2, ?3, ?4, 'answered', ?5, ?6, ?7, ?8, 0)
-         ON CONFLICT(attempt_id, question_key) DO UPDATE SET
-           branch_key = excluded.branch_key,
-           state = 'answered',
-           answer_index = excluded.answer_index,
-           shown_at = COALESCE(v2_question_exposures.shown_at, excluded.shown_at),
-           answered_at = excluded.answered_at,
-           latency_ms = excluded.latency_ms`
-      )
-      .bind(attempt.id, req.step_index, validated.question_key, expBranch, req.answer_index, shownAt, ts, latencyMs)
-  );
+    const attempt = attRes?.results?.[0] as
+      | {
+          id: string;
+          visitor_id: string;
+          person_id: string | null;
+          answers_json: string;
+          branch_key: string | null;
+          completed_at: number | null;
+        }
+      | undefined;
+    if (!attempt) throw new HttpError(404, "Quiz attempt not found.", "not_found");
+    if ((lockRes?.results?.length ?? 0) > 0) {
+      throw new HttpError(409, "Quiz answers are locked after an offer has been claimed.", "conflict");
+    }
 
-  if (req.step_index === 0) {
-    for (const bypassedKey of validated.bypassed_q2_keys) {
+    const validated = wrapWasm<{
+      answers: Record<number, number>;
+      step_index: number;
+      question_key: string;
+      branch_key: string;
+      answer_index: number;
+      answered_count: number;
+      total_steps: number;
+      completed: boolean;
+      branch_changed: boolean;
+      pruned_q2_key: string | null;
+      bypassed_q2_keys: string[];
+      next_question: { step_index: number; key: string; branch_key: string } | null;
+    }>("validate_answer", {
+      current_answers: parseAnswersMap(attempt.answers_json),
+      step_index: req.step_index,
+      answer_index: req.answer_index,
+    });
+
+    const shownMap = new Map<string, number>();
+    for (const r of (expRes?.results ?? []) as Array<{ question_key: string; shown_at: number | null }>) {
+      if (r.shown_at !== null) shownMap.set(r.question_key, r.shown_at);
+    }
+    const shownAt = shownMap.get(validated.question_key) ?? ts;
+    const latencyMs =
+      typeof req.latency_ms === "number" && Number.isFinite(req.latency_ms) && req.latency_ms >= 0
+        ? Math.min(Math.round(req.latency_ms), 3_600_000)
+        : Math.max(0, ts - shownAt);
+
+    const completedAt = validated.completed ? (attempt.completed_at ?? ts) : null;
+    const expBranch = req.step_index === 1 ? validated.branch_key : "core";
+
+    const [updateRes] = await db.batch([
+      db
+        .prepare(
+          `UPDATE v2_quiz_attempts
+           SET answers_json = ?1, branch_key = ?2, completed_at = ?3, last_active_at = ?4
+           WHERE id = ?5
+             AND answers_json = ?6
+             AND NOT EXISTS (SELECT 1 FROM v2_offers WHERE first_attempt_id = ?5 AND is_synthetic = 0)`
+        )
+        .bind(JSON.stringify(validated.answers), validated.branch_key, completedAt, ts, attempt.id, attempt.answers_json),
+      db
+        .prepare(
+          `DELETE FROM v2_ai_results
+           WHERE attempt_id = ?1
+             AND NOT EXISTS (SELECT 1 FROM v2_offers WHERE first_attempt_id = ?1 AND is_synthetic = 0)`
+        )
+        .bind(attempt.id),
+    ]);
+
+    if ((updateRes?.meta?.changes ?? 0) !== 1) {
+      const lockedNow = await db
+        .prepare("SELECT id FROM v2_offers WHERE first_attempt_id = ?1 AND is_synthetic = 0")
+        .bind(attempt.id)
+        .first<{ id: string }>();
+      if (lockedNow) {
+        throw new HttpError(409, "Quiz answers are locked after an offer has been claimed.", "conflict");
+      }
+      continue;
+    }
+
+    const stmts: D1PreparedStatement[] = [];
+
+    if (validated.branch_changed && validated.pruned_q2_key) {
       stmts.push(
         db
-          .prepare(
-            `INSERT INTO v2_question_exposures
-             (attempt_id, step_index, question_key, branch_key, state, answer_index, shown_at, answered_at, latency_ms, is_synthetic)
-             VALUES (?1, 1, ?2, 'bypassed', 'bypassed_by_branch', NULL, NULL, NULL, NULL, 0)
-             ON CONFLICT(attempt_id, question_key) DO UPDATE SET
-               branch_key = 'bypassed',
-               state = 'bypassed_by_branch',
-               answer_index = NULL,
-               answered_at = NULL,
-               latency_ms = NULL`
-          )
-          .bind(attempt.id, bypassedKey)
+          .prepare("DELETE FROM v2_question_exposures WHERE attempt_id = ?1 AND question_key = ?2")
+          .bind(attempt.id, validated.pruned_q2_key)
       );
     }
-  }
 
-  if (validated.next_question) {
     stmts.push(
       db
         .prepare(
           `INSERT INTO v2_question_exposures
            (attempt_id, step_index, question_key, branch_key, state, answer_index, shown_at, answered_at, latency_ms, is_synthetic)
-           VALUES (?1, ?2, ?3, ?4, 'shown', NULL, ?5, NULL, NULL, 0)
+           VALUES (?1, ?2, ?3, ?4, 'answered', ?5, ?6, ?7, ?8, 0)
            ON CONFLICT(attempt_id, question_key) DO UPDATE SET
              branch_key = excluded.branch_key,
-             state = CASE WHEN v2_question_exposures.state = 'answered' THEN 'answered' ELSE 'shown' END,
-             shown_at = COALESCE(v2_question_exposures.shown_at, excluded.shown_at)`
+             state = 'answered',
+             answer_index = excluded.answer_index,
+             shown_at = COALESCE(v2_question_exposures.shown_at, excluded.shown_at),
+             answered_at = excluded.answered_at,
+             latency_ms = excluded.latency_ms`
         )
-        .bind(
-          attempt.id,
-          validated.next_question.step_index,
-          validated.next_question.key,
-          validated.next_question.branch_key,
-          ts
-        )
+        .bind(attempt.id, req.step_index, validated.question_key, expBranch, req.answer_index, shownAt, ts, latencyMs)
     );
-  }
 
-  stmts.push(
-    eventStmt(
-      db,
-      attempt.visitor_id,
-      attempt.person_id,
-      attempt.id,
-      "question_answered",
-      {
-        step_index: req.step_index,
-        question_key: validated.question_key,
-        answer_index: req.answer_index,
-        branch_key: validated.branch_key,
-        latency_ms: latencyMs,
-      },
-      ts
-    )
-  );
+    if (req.step_index === 0) {
+      for (const bypassedKey of validated.bypassed_q2_keys) {
+        stmts.push(
+          db
+            .prepare(
+              `INSERT INTO v2_question_exposures
+               (attempt_id, step_index, question_key, branch_key, state, answer_index, shown_at, answered_at, latency_ms, is_synthetic)
+               VALUES (?1, 1, ?2, 'bypassed', 'bypassed_by_branch', NULL, NULL, NULL, NULL, 0)
+               ON CONFLICT(attempt_id, question_key) DO UPDATE SET
+                 branch_key = 'bypassed',
+                 state = 'bypassed_by_branch',
+                 answer_index = NULL,
+                 answered_at = NULL,
+                 latency_ms = NULL`
+            )
+            .bind(attempt.id, bypassedKey)
+        );
+      }
+    }
 
-  if (validated.completed && attempt.completed_at === null) {
+    if (validated.next_question) {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO v2_question_exposures
+             (attempt_id, step_index, question_key, branch_key, state, answer_index, shown_at, answered_at, latency_ms, is_synthetic)
+             VALUES (?1, ?2, ?3, ?4, 'shown', NULL, ?5, NULL, NULL, 0)
+             ON CONFLICT(attempt_id, question_key) DO UPDATE SET
+               branch_key = excluded.branch_key,
+               state = CASE WHEN v2_question_exposures.state = 'answered' THEN 'answered' ELSE 'shown' END,
+               shown_at = COALESCE(v2_question_exposures.shown_at, excluded.shown_at)`
+          )
+          .bind(
+            attempt.id,
+            validated.next_question.step_index,
+            validated.next_question.key,
+            validated.next_question.branch_key,
+            ts
+          )
+      );
+    }
+
     stmts.push(
       eventStmt(
         db,
         attempt.visitor_id,
         attempt.person_id,
         attempt.id,
-        "quiz_completed",
-        { branch_key: validated.branch_key, answered_count: validated.answered_count },
+        "question_answered",
+        {
+          step_index: req.step_index,
+          question_key: validated.question_key,
+          answer_index: req.answer_index,
+          branch_key: validated.branch_key,
+          latency_ms: latencyMs,
+        },
         ts
       )
     );
+
+    if (validated.completed && attempt.completed_at === null) {
+      stmts.push(
+        eventStmt(
+          db,
+          attempt.visitor_id,
+          attempt.person_id,
+          attempt.id,
+          "quiz_completed",
+          { branch_key: validated.branch_key, answered_count: validated.answered_count },
+          ts
+        )
+      );
+    }
+
+    await db.batch(stmts);
+    return {
+      attempt_id: attempt.id,
+      step_index: validated.step_index,
+      question_key: validated.question_key,
+      answer_index: validated.answer_index,
+      branch_key: validated.branch_key,
+      completed: validated.completed,
+      answered_count: validated.answered_count,
+      total_steps: validated.total_steps,
+      next_question: validated.next_question,
+    };
   }
 
-  await db.batch(stmts);
-  return {
-    attempt_id: attempt.id,
-    step_index: validated.step_index,
-    question_key: validated.question_key,
-    answer_index: validated.answer_index,
-    branch_key: validated.branch_key,
-    completed: validated.completed,
-    answered_count: validated.answered_count,
-    total_steps: validated.total_steps,
-    next_question: validated.next_question,
-  };
+  throw new HttpError(409, "Quiz answers changed concurrently; please retry.", "conflict");
 }
 
 export async function generateOrGetResult(db: D1Database, env: IntegrationSecrets, attemptId: string) {
@@ -423,13 +453,13 @@ export async function generateOrGetResult(db: D1Database, env: IntegrationSecret
     | undefined;
   if (!attempt) throw new HttpError(404, "Quiz attempt not found.", "not_found");
 
+  const answers = parseAnswersMap(attempt.answers_json);
   const cached = cachedRes?.results?.[0] as (SleepBrief & { created_at: number }) | undefined;
   if (cached) {
     const { created_at, ...brief } = cached;
-    return { attempt_id: attempt.id, branch_key: attempt.branch_key || "heat_trap", cached: true, brief, created_at };
+    return { attempt_id: attempt.id, branch_key: attempt.branch_key || "heat_trap", cached: true, answers, brief, created_at };
   }
 
-  const answers = parseAnswersMap(attempt.answers_json);
   if (Object.keys(answers).length < TOTAL_QUIZ_STEPS) {
     throw new HttpError(400, "Complete all 7 quiz questions before generating your Sleep Brief.", "quiz_incomplete");
   }
@@ -443,7 +473,7 @@ export async function generateOrGetResult(db: D1Database, env: IntegrationSecret
         `INSERT OR IGNORE INTO v2_ai_results
          (attempt_id, headline, pattern_summary, physiology_insight, patch_value,
           tonight_experiment, advisor_question, curve_profile, result_source, model_id, prompt_version, created_at, is_synthetic)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'v1', ?11, 0)`
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'v2-haiku', ?11, 0)`
       )
       .bind(
         attempt.id,
@@ -469,7 +499,7 @@ export async function generateOrGetResult(db: D1Database, env: IntegrationSecret
     ),
   ]);
 
-  return { attempt_id: attempt.id, branch_key, cached: false, brief, created_at: ts };
+  return { attempt_id: attempt.id, branch_key, cached: false, answers, brief, created_at: ts };
 }
 
 interface ExistingOfferRow {
@@ -610,6 +640,7 @@ export async function claimOffer(
       is_reminder: false,
     };
 
+    const redactRetakeSecrets = isEmailLive(env) && isGenuineRetake;
     return {
       offer_id: existing.id,
       code: existing.code,
@@ -625,16 +656,20 @@ export async function claimOffer(
       email: emailNorm,
       retake_count: newRetake,
       reminder_opt_in: Boolean(person?.reminder_opt_in && !person?.unsubscribed_at),
-      unsubscribe_token: existing.unsubscribe_token,
       checkout_url: `${origin}/checkout?code=${encodeURIComponent(existing.code)}`,
       email_preview_subject: emailSubject(outbound),
-      email_preview_html: renderEmailPreviewHtml(outbound, origin),
-      email_preview_text: renderEmailPlainText(outbound, origin),
+      ...(redactRetakeSecrets
+        ? {}
+        : {
+            unsubscribe_token: existing.unsubscribe_token,
+            email_preview_html: renderEmailPreviewHtml(outbound, origin),
+            email_preview_text: renderEmailPlainText(outbound, origin),
+          }),
     };
   };
 
   const existingOffer = byEmailRes?.results?.[0] as ExistingOfferRow | undefined;
-  if (existingOffer) return buildExistingReturn(existingOffer);
+  const isSameAttemptDoubleSubmit = existingOffer?.first_attempt_id === attempt.id;
 
   const claimedByOther = byAttemptRes?.results?.[0] as { email_normalized: string } | undefined;
   if (claimedByOther && claimedByOther.email_normalized !== emailNorm) {
@@ -642,9 +677,11 @@ export async function claimOffer(
   }
 
   const answers = parseAnswersMap(attempt.answers_json);
-  if (Object.keys(answers).length < TOTAL_QUIZ_STEPS) {
+  if (!isSameAttemptDoubleSubmit && Object.keys(answers).length < TOTAL_QUIZ_STEPS) {
     throw new HttpError(400, "Complete all 7 quiz questions before claiming your code.", "quiz_incomplete");
   }
+
+  if (existingOffer) return buildExistingReturn(existingOffer);
 
   const policy = await loadRealPolicy(db);
   const decision = wrapWasm<{
@@ -1136,10 +1173,14 @@ export async function recordStripeTestOrder(
   if (!offer) throw new HttpError(404, "Offer not found for Stripe session.", "not_found");
 
   const expectedNet = Math.max(0, offer.list_price_cents - offer.discount_cents);
-  if (params.currency && params.currency.toLowerCase() !== "usd") {
+  if (typeof params.currency !== "string" || params.currency.toLowerCase() !== "usd") {
     throw new HttpError(400, "Stripe session currency mismatch (expected usd).", "currency_mismatch");
   }
-  if (typeof params.amountTotalCents === "number" && params.amountTotalCents !== expectedNet) {
+  if (
+    typeof params.amountTotalCents !== "number" ||
+    !Number.isInteger(params.amountTotalCents) ||
+    params.amountTotalCents !== expectedNet
+  ) {
     throw new HttpError(400, "Stripe session amount does not match offer total.", "amount_mismatch");
   }
 
@@ -1473,7 +1514,7 @@ export async function sendDueReminders(
              AND NOT EXISTS (
                SELECT 1 FROM v2_email_jobs ej
                WHERE ej.offer_id = o.id AND ej.job_type = 'reminder_48h'
-                 AND ej.status IN ('queued', 'sent', 'preview', 'suppressed')
+                 AND (ej.status IN ('queued', 'sent', 'preview', 'suppressed') OR ej.attempts >= 3)
              )
            ORDER BY o.issued_at ASC
            LIMIT 25`
@@ -1502,19 +1543,20 @@ export async function sendDueReminders(
 
   for (const row of eligible) {
     const existing = await db
-      .prepare("SELECT id, status FROM v2_email_jobs WHERE offer_id = ?1 AND job_type = 'reminder_48h' ORDER BY created_at DESC LIMIT 1")
+      .prepare("SELECT id, status, attempts FROM v2_email_jobs WHERE offer_id = ?1 AND job_type = 'reminder_48h' ORDER BY created_at DESC LIMIT 1")
       .bind(row.offer_id)
-      .first<{ id: string; status: string }>();
+      .first<{ id: string; status: string; attempts: number }>();
 
-    if (existing && existing.status !== "failed") {
+    if (existing && (existing.status !== "failed" || existing.attempts >= 3)) {
       skipped++;
       continue;
     }
 
     const jobId = existing?.id ?? `emj_${randomHex(16)}`;
-    const idemKey = `rem:${row.offer_id}:${existing ? "retry" : "1"}`;
+    const nextAttempt = (existing?.attempts ?? 0) + 1;
+    const idemKey = `rem:${row.offer_id}:a${nextAttempt}`;
     if (!existing) {
-      await db
+      const insertRes = await db
         .prepare(
           `INSERT OR IGNORE INTO v2_email_jobs
            (id, idempotency_key, offer_id, person_id, job_type, status, attempts, created_at, is_synthetic)
@@ -1522,6 +1564,23 @@ export async function sendDueReminders(
         )
         .bind(jobId, idemKey, row.offer_id, row.person_id, ts)
         .run();
+      if (insertRes.meta.changes !== 1) {
+        skipped++;
+        continue;
+      }
+    } else {
+      const claimRes = await db
+        .prepare(
+          `UPDATE v2_email_jobs
+           SET status = 'queued', idempotency_key = ?1
+           WHERE id = ?2 AND status = 'failed' AND attempts < 3`
+        )
+        .bind(idemKey, existing.id)
+        .run();
+      if (claimRes.meta.changes !== 1) {
+        skipped++;
+        continue;
+      }
     }
 
     const finalPrice = Math.max(0, row.list_price_cents - row.discount_cents);
@@ -1548,7 +1607,7 @@ export async function sendDueReminders(
         .prepare(
           `UPDATE v2_email_jobs
            SET status = ?1, provider_message_id = ?2, attempts = attempts + 1, last_error = ?3, sent_at = ?4
-           WHERE id = ?5`
+           WHERE id = ?5 AND status = 'queued'`
         )
         .bind(sendRes.status, sendRes.provider_message_id, sendRes.error, sendRes.status === "sent" ? nowMs() : null, jobId),
       eventStmt(db, row.first_visitor_id, row.person_id, row.first_attempt_id, remEvent, { job_id: jobId, offer_id: row.offer_id, status: sendRes.status, error: sendRes.error }, nowMs()),
@@ -1960,7 +2019,7 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
       .prepare(
         `SELECT id, event_type, detail_json, occurred_at
          FROM v2_events
-         WHERE is_synthetic = 0 AND (person_id = ?1 OR visitor_id = ?2)
+         WHERE is_synthetic = 0 AND (person_id = ?1 OR (person_id IS NULL AND visitor_id = ?2))
          ORDER BY occurred_at ASC, id ASC`
       )
       .bind(person.id, person.first_visitor_id),
@@ -2229,7 +2288,9 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     };
   }
 
-  const shouldSaveSnapshot = force || lastAt === null || ts - lastAt >= SNAPSHOT_THROTTLE_MS;
+  const isDuplicateZeroObs = refit.snapshot.mature_observations === 0 && existingCount > 0;
+  const shouldSaveSnapshot =
+    !isDuplicateZeroObs && (force || lastAt === null || ts - lastAt >= SNAPSHOT_THROTTLE_MS);
   const stmts: D1PreparedStatement[] = [
     db
       .prepare(

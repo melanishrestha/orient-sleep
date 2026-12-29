@@ -739,7 +739,7 @@ pub fn is_safe_brief(brief: &SleepBrief) -> bool {
         brief.tonight_experiment,
         brief.advisor_question
     )
-    .to_lowercase();
+    .to_ascii_lowercase();
     !FORBIDDEN_MEDICAL_PHRASES
         .iter()
         .any(|phrase| combined.contains(phrase))
@@ -755,67 +755,94 @@ pub fn deterministic_sleep_brief(answers: &BTreeMap<usize, usize>) -> SleepBrief
 
     let (headline, curve_profile, physiology, tonight, advisor) = match q1 {
         0 => (
-            "Overnight heat buildup is breaking your thermal window".to_string(),
-            "heat_spike".to_string(),
+            "Trapped mattress heat breaks deep sleep",
+            "heat_spike",
             if q2 == 3 {
-                "Deep sleep requires a narrow 87–95°F skin microclimate inside a cooler bedroom. Sudden heat waves or night sweats can break that thermal window—especially during longer second-half REM cycles when active cooling relaxes. If sudden or persistent night sweats continue, sharing them with a clinician is always wise.".to_string()
+                "Deep sleep needs an 87–95°F skin zone; sudden heat waves break it during REM. If night sweats keep happening, share your pattern with a clinician."
             } else {
-                "Deep sleep requires a narrow 87–95°F skin microclimate inside a cooler bedroom. When mattress layers trap body heat—especially during longer second-half REM cycles when your hypothalamus temporarily relaxes active cooling—your brain triggers a wake-up to shed heat.".to_string()
+                "Deep sleep needs an 87–95°F skin zone. When mattress layers trap body heat during late REM, your brain wakes you up to dump excess heat."
             },
-            "Tonight, note the rough hour you first push covers back and lower your bedroom thermostat by 2°F an hour before lights out.".to_string(),
-            "Does my core-proxy temperature climb right before the hour I usually kick off the covers?".to_string(),
+            "Drop your bedroom 2°F an hour before bed and note the hour you first kick covers off.",
+            "Does my core temperature climb right before the hour I kick covers off?",
         ),
         1 => (
-            "3 AM wake-ups often align with REM thermal drift".to_string(),
-            "rem_3am".to_string(),
-            "Core body temperature hits its circadian low 2–3 hours before natural wake time, right as REM episodes grow longest. Because your brain temporarily pauses sweating and shivering during REM, even a slight warm microclimate under the duvet can snap you wide awake.".to_string(),
-            "Keep a lighter breathable top layer within arm's reach tonight and log whether the bed felt warm during the first 10 seconds you woke.".to_string(),
-            "Do my 2–4 AM wake-ups line up with subtle temperature rebounds during late-night sleep cycles?".to_string(),
+            "Bed heat is waking you around 3 AM",
+            "rem_3am",
+            "Your core hits its nightly low 2–3 hours before waking during long REM cycles. Because sweating pauses in REM, even slight bed warmth snaps you awake.",
+            "Keep a lighter sheet within reach tonight and notice if the bed feels warm on waking.",
+            "Do my 2–4 AM wake-ups line up with a temperature rebound during REM?",
         ),
         2 => (
-            "Delayed core cooling may be stretching your sleep onset".to_string(),
-            "delayed_onset".to_string(),
-            "Falling asleep depends on a pre-sleep cooling cascade—heat release through warm hands and feet peaking ~40 minutes before sleep onset on the way to a ~1°C overnight core drop. Either a stuffy mattress or cold extremities that limit vasodilation can keep your body stuck in wake mode.".to_string(),
+            "Slow core cooling delays falling asleep",
+            "delayed_onset",
+            "Falling asleep takes a ~1°C core drop, fueled by heat leaving through warm hands and feet. A stuffy bed or cold feet stalls that drop.",
             if q2 == 1 {
-                "Try warming your feet for 10 minutes before bed (warm shower or light socks) while keeping your room cool so your core can release heat faster.".to_string()
+                "Warm your feet 10 minutes before bed in a cool room so core heat drops faster."
             } else {
-                "Pull back your duvet 20 minutes before bed to let trapped daytime warmth dissipate before lights out.".to_string()
+                "Fold your duvet back 20 minutes before bed so trapped daytime heat escapes before lights out."
             },
-            "How steep—or flat—was my core temperature drop during the first hour after lights out?".to_string(),
+            "How fast did my core temperature drop during my first hour in bed?",
         ),
         _ => (
-            "Unrefreshed mornings can stem from silent thermal micro-arousals".to_string(),
-            "flat_recovery".to_string(),
-            "Even without vivid memories of waking up, slight thermal mismatches fragment slow-wave deep sleep and flatten the natural pre-wake warming curve that cues morning alertness. If persistent all-day fatigue continues, sharing sleep data with a clinician is always wise.".to_string(),
-            "Compare two mornings this week by rating energy at wake-up and at 2 PM alongside how warm your bed felt overnight.".to_string(),
-            "Were there quiet temperature swings fragmenting my deep sleep even when I don't remember waking?".to_string(),
+            "Shallow cooling is draining your mornings",
+            "flat_recovery",
+            "Silent heat swings can break deep sleep and dull morning alertness without full wake-ups. If persistent fatigue continues, share your sleep data with a clinician.",
+            "Rate your wake-up and 2 PM energy tomorrow alongside how warm your bed felt overnight.",
+            "Did silent overnight heat swings break my deep sleep even when I stayed asleep?",
         ),
     };
 
-    let partner_note = if q3 == 1 {
-        " Sharing a bed with opposite temperature preferences often compounds the issue—one person's ideal duvet traps heat for the other."
-    } else if q3 == 2 {
-        " Restless thermal wake-ups also ripple across a shared mattress."
-    } else {
-        ""
+    let core_pattern = match (q1, q2) {
+        (0, 0) => "early-night overheating",
+        (0, 1) => "mid-night overheating",
+        (0, 2) => "pre-wake overheating",
+        (0, 3) => "sudden night sweats",
+        (0, _) => "overnight overheating",
+        (1, 0) => "warm-bed night wake-ups",
+        (1, 1) => "night wake-ups with a racing mind",
+        (1, 2) => "night wake-ups from partner heat",
+        (1, 3) => "unexplained night wake-ups",
+        (1, _) => "night wake-ups",
+        (2, 0) => "slow onset in a warm bed",
+        (2, 1) => "slow onset with cold feet",
+        (2, 2) => "slow onset with an active mind",
+        (2, 3) => "inconsistent sleep onset",
+        (2, _) => "slow sleep onset",
+        (_, 0) => "first-hour morning fatigue",
+        (_, 1) => "late-morning fatigue",
+        (_, 2) => "mid-afternoon fatigue",
+        (_, 3) => "all-day fatigue",
+        _ => "unrefreshed mornings",
+    };
+
+    let context_tail = match (q5, q3) {
+        (0, 1) => " despite cooling sheets, plus clashing bed temps",
+        (0, 2) => " despite cooling sheets, disrupting a shared bed",
+        (0, _) => " despite cooling sheets, fans, or lower AC",
+        (1, 1) => ", beyond wearable data, plus clashing bed temps",
+        (1, 2) => ", beyond wearable data, disrupting a shared bed",
+        (1, _) => ", beyond wrist or ring tracker data",
+        (2, 1) => " despite mattress upgrades, plus clashing bed temps",
+        (2, 2) => " despite mattress upgrades, disrupting a shared bed",
+        (2, _) => " despite mattress or topper changes",
+        (_, 1) => ", plus clashing bed temps",
+        (_, 2) => ", disrupting a shared bed",
+        _ => ", before trying any fixes",
     };
 
     let patch_value = match q5 {
-        1 => "Unlike wrist or ring wearables that measure noisy hand temperature affected by blanket position, Orient's one-night underarm patch tracks your continuous core-proxy temperature curve minute by minute—lining up every thermal shift directly against your wake-ups, followed by a 30-minute 1:1 Sleep Advisor review.".to_string(),
-        _ => "Orient's wire-free one-night adhesive patch tracks your continuous core-proxy temperature trajectory overnight and overlays it against sleep interruptions—then a human Orient Sleep Advisor walks through your report line by line so you know whether temperature is actually the culprit.".to_string(),
+        1 => "Unlike wrist or ring guesses skewed by blankets, Orient's $25 underarm patch logs core-proxy temperature overnight, with a 30-minute advisor call.",
+        _ => "Wrist and ring wearables guess from noisy hands; Orient's $25 underarm patch logs core-proxy temperature overnight, with a 30-minute advisor call.",
     };
 
     SleepBrief {
-        headline,
-        pattern_summary: format!(
-            "Non-diagnostic thermal pattern summary based on your 7-step Night Audit.{}",
-            partner_note
-        ),
-        physiology_insight: physiology,
-        patch_value,
-        tonight_experiment: tonight,
-        advisor_question: advisor,
-        curve_profile,
+        headline: headline.to_string(),
+        pattern_summary: format!("Non-diagnostic pattern shows {core_pattern}{context_tail}."),
+        physiology_insight: physiology.to_string(),
+        patch_value: patch_value.to_string(),
+        tonight_experiment: tonight.to_string(),
+        advisor_question: advisor.to_string(),
+        curve_profile: curve_profile.to_string(),
         result_source: "rules_fallback".to_string(),
         model_id: "deterministic-v1".to_string(),
     }
@@ -898,7 +925,7 @@ mod tests {
         assert!(
             brief
                 .pattern_summary
-                .to_lowercase()
+                .to_ascii_lowercase()
                 .contains("non-diagnostic"),
             "{context}: pattern_summary must state non-diagnostic scope"
         );
@@ -928,6 +955,88 @@ mod tests {
                 "is_safe_brief must reject '{bad_phrase}'"
             );
         }
+    }
+
+    #[test]
+    fn is_safe_brief_ascii_case_folding_and_field_invariants() {
+        // Every banned phrase must remain lowercase ASCII so `to_ascii_lowercase()` is lossless.
+        for phrase in FORBIDDEN_MEDICAL_PHRASES {
+            assert!(
+                phrase.is_ascii(),
+                "forbidden phrase '{phrase}' must be ASCII"
+            );
+            assert_eq!(
+                phrase.to_ascii_lowercase(),
+                phrase,
+                "forbidden phrase '{phrase}' must be lowercase"
+            );
+        }
+
+        let mut answers = BTreeMap::new();
+        answers.insert(0, 0);
+        answers.insert(1, 0);
+        let base = deterministic_sleep_brief(&answers);
+        assert!(is_safe_brief(&base));
+
+        // Every forbidden phrase is rejected in uppercase and mixed-case alongside Unicode text.
+        for phrase in FORBIDDEN_MEDICAL_PHRASES {
+            let upper = phrase.to_ascii_uppercase();
+            let mut mixed = String::with_capacity(phrase.len());
+            let mut upper_next = true;
+            for b in phrase.bytes() {
+                if upper_next {
+                    mixed.push(char::from(b.to_ascii_uppercase()));
+                } else {
+                    mixed.push(char::from(b));
+                }
+                upper_next = !upper_next;
+            }
+
+            let mut bad_headline = base.clone();
+            bad_headline.headline = format!("87–95°F summary — {upper}");
+            assert!(
+                !is_safe_brief(&bad_headline),
+                "headline must reject uppercase '{upper}'"
+            );
+
+            let mut bad_advisor = base.clone();
+            bad_advisor.advisor_question = format!("Could {mixed} explain ~1°C drift?");
+            assert!(
+                !is_safe_brief(&bad_advisor),
+                "advisor_question must reject mixed-case '{mixed}'"
+            );
+        }
+
+        // Reject forbidden phrases across all 6 user-facing brief fields.
+        let mut field_cases = [
+            base.clone(),
+            base.clone(),
+            base.clone(),
+            base.clone(),
+            base.clone(),
+            base.clone(),
+        ];
+        field_cases[0].headline = "DIAGNOSIS: thermal disruption".to_string();
+        field_cases[1].pattern_summary = "We Diagnose your sleep pattern".to_string();
+        field_cases[2].physiology_insight = "This can CURE YOUR sleep issues".to_string();
+        field_cases[3].patch_value = "An FDA APPROVED overnight sensor".to_string();
+        field_cases[4].tonight_experiment = "Follow this Medical Advice tonight".to_string();
+        field_cases[5].advisor_question = "Can you PRESCRIBE a sleep aid?".to_string();
+        for (i, case) in field_cases.iter().enumerate() {
+            assert!(
+                !is_safe_brief(case),
+                "is_safe_brief must reject forbidden phrase in field #{i}"
+            );
+        }
+
+        // Empty/whitespace-only required fields and invalid curve profiles must fail closed.
+        let mut empty_field = base.clone();
+        empty_field.tonight_experiment = "   ".to_string();
+        assert!(!is_safe_brief(&empty_field));
+
+        let mut bad_curve = base;
+        bad_curve.curve_profile = "unknown_curve".to_string();
+        assert!(!is_safe_brief(&bad_curve));
     }
 
     #[test]

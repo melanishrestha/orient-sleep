@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { ThermalCurveSvg } from '../components/ThermalCurveSvg';
-import type { ThermalCurveProfile } from '../components/ThermalCurveSvg';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { OrientDesktopPreview } from '../components/OrientDesktopPreview';
 import '../styles/consumer.css';
 
 interface AttributionPayload {
@@ -27,78 +26,87 @@ const STORAGE_KEYS = {
   brief: 'orient_sleep_brief',
 };
 
-const TRACE_TABS: ReadonlyArray<{ id: ThermalCurveProfile; label: string }> = [
-  { id: 'hero', label: '3:14 AM Spike' },
-  { id: 'heat_spike', label: 'Heat Trap' },
-  { id: 'delayed_onset', label: 'Slow Drop' },
-  { id: 'flat_recovery', label: 'Shallow Trough' },
-];
-
 const KIT_STEPS = [
   {
     num: '01',
-    title: 'One-night underarm patch',
+    title: 'Stick on the patch',
     description:
-      'Press the wire-free, breathable sensor below your underarm before bed. No rings, straps, or hubs to mail back.',
+      'Thin, wire-free underarm patch at bedtime. No hub, no charger, nothing to return.',
   },
   {
     num: '02',
-    title: 'Next-morning thermal curve',
+    title: 'Read your curve',
     description:
-      'See your minute-by-minute core-proxy temperature trace lined up directly against your 2–4 AM wake-ups.',
+      'Wake up to a minute-by-minute graph pinpointing every overnight heat spike.',
   },
   {
     num: '03',
-    title: '30-min 1:1 Sleep Advisor call',
+    title: '30-min Advisor call',
     description:
-      'Review your graph line by line with a human Sleep Advisor so you know whether heat is actually waking you up.',
+      'Review your curve 1:1 with a Sleep Advisor and leave with one clear fix.',
   },
 ] as const;
 
 const PATCH_VS_WEARABLES = [
   {
-    metric: 'Sensor placement',
-    orient: 'Underarm torso patch anchored inside your bed microclimate',
-    wearable: 'Finger or wrist skin (Oura, Whoop, Apple Watch)',
+    metric: 'Placement',
+    orient: 'Underarm patch, inside the covers',
+    wearable: 'Finger or wrist, exposed to room air',
   },
   {
-    metric: 'Blanket distortion',
-    orient: 'Immune to hands moving outside the duvet',
-    wearable: 'Swings sharply whenever hands slip out of covers',
+    metric: 'Hand movement',
+    orient: 'Unaffected all night',
+    wearable: 'Drops when a hand slips outside',
   },
   {
-    metric: 'Overnight data',
-    orient: 'Continuous minute-by-minute curve across 2–4 AM REM',
-    wearable: 'Single nightly average delta',
+    metric: 'Nightly data',
+    orient: 'Minute-by-minute temperature graph',
+    wearable: 'One overnight average',
   },
   {
-    metric: 'Price & review',
-    orient: '$25 once (before quiz credit) + 30-min human review',
-    wearable: '$300–$450 device + monthly subscription · app only',
+    metric: 'Cost & review',
+    orient: '$25 once (less with quiz code) + 30-min Advisor call',
+    wearable: '$300–$450 + monthly fees · app only',
   },
 ] as const;
 
 const FAQS = [
   {
-    q: 'What comes in the $25 Sleep Test kit?',
-    a: 'One wire-free adhesive underarm temperature patch, your next-morning minute-by-minute thermal graph, and a 30-minute 1:1 call with an Orient Sleep Advisor.',
+    q: 'What comes in the $25 kit?',
+    a: 'One stick-on patch, next-morning minute-by-minute graph, and a 30-min 1:1 Sleep Advisor call. Nothing to charge or return.',
   },
   {
-    q: 'Why not just use an Oura Ring, Whoop, or Apple Watch?',
-    a: 'Rings and watches measure peripheral extremity skin temperature, which drops whenever a hand slips outside your covers—so they only show one nightly average. Our torso patch stays inside the bed microclimate and captures a continuous minute-by-minute curve.',
+    q: 'Why not use my Oura Ring, Whoop, or Apple Watch?',
+    a: 'Hands leave the blanket and skew wrist or ring data into one rough average. Our underarm patch stays covered and logs every minute.',
   },
   {
-    q: 'How does the 45-second quiz credit work?',
-    a: 'Answer seven quick questions about your sleep pattern and enter your email. We send your personal single-use credit immediately and pre-apply it toward your $25 kit at checkout.',
+    q: 'How does the 45-second quiz code work?',
+    a: 'Answer 7 questions and enter your email for an instant Sleep Brief plus a single-use code pre-applied to your $25 kit.',
   },
   {
-    q: 'Is this a medical diagnosis?',
-    a: 'No. The Orient Sleep Test provides non-diagnostic sleep-environment and thermal insights. If you experience persistent daytime fatigue or suspect a medical condition, share your findings with a clinician.',
+    q: 'Is this a medical test?',
+    a: 'No. It shows whether overnight heat lines up with wake-ups—not a medical diagnosis. Share your graph with a doctor if needed.',
   },
 ] as const;
 
-function readAttributionFromLocation(): AttributionPayload | null {
-  const params = new URLSearchParams(window.location.search);
+const TRACKED_ATTRIBUTION_KEYS = [
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_content',
+  'ad_id',
+] as const;
+
+function normalizeAttributionValue(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function readAttributionFromLocation(
+  search: string = window.location.search
+): AttributionPayload | null {
+  const params = new URLSearchParams(search);
   const utm_source = params.get('utm_source')?.trim() || null;
   const utm_medium = params.get('utm_medium')?.trim() || null;
   const utm_campaign = params.get('utm_campaign')?.trim() || null;
@@ -120,14 +128,40 @@ function readAttributionFromLocation(): AttributionPayload | null {
   return null;
 }
 
-function getStoredAttribution(): AttributionPayload {
+function readStoredAttribution(): AttributionPayload | null {
   try {
     const raw = sessionStorage.getItem(STORAGE_KEYS.attribution);
-    if (raw) {
-      return JSON.parse(raw) as AttributionPayload;
-    }
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const record = parsed as Partial<Record<keyof AttributionPayload, unknown>>;
+    return {
+      utm_source: normalizeAttributionValue(record.utm_source),
+      utm_medium: normalizeAttributionValue(record.utm_medium),
+      utm_campaign: normalizeAttributionValue(record.utm_campaign),
+      utm_content: normalizeAttributionValue(record.utm_content),
+      ad_id: normalizeAttributionValue(record.ad_id),
+      referrer: normalizeAttributionValue(record.referrer),
+    };
   } catch {
-    // Fallback to fresh referrer capture.
+    return null;
+  }
+}
+
+function hasDifferentTrackedAttribution(
+  stored: AttributionPayload | null,
+  incoming: AttributionPayload
+): boolean {
+  if (!stored) return true;
+  return TRACKED_ATTRIBUTION_KEYS.some(
+    (key) => stored[key] !== incoming[key]
+  );
+}
+
+function getStoredAttribution(): AttributionPayload {
+  const stored = readStoredAttribution();
+  if (stored) {
+    return stored;
   }
   return {
     utm_source: null,
@@ -140,16 +174,27 @@ function getStoredAttribution(): AttributionPayload {
 }
 
 export function LandingPage() {
+  const location = useLocation();
   const navigate = useNavigate();
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [heroProfile, setHeroProfile] = useState<ThermalCurveProfile>('hero');
 
   useEffect(() => {
-    const incoming = readAttributionFromLocation();
+    const incoming = readAttributionFromLocation(location.search);
     if (incoming) {
-      sessionStorage.setItem(STORAGE_KEYS.attribution, JSON.stringify(incoming));
-    } else if (!sessionStorage.getItem(STORAGE_KEYS.attribution)) {
+      const stored = readStoredAttribution();
+      if (hasDifferentTrackedAttribution(stored, incoming)) {
+        sessionStorage.removeItem(STORAGE_KEYS.visitorId);
+        sessionStorage.removeItem(STORAGE_KEYS.attemptId);
+        sessionStorage.removeItem(STORAGE_KEYS.answers);
+        sessionStorage.removeItem(STORAGE_KEYS.step);
+        sessionStorage.removeItem(STORAGE_KEYS.brief);
+        sessionStorage.setItem(
+          STORAGE_KEYS.attribution,
+          JSON.stringify(incoming)
+        );
+      }
+    } else if (!readStoredAttribution()) {
       sessionStorage.setItem(
         STORAGE_KEYS.attribution,
         JSON.stringify({
@@ -158,11 +203,11 @@ export function LandingPage() {
           utm_campaign: null,
           utm_content: null,
           ad_id: null,
-          referrer: document.referrer || null,
+          referrer: document.referrer?.trim() || null,
         })
       );
     }
-  }, []);
+  }, [location.search]);
 
   async function handleStartAudit() {
     if (starting) return;
@@ -244,16 +289,12 @@ export function LandingPage() {
       <main className="cos-main">
         {/* Exact cosene.ai White Architectural Hero */}
         <section className="cos-hero">
-          <h1 className="cos-hero-h1">
-            Orient is the one-night
-            <br />
-            at-home thermal sleep test
-            <br />
-            for 3 AM wake-ups.
+          <h1 className="cos-hero-h1" style={{ maxWidth: 780 }}>
+            Orient is the $25 overnight sleep test that shows if heat is waking you up.
           </h1>
           <p className="cos-hero-sub">
-            Wear one wire-free underarm patch tonight, inspect your minute-by-minute
-            temperature curve tomorrow morning, and review it 1:1 with a Sleep Advisor.
+            Stick on one patch tonight. Get your minute-by-minute temperature graph
+            and a 30-min Advisor call tomorrow.
           </p>
 
           <div className="cos-hero-actions">
@@ -270,10 +311,10 @@ export function LandingPage() {
               <span>{starting ? 'Starting Quiz…' : 'Take the 45-Second Quiz'}</span>
             </button>
             <a href="#how-it-works" className="cos-btn-silver-lg">
-              What’s Inside ($25)
+              What's Inside ($25)
             </a>
             <a href="#compare" className="cos-action-link">
-              <span>Compare vs. Wearables</span>
+              <span>vs. Wearables</span>
               <span aria-hidden="true">→</span>
             </a>
           </div>
@@ -285,76 +326,23 @@ export function LandingPage() {
           )}
         </section>
 
-        {/* Exact cosene.ai Metallic Gradient Stage + Floating Studio Showcase Window */}
-        <section className="cos-stage-section" aria-label="Sample overnight thermal trace">
+        {/* Exact cosene.ai Metallic Gradient Stage + Interactive Desktop Preview */}
+        <section className="cos-stage-section" aria-label="Orient Sleep preview">
           <div className="cos-stage-backdrop">
-            <div className="cos-stage-window">
-              <div className="cos-stage-chrome">
-                <div className="cos-chrome-left">
-                  <span className="cos-win-dots" aria-hidden="true">
-                    <i />
-                    <i />
-                    <i />
-                  </span>
-                  <span className="cos-chrome-title mono">
-                    ORIENT OVERNIGHT TRACE · $25 ONE-NIGHT PATCH
-                  </span>
-                </div>
-
-                <div
-                  className="cos-trace-tabs"
-                  role="tablist"
-                  aria-label="Sample overnight patterns"
-                >
-                  {TRACE_TABS.map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={heroProfile === tab.id}
-                      className={`cos-trace-tab ${heroProfile === tab.id ? 'is-active' : ''}`}
-                      onClick={() => setHeroProfile(tab.id)}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="cos-stage-canvas">
-                <ThermalCurveSvg profile={heroProfile} theme="dark" animated />
-              </div>
-
-              <div className="cos-stage-specs mono">
-                <div>
-                  <span>SENSOR</span>
-                  <strong>1-night wire-free underarm patch</strong>
-                </div>
-                <div>
-                  <span>OUTPUT</span>
-                  <strong>Minute-by-minute overnight curve</strong>
-                </div>
-                <div>
-                  <span>REVIEW</span>
-                  <strong>30-min 1:1 Sleep Advisor call</strong>
-                </div>
-                <div>
-                  <span>PRICE</span>
-                  <strong>$25 once (before quiz credit)</strong>
-                </div>
-              </div>
-            </div>
+            <OrientDesktopPreview
+              onStartQuiz={handleStartAudit}
+              starting={starting}
+            />
           </div>
         </section>
 
         {/* Exact cosene.ai Two-Tone Statement Band */}
         <section className="cos-section cos-statement-wrap">
           <h2 className="cos-statement">
-            <span className="cos-ink-lead">A clearer answer than a ring or watch.</span>{' '}
+            <span className="cos-ink-lead">Stop guessing why you wake up at 3 AM.</span>{' '}
             <span className="cos-ink-dim">
-              Built around an adhesive underarm sensor anchored inside your bed
-              microclimate, Orient captures continuous overnight thermal drift and pairs
-              your graph with a Sleep Advisor—without subscriptions or return shipping.
+              Rings and watches misread the second a hand leaves the covers. Orient sticks
+              under your arm for one night—real curve, $25 once.
             </span>
           </h2>
         </section>
@@ -365,14 +353,13 @@ export function LandingPage() {
             <div className="cos-workflow-left">
               <p className="cos-eyebrow">
                 <span className="cos-eyebrow-sq" aria-hidden="true" />
-                How Orient Works
+                How It Works
               </p>
               <h2 className="cos-heading-grad">
-                Everything you need to test overnight heat, in one $25 kit.
+                One $25 kit. One night to know.
               </h2>
               <p className="cos-lead">
-                Take the 45-second quiz to unlock a personal credit toward your kit, wear
-                the patch for one night, and get a straight answer the next morning.
+                Take the 45-second quiz for a kit code, test one night, get your answer tomorrow.
               </p>
             </div>
 
@@ -394,10 +381,10 @@ export function LandingPage() {
         <section id="compare" className="cos-section">
           <p className="cos-eyebrow">
             <span className="cos-eyebrow-sq" aria-hidden="true" />
-            Why an Underarm Patch
+            vs. Wearables
           </p>
           <h2 className="cos-heading-grad" style={{ maxWidth: 680 }}>
-            Why wrist and ring trackers miss 3 AM heat spikes.
+            Why rings and watches miss 3 AM heat spikes.
           </h2>
 
           <div className="cos-table-wrap">
@@ -405,7 +392,7 @@ export function LandingPage() {
               <thead>
                 <tr>
                   <th>Measure</th>
-                  <th>Orient $25 Patch Test</th>
+                  <th>Orient ($25 once)</th>
                   <th>Oura / Whoop / Apple Watch</th>
                 </tr>
               </thead>
@@ -428,9 +415,9 @@ export function LandingPage() {
             <div className="cos-workflow-left">
               <p className="cos-eyebrow">
                 <span className="cos-eyebrow-sq" aria-hidden="true" />
-                Common Questions
+                FAQ
               </p>
-              <h2 className="cos-heading-grad">Straight answers before you test.</h2>
+              <h2 className="cos-heading-grad">Straight answers.</h2>
             </div>
 
             <div className="cos-faq-list">
@@ -451,14 +438,13 @@ export function LandingPage() {
         <section className="cos-closing">
           <p className="cos-eyebrow">
             <span className="cos-eyebrow-sq" aria-hidden="true" />
-            45-Second Sleep Quiz
+            45-Second Quiz
           </p>
           <h2 className="cos-heading-grad">
-            Unlock your personal credit toward the $25 test.
+            Take the quiz. Get your $25 kit code.
           </h2>
           <p className="cos-hero-sub" style={{ marginTop: 10 }}>
-            Seven quick taps tailored to your sleep pattern. Get an instant Sleep Brief
-            and your single-use code by email.
+            7 quick questions. Instant Sleep Brief plus a single-use code applied at checkout.
           </p>
           <div className="cos-hero-actions" style={{ marginTop: 22 }}>
             <button
@@ -467,10 +453,10 @@ export function LandingPage() {
               onClick={handleStartAudit}
               disabled={starting}
             >
-              <span>{starting ? 'Starting Quiz…' : 'Start the 45-Second Quiz'}</span>
+              <span>{starting ? 'Starting Quiz…' : 'Take the 45-Second Quiz'}</span>
             </button>
             <Link to="/team" className="cos-btn-silver-lg">
-              Open Team Insights Studio
+              Team Insights Studio
             </Link>
           </div>
         </section>
@@ -480,7 +466,7 @@ export function LandingPage() {
         <div className="cos-footer-inner">
           <div className="cos-footer-brand">
             <span className="cos-wordmark" style={{ fontSize: 17 }}>orient</span>
-            <span className="cos-footer-copy">© 2026 Orient Sleep · Non-diagnostic wellness insight</span>
+            <span className="cos-footer-copy">© 2026 Orient Sleep · Not a medical device</span>
           </div>
           <div className="cos-footer-links">
             <a href="#how-it-works">How It Works</a>

@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   assertNever,
   type AdAttributionRow,
   type QuizSchemaResponse,
   type Scope,
+  type SrmCheck,
+  type TeamAiMemoResponse,
   type TeamReport,
   type TeamTab,
   type VisitorListMatch,
@@ -47,6 +49,11 @@ const fmtUsd = (cents: number, signed = false) => {
 const fmtP = (p: number) => (p < 0.001 ? '<0.001' : p.toFixed(3));
 const fmtLatency = (ms: number | null | undefined) =>
   ms == null || ms <= 0 ? '—' : ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
+const srmTotalN = (s: SrmCheck) => s.total_n ?? s.observed.reduce((a, b) => a + b, 0);
+const srmIsAlert = (s: SrmCheck) => {
+  const totalN = srmTotalN(s);
+  return s.is_alert ?? (!s.passed && totalN >= 20);
+};
 
 const BRANCH_LABELS: Record<string, string> = {
   heat_trap: 'Heat Trap',
@@ -62,7 +69,7 @@ const NAV_ITEMS: Array<{
   group: 'Analyze' | 'Operate';
   icon: typeof IconSpark;
 }> = [
-  { id: 'overview', title: 'Insights', subtitle: 'Executive verdict, de-confounded buying signals & profit lift', group: 'Analyze', icon: IconSpark },
+  { id: 'overview', title: 'Insights', subtitle: 'Executive verdict, price-deconfounded buying signals & profit lift', group: 'Analyze', icon: IconSpark },
   { id: 'pricing', title: 'Pricing & Bandit', subtitle: 'Thompson Sampling elasticity, segment mix & counterfactual AIPW', group: 'Analyze', icon: IconSliders },
   { id: 'acquisition', title: 'Funnel & Ads', subtitle: 'Drop-off waterfall, adaptive Q2 branches & ad link ROI', group: 'Analyze', icon: IconFunnel },
   { id: 'people', title: 'People & X-Ray', subtitle: 'L2-ranked hot leads & end-to-end visitor timelines', group: 'Operate', icon: IconUsers },
@@ -83,8 +90,16 @@ export function TeamPage() {
   const [tab, setTab] = useState<TeamTab>(() =>
     validTab(tabParam) ? tabParam : emailParam ? 'people' : 'overview'
   );
-  const [teamKey, setTeamKey] = useState<string>(() => sessionStorage.getItem('orient_team_key') || '');
+  const [teamKey, setTeamKey] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem('orient_team_key') || '';
+    } catch {
+      return '';
+    }
+  });
   const [keyDraft, setKeyDraft] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authChecking, setAuthChecking] = useState(false);
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
   const [schema, setSchema] = useState<QuizSchemaResponse | null>(null);
   const [toast, setToast] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
@@ -99,6 +114,11 @@ export function TeamPage() {
   // Attribution sort
   const [adSort, setAdSort] = useState<keyof AdAttributionRow>('net_rev_per_visitor_cents');
 
+  // Claude 3-bullet analyst readout state
+  const [aiMemo, setAiMemo] = useState<TeamAiMemoResponse | null>(null);
+  const [aiMemoLoading, setAiMemoLoading] = useState(false);
+  const [aiMemoError, setAiMemoError] = useState<string | null>(null);
+
   // People & X-Ray state
   const [sendingEmail, setSendingEmail] = useState<string | null>(null);
   const [sentOverrides, setSentOverrides] = useState<Record<string, string>>({});
@@ -112,10 +132,48 @@ export function TeamPage() {
   const [xrayRetryNonce, setXrayRetryNonce] = useState(0);
 
   const popRef = useRef<HTMLDivElement | null>(null);
+  const prevScopeRef = useRef<Scope>(scope);
+  const reportReqRef = useRef(0);
+  const visitorsReqRef = useRef(0);
+  const aiMemoReqRef = useRef(0);
+  const skipNextLoadSigRef = useRef<string | null>(null);
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, [tab]);
+
+  const handleScopeChange = (nextScope: Scope) => {
+    if (nextScope === scope) return;
+    prevScopeRef.current = nextScope;
+    visitorsReqRef.current += 1;
+    aiMemoReqRef.current += 1;
+    setXray(null);
+    setXrayError(null);
+    setXrayLoading(false);
+    setAiMemo(null);
+    setAiMemoError(null);
+    setAiMemoLoading(false);
+    setSelectedEmail(null);
+    setVisitors([]);
+    setVisitorsTotal(0);
+    setScope(nextScope);
+  };
+
+  useEffect(() => {
+    if (prevScopeRef.current === scope) return;
+    prevScopeRef.current = scope;
+    visitorsReqRef.current += 1;
+    aiMemoReqRef.current += 1;
+    setXray(null);
+    setXrayError(null);
+    setXrayLoading(false);
+    setAiMemo(null);
+    setAiMemoError(null);
+    setAiMemoLoading(false);
+    setSelectedEmail(null);
+    setVisitors([]);
+    setVisitorsTotal(0);
+  }, [scope]);
 
   const headers = useCallback(
     (extra?: Record<string, string>): Record<string, string> => {
@@ -126,31 +184,103 @@ export function TeamPage() {
     [teamKey]
   );
 
+  const handleUnauthorized = useCallback((showError: boolean) => {
+    try {
+      sessionStorage.removeItem('orient_team_key');
+    } catch {
+      // ignore
+    }
+    aiMemoReqRef.current += 1;
+    setAiMemo(null);
+    setAiMemoError(null);
+    setAiMemoLoading(false);
+    setAuthError(showError ? 'Invalid or expired TEAM_KEY (401 Unauthorized). Please re-enter your key.' : null);
+    setState({ kind: 'auth' });
+  }, []);
+
   const loadReport = useCallback(
     async (targetScope: Scope) => {
-      setState((prev) => (prev.kind === 'ready' ? prev : { kind: 'loading' }));
+      const reqId = ++reportReqRef.current;
+      setState((prev) =>
+        prev.kind === 'ready' && prev.report.scope === targetScope ? prev : { kind: 'loading' }
+      );
       try {
         const res = await fetch(`/api/team/report?scope=${targetScope}`, {
           cache: 'no-store',
           headers: headers(),
         });
+        if (reqId !== reportReqRef.current) return;
         if (res.status === 401 || res.status === 403) {
-          setState({ kind: 'auth' });
+          handleUnauthorized(Boolean(teamKey));
           return;
         }
         if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
         const report = (await res.json()) as TeamReport;
+        if (reqId !== reportReqRef.current) return;
+        setAuthError(null);
         setState({ kind: 'ready', report });
       } catch (err) {
+        if (reqId !== reportReqRef.current) return;
         setState({ kind: 'error', message: err instanceof Error ? err.message : 'Unable to load insights.' });
       }
     },
-    [headers]
+    [headers, handleUnauthorized, teamKey]
   );
 
   useEffect(() => {
+    const sig = `${teamKey}|${scope}`;
+    if (skipNextLoadSigRef.current === sig) {
+      skipNextLoadSigRef.current = null;
+      return;
+    }
     void loadReport(scope);
-  }, [scope, loadReport]);
+  }, [scope, teamKey, loadReport]);
+
+  const handleUnlock = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const clean = keyDraft.trim();
+    if (!clean || authChecking) return;
+    setAuthChecking(true);
+    setAuthError(null);
+    try {
+      const res = await fetch(`/api/team/report?scope=${scope}`, {
+        cache: 'no-store',
+        headers: { Authorization: `Bearer ${clean}` },
+      });
+      if (res.status === 401 || res.status === 403) {
+        try {
+          sessionStorage.removeItem('orient_team_key');
+        } catch {
+          // ignore
+        }
+        setAuthError('Invalid TEAM_KEY (401 Unauthorized). Check the key and try again.');
+        return;
+      }
+      if (!res.ok) {
+        const msg = await res.text().catch(() => '');
+        setAuthError(msg || `Unable to verify TEAM_KEY (HTTP ${res.status}).`);
+        return;
+      }
+      const report = (await res.json()) as TeamReport;
+      reportReqRef.current += 1;
+      try {
+        sessionStorage.setItem('orient_team_key', clean);
+      } catch {
+        // ignore
+      }
+      if (clean !== teamKey) {
+        skipNextLoadSigRef.current = `${clean}|${scope}`;
+      }
+      setKeyDraft('');
+      setAuthError(null);
+      setTeamKey(clean);
+      setState({ kind: 'ready', report });
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to reach server to verify TEAM_KEY.');
+    } finally {
+      setAuthChecking(false);
+    }
+  };
 
   useEffect(() => {
     fetch('/api/quiz/schema')
@@ -179,17 +309,20 @@ export function TeamPage() {
 
   const loadVisitors = useCallback(
     async (targetScope: Scope, q: string) => {
+      const reqId = ++visitorsReqRef.current;
       try {
         const res = await fetch(`/api/team/visitors?scope=${targetScope}&q=${encodeURIComponent(q)}`, {
           cache: 'no-store',
           headers: headers(),
         });
+        if (reqId !== visitorsReqRef.current) return;
         if (res.status === 401) {
-          setState({ kind: 'auth' });
+          handleUnauthorized(true);
           return;
         }
         if (!res.ok) return;
         const data = (await res.json()) as { total: number; matches: VisitorListMatch[] };
+        if (reqId !== visitorsReqRef.current) return;
         setVisitors(data.matches);
         setVisitorsTotal(data.total);
         setSelectedEmail((cur) => {
@@ -200,7 +333,7 @@ export function TeamPage() {
         // non-blocking
       }
     },
-    [headers]
+    [headers, handleUnauthorized]
   );
 
   useEffect(() => {
@@ -210,12 +343,18 @@ export function TeamPage() {
   }, [tab, scope, searchQ, loadVisitors, state.kind]);
 
   useEffect(() => {
-    if (tab !== 'people' || state.kind !== 'ready') return;
+    if (tab !== 'people' || state.kind !== 'ready' || state.report.scope !== scope) return;
     setSelectedEmail((cur) => cur ?? state.report.hot_leads[0]?.email ?? null);
-  }, [tab, state]);
+  }, [tab, state, scope]);
 
   useEffect(() => {
-    if (tab !== 'people' || !selectedEmail || state.kind === 'auth') return;
+    if (!selectedEmail) {
+      setXray(null);
+      setXrayError(null);
+      setXrayLoading(false);
+      return;
+    }
+    if (tab !== 'people' || state.kind === 'auth') return;
     let cancelled = false;
     setXrayLoading(true);
     setXrayError(null);
@@ -225,7 +364,7 @@ export function TeamPage() {
     })
       .then(async (r) => {
         if (r.status === 401) {
-          if (!cancelled) setState({ kind: 'auth' });
+          if (!cancelled) handleUnauthorized(true);
           return null;
         }
         if (!r.ok) {
@@ -249,7 +388,7 @@ export function TeamPage() {
     return () => {
       cancelled = true;
     };
-  }, [tab, scope, selectedEmail, headers, state.kind, xrayRetryNonce]);
+  }, [tab, scope, selectedEmail, headers, handleUnauthorized, state.kind, xrayRetryNonce]);
 
   const handleSimulateStep = async () => {
     setBusyAction(true);
@@ -257,7 +396,7 @@ export function TeamPage() {
     try {
       const res = await fetch('/api/team/simulate-step', { method: 'POST', headers: headers() });
       if (res.status === 401) {
-        setState({ kind: 'auth' });
+        handleUnauthorized(true);
         return;
       }
       if (!res.ok) throw new Error(await res.text());
@@ -277,7 +416,7 @@ export function TeamPage() {
     try {
       const res = await fetch('/api/team/refit', { method: 'POST', headers: headers() });
       if (res.status === 401) {
-        setState({ kind: 'auth' });
+        handleUnauthorized(true);
         return;
       }
       const data = (await res.json()) as {
@@ -311,17 +450,35 @@ export function TeamPage() {
         body: JSON.stringify({ email }),
       });
       if (res.status === 401) {
-        setState({ kind: 'auth' });
+        handleUnauthorized(true);
         return;
       }
-      const data = (await res.json()) as { sent?: number; preview?: number; failed?: number; error?: string };
+      const data = (await res.json()) as {
+        checked_eligible?: number;
+        sent?: number;
+        preview?: number;
+        failed?: number;
+        skipped_already_queued?: number;
+        error?: string;
+      };
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      const statusLabel = (data.sent ?? 0) > 0 ? 'sent' : (data.preview ?? 0) > 0 ? 'preview' : 'failed';
-      setSentOverrides((prev) => ({ ...prev, [email]: statusLabel }));
-      setToast({
-        tone: statusLabel === 'failed' ? 'error' : 'ok',
-        text: `48h reminder for ${email}: ${statusLabel}.`,
-      });
+      if ((data.sent ?? 0) > 0) {
+        setSentOverrides((prev) => ({ ...prev, [email]: 'sent' }));
+        setToast({ tone: 'ok', text: `48h reminder for ${email}: sent.` });
+        if (selectedEmail === email) setXrayRetryNonce((n) => n + 1);
+      } else if ((data.preview ?? 0) > 0) {
+        setSentOverrides((prev) => ({ ...prev, [email]: 'preview' }));
+        setToast({ tone: 'ok', text: `48h reminder for ${email}: preview.` });
+        if (selectedEmail === email) setXrayRetryNonce((n) => n + 1);
+      } else if ((data.skipped_already_queued ?? 0) > 0) {
+        setSentOverrides((prev) => ({ ...prev, [email]: 'sent' }));
+        setToast({ tone: 'ok', text: `48h reminder for ${email}: already queued or sent (skipped).` });
+      } else if ((data.failed ?? 0) > 0) {
+        setSentOverrides((prev) => ({ ...prev, [email]: 'failed' }));
+        setToast({ tone: 'error', text: `48h reminder for ${email}: failed.` });
+      } else {
+        setToast({ tone: 'ok', text: `48h reminder for ${email}: not eligible (already redeemed, unsubscribed, or opted out).` });
+      }
     } catch (err) {
       setToast({ tone: 'error', text: err instanceof Error ? err.message : 'Reminder failed.' });
     } finally {
@@ -333,6 +490,10 @@ export function TeamPage() {
     const dataset = tab === 'people' ? 'visitors' : 'intent';
     try {
       const res = await fetch(`/api/team/export?scope=${scope}&dataset=${dataset}&format=csv`, { headers: headers() });
+      if (res.status === 401) {
+        handleUnauthorized(true);
+        return;
+      }
       if (!res.ok) throw new Error(`Export failed (${res.status})`);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -345,6 +506,58 @@ export function TeamPage() {
       setToast({ tone: 'error', text: err instanceof Error ? err.message : 'Export failed.' });
     }
   };
+
+  const handleGenerateAiMemo = useCallback(async () => {
+    const targetScope = scope;
+    const reqId = ++aiMemoReqRef.current;
+    setAiMemoLoading(true);
+    setAiMemoError(null);
+    try {
+      const res = await fetch('/api/team/ai-memo', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: headers({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ scope: targetScope }),
+      });
+      if (reqId !== aiMemoReqRef.current) return;
+      if (res.status === 401 || res.status === 403) {
+        handleUnauthorized(true);
+        return;
+      }
+      if (!res.ok) {
+        const raw = await res.text().catch(() => '');
+        if (reqId !== aiMemoReqRef.current) return;
+        let msg = raw;
+        try {
+          const parsed = JSON.parse(raw) as { error?: unknown };
+          if (typeof parsed.error === 'string' && parsed.error.trim()) msg = parsed.error;
+        } catch {
+          // keep plain text
+        }
+        throw new Error(msg || `HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as TeamAiMemoResponse;
+      if (reqId !== aiMemoReqRef.current) return;
+      if (!data.ok || !Array.isArray(data.bullets)) {
+        throw new Error('Unexpected readout payload from server.');
+      }
+      setAiMemo(data);
+    } catch (err) {
+      if (reqId !== aiMemoReqRef.current) return;
+      setAiMemoError(err instanceof Error ? err.message : 'Unable to generate Claude readout.');
+    } finally {
+      if (reqId === aiMemoReqRef.current) {
+        setAiMemoLoading(false);
+      }
+    }
+  }, [scope, headers, handleUnauthorized]);
+
+  const handleDismissAiMemo = useCallback(() => {
+    aiMemoReqRef.current += 1;
+    setAiMemo(null);
+    setAiMemoError(null);
+    setAiMemoLoading(false);
+  }, []);
 
   const report = state.kind === 'ready' ? state.report : null;
   const activeNav = NAV_ITEMS.find((n) => n.id === tab) ?? NAV_ITEMS[0]!;
@@ -387,9 +600,9 @@ export function TeamPage() {
   const srmStatus = useMemo(() => {
     if (!report) return { state: 'pending' as const, minP: 1 };
     const { arm_split, random_price_split } = report.srm;
-    if (arm_split.total_n < 20) return { state: 'pending' as const, minP: 1 };
+    if (srmTotalN(arm_split) < 20) return { state: 'pending' as const, minP: 1 };
     const minP = Math.min(arm_split.p_value, random_price_split.p_value);
-    const alert = arm_split.is_alert || random_price_split.is_alert;
+    const alert = srmIsAlert(arm_split) || srmIsAlert(random_price_split);
     return { state: alert ? ('fail' as const) : ('pass' as const), minP };
   }, [report]);
 
@@ -412,33 +625,28 @@ export function TeamPage() {
               Enter your team key to open causal funnel analytics, bandit controls, and Visitor X-Ray.
             </p>
           </div>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const clean = keyDraft.trim();
-              if (!clean) return;
-              try {
-                sessionStorage.setItem('orient_team_key', clean);
-              } catch {
-                // ignore
-              }
-              setTeamKey(clean);
-              setKeyDraft('');
-              setState({ kind: 'loading' });
-            }}
-            className="ci-auth-form"
-          >
+          {authError && (
+            <div className="ci-toast" data-tone="error" role="alert">
+              <span>{authError}</span>
+            </div>
+          )}
+          <form onSubmit={(e) => void handleUnlock(e)} className="ci-auth-form">
             <input
               type="password"
               className="ci-input ci-input-lg"
               placeholder="Paste TEAM_KEY"
               autoComplete="off"
+              aria-invalid={Boolean(authError)}
               value={keyDraft}
-              onChange={(e) => setKeyDraft(e.target.value)}
+              onChange={(e) => {
+                setKeyDraft(e.target.value);
+                if (authError) setAuthError(null);
+              }}
+              disabled={authChecking}
               required
             />
-            <button type="submit" className="ci-btn-ink ci-btn-lg">
-              Unlock Insights →
+            <button type="submit" className="ci-btn-ink ci-btn-lg" disabled={authChecking}>
+              {authChecking ? 'Verifying…' : 'Unlock Insights →'}
             </button>
           </form>
         </div>
@@ -479,9 +687,82 @@ export function TeamPage() {
             const topSig = verifiedTop ?? topSignals[0] ?? null;
             const topAd = rep.ad_attribution[0];
             const hasMature = rep.kpis.mature_offers > 0;
+            const liftCents = Number.isFinite(rep.kpis.bandit_lift_cents) ? rep.kpis.bandit_lift_cents : 0;
+            const banditVerdictClause =
+              liftCents < 0 ? (
+                <>
+                  trails by{' '}
+                  <span className="ci-verdict-accent" style={{ color: '#fca5a5' }}>
+                    {fmtUsd(Math.abs(liftCents))}/offer
+                  </span>{' '}
+                  vs uniform random pricing
+                </>
+              ) : (
+                <>
+                  adds <span className="ci-verdict-accent">{fmtUsd(liftCents, true)}/offer</span> over uniform random pricing
+                </>
+              );
+
+            const activeAiMemo = aiMemo && aiMemo.scope === scope ? aiMemo : null;
 
             return (
               <>
+                {aiMemoError && (
+                  <div className="ci-toast" data-tone="error" role="alert">
+                    <span>Claude readout failed: {aiMemoError}</span>
+                    <div className="ci-controls">
+                      <button
+                        type="button"
+                        className="ci-btn-silver ci-btn-xs"
+                        disabled={aiMemoLoading}
+                        onClick={() => void handleGenerateAiMemo()}
+                      >
+                        Retry
+                      </button>
+                      <button
+                        type="button"
+                        className="ci-btn-silver ci-btn-xs"
+                        onClick={() => setAiMemoError(null)}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {activeAiMemo && (
+                  <section className="ci-ai-memo" aria-label="Claude 3-bullet funnel readout">
+                    <div className="ci-ai-memo-head">
+                      <div className="ci-controls">
+                        <span className="ci-ai-memo-pill" data-source={activeAiMemo.source}>
+                          {activeAiMemo.source === 'claude' ? 'CLAUDE' : 'FALLBACK'}
+                        </span>
+                        <span className="ci-muted mono" style={{ fontSize: 11 }}>
+                          {activeAiMemo.scope === 'real' ? 'Live' : 'Simulated'} · {activeAiMemo.model_id}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ci-ai-memo-close"
+                        aria-label="Dismiss readout"
+                        onClick={handleDismissAiMemo}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                    <h3 className="ci-ai-memo-title">{activeAiMemo.headline}</h3>
+                    <ul className="ci-ai-memo-list">
+                      {activeAiMemo.bullets.slice(0, 3).map((bullet, idx) => (
+                        <li key={idx}>{bullet}</li>
+                      ))}
+                    </ul>
+                    <div className="ci-ai-memo-next">
+                      <strong className="mono">NEXT MOVE</strong>
+                      <span>{activeAiMemo.next_action}</span>
+                    </div>
+                  </section>
+                )}
+
                 {/* Executive Obsidian Verdict Card */}
                 <section className="ci-verdict">
                   <div className="ci-verdict-top">
@@ -492,7 +773,7 @@ export function TeamPage() {
                     </span>
                     <span className="ci-obs-mono">
                       {srmStatus.state === 'pending'
-                        ? `SRM warming (n=${rep.srm.arm_split.total_n})`
+                        ? `SRM warming (n=${srmTotalN(rep.srm.arm_split)})`
                         : srmStatus.state === 'pass'
                           ? `SRM verified (p=${fmtP(srmStatus.minP)})`
                           : `SRM ALERT (p=${fmtP(srmStatus.minP)})`}
@@ -501,16 +782,15 @@ export function TeamPage() {
                   <h2 className="ci-verdict-headline">
                     {hasMature && verifiedTop ? (
                       <>
-                        &ldquo;{verifiedTop.short_tag}&rdquo; (+{verifiedTop.lift_pp.toFixed(1)}pp, q={fmtP(verifiedTop.fdr_q_value)}) is the strongest BH-FDR verified
-                        buying signal, while Thompson Sampling adds{' '}
-                        <span className="ci-verdict-accent">{fmtUsd(rep.kpis.bandit_lift_cents, true)}/offer</span>{' '}
-                        over uniform random pricing.
+                        &ldquo;{verifiedTop.short_tag}&rdquo; (+{verifiedTop.lift_pp.toFixed(1)}pp, q={fmtP(verifiedTop.fdr_q_value)}
+                        {verifiedTop.step_index === 1 ? ', within-branch' : ''}) is the strongest BH-FDR verified
+                        price-deconfounded buying signal, while Thompson Sampling {banditVerdictClause}.
                       </>
                     ) : hasMature && topSig ? (
                       <>
-                        &ldquo;{topSig.short_tag}&rdquo; ({topSig.lift_pp >= 0 ? '+' : ''}{topSig.lift_pp.toFixed(1)}pp, n={fmtInt(topSig.mature_random_n)}) leads directional holdout lift while Thompson Sampling adds{' '}
-                        <span className="ci-verdict-accent">{fmtUsd(rep.kpis.bandit_lift_cents, true)}/offer</span>{' '}
-                        over uniform random pricing.
+                        &ldquo;{topSig.short_tag}&rdquo; ({topSig.lift_pp >= 0 ? '+' : ''}{topSig.lift_pp.toFixed(1)}pp, n={fmtInt(topSig.mature_random_n)}
+                        {topSig.step_index === 1 ? ', within-branch' : ''}) leads directional price-deconfounded
+                        holdout lift while Thompson Sampling {banditVerdictClause}.
                       </>
                     ) : (
                       <>
@@ -591,7 +871,7 @@ export function TeamPage() {
                       <div>
                         <h3 className="ci-card-title">Strongest Buying Signals</h3>
                         <p className="ci-card-sub">
-                          Unconfounded lift on the 30% random holdout ({fdrSig} BH-FDR significant).
+                          Price-deconfounded lift on the 30% random holdout ({fdrSig} BH-FDR significant; Q2 rows compare within-branch).
                         </p>
                       </div>
                       {misleadingCount > 0 && (
@@ -607,7 +887,10 @@ export function TeamPage() {
                             <div style={{ minWidth: 0 }}>
                               <div className="ci-spotlight-name">{sig.short_tag}</div>
                               <div className="ci-muted" style={{ fontSize: 11.5 }}>
-                                {sig.step_index === 1 ? `Q2 · ${BRANCH_LABELS[sig.branch_key] ?? sig.branch_key}` : `Q${sig.step_index + 1}`} · n={fmtInt(sig.mature_random_n)}
+                                {sig.step_index === 1
+                                  ? `Q2 · ${BRANCH_LABELS[sig.branch_key] ?? sig.branch_key} (within-branch)`
+                                  : `Q${sig.step_index + 1}`}{' '}
+                                · n={fmtInt(sig.mature_random_n)}
                               </div>
                             </div>
                             <ConfidenceWhisker liftPp={sig.lift_pp} lowPp={sig.ci_low_pp} highPp={sig.ci_high_pp} />
@@ -640,7 +923,7 @@ export function TeamPage() {
                     <div>
                       <h3 className="ci-card-title">All Quiz Signals ({filteredIntent.length})</h3>
                       <p className="ci-card-sub">
-                        Compare naive conversion (distorted by personalized discounts) against true holdout lift.
+                        Compare naive conversion (distorted by personalized discounts) against price-deconfounded holdout lift (Q2 rows compare within-branch).
                       </p>
                     </div>
                     <div className="ci-controls">
@@ -671,7 +954,7 @@ export function TeamPage() {
                         <tr>
                           <th>Answer</th>
                           <th className="ci-num">Naive</th>
-                          <th className="ci-num">De-Confounded</th>
+                          <th className="ci-num">Price-Deconfounded</th>
                           <th>Lift (95% CI)</th>
                           <th className="ci-num">Holdout n</th>
                           <th>Status</th>
@@ -683,7 +966,10 @@ export function TeamPage() {
                             <td>
                               <div style={{ fontWeight: 500, color: 'var(--color-ink)' }}>{row.short_tag}</div>
                               <div className="ci-muted" style={{ fontSize: 11.5 }}>
-                                {row.step_index === 1 ? `Q2 · ${BRANCH_LABELS[row.branch_key] ?? row.branch_key}` : `Q${row.step_index + 1}`} · {row.answer_label}
+                                {row.step_index === 1
+                                  ? `Q2 · ${BRANCH_LABELS[row.branch_key] ?? row.branch_key} (within-branch)`
+                                  : `Q${row.step_index + 1}`}{' '}
+                                · {row.answer_label}
                               </div>
                             </td>
                             <td className="ci-num ci-muted">{fmtPct(row.naive_rate)}</td>
@@ -808,10 +1094,10 @@ export function TeamPage() {
                     <div>
                       <h3 className="ci-card-title">Commercial Segment Allocation</h3>
                       <p className="ci-card-sub">
-                        Derived strictly from Q3, Q5, Q6, Q7 — clinical symptoms (Q1, Q2, Q4) never influence price.
+                        Derived from Q3, Q5, Q6, Q7 — clinical answers (Q1, Q2, Q4) never enter pricing logic (direct feature exclusion).
                       </p>
                     </div>
-                    <span className="ci-pill ci-pill-green mono">16,384-path ethical proof</span>
+                    <span className="ci-pill ci-pill-green mono">16,384-path direct feature exclusion</span>
                   </div>
                   <div className="ci-table-wrap">
                     <table className="ci-table">
@@ -860,7 +1146,10 @@ export function TeamPage() {
                   <div className="ci-card-head">
                     <div>
                       <h3 className="ci-card-title">Counterfactual Policy Value (Doubly Robust AIPW)</h3>
-                      <p className="ci-card-sub">2-fold cross-fitted off-policy estimate of net contribution per claimant across static vs learned policies.</p>
+                      <p className="ci-card-sub">
+                        {off_policy_eval.estimator_note ||
+                          'Off-policy estimate of net contribution per claimant across static vs learned policies.'}
+                      </p>
                     </div>
                     <span className="ci-pill ci-pill-neutral mono">n={fmtInt(off_policy_eval.mature_observations)}</span>
                   </div>
@@ -1069,15 +1358,15 @@ export function TeamPage() {
             return (
               <PeopleStudio
                 scope={scope}
-                hotLeads={rep.hot_leads}
-                calibration={rep.model_calibration}
+                hotLeads={rep.scope === scope ? rep.hot_leads : []}
+                calibration={rep.scope === scope ? rep.model_calibration : undefined}
                 visitors={visitors}
                 visitorsTotal={visitorsTotal}
                 searchQ={searchQ}
                 onSearchChange={setSearchQ}
                 selectedEmail={selectedEmail}
                 onSelectEmail={setSelectedEmail}
-                xray={xray}
+                xray={xray && xray.scope === scope ? xray : null}
                 xrayLoading={xrayLoading}
                 xrayError={xrayError}
                 onRetryXray={() => setXrayRetryNonce((n) => n + 1)}
@@ -1091,38 +1380,42 @@ export function TeamPage() {
           case 'method': {
             const cal = rep.model_calibration;
             const gate = rep.telemetry?.refit_gate;
+            const armSrm = rep.srm.arm_split;
+            const armTotalN = srmTotalN(armSrm);
+            const armAlert = srmIsAlert(armSrm);
+            const priceSrm = rep.srm.random_price_split;
+            const priceTotalN = srmTotalN(priceSrm);
+            const priceAlert = srmIsAlert(priceSrm);
             return (
               <>
                 <section className="ci-kpi-grid">
                   <article className="ci-kpi">
                     <span className="ci-kpi-label">30/70 Arm SRM</span>
                     <div className="ci-kpi-row">
-                      <span className={`ci-kpi-val ${rep.srm.arm_split.is_alert ? 'bad' : 'good'}`}>
-                        {rep.srm.arm_split.total_n < 20 ? `n=${rep.srm.arm_split.total_n}` : `p=${fmtP(rep.srm.arm_split.p_value)}`}
+                      <span className={`ci-kpi-val ${armTotalN < 20 ? '' : armAlert ? 'bad' : 'good'}`}>
+                        {armTotalN < 20 ? `n=${armTotalN}` : `p=${fmtP(armSrm.p_value)}`}
                       </span>
-                      <span className={`ci-pill ${rep.srm.arm_split.is_alert ? 'ci-pill-red' : 'ci-pill-green'}`}>
-                        {rep.srm.arm_split.is_alert ? 'ALERT' : 'Healthy'}
+                      <span className={`ci-pill ${armTotalN < 20 ? 'ci-pill-neutral' : armAlert ? 'ci-pill-red' : 'ci-pill-green'}`}>
+                        {armTotalN < 20 ? 'Warming' : armAlert ? 'ALERT' : 'Healthy'}
                       </span>
                     </div>
                     <span className="ci-kpi-sub mono">
-                      χ²={rep.srm.arm_split.chi_square.toFixed(2)} · obs [{rep.srm.arm_split.observed.join(' / ')}]
+                      χ²={armSrm.chi_square.toFixed(2)} · obs [{armSrm.observed.join(' / ')}]
                     </span>
                   </article>
 
                   <article className="ci-kpi">
                     <span className="ci-kpi-label">Holdout Tier SRM</span>
                     <div className="ci-kpi-row">
-                      <span className={`ci-kpi-val ${rep.srm.random_price_split.is_alert ? 'bad' : 'good'}`}>
-                        {rep.srm.random_price_split.total_n < 20
-                          ? `n=${rep.srm.random_price_split.total_n}`
-                          : `p=${fmtP(rep.srm.random_price_split.p_value)}`}
+                      <span className={`ci-kpi-val ${priceTotalN < 20 ? '' : priceAlert ? 'bad' : 'good'}`}>
+                        {priceTotalN < 20 ? `n=${priceTotalN}` : `p=${fmtP(priceSrm.p_value)}`}
                       </span>
-                      <span className={`ci-pill ${rep.srm.random_price_split.is_alert ? 'ci-pill-red' : 'ci-pill-green'}`}>
-                        {rep.srm.random_price_split.is_alert ? 'ALERT' : 'Healthy'}
+                      <span className={`ci-pill ${priceTotalN < 20 ? 'ci-pill-neutral' : priceAlert ? 'ci-pill-red' : 'ci-pill-green'}`}>
+                        {priceTotalN < 20 ? 'Warming' : priceAlert ? 'ALERT' : 'Healthy'}
                       </span>
                     </div>
                     <span className="ci-kpi-sub mono">
-                      $3/$6/$10 obs [{rep.srm.random_price_split.observed.join(' / ')}]
+                      $3/$6/$10 obs [{priceSrm.observed.join(' / ')}]
                     </span>
                   </article>
 
@@ -1161,9 +1454,9 @@ export function TeamPage() {
                   <article className="ci-card ci-plan-card">
                     <h3 className="ci-card-title">1. How Discounts Are Assigned</h3>
                     <ul>
-                      <li><strong>30% Uniform Random Holdout:</strong> Equal probability ($3, $6, or $10 off $25; exact propensity 1/3). Keeps buying-intent rankings unconfounded.</li>
+                      <li><strong>30% Uniform Random Holdout:</strong> Equal probability ($3, $6, or $10 off $25; exact propensity 1/3). Keeps buying-intent rankings price-deconfounded.</li>
                       <li><strong>70% Contextual Thompson Sampling:</strong> Optimizes net profit per claimant ($25 − $11 COGS − credit) with a 10% exploration floor and SRM promotion gate.</li>
-                      <li><strong>Ethical Pricing Proof:</strong> Only commercial context (Q3, Q5, Q6, Q7) affects discount tier — formally verified across all 16,384 answer paths.</li>
+                      <li><strong>Direct Feature Exclusion:</strong> Clinical answers (Q1, Q2, Q4) never enter pricing logic — only commercial context (Q3, Q5, Q6, Q7) enters the bandit, verified across all 16,384 answer paths.</li>
                       <li><strong>Immutable First-Claim Lock:</strong> One code per normalized email; retakes always return the original offer.</li>
                     </ul>
                   </article>
@@ -1283,6 +1576,19 @@ export function TeamPage() {
         <header className="ci-topbar">
           <div className="ci-topbar-left">
             <h1 className="ci-page-title">{activeNav.title}</h1>
+            {tab === 'overview' && state.kind === 'ready' && (
+              <button
+                type="button"
+                className="ci-ai-btn"
+                style={{ alignSelf: 'center', flexShrink: 0 }}
+                disabled={aiMemoLoading}
+                aria-busy={aiMemoLoading}
+                onClick={() => void handleGenerateAiMemo()}
+              >
+                <IconSpark width={13} height={13} />
+                <span>{aiMemoLoading ? 'Reading funnel…' : 'Claude 3-Bullet Readout'}</span>
+              </button>
+            )}
             <span className="ci-page-sub">{activeNav.subtitle}</span>
           </div>
 
@@ -1292,7 +1598,7 @@ export function TeamPage() {
                 type="button"
                 className="ci-seg-btn"
                 data-active={scope === 'synthetic'}
-                onClick={() => setScope('synthetic')}
+                onClick={() => handleScopeChange('synthetic')}
               >
                 <span className="ci-dot ci-dot-amber" />
                 Simulated (FAKE)
@@ -1301,7 +1607,7 @@ export function TeamPage() {
                 type="button"
                 className="ci-seg-btn"
                 data-active={scope === 'real'}
-                onClick={() => setScope('real')}
+                onClick={() => handleScopeChange('real')}
               >
                 <span className="ci-dot ci-dot-green" />
                 Live
@@ -1340,6 +1646,13 @@ export function TeamPage() {
                   } catch {
                     // ignore
                   }
+                  skipNextLoadSigRef.current = `|${scope}`;
+                  aiMemoReqRef.current += 1;
+                  setAiMemo(null);
+                  setAiMemoError(null);
+                  setAiMemoLoading(false);
+                  setAuthError(null);
+                  setKeyDraft('');
                   setTeamKey('');
                   setState({ kind: 'auth' });
                 }}
@@ -1359,19 +1672,23 @@ export function TeamPage() {
                 {[
                   { name: '30/70 Arm Split', s: report.srm.arm_split },
                   { name: 'Holdout $3/$6/$10 Split', s: report.srm.random_price_split },
-                ].map(({ name, s }) => (
-                  <div key={name}>
-                    <div className="ci-pop-row">
-                      <span>{name}</span>
-                      <span className={`ci-pill mono ${s.total_n < 20 ? 'ci-pill-neutral' : s.is_alert ? 'ci-pill-red' : 'ci-pill-green'}`}>
-                        {s.total_n < 20 ? `n=${s.total_n}` : `p=${fmtP(s.p_value)}`}
-                      </span>
+                ].map(({ name, s }) => {
+                  const totalN = srmTotalN(s);
+                  const isAlert = srmIsAlert(s);
+                  return (
+                    <div key={name}>
+                      <div className="ci-pop-row">
+                        <span>{name}</span>
+                        <span className={`ci-pill mono ${totalN < 20 ? 'ci-pill-neutral' : isAlert ? 'ci-pill-red' : 'ci-pill-green'}`}>
+                          {totalN < 20 ? `n=${totalN}` : `p=${fmtP(s.p_value)}`}
+                        </span>
+                      </div>
+                      <div className="ci-muted mono" style={{ fontSize: 11 }}>
+                        obs [{s.observed.join(' / ')}] · χ²={s.chi_square.toFixed(2)}
+                      </div>
                     </div>
-                    <div className="ci-muted mono" style={{ fontSize: 11 }}>
-                      obs [{s.observed.join(' / ')}] · χ²={s.chi_square.toFixed(2)}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

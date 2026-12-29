@@ -6,11 +6,12 @@ export interface PolicyEvolutionChartProps {
 }
 
 function fmtUsd(cents: number): string {
-  return `$${(cents / 100).toFixed(2)}`;
+  const sign = cents < 0 ? '-' : '';
+  return `${sign}$${(Math.abs(cents) / 100).toFixed(2)}`;
 }
 
 function fmtPct(v: number): string {
-  return `${(v * 100).toFixed(0)}%`;
+  return `${Math.round(v * 100)}%`;
 }
 
 export function PolicyEvolutionChart({ points }: PolicyEvolutionChartProps) {
@@ -19,7 +20,7 @@ export function PolicyEvolutionChart({ points }: PolicyEvolutionChartProps) {
   if (points.length === 0) {
     return (
       <div className="ci-empty-chart">
-        No policy snapshots yet. Snapshots record automatically as mature 7-day data accrues.
+        No policy snapshots yet. Snapshots record automatically once 7-day outcomes mature.
       </div>
     );
   }
@@ -70,29 +71,84 @@ export function PolicyEvolutionChart({ points }: PolicyEvolutionChartProps) {
   const yBandit = norm.map((n) => yMargin(n.bCents));
   const yRandom = norm.map((n) => yMargin(n.rCents));
 
-  const active = hoverIdx !== null ? norm[hoverIdx] : norm[norm.length - 1];
-  const activeIdx = hoverIdx !== null ? hoverIdx : norm.length - 1;
+  const activeIdx =
+    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < norm.length
+      ? hoverIdx
+      : norm.length - 1;
+  const active = norm[activeIdx];
 
   return (
     <div className="ci-chart-wrap">
-      <div className="ci-chart-legend">
-        <span><i className="ci-swatch" style={{ background: '#c7ddf5' }} /> $3 off</span>
-        <span><i className="ci-swatch" style={{ background: '#c9e9e5' }} /> $6 off</span>
-        <span><i className="ci-swatch" style={{ background: '#f5d6d0' }} /> $10 off</span>
-        <span><i className="ci-line-swatch solid" /> Bandit net / claimant</span>
-        <span><i className="ci-line-swatch dashed" /> Random holdout</span>
-        {active && (
-          <span className="ci-chart-readout mono">
-            Day {active.raw.day_index} · $3 {fmtPct(active.s300)} / $6 {fmtPct(active.s600)} / $10 {fmtPct(active.s1000)} · Bandit {fmtUsd(active.bCents)} vs Random {fmtUsd(active.rCents)}
+      <div className="ci-chart-legend" style={{ rowGap: 6, columnGap: 12 }}>
+        <div className="ci-legend-group" style={{ gap: '6px 12px' }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', whiteSpace: 'nowrap' }}>
+            <i className="ci-swatch" style={{ background: '#c7ddf5', flexShrink: 0 }} aria-hidden="true" />
+            $3 off
           </span>
-        )}
+          <span style={{ display: 'inline-flex', alignItems: 'center', whiteSpace: 'nowrap' }}>
+            <i className="ci-swatch" style={{ background: '#c9e9e5', flexShrink: 0 }} aria-hidden="true" />
+            $6 off
+          </span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', whiteSpace: 'nowrap' }}>
+            <i className="ci-swatch" style={{ background: '#f5d6d0', flexShrink: 0 }} aria-hidden="true" />
+            $10 off
+          </span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', whiteSpace: 'nowrap' }}>
+            <i className="ci-line-swatch solid" style={{ flexShrink: 0 }} aria-hidden="true" />
+            Bandit net / offer
+          </span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', whiteSpace: 'nowrap' }}>
+            <i className="ci-line-swatch dashed" style={{ flexShrink: 0 }} aria-hidden="true" />
+            Random holdout
+          </span>
+        </div>
       </div>
+
+      {active && (
+        <div
+          className="ci-chart-readout mono"
+          style={{
+            marginLeft: 0,
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '4px 12px',
+            padding: '6px 10px',
+            borderRadius: 7,
+            background: '#f7f7f9',
+            border: '1px solid rgba(15, 23, 42, 0.055)',
+            lineHeight: 1.4,
+          }}
+        >
+          <span style={{ whiteSpace: 'nowrap', fontWeight: 600, color: 'var(--color-ink)' }}>
+            Day {active.raw.day_index}
+          </span>
+          <span style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '2px 10px' }}>
+            <span style={{ whiteSpace: 'nowrap' }}>$3 {fmtPct(active.s300)}</span>
+            <span style={{ whiteSpace: 'nowrap' }}>$6 {fmtPct(active.s600)}</span>
+            <span style={{ whiteSpace: 'nowrap' }}>$10 {fmtPct(active.s1000)}</span>
+          </span>
+          <span style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '2px 10px' }}>
+            <span style={{ whiteSpace: 'nowrap', color: 'var(--color-ink)', fontWeight: 600 }}>
+              Bandit {fmtUsd(active.bCents)}
+            </span>
+            <span style={{ whiteSpace: 'nowrap' }}>
+              Random {fmtUsd(active.rCents)}
+            </span>
+          </span>
+        </div>
+      )}
+
       <svg
         viewBox={`0 0 ${W} ${H}`}
         className="ci-chart-svg"
+        role="img"
+        aria-label="Policy evolution chart"
         onMouseLeave={() => setHoverIdx(null)}
         onMouseMove={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
+          if (rect.width <= 0) return;
           const relX = ((e.clientX - rect.left) / rect.width) * W;
           const t = Math.max(0, Math.min(1, (relX - padL) / plotW));
           setHoverIdx(Math.round(t * (norm.length - 1)));
@@ -134,8 +190,8 @@ export function PolicyEvolutionChart({ points }: PolicyEvolutionChartProps) {
               strokeOpacity={0.22}
               strokeWidth={1}
             />
-            <circle cx={xAt(activeIdx)} cy={yBandit[activeIdx]} r={3.5} fill="var(--color-ink)" />
-            <circle cx={xAt(activeIdx)} cy={yRandom[activeIdx]} r={3} fill="var(--color-canvas)" stroke="var(--color-muted)" strokeWidth={1.5} />
+            <circle cx={xAt(activeIdx)} cy={yMargin(active.bCents)} r={3.5} fill="var(--color-ink)" />
+            <circle cx={xAt(activeIdx)} cy={yMargin(active.rCents)} r={3} fill="var(--color-canvas)" stroke="var(--color-muted)" strokeWidth={1.5} />
           </g>
         )}
 
@@ -143,7 +199,13 @@ export function PolicyEvolutionChart({ points }: PolicyEvolutionChartProps) {
           const step = Math.max(1, Math.ceil(norm.length / 6));
           if (i !== 0 && i !== norm.length - 1 && i % step !== 0) return null;
           return (
-            <text key={n.raw.day_index} x={xAt(i)} y={H - 8} textAnchor="middle" className="ci-axis-label">
+            <text
+              key={`${n.raw.policy_version}-${n.raw.day_index}-${i}`}
+              x={xAt(i)}
+              y={H - 8}
+              textAnchor="middle"
+              className="ci-axis-label"
+            >
               Day {n.raw.day_index}
             </text>
           );

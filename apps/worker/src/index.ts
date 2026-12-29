@@ -34,6 +34,7 @@ import {
   isAiLive,
   isEmailLive,
   UpstreamHttpError,
+  writeTeamExecutiveMemo,
 } from "./integrations";
 import { callWasm, WasmDispatchError } from "./wasm";
 
@@ -126,7 +127,10 @@ async function readTextLimited(request: Request, maxBytes: number): Promise<stri
   return text;
 }
 
-async function readJsonObject<T extends Record<string, unknown>>(request: Request, maxBytes = 65_536): Promise<T> {
+async function readJsonObject<T extends Record<string, unknown> = Record<string, unknown>>(
+  request: Request,
+  maxBytes = 65_536
+): Promise<T> {
   const text = await readTextLimited(request, maxBytes);
   if (!text.trim()) return {} as T;
   let parsed: unknown;
@@ -141,6 +145,58 @@ async function readJsonObject<T extends Record<string, unknown>>(request: Reques
   return parsed as T;
 }
 
+function readOptionalString(body: Record<string, unknown>, key: string): string {
+  const val = body[key];
+  if (val === undefined || val === null) return "";
+  if (typeof val !== "string") {
+    throw new HttpError(400, `Field '${key}' must be a string.`, "bad_request");
+  }
+  return val;
+}
+
+function readRequiredString(body: Record<string, unknown>, key: string): string {
+  const val = body[key];
+  if (typeof val !== "string" || !val.trim()) {
+    throw new HttpError(400, `Field '${key}' must be a non-empty string.`, "bad_request");
+  }
+  return val;
+}
+
+function readOptionalNullableString(body: Record<string, unknown>, key: string): string | null {
+  const val = body[key];
+  if (val === undefined || val === null) return null;
+  if (typeof val !== "string") {
+    throw new HttpError(400, `Field '${key}' must be a string.`, "bad_request");
+  }
+  return val;
+}
+
+function readRequiredNonNegativeInt(body: Record<string, unknown>, key: string): number {
+  const val = body[key];
+  if (typeof val !== "number" || !Number.isInteger(val) || val < 0) {
+    throw new HttpError(400, `Field '${key}' must be a non-negative integer.`, "bad_request");
+  }
+  return val;
+}
+
+function readOptionalNumber(body: Record<string, unknown>, key: string): number | null {
+  const val = body[key];
+  if (val === undefined || val === null) return null;
+  if (typeof val !== "number" || !Number.isFinite(val)) {
+    throw new HttpError(400, `Field '${key}' must be a finite number.`, "bad_request");
+  }
+  return val;
+}
+
+function readOptionalBoolean(body: Record<string, unknown>, key: string): boolean {
+  const val = body[key];
+  if (val === undefined || val === null) return false;
+  if (typeof val !== "boolean") {
+    throw new HttpError(400, `Field '${key}' must be a boolean.`, "bad_request");
+  }
+  return val;
+}
+
 async function checkRateLimit(limiter: RateLimit | undefined, key: string, message: string): Promise<void> {
   if (!limiter) return;
   const { success } = await limiter.limit({ key });
@@ -151,14 +207,17 @@ async function verifyTeamAccess(request: Request, env: WorkerEnv, clientIp: stri
   await checkRateLimit(env.REQUESTS, `team:${clientIp}`, "Too many team requests. Please wait a moment.");
   const expected = env.TEAM_KEY?.trim() ?? "";
   if (!expected) {
-    const origin = (env.PUBLIC_ORIGIN || "").trim().toLowerCase();
-    if (origin.startsWith("https://") && !origin.includes("localhost") && !origin.includes("127.0.0.1")) {
-      throw new HttpError(503, "TEAM_KEY is not configured in production.", "team_key_unconfigured");
+    const reqHostname = new URL(request.url).hostname.toLowerCase();
+    const isStrictLocal =
+      (reqHostname === "localhost" || reqHostname === "127.0.0.1") &&
+      !request.headers.get("CF-Connecting-IP");
+    if (!isStrictLocal) {
+      throw new HttpError(503, "TEAM_KEY is not configured.", "team_key_unconfigured");
     }
     return;
   }
-  const auth = request.headers.get("Authorization") || "";
-  const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  const auth = (request.headers.get("Authorization") || "").trim();
+  const bearer = /^bearer\s+/i.test(auth) ? auth.replace(/^bearer\s+/i, "").trim() : "";
   const supplied = bearer || (request.headers.get("X-Team-Key") || "").trim();
   if (!(await timingSafeEqualStr(supplied, expected))) {
     throw new HttpError(401, "Valid TEAM_KEY Bearer token required.", "unauthorized");
@@ -175,7 +234,13 @@ function parseCookie(header: string | null, name: string): string | null {
 }
 
 function csvEscape(v: unknown): string {
-  const s = v === null || v === undefined ? "" : String(v);
+  if (v === null || v === undefined) return "";
+  if (typeof v === "number") return Number.isFinite(v) ? String(v) : "";
+  if (typeof v === "boolean") return String(v);
+  let s = String(v);
+  if (/^[\t\r\n ]*[=+\-@]/.test(s)) {
+    s = `'${s}`;
+  }
   return /[",\r\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
 }
 
@@ -187,11 +252,110 @@ function toCsv(rows: Array<Record<string, unknown>>, cols: string[]): string {
   return `${lines.join("\n")}\n`;
 }
 
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string, unknown>) {
+  const rawKpis = report["kpis"];
+  const kpis: Record<string, unknown> = isRecord(rawKpis) ? rawKpis : {};
+
+  const rawLeaderboard = report["intent_leaderboard"];
+  const leaderboard = Array.isArray(rawLeaderboard) ? rawLeaderboard : [];
+  const parsedSignals: Array<{ label: string; lift_pp: number; significant: boolean }> = [];
+  for (const item of leaderboard) {
+    if (!isRecord(item)) continue;
+    const rawMatureN = item["mature_random_n"];
+    if (typeof rawMatureN === "number" && (!Number.isFinite(rawMatureN) || rawMatureN <= 0)) continue;
+    const rawShortTag = item["short_tag"];
+    const rawAnswerLabel = item["answer_label"];
+    const rawQuestionKey = item["question_key"];
+    const shortTag = typeof rawShortTag === "string" ? rawShortTag.trim() : "";
+    const answerLabel = typeof rawAnswerLabel === "string" ? rawAnswerLabel.trim() : "";
+    const questionKey = typeof rawQuestionKey === "string" ? rawQuestionKey.trim() : "";
+    const label = shortTag || answerLabel || questionKey;
+    if (!label) continue;
+    const rawLift = item["lift_pp"];
+    const lift_pp = typeof rawLift === "number" && Number.isFinite(rawLift) ? rawLift : 0;
+    const significant = item["fdr_significant"] === true;
+    parsedSignals.push({ label, lift_pp, significant });
+  }
+  parsedSignals.sort((a, b) => {
+    if (a.significant !== b.significant) return a.significant ? -1 : 1;
+    return b.lift_pp - a.lift_pp;
+  });
+  const top_signals = parsedSignals.slice(0, 5);
+
+  const rawKpiLift = kpis["bandit_lift_cents"];
+  let bandit_lift_cents = typeof rawKpiLift === "number" && Number.isFinite(rawKpiLift) ? rawKpiLift : 0;
+  const rawBanditComp = report["bandit_comparison"];
+  const rawNestedOpe = isRecord(rawBanditComp) ? rawBanditComp["off_policy_eval"] : null;
+  const rawTopOpe = report["off_policy_eval"];
+  const offPolicyEval = isRecord(rawNestedOpe) ? rawNestedOpe : isRecord(rawTopOpe) ? rawTopOpe : null;
+  const rawPolicies = offPolicyEval ? offPolicyEval["policies"] : null;
+  if (Array.isArray(rawPolicies)) {
+    for (const pol of rawPolicies) {
+      if (!isRecord(pol) || pol["policy_key"] !== "current_bandit") continue;
+      const rawOpeLift = pol["lift_vs_best_static_cents"];
+      if (typeof rawOpeLift === "number" && Number.isFinite(rawOpeLift)) {
+        bandit_lift_cents = rawOpeLift;
+      }
+      break;
+    }
+  }
+
+  const rawSrm = report["srm"];
+  const rawArmSplit = isRecord(rawSrm) ? rawSrm["arm_split"] : null;
+  const rawPassed = isRecord(rawArmSplit) ? rawArmSplit["passed"] : null;
+  const srm_passed = typeof rawPassed === "boolean" ? rawPassed : true;
+
+  const rawFunnel = report["funnel_dropoff"];
+  const rawSteps = isRecord(rawFunnel) ? rawFunnel["steps"] : null;
+  const steps = Array.isArray(rawSteps) ? rawSteps : [];
+  let top_drop_step = "";
+  let worstRate = 0;
+  let worstDropped = 0;
+  for (const step of steps) {
+    if (!isRecord(step)) continue;
+    const rawRate = step["dropoff_rate"];
+    const dropoffRate = typeof rawRate === "number" && Number.isFinite(rawRate) ? rawRate : 0;
+    const rawDropped = step["dropped"];
+    const dropped = typeof rawDropped === "number" && Number.isFinite(rawDropped) ? rawDropped : 0;
+    if (dropped <= 0 || dropoffRate <= 0) continue;
+    if (dropoffRate > worstRate || (dropoffRate === worstRate && dropped > worstDropped)) {
+      worstRate = dropoffRate;
+      worstDropped = dropped;
+      const rawStepIdx = step["step_index"];
+      const stepNum = typeof rawStepIdx === "number" && Number.isInteger(rawStepIdx) ? rawStepIdx + 1 : null;
+      const rawQKey = step["question_key"];
+      const qKey = typeof rawQKey === "string" ? rawQKey.trim() : "";
+      const cleanKey = qKey.replace(/^q\d+_/, "").replaceAll("_", " ").trim();
+      const rawTitle = step["title"];
+      const title = typeof rawTitle === "string" ? rawTitle.trim() : "";
+      const stepLabel =
+        stepNum !== null && cleanKey
+          ? `Q${stepNum} ${cleanKey}`
+          : qKey || (stepNum !== null ? `Q${stepNum}` : title || "quiz step");
+      top_drop_step = `${stepLabel} (${(dropoffRate * 100).toFixed(1)}% drop)`;
+    }
+  }
+
+  return {
+    scope,
+    kpis,
+    top_signals,
+    bandit_lift_cents,
+    srm_passed,
+    top_drop_step,
+  };
+}
+
 async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Response> {
   const path = url.pathname;
   const method = request.method.toUpperCase();
   const publicOrigin = (env.PUBLIC_ORIGIN || url.origin).trim().replace(/\/+$/, "");
-  const clientIp = request.headers.get("CF-Connecting-IP") || "local";
+  const cfConnectingIp = request.headers.get("CF-Connecting-IP")?.trim() || "";
+  const clientIp = cfConnectingIp || "local";
   const checkoutMode = effectiveCheckoutMode(env);
 
   if (path === "/api/health" && (method === "GET" || method === "HEAD")) {
@@ -204,7 +368,8 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     }
     let wasmOk = false;
     try {
-      wasmOk = callWasm<{ total_steps: number }>("constants").total_steps === 7;
+      const constants = callWasm<{ total_steps: number }>("constants");
+      wasmOk = typeof constants.total_steps === "number" && constants.total_steps > 0;
     } catch {
       wasmOk = false;
     }
@@ -225,7 +390,8 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   }
 
   if (path === "/api/config" && method === "GET") {
-    const turnstileReady = Boolean(env.TURNSTILE_SECRET_KEY?.trim() && env.TURNSTILE_SITE_KEY?.trim());
+    const tsSiteKey = env.TURNSTILE_SITE_KEY?.trim() ?? "";
+    const turnstileReady = Boolean(env.TURNSTILE_SECRET_KEY?.trim() && tsSiteKey);
     return jsonResponse({
       quiz_version: QUIZ_VERSION,
       list_price_cents: TEST_PRICE_CENTS,
@@ -235,7 +401,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       checkout_mode: checkoutMode,
       team_key_required: Boolean(env.TEAM_KEY?.trim()),
       turnstile_enabled: turnstileReady,
-      turnstile_site_key: turnstileReady ? env.TURNSTILE_SITE_KEY!.trim() : null,
+      turnstile_site_key: turnstileReady ? tsSiteKey : null,
     });
   }
 
@@ -252,70 +418,131 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     if (/sqlmap|nikto|masscan|zgrab|scrapy|dirbuster|gobuster/.test(ua)) {
       throw new HttpError(403, "Automated scanner traffic blocked.", "bot_rejected");
     }
-    const body = await readJsonObject<{ visitor_id?: string | null; attribution?: Record<string, string | null> | null }>(request);
-    return jsonResponse(await startVisit(env.DB, body));
+    const body = await readJsonObject(request);
+    const visitorId = readOptionalNullableString(body, "visitor_id");
+    const rawAttr = body["attribution"];
+    let attribution: {
+      utm_source: string | null;
+      utm_medium: string | null;
+      utm_campaign: string | null;
+      utm_content: string | null;
+      ad_id: string | null;
+      referrer: string | null;
+    } | null = null;
+    if (rawAttr !== undefined && rawAttr !== null) {
+      if (typeof rawAttr !== "object" || Array.isArray(rawAttr)) {
+        throw new HttpError(400, "Field 'attribution' must be an object.", "bad_request");
+      }
+      const attrObj = rawAttr as Record<string, unknown>;
+      attribution = {
+        utm_source: readOptionalNullableString(attrObj, "utm_source"),
+        utm_medium: readOptionalNullableString(attrObj, "utm_medium"),
+        utm_campaign: readOptionalNullableString(attrObj, "utm_campaign"),
+        utm_content: readOptionalNullableString(attrObj, "utm_content"),
+        ad_id: readOptionalNullableString(attrObj, "ad_id"),
+        referrer: readOptionalNullableString(attrObj, "referrer"),
+      };
+    }
+    return jsonResponse(await startVisit(env.DB, { visitor_id: visitorId, attribution }));
   }
 
   if (path === "/api/quiz/answer" && method === "POST") {
-    const body = await readJsonObject<{ attempt_id: string; step_index: number; answer_index: number; latency_ms?: number | null }>(request);
-    return jsonResponse(await recordAnswer(env.DB, body));
+    const body = await readJsonObject(request);
+    const attemptId = readRequiredString(body, "attempt_id");
+    const stepIndex = readRequiredNonNegativeInt(body, "step_index");
+    const answerIndex = readRequiredNonNegativeInt(body, "answer_index");
+    const latencyMs = readOptionalNumber(body, "latency_ms");
+    return jsonResponse(
+      await recordAnswer(env.DB, {
+        attempt_id: attemptId,
+        step_index: stepIndex,
+        answer_index: answerIndex,
+        latency_ms: latencyMs,
+      })
+    );
   }
 
   if (path === "/api/quiz/result" && method === "POST") {
     await checkRateLimit(env.CLAIMS, `llm:${clientIp}`, "Please wait a moment before generating another Sleep Brief.");
-    const body = await readJsonObject<{ attempt_id: string }>(request);
-    return jsonResponse(await generateOrGetResult(env.DB, env, body.attempt_id || ""));
+    const body = await readJsonObject(request);
+    const attemptId = readRequiredString(body, "attempt_id");
+    return jsonResponse(await generateOrGetResult(env.DB, env, attemptId));
   }
 
   if (path === "/api/offer/claim" && method === "POST") {
     await checkRateLimit(env.CLAIMS, clientIp, "Please wait a minute before requesting another email.");
-    const body = await readJsonObject<{
-      attempt_id: string;
-      email: string;
-      reminder_opt_in?: boolean;
-      website?: string;
-      turnstile_token?: string;
-      "cf-turnstile-response"?: string;
-    }>(request);
-    if (typeof body.website === "string" && body.website.trim().length > 0) {
+    const body = await readJsonObject(request);
+    const website = readOptionalString(body, "website");
+    if (website.trim().length > 0) {
       throw new HttpError(400, "Submission rejected.", "bot_rejected");
     }
-    const tsSecret = env.TURNSTILE_SECRET_KEY?.trim();
-    if (tsSecret) {
-      const rawToken =
-        typeof body["cf-turnstile-response"] === "string"
-          ? body["cf-turnstile-response"]
-          : typeof body.turnstile_token === "string"
-            ? body.turnstile_token
-            : "";
-      const token = rawToken.trim();
+    const attemptId = readRequiredString(body, "attempt_id");
+    const email = readRequiredString(body, "email");
+    const reminderOptIn = readOptionalBoolean(body, "reminder_opt_in");
+    const cfTurnstileResp = readOptionalString(body, "cf-turnstile-response");
+    const turnstileTokenField = readOptionalString(body, "turnstile_token");
+
+    const tsSecret = env.TURNSTILE_SECRET_KEY?.trim() ?? "";
+    const tsSiteKey = env.TURNSTILE_SITE_KEY?.trim() ?? "";
+    const turnstileReady = Boolean(tsSecret && tsSiteKey);
+    if (Boolean(tsSecret) !== Boolean(tsSiteKey)) {
+      console.warn(
+        JSON.stringify({
+          event: "turnstile_partial_config",
+          has_secret_key: Boolean(tsSecret),
+          has_site_key: Boolean(tsSiteKey),
+        })
+      );
+    }
+    if (turnstileReady) {
+      const token = cfTurnstileResp.trim() || turnstileTokenField.trim();
       if (!token || token.length > 2048) {
         throw new HttpError(403, "Bot verification required.", "turnstile_required");
       }
-      const expectedHost = new URL(publicOrigin).hostname.toLowerCase();
+      const allowedHosts = new Set<string>(["orientsleep.com", "www.orientsleep.com"]);
+      let publicOriginHost = "";
+      try {
+        publicOriginHost = new URL(publicOrigin).hostname.toLowerCase();
+      } catch {
+        publicOriginHost = "";
+      }
+      const reqHost = url.hostname.toLowerCase();
+      const isProdOrigin =
+        publicOriginHost === "orientsleep.com" || publicOriginHost === "www.orientsleep.com";
+      const isLocalDev = (reqHost === "localhost" || reqHost === "127.0.0.1") && !cfConnectingIp;
+      if (!isProdOrigin) {
+        if (publicOriginHost) allowedHosts.add(publicOriginHost);
+        if (reqHost) allowedHosts.add(reqHost);
+      } else if (isLocalDev) {
+        allowedHosts.add(reqHost);
+      }
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 10_000);
       try {
+        const verifyBody = new URLSearchParams({ secret: tsSecret, response: token });
+        if (cfConnectingIp) {
+          verifyBody.set("remoteip", cfConnectingIp);
+        }
         const verifyRes = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
           method: "POST",
           headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({ secret: tsSecret, response: token, remoteip: clientIp }),
+          body: verifyBody,
           signal: ctrl.signal,
         });
         if (!verifyRes.ok) {
           throw new HttpError(403, "Bot verification unavailable. Please retry.", "turnstile_failed");
         }
         const verifyJson = (await verifyRes.json().catch(() => ({}))) as {
-          success?: boolean;
-          action?: string;
-          hostname?: string;
+          success?: unknown;
+          action?: unknown;
+          hostname?: unknown;
         };
-        const returnedHost = (verifyJson.hostname || "").toLowerCase();
+        const returnedHost = typeof verifyJson.hostname === "string" ? verifyJson.hostname.toLowerCase() : "";
         if (
-          !verifyJson.success ||
-          (verifyJson.action && verifyJson.action !== "offer_claim") ||
+          verifyJson.success !== true ||
+          verifyJson.action !== "offer_claim" ||
           !returnedHost ||
-          returnedHost !== expectedHost
+          !allowedHosts.has(returnedHost)
         ) {
           throw new HttpError(403, "Bot verification failed. Please retry.", "turnstile_failed");
         }
@@ -326,28 +553,49 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
         clearTimeout(timer);
       }
     }
-    return jsonResponse(await claimOffer(env.DB, env, publicOrigin, body));
+    return jsonResponse(
+      await claimOffer(env.DB, env, publicOrigin, {
+        attempt_id: attemptId,
+        email,
+        reminder_opt_in: reminderOptIn,
+      })
+    );
   }
 
   if (path === "/api/checkout/apply" && method === "POST") {
-    const body = await readJsonObject<{ attempt_id?: string; code: string }>(request);
-    return jsonResponse(await applyCode(env.DB, body.attempt_id || "", body.code || ""));
+    const body = await readJsonObject(request);
+    const attemptId = readOptionalString(body, "attempt_id");
+    const code = readOptionalString(body, "code");
+    return jsonResponse(await applyCode(env.DB, attemptId, code));
   }
 
   if (path === "/api/checkout/complete" && method === "POST") {
     if (checkoutMode === "stripe-test") {
       throw new HttpError(400, "Stripe Test Checkout is active; use /api/checkout/stripe-session.", "stripe_test_required");
     }
-    const body = await readJsonObject<{ attempt_id?: string | null; code: string; test_card_last4?: string | null; card_number?: string }>(request);
-    return jsonResponse(await completeCheckout(env.DB, body));
+    const body = await readJsonObject(request);
+    const attemptId = readOptionalNullableString(body, "attempt_id");
+    const code = readRequiredString(body, "code");
+    const testCardLast4 = readOptionalNullableString(body, "test_card_last4");
+    const cardNumber = readOptionalNullableString(body, "card_number");
+    return jsonResponse(
+      await completeCheckout(env.DB, {
+        attempt_id: attemptId,
+        code,
+        test_card_last4: testCardLast4,
+        card_number: cardNumber ?? undefined,
+      })
+    );
   }
 
   if (path === "/api/checkout/stripe-session" && method === "POST") {
     if (checkoutMode !== "stripe-test") {
       throw new HttpError(400, "Stripe Test Checkout is not enabled in this environment.", "bad_request");
     }
-    const body = await readJsonObject<{ attempt_id?: string | null; code: string }>(request);
-    const offer = await prepareStripeCheckoutOffer(env.DB, body.code || "", body.attempt_id);
+    const body = await readJsonObject(request);
+    const attemptId = readOptionalNullableString(body, "attempt_id");
+    const code = readRequiredString(body, "code");
+    const offer = await prepareStripeCheckoutOffer(env.DB, code, attemptId);
     const session = await createStripeTestCheckoutSession(env.STRIPE_TEST_SECRET_KEY ?? "", {
       publicOrigin,
       offerId: offer.id,
@@ -369,14 +617,16 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   }
 
   if (path === "/api/checkout/stripe-status" && method === "GET") {
+    await checkRateLimit(env.REQUESTS, `stripe_status:${clientIp}`, "Too many checkout status checks. Please wait a moment.");
     const sessionId = (url.searchParams.get("session_id") || "").trim();
-    if (!sessionId.startsWith("cs_test_")) {
+    if (!/^cs_test_[A-Za-z0-9_]{8,128}$/.test(sessionId)) {
       throw new HttpError(400, "Valid Stripe test session_id (cs_test_...) is required.", "bad_request");
     }
     const existing = await getOrderReceiptByStripeSession(env.DB, sessionId);
     if (existing) return jsonResponse({ ok: true, status: "paid", receipt: existing });
     if (checkoutMode !== "stripe-test") throw new HttpError(404, "Order receipt not found.", "not_found");
 
+    await checkRateLimit(env.CLAIMS, `stripe_lookup:${clientIp}`, "Too many Stripe session lookups. Please wait a minute.");
     const session = await fetchStripeTestCheckoutSession(env.STRIPE_TEST_SECRET_KEY ?? "", sessionId);
     if (session.payment_status !== "paid") {
       return jsonResponse({ ok: false, status: session.payment_status, receipt: null }, 202);
@@ -407,40 +657,56 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       await bumpStripeWebhookHealth(env.DB, "invalid_signature");
       throw new HttpError(401, "Invalid or expired Stripe webhook signature.", "unauthorized");
     }
-    let evt: {
-      type?: string;
-      livemode?: boolean;
-      data?: {
-        object?: {
-          id?: string;
-          payment_status?: string;
-          livemode?: boolean;
-          amount_total?: number | null;
-          currency?: string | null;
-          client_reference_id?: string | null;
-          metadata?: Record<string, string>;
-        };
-      };
-    };
+    let rawEvt: unknown;
     try {
-      evt = JSON.parse(rawBody);
+      rawEvt = JSON.parse(rawBody);
     } catch {
       throw new HttpError(400, "Invalid Stripe webhook JSON.", "bad_request");
     }
-    if (evt.livemode !== false || (evt.data?.object && evt.data.object.livemode !== false)) {
+    if (typeof rawEvt !== "object" || rawEvt === null || Array.isArray(rawEvt)) {
+      throw new HttpError(400, "Stripe webhook JSON must be an object.", "bad_request");
+    }
+    const evt = rawEvt as {
+      type?: unknown;
+      livemode?: unknown;
+      data?: {
+        object?: {
+          id?: unknown;
+          payment_status?: unknown;
+          livemode?: unknown;
+          amount_total?: unknown;
+          currency?: unknown;
+          client_reference_id?: unknown;
+          metadata?: Record<string, unknown>;
+        };
+      };
+    };
+    const obj =
+      typeof evt.data === "object" && evt.data !== null && typeof evt.data.object === "object" && evt.data.object !== null
+        ? evt.data.object
+        : undefined;
+    if (evt.livemode !== false || (obj && obj.livemode !== false)) {
       await bumpStripeWebhookHealth(env.DB, "rejected_livemode");
       throw new HttpError(403, "Live-mode Stripe events are forbidden on this test-only funnel.", "forbidden");
     }
-    if (evt.type === "checkout.session.completed") {
-      const obj = evt.data?.object;
-      const offerId = obj?.metadata?.offer_id || obj?.client_reference_id || "";
-      if (obj?.id?.startsWith("cs_test_") && obj.payment_status === "paid" && offerId) {
+    if (evt.type === "checkout.session.completed" && obj) {
+      const metadata =
+        typeof obj.metadata === "object" && obj.metadata !== null && !Array.isArray(obj.metadata)
+          ? obj.metadata
+          : undefined;
+      const rawMetaOfferId = metadata?.["offer_id"];
+      const metaOfferId = typeof rawMetaOfferId === "string" ? rawMetaOfferId : "";
+      const clientRefId = typeof obj.client_reference_id === "string" ? obj.client_reference_id : "";
+      const offerId = metaOfferId || clientRefId;
+      const objId = typeof obj.id === "string" ? obj.id : "";
+      if (objId.startsWith("cs_test_") && obj.payment_status === "paid" && offerId) {
+        const rawAttemptId = metadata?.["attempt_id"];
         const res = await recordStripeTestOrder(env.DB, {
           offerId,
-          attemptId: obj.metadata?.attempt_id || null,
-          stripeSessionId: obj.id,
-          amountTotalCents: obj.amount_total ?? null,
-          currency: obj.currency ?? null,
+          attemptId: typeof rawAttemptId === "string" ? rawAttemptId : null,
+          stripeSessionId: objId,
+          amountTotalCents: typeof obj.amount_total === "number" ? obj.amount_total : null,
+          currency: typeof obj.currency === "string" ? obj.currency : null,
         });
         await bumpStripeWebhookHealth(env.DB, res.created ? "fulfilled_v2" : "duplicate_ignored");
         return jsonResponse({ ok: true, received: true, order_id: res.order_id, created: res.created });
@@ -451,6 +717,9 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   }
 
   if (path.startsWith("/api/unsubscribe/") && (method === "GET" || method === "POST")) {
+    if (method === "GET") {
+      await checkRateLimit(env.REQUESTS, `unsub:${clientIp}`, "Too many requests. Please wait a moment and try again.");
+    }
     const token = decodeUriParam(path.slice("/api/unsubscribe/".length));
     return jsonResponse(await unsubscribeByToken(env.DB, token, method === "POST" ? "apply" : "check"));
   }
@@ -470,13 +739,30 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     );
     if (!valid) throw new HttpError(401, "Invalid or expired Resend webhook signature.", "unauthorized");
 
-    let parsed: { type?: string; data?: { email_id?: string; id?: string } };
+    let rawParsed: unknown;
     try {
-      parsed = JSON.parse(rawBody);
+      rawParsed = JSON.parse(rawBody);
     } catch {
       throw new HttpError(400, "Invalid webhook JSON.", "bad_request");
     }
-    return jsonResponse(await handleResendWebhook(env.DB, parsed.type || "", parsed.data?.email_id || parsed.data?.id || ""));
+    if (typeof rawParsed !== "object" || rawParsed === null || Array.isArray(rawParsed)) {
+      throw new HttpError(400, "Webhook JSON must be an object.", "bad_request");
+    }
+    const parsed = rawParsed as { type?: unknown; data?: unknown };
+    const eventType = typeof parsed.type === "string" ? parsed.type : "";
+    const data =
+      typeof parsed.data === "object" && parsed.data !== null && !Array.isArray(parsed.data)
+        ? (parsed.data as Record<string, unknown>)
+        : null;
+    const rawEmailId = data?.["email_id"];
+    const rawDataId = data?.["id"];
+    const providerMessageId =
+      typeof rawEmailId === "string"
+        ? rawEmailId
+        : typeof rawDataId === "string"
+          ? rawDataId
+          : "";
+    return jsonResponse(await handleResendWebhook(env.DB, eventType, providerMessageId));
   }
 
   if (path === "/api/team/report" && method === "GET") {
@@ -526,10 +812,25 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     return jsonResponse(await refitAndPersistRealPolicy(env.DB, true));
   }
 
+  if (path === "/api/team/ai-memo" && method === "POST") {
+    await verifyTeamAccess(request, env, clientIp);
+    const body = await readJsonObject(request);
+    const rawScope = readOptionalString(body, "scope").trim().toLowerCase();
+    const scope: "real" | "synthetic" = rawScope === "real" ? "real" : "synthetic";
+    const report: Record<string, unknown> =
+      scope === "real"
+        ? await buildRealReport(env.DB)
+        : getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB));
+    const summary = buildTeamMemoSummary(scope, report);
+    const memo = await writeTeamExecutiveMemo(env, summary);
+    return jsonResponse({ ok: true, scope, ...memo });
+  }
+
   if (path === "/api/team/trigger-reminder" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
-    const body = await readJsonObject<{ email?: string }>(request);
-    return jsonResponse(await sendDueReminders(env.DB, env, publicOrigin, body.email || null));
+    const body = await readJsonObject(request);
+    const email = readOptionalString(body, "email").trim();
+    return jsonResponse(await sendDueReminders(env.DB, env, publicOrigin, email || null));
   }
 
   if (path === "/api/team/export" && method === "GET") {
@@ -611,22 +912,6 @@ export default {
         });
       }
 
-      if (url.pathname.startsWith("/visit/") && (request.method === "GET" || request.method === "HEAD") && env.INVITE) {
-        const candidate = url.pathname.slice("/visit/".length);
-        if (await timingSafeEqualStr(candidate, env.INVITE)) {
-          const dest = url.searchParams.get("view") === "team" ? "/team" : "/";
-          url.searchParams.delete("view");
-          return new Response(null, {
-            status: 303,
-            headers: {
-              ...SECURITY_HEADERS,
-              Location: `${dest}${url.search}`,
-              "Set-Cookie": `__Host-orient=${env.INVITE}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=86400`,
-            },
-          });
-        }
-      }
-
       const webhookOrPublic =
         url.pathname === "/api/health" ||
         url.pathname === "/api/stripe/webhook" ||
@@ -634,12 +919,60 @@ export default {
         url.pathname.startsWith("/api/unsubscribe/") ||
         url.pathname.startsWith("/unsubscribe/");
 
-      if (String(env.SITE_ACCESS) === "invite" && env.INVITE && !webhookOrPublic) {
-        const cookieVal = parseCookie(request.headers.get("Cookie"), "__Host-orient") || "";
-        if (!(await timingSafeEqualStr(cookieVal, env.INVITE))) {
+      const isInviteMode = String(env.SITE_ACCESS ?? "").trim().toLowerCase() === "invite";
+      const inviteToken = env.INVITE?.trim() ?? "";
+
+      if (isInviteMode && !webhookOrPublic) {
+        if (!inviteToken) {
+          if (url.pathname.startsWith("/api/")) {
+            return jsonResponse({ error: "Site invite access is not configured.", code: "invite_unconfigured" }, 503);
+          }
+          return new Response("Site invite access is not configured.", {
+            status: 503,
+            headers: {
+              ...SECURITY_HEADERS,
+              "Content-Type": "text/plain; charset=utf-8",
+              "Cache-Control": "private, no-store",
+            },
+          });
+        }
+
+        if (url.pathname.startsWith("/visit/") && (request.method === "GET" || request.method === "HEAD")) {
+          const clientIp = request.headers.get("CF-Connecting-IP")?.trim() || "local";
+          await checkRateLimit(env.CLAIMS, `visit:${clientIp}`, "Too many invite attempts. Please wait a minute.");
+          const candidate = url.pathname.slice("/visit/".length);
+          if (await timingSafeEqualStr(candidate, inviteToken)) {
+            const dest = url.searchParams.get("view") === "team" ? "/team" : "/";
+            url.searchParams.delete("view");
+            return new Response(null, {
+              status: 303,
+              headers: {
+                ...SECURITY_HEADERS,
+                "Cache-Control": "private, no-store",
+                Location: `${dest}${url.search}`,
+                "Set-Cookie": `__Host-orient=${inviteToken}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=86400`,
+              },
+            });
+          }
           return new Response("Private Orient Sleep preview. Open your invitation link to continue.", {
             status: 403,
-            headers: { ...SECURITY_HEADERS, "Content-Type": "text/plain; charset=utf-8" },
+            headers: {
+              ...SECURITY_HEADERS,
+              "Content-Type": "text/plain; charset=utf-8",
+              "Cache-Control": "private, no-store",
+            },
+          });
+        }
+
+        const cookieVal = parseCookie(request.headers.get("Cookie"), "__Host-orient") || "";
+        if (!(await timingSafeEqualStr(cookieVal, inviteToken))) {
+          return new Response("Private Orient Sleep preview. Open your invitation link to continue.", {
+            status: 403,
+            headers: {
+              ...SECURITY_HEADERS,
+              "Content-Type": "text/plain; charset=utf-8",
+              "Cache-Control": "private, no-store",
+            },
           });
         }
       }

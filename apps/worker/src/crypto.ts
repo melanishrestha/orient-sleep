@@ -1,6 +1,9 @@
 const encoder = new TextEncoder();
 
 export const SVIX_REPLAY_WINDOW_SECS = 300;
+const MAX_SIGNATURE_HEADER_LEN = 4096;
+const MAX_SIGNATURE_TOKENS = 10;
+const STRICT_UNIX_TS_RE = /^\d{1,12}$/;
 
 export async function timingSafeEqualStr(a: string, b: string): Promise<boolean> {
   if (!a || !b || a.length > 1024 || b.length > 1024) {
@@ -63,13 +66,48 @@ export async function verifySvixSignature(
   rawBody: string,
   nowSecs: number = Math.floor(Date.now() / 1000)
 ): Promise<boolean> {
-  if (!secret || !svixId || !svixTimestamp || !svixSignature) {
+  if (
+    !secret ||
+    !svixId ||
+    !svixTimestamp ||
+    !svixSignature ||
+    svixId.length > MAX_SIGNATURE_HEADER_LEN ||
+    svixTimestamp.length > MAX_SIGNATURE_HEADER_LEN ||
+    svixSignature.length > MAX_SIGNATURE_HEADER_LEN
+  ) {
     return false;
   }
-  const ts = Number.parseInt(svixTimestamp.trim(), 10);
+  const trimmedTimestamp = svixTimestamp.trim();
+  if (!STRICT_UNIX_TS_RE.test(trimmedTimestamp)) {
+    return false;
+  }
+  const ts = Number.parseInt(trimmedTimestamp, 10);
   if (!Number.isFinite(ts) || Math.abs(nowSecs - ts) > SVIX_REPLAY_WINDOW_SECS) {
     return false;
   }
+
+  const trimmedSig = svixSignature.trim();
+  if (!trimmedSig) {
+    return false;
+  }
+  const parts = trimmedSig.split(/\s+/);
+  if (parts.length > MAX_SIGNATURE_TOKENS) {
+    return false;
+  }
+  const v1Sigs: string[] = [];
+  for (const part of parts) {
+    const comma = part.indexOf(",");
+    if (comma <= 0) continue;
+    const version = part.slice(0, comma);
+    const sig = part.slice(comma + 1);
+    if (version === "v1" && sig) {
+      v1Sigs.push(sig);
+    }
+  }
+  if (v1Sigs.length === 0) {
+    return false;
+  }
+
   const keyB64 = secret.startsWith("whsec_") ? secret.slice(6) : secret;
   const keyBytes = decodeBase64(keyB64);
   if (!keyBytes || keyBytes.length === 0) {
@@ -82,16 +120,12 @@ export async function verifySvixSignature(
     false,
     ["sign"]
   );
-  const signedPayload = encoder.encode(`${svixId}.${svixTimestamp}.${rawBody}`);
+  const signedPayload = encoder.encode(`${svixId}.${trimmedTimestamp}.${rawBody}`);
   const macBuf = await crypto.subtle.sign("HMAC", cryptoKey, signedPayload);
   const expectedB64 = encodeBase64(new Uint8Array(macBuf));
 
-  for (const part of svixSignature.trim().split(/\s+/)) {
-    const comma = part.indexOf(",");
-    if (comma <= 0) continue;
-    const version = part.slice(0, comma);
-    const sig = part.slice(comma + 1);
-    if (version === "v1" && (await timingSafeEqualStr(sig, expectedB64))) {
+  for (const sig of v1Sigs) {
+    if (await timingSafeEqualStr(sig, expectedB64)) {
       return true;
     }
   }
@@ -104,19 +138,39 @@ export async function verifyStripeWebhookSignature(
   rawBody: string,
   nowSecs: number = Math.floor(Date.now() / 1000)
 ): Promise<boolean> {
-  if (!secret || !sigHeader) return false;
+  if (!secret || !sigHeader || sigHeader.length > MAX_SIGNATURE_HEADER_LEN) {
+    return false;
+  }
+  const parts = sigHeader.split(",");
+  if (parts.length > MAX_SIGNATURE_TOKENS + 1) {
+    return false;
+  }
   let timestamp = "";
+  let sawTimestamp = false;
   const v1Sigs: string[] = [];
-  for (const part of sigHeader.split(",")) {
+  for (const part of parts) {
     const eq = part.indexOf("=");
     if (eq <= 0) continue;
     const k = part.slice(0, eq).trim();
     const v = part.slice(eq + 1).trim();
-    if (k === "t" && !timestamp) timestamp = v;
-    else if (k === "v1" && v) v1Sigs.push(v);
+    if (k === "t") {
+      if (sawTimestamp) return false;
+      sawTimestamp = true;
+      timestamp = v;
+    } else if (k === "v1" && v) {
+      v1Sigs.push(v);
+    }
+  }
+  if (!STRICT_UNIX_TS_RE.test(timestamp)) {
+    return false;
   }
   const ts = Number.parseInt(timestamp, 10);
-  if (!Number.isFinite(ts) || Math.abs(nowSecs - ts) > SVIX_REPLAY_WINDOW_SECS || v1Sigs.length === 0) {
+  if (
+    !Number.isFinite(ts) ||
+    Math.abs(nowSecs - ts) > SVIX_REPLAY_WINDOW_SECS ||
+    v1Sigs.length === 0 ||
+    v1Sigs.length > MAX_SIGNATURE_TOKENS
+  ) {
     return false;
   }
   const cryptoKey = await crypto.subtle.importKey(

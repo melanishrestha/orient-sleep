@@ -1038,4 +1038,579 @@ mod tests {
         assert!(report.hot_leads[0].expected_test_margin_cents <= 1_400.0);
         assert_eq!(report.policy_summary.len(), SegmentKey::all().len());
     }
+
+    #[test]
+    fn regression_funnel_completion_plus_dropoff_equals_one_for_resolved_steps() {
+        let now = TEST_NOW_MS;
+        let mk_exp = |att: &str,
+                      step: usize,
+                      qkey: &str,
+                      branch: &str,
+                      shown_at: i64,
+                      answered_at: Option<i64>| RecordExposure {
+            attempt_id: att.into(),
+            visit_id: format!("vis-{att}"),
+            visitor_id: format!("v-{att}"),
+            step_index: step,
+            question_key: qkey.into(),
+            branch_key: branch.into(),
+            shown_at,
+            answered_at,
+            answer_index: answered_at.map(|_| 0),
+            latency_ms: answered_at.map(|ts| ts - shown_at),
+            is_synthetic: false,
+        };
+
+        // Mix answered, dropped (> DROP_IDLE_MS), and pending (<= DROP_IDLE_MS) exposures
+        // to prove dropoff_rate divides by `resolved = answered + dropped` rather than `shown`.
+        let exposures = [
+            // Q1 core: 2 answered, 1 dropped, 2 pending -> resolved = 3 (completion 2/3, dropoff 1/3)
+            mk_exp(
+                "a1",
+                0,
+                "q1_disruption",
+                "core",
+                now - 5_000_000,
+                Some(now - 4_995_000),
+            ),
+            mk_exp(
+                "a2",
+                0,
+                "q1_disruption",
+                "core",
+                now - 4_000_000,
+                Some(now - 3_996_000),
+            ),
+            mk_exp(
+                "a3",
+                0,
+                "q1_disruption",
+                "core",
+                now - DROP_IDLE_MS - 60_000,
+                None,
+            ),
+            mk_exp("a4", 0, "q1_disruption", "core", now - 60_000, None),
+            mk_exp("a5", 0, "q1_disruption", "core", now - 30_000, None),
+            // Q2 heat_trap: 1 answered, 1 dropped, 1 pending -> resolved = 2 (0.5 + 0.5 = 1.0)
+            mk_exp(
+                "a1",
+                1,
+                "q2_heat_trap",
+                "heat_trap",
+                now - 4_990_000,
+                Some(now - 4_986_000),
+            ),
+            mk_exp(
+                "a2",
+                1,
+                "q2_heat_trap",
+                "heat_trap",
+                now - DROP_IDLE_MS - 120_000,
+                None,
+            ),
+            mk_exp("a6", 1, "q2_heat_trap", "heat_trap", now - 20_000, None),
+            // Q2 wake_3am: pending only -> resolved = 0 (both rates remain 0.0, finite)
+            mk_exp("a7", 1, "q2_wake_3am", "wake_3am", now - 10_000, None),
+        ];
+
+        let report = compute_team_report("real", now, &[], &exposures, &[], &[], &[], &[]);
+        let mut checked_q1 = false;
+        let mut checked_heat = false;
+        let mut checked_wake = false;
+
+        for row in &report.funnel_dropoff.steps {
+            assert_eq!(row.answered + row.dropped + row.pending, row.shown);
+            assert!(row.completion_rate.is_finite() && row.dropoff_rate.is_finite());
+            let resolved = row.answered + row.dropped;
+            if resolved > 0 {
+                assert!(
+                    (row.completion_rate + row.dropoff_rate - 1.0).abs() < 1e-12,
+                    "step {} ({}) completion ({}) + dropoff ({}) must equal 1.0",
+                    row.step_index,
+                    row.branch_key,
+                    row.completion_rate,
+                    row.dropoff_rate
+                );
+                assert!(
+                    (row.completion_rate - (row.answered as f64 / resolved as f64)).abs() < 1e-12
+                );
+                assert!((row.dropoff_rate - (row.dropped as f64 / resolved as f64)).abs() < 1e-12);
+            } else {
+                assert_eq!(row.completion_rate, 0.0);
+                assert_eq!(row.dropoff_rate, 0.0);
+            }
+
+            if row.step_index == 0 && row.branch_key == "core" {
+                assert_eq!(
+                    (row.shown, row.answered, row.dropped, row.pending),
+                    (5, 2, 1, 2)
+                );
+                assert!((row.completion_rate - (2.0 / 3.0)).abs() < 1e-12);
+                assert!((row.dropoff_rate - (1.0 / 3.0)).abs() < 1e-12);
+                checked_q1 = true;
+            } else if row.step_index == 1 && row.branch_key == "heat_trap" {
+                assert_eq!(
+                    (row.shown, row.answered, row.dropped, row.pending),
+                    (3, 1, 1, 1)
+                );
+                assert!((row.completion_rate - 0.5).abs() < 1e-12);
+                assert!((row.dropoff_rate - 0.5).abs() < 1e-12);
+                checked_heat = true;
+            } else if row.step_index == 1 && row.branch_key == "wake_3am" {
+                assert_eq!(
+                    (row.shown, row.answered, row.dropped, row.pending),
+                    (1, 0, 0, 1)
+                );
+                assert_eq!(row.completion_rate, 0.0);
+                assert_eq!(row.dropoff_rate, 0.0);
+                checked_wake = true;
+            }
+        }
+        assert!(checked_q1 && checked_heat && checked_wake);
+
+        // Enforce the invariant across all 10 resolved steps of the 3,600-visitor cohort.
+        let ds = generate_synthetic_dataset(now, 3600, 2026);
+        let syn_report = compute_team_report(
+            "synthetic",
+            now,
+            &ds.visits,
+            &ds.exposures,
+            &ds.offers,
+            &ds.orders,
+            &ds.events,
+            &ds.policy_history,
+        );
+        assert_eq!(syn_report.funnel_dropoff.steps.len(), 10);
+        for row in &syn_report.funnel_dropoff.steps {
+            let resolved = row.answered + row.dropped;
+            assert!(
+                resolved > 0,
+                "expected resolved exposures on {}",
+                row.question_key
+            );
+            assert!(
+                (row.completion_rate + row.dropoff_rate - 1.0).abs() < 1e-12,
+                "synthetic step {} ({}) violated completion + dropoff == 1.0: {} + {}",
+                row.step_index,
+                row.branch_key,
+                row.completion_rate,
+                row.dropoff_rate
+            );
+        }
+    }
+
+    #[test]
+    fn regression_srm_total_n_and_is_alert_warming_vs_skewed_threshold() {
+        // Direct srm_chi_square boundary checks: n=19 is warming (never alerts), n=20 alerts when skewed.
+        let warm_arm = srm_chi_square(&[19, 0], &[0.30, 0.70]);
+        assert_eq!(warm_arm.total_n, 19);
+        assert!(warm_arm.passed);
+        assert!(!warm_arm.is_alert);
+
+        let warm_zero_ratio = srm_chi_square(&[19, 0], &[0.0, 1.0]);
+        assert_eq!(warm_zero_ratio.total_n, 19);
+        assert!(warm_zero_ratio.passed);
+        assert!(!warm_zero_ratio.is_alert);
+
+        let skewed_arm = srm_chi_square(&[20, 0], &[0.30, 0.70]);
+        assert_eq!(skewed_arm.total_n, 20);
+        assert!(!skewed_arm.passed);
+        assert!(skewed_arm.is_alert);
+
+        let skewed_price = srm_chi_square(&[20, 0, 0], &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]);
+        assert_eq!(skewed_price.total_n, 20);
+        assert!(!skewed_price.passed);
+        assert!(skewed_price.is_alert);
+
+        let skewed_zero_ratio = srm_chi_square(&[20, 0], &[0.0, 1.0]);
+        assert_eq!(skewed_zero_ratio.total_n, 20);
+        assert!(!skewed_zero_ratio.passed);
+        assert!(skewed_zero_ratio.is_alert);
+
+        let balanced_20 = srm_chi_square(&[6, 14], &[0.30, 0.70]);
+        assert_eq!(balanced_20.total_n, 20);
+        assert!(balanced_20.passed);
+        assert!(!balanced_20.is_alert);
+
+        // End-to-end compute_team_report SRM checks across the n=19 -> n=20 threshold.
+        let mk_offer = |idx: usize, arm: &str, discount_cents: i64| RecordOffer {
+            offer_id: format!("srm-off-{idx}"),
+            attempt_id: format!("srm-att-{idx}"),
+            visit_id: format!("srm-vis-{idx}"),
+            person_id: format!("srm-per-{idx}"),
+            email: format!("srm{idx}@example.com"),
+            offer_code: format!("SRM-{idx}"),
+            arm: arm.into(),
+            discount_cents,
+            list_price_cents: 2500,
+            final_price_cents: 2500 - discount_cents,
+            propensity_score: 1.0 / 3.0,
+            policy_version: "v1".into(),
+            segment_key: SegmentKey::ModerateIntentInvested,
+            answers: BTreeMap::new(),
+            offered_at: TEST_NOW_MS - 3_600_000,
+            reminder_opt_in: true,
+            unsubscribed: false,
+            reminder_status: "opted_in".into(),
+            is_retake_return: false,
+            is_synthetic: false,
+        };
+
+        let mut offers: Vec<RecordOffer> = (0..19)
+            .map(|i| mk_offer(i, "random_holdout", 300))
+            .collect();
+        let report_19 = compute_team_report("real", TEST_NOW_MS, &[], &[], &offers, &[], &[], &[]);
+        assert_eq!(report_19.srm.arm_split.total_n, 19);
+        assert!(report_19.srm.arm_split.passed);
+        assert!(!report_19.srm.arm_split.is_alert);
+        assert_eq!(report_19.srm.random_price_split.total_n, 19);
+        assert!(report_19.srm.random_price_split.passed);
+        assert!(!report_19.srm.random_price_split.is_alert);
+
+        offers.push(mk_offer(19, "random_holdout", 300));
+        let report_20 = compute_team_report("real", TEST_NOW_MS, &[], &[], &offers, &[], &[], &[]);
+        assert_eq!(report_20.srm.arm_split.total_n, 20);
+        assert!(!report_20.srm.arm_split.passed);
+        assert!(report_20.srm.arm_split.is_alert);
+        assert_eq!(report_20.srm.random_price_split.total_n, 20);
+        assert!(!report_20.srm.random_price_split.passed);
+        assert!(report_20.srm.random_price_split.is_alert);
+
+        // Balanced n=20 (6 random_holdout across 3 tiers + 14 bandit): healthy arm split, warming price split.
+        let mut balanced_offers = Vec::with_capacity(20);
+        for (i, &tier) in [300, 300, 600, 600, 1000, 1000].iter().enumerate() {
+            balanced_offers.push(mk_offer(100 + i, "random_holdout", tier));
+        }
+        for i in 0..14 {
+            balanced_offers.push(mk_offer(200 + i, "bandit", 600));
+        }
+        let report_bal = compute_team_report(
+            "real",
+            TEST_NOW_MS,
+            &[],
+            &[],
+            &balanced_offers,
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(report_bal.srm.arm_split.total_n, 20);
+        assert!(report_bal.srm.arm_split.passed);
+        assert!(!report_bal.srm.arm_split.is_alert);
+        assert_eq!(report_bal.srm.random_price_split.total_n, 6);
+        assert!(report_bal.srm.random_price_split.passed);
+        assert!(!report_bal.srm.random_price_split.is_alert);
+    }
+
+    #[test]
+    fn regression_hot_leads_zero_unsub_penalty_when_not_reminder_opt_in() {
+        let model = HotLeadModel::prior_fallback();
+        assert!(model.unsub_rate > 0.0);
+
+        let mk_offer = |id: &str, person: &str, reminder_opt_in: bool| RecordOffer {
+            offer_id: id.into(),
+            attempt_id: format!("att-{id}"),
+            visit_id: format!("vis-{id}"),
+            person_id: person.into(),
+            email: format!("{person}@example.com"),
+            offer_code: format!("CODE-{id}"),
+            arm: "random_holdout".into(),
+            discount_cents: 600,
+            list_price_cents: 2500,
+            final_price_cents: 1900,
+            propensity_score: 1.0 / 3.0,
+            policy_version: "v1".into(),
+            segment_key: SegmentKey::ModerateIntentInvested,
+            answers: BTreeMap::new(),
+            offered_at: TEST_NOW_MS - 3_600_000,
+            reminder_opt_in,
+            unsubscribed: false,
+            reminder_status: if reminder_opt_in {
+                "opted_in".into()
+            } else {
+                "none".into()
+            },
+            is_retake_return: false,
+            is_synthetic: false,
+        };
+
+        // Pair 1: baseline offers differing ONLY in `reminder_opt_in`.
+        // Pair 2: identical pair with `checkout_started` event (verifying `!reminder_opt_in`
+        // short-circuits to `p_unsub == 0.0` before the 0.5x engaged-event branch).
+        let offers = [
+            mk_offer("off-opt-out", "p-opt-out", false),
+            mk_offer("off-opt-in", "p-opt-in", true),
+            mk_offer("off-ev-opt-out", "p-ev-opt-out", false),
+            mk_offer("off-ev-opt-in", "p-ev-opt-in", true),
+        ];
+        let events = [
+            RecordEvent {
+                event_id: "ev-co-out".into(),
+                person_id: Some("p-ev-opt-out".into()),
+                visit_id: Some("vis-off-ev-opt-out".into()),
+                offer_id: Some("off-ev-opt-out".into()),
+                event_type: "checkout_started".into(),
+                occurred_at: TEST_NOW_MS - 1_800_000,
+                is_synthetic: false,
+            },
+            RecordEvent {
+                event_id: "ev-co-in".into(),
+                person_id: Some("p-ev-opt-in".into()),
+                visit_id: Some("vis-off-ev-opt-in".into()),
+                offer_id: Some("off-ev-opt-in".into()),
+                event_type: "checkout_started".into(),
+                occurred_at: TEST_NOW_MS - 1_800_000,
+                is_synthetic: false,
+            },
+        ];
+
+        let leads = score_hot_leads(TEST_NOW_MS, &[], &offers, &[], &events, &model);
+        assert_eq!(leads.len(), 4);
+
+        let mut opt_out: Option<&HotLeadRow> = None;
+        let mut opt_in: Option<&HotLeadRow> = None;
+        let mut ev_opt_out: Option<&HotLeadRow> = None;
+        let mut ev_opt_in: Option<&HotLeadRow> = None;
+        for lead in &leads {
+            match lead.person_id.as_str() {
+                "p-opt-out" => opt_out = Some(lead),
+                "p-opt-in" => opt_in = Some(lead),
+                "p-ev-opt-out" => ev_opt_out = Some(lead),
+                "p-ev-opt-in" => ev_opt_in = Some(lead),
+                _ => {}
+            }
+        }
+
+        let net_margin_cents = (1900 - orion_core::ESTIMATED_COGS_CENTS) as f64;
+        let system_margin_cents = (SYSTEM_PRICE_CENTS as f64) * SYSTEM_MARGIN_RATE;
+        let full_penalty = model.unsub_rate.clamp(0.0, 1.0) * UNSUB_PENALTY_CENTS;
+        let half_penalty = (model.unsub_rate * 0.5).clamp(0.0, 1.0) * UNSUB_PENALTY_CENTS;
+        assert!(full_penalty > 0.0 && half_penalty > 0.0);
+
+        assert!(opt_out.is_some() && opt_in.is_some());
+        if let (Some(no_rem), Some(with_rem)) = (opt_out, opt_in) {
+            assert!(!no_rem.reminder_opt_in);
+            assert!(with_rem.reminder_opt_in);
+            assert!((no_rem.buy_probability - with_rem.buy_probability).abs() < 1e-12);
+
+            // When `!reminder_opt_in`, p_unsub == 0.0 => zero unsub penalty in both margin and LTV.
+            let raw_margin = no_rem.buy_probability * net_margin_cents;
+            let p_advisor = no_rem.buy_probability * model.advisor_call_rate;
+            let p_system = p_advisor * model.system_upgrade_rate_given_call;
+            let raw_ltv =
+                raw_margin + p_advisor * ADVISOR_CALL_VALUE_CENTS + p_system * system_margin_cents;
+
+            assert!(
+                (no_rem.expected_test_margin_cents - raw_margin).abs() < 1e-9,
+                "expected zero unsub penalty on test margin: got {}, raw {raw_margin}",
+                no_rem.expected_test_margin_cents
+            );
+            assert!(
+                (no_rem.expected_ltv_cents - raw_ltv).abs() < 1e-9,
+                "expected zero unsub penalty on LTV: got {}, raw {raw_ltv}",
+                no_rem.expected_ltv_cents
+            );
+
+            // Opted-in twin incurs the full `unsub_rate * UNSUB_PENALTY_CENTS` deduction.
+            assert!(
+                (no_rem.expected_test_margin_cents
+                    - with_rem.expected_test_margin_cents
+                    - full_penalty)
+                    .abs()
+                    < 1e-9
+            );
+            assert!(
+                (no_rem.expected_ltv_cents - with_rem.expected_ltv_cents - full_penalty).abs()
+                    < 1e-9
+            );
+        }
+
+        assert!(ev_opt_out.is_some() && ev_opt_in.is_some());
+        if let (Some(no_rem), Some(with_rem)) = (ev_opt_out, ev_opt_in) {
+            assert!(!no_rem.reminder_opt_in);
+            assert!(with_rem.reminder_opt_in);
+            assert!((no_rem.buy_probability - with_rem.buy_probability).abs() < 1e-12);
+
+            let raw_margin = no_rem.buy_probability * net_margin_cents;
+            assert!((no_rem.expected_test_margin_cents - raw_margin).abs() < 1e-9);
+            assert!(
+                (no_rem.expected_test_margin_cents
+                    - with_rem.expected_test_margin_cents
+                    - half_penalty)
+                    .abs()
+                    < 1e-9
+            );
+            assert!(
+                (no_rem.expected_ltv_cents - with_rem.expected_ltv_cents - half_penalty).abs()
+                    < 1e-9
+            );
+        }
+    }
+
+    #[test]
+    fn regression_ope_lift_vs_best_static_uses_dr_ev_cents() {
+        let now = TEST_NOW_MS;
+        let offered_at = now - SEVEN_DAYS_MS - 3_600_000;
+        let ordered_at = offered_at + 1_800_000;
+
+        let mk_offer = |id: &str, discount_cents: i64| RecordOffer {
+            offer_id: id.into(),
+            attempt_id: format!("att-{id}"),
+            visit_id: format!("vis-{id}"),
+            person_id: format!("per-{id}"),
+            email: format!("{id}@example.com"),
+            offer_code: format!("CODE-{id}"),
+            arm: "bandit".into(),
+            discount_cents,
+            list_price_cents: 2500,
+            final_price_cents: 2500 - discount_cents,
+            propensity_score: 0.5,
+            policy_version: "v1".into(),
+            segment_key: SegmentKey::HighIntentLowFriction,
+            answers: BTreeMap::new(),
+            offered_at,
+            reminder_opt_in: true,
+            unsubscribed: false,
+            reminder_status: "opted_in".into(),
+            is_retake_return: false,
+            is_synthetic: false,
+        };
+        let mk_order = |id: &str, discount_cents: i64| RecordOrder {
+            order_id: format!("ord-{id}"),
+            offer_id: id.into(),
+            person_id: format!("per-{id}"),
+            visit_id: format!("vis-{id}"),
+            offer_code: format!("CODE-{id}"),
+            list_price_cents: 2500,
+            discount_cents,
+            net_paid_cents: 2500 - discount_cents,
+            cogs_cents: 1100,
+            ordered_at,
+            advisor_call_booked: false,
+            system_ordered: false,
+            system_revenue_cents: 0,
+            is_synthetic: false,
+        };
+
+        // 6-offer mature cohort where SNIPS and DR rank static policies differently:
+        // - always_300: SNIPS = 1100.0¢ (best SNIPS), DR = 440.0¢
+        // - always_600: SNIPS = 800.0¢,               DR = 1030.0¢ (best DR)
+        // - always_1000: SNIPS = 0.0¢,                DR = 440.0 / 6.0 ≈ 73.33¢
+        // Any regression back to SNIPS-based lift fails immediately by hundreds of cents.
+        let offers = [
+            mk_offer("o300", 300),
+            mk_offer("o600-0", 600),
+            mk_offer("o600-1", 600),
+            mk_offer("o600-2", 600),
+            mk_offer("o600-3", 600),
+            mk_offer("o1000", 1000),
+        ];
+        let orders = [
+            mk_order("o300", 300),
+            mk_order("o600-0", 600),
+            mk_order("o600-1", 600),
+            mk_order("o600-2", 600),
+            mk_order("o600-3", 600),
+        ];
+
+        let report = compute_team_report("real", now, &[], &[], &offers, &orders, &[], &[]);
+        let ope = &report.bandit_comparison.off_policy_eval;
+        assert_eq!(ope.mature_observations, 6);
+        assert_eq!(ope.best_static_policy_key, "always_600");
+        assert!((ope.best_static_snips_cents - 1100.0).abs() < 1e-9);
+        assert!(ope
+            .estimator_note
+            .contains("Monte Carlo conditional 1/p IPS"));
+
+        let mut best_static_dr_ev_cents = f64::NEG_INFINITY;
+        let mut static_count = 0_usize;
+        for p in &ope.policies {
+            if p.discount_cents.is_some() {
+                static_count += 1;
+                if p.dr_ev_cents > best_static_dr_ev_cents {
+                    best_static_dr_ev_cents = p.dr_ev_cents;
+                }
+            }
+        }
+        assert_eq!(static_count, 3);
+        assert!((best_static_dr_ev_cents - 1030.0).abs() < 1e-9);
+
+        let mut checked_300 = false;
+        let mut checked_600 = false;
+        let mut checked_1000 = false;
+        let mut checked_bandit = false;
+        for p in &ope.policies {
+            let expected_lift = p.dr_ev_cents - best_static_dr_ev_cents;
+            assert!(
+                (p.lift_vs_best_static_cents - expected_lift).abs() < 1e-9,
+                "policy {} lift ({}) != dr_ev - best_static_dr ({expected_lift})",
+                p.policy_key,
+                p.lift_vs_best_static_cents
+            );
+            match p.policy_key.as_str() {
+                "always_300" => {
+                    assert!((p.snips_ev_cents - 1100.0).abs() < 1e-9);
+                    assert!((p.dr_ev_cents - 440.0).abs() < 1e-9);
+                    assert!((p.lift_vs_best_static_cents + 590.0).abs() < 1e-9);
+                    checked_300 = true;
+                }
+                "always_600" => {
+                    assert!((p.snips_ev_cents - 800.0).abs() < 1e-9);
+                    assert!((p.dr_ev_cents - 1030.0).abs() < 1e-9);
+                    assert!(p.lift_vs_best_static_cents.abs() < 1e-12);
+                    checked_600 = true;
+                }
+                "always_1000" => {
+                    assert_eq!(p.snips_ev_cents, 0.0);
+                    assert!((p.dr_ev_cents - (440.0 / 6.0)).abs() < 1e-9);
+                    checked_1000 = true;
+                }
+                "current_bandit" => {
+                    checked_bandit = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(checked_300 && checked_600 && checked_1000 && checked_bandit);
+
+        // Lock the same invariant on the 2-fold cross-fitted (>= 100 obs) 3,600-visitor cohort.
+        let ds = generate_synthetic_dataset(now, 3600, 2026);
+        let syn_report = compute_team_report(
+            "synthetic",
+            now,
+            &ds.visits,
+            &ds.exposures,
+            &ds.offers,
+            &ds.orders,
+            &ds.events,
+            &ds.policy_history,
+        );
+        let syn_ope = &syn_report.bandit_comparison.off_policy_eval;
+        assert!(syn_ope.mature_observations >= 100);
+        assert!(syn_ope
+            .estimator_note
+            .contains("Monte Carlo conditional 1/p IPS"));
+
+        let mut syn_best_key = "";
+        let mut syn_best_dr = f64::NEG_INFINITY;
+        for p in &syn_ope.policies {
+            if p.discount_cents.is_some() && p.dr_ev_cents > syn_best_dr {
+                syn_best_dr = p.dr_ev_cents;
+                syn_best_key = p.policy_key.as_str();
+            }
+        }
+        assert_eq!(syn_ope.best_static_policy_key, syn_best_key);
+        for p in &syn_ope.policies {
+            let expected_lift = p.dr_ev_cents - syn_best_dr;
+            assert!(
+                (p.lift_vs_best_static_cents - expected_lift).abs() < 1e-9,
+                "synthetic OPE policy {} lift ({}) != dr_ev - best_static_dr ({expected_lift})",
+                p.policy_key,
+                p.lift_vs_best_static_cents
+            );
+            if p.policy_key == syn_ope.best_static_policy_key {
+                assert!(p.lift_vs_best_static_cents.abs() < 1e-12);
+            }
+        }
+    }
 }

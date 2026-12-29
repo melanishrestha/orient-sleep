@@ -44,6 +44,15 @@ export interface SleepBrief {
   model_id: string;
 }
 
+export interface QuizResultResponse {
+  attempt_id: string;
+  branch_key: string;
+  cached: boolean;
+  answers?: Record<number, number>;
+  brief: SleepBrief;
+  created_at?: number;
+}
+
 export interface OfferSummary {
   offer_id: string;
   code: string;
@@ -60,11 +69,13 @@ export interface OfferSummary {
 
 export interface SrmCheck {
   observed: number[];
-  expected: number[];
+  expected?: number[];
+  expected_ratios?: number[];
   chi_square: number;
   p_value: number;
-  is_alert: boolean;
-  total_n: number;
+  passed: boolean;
+  is_alert?: boolean;
+  total_n?: number;
 }
 
 export interface TeamKpis {
@@ -298,6 +309,16 @@ export interface TeamReport {
   ad_attribution: AdAttributionRow[];
   hot_leads: HotLeadRow[];
   telemetry?: LiveTelemetry;
+}
+
+export interface TeamAiMemoResponse {
+  ok: boolean;
+  scope: 'real' | 'synthetic';
+  source: 'claude' | 'fallback';
+  model_id: string;
+  headline: string;
+  bullets: string[];
+  next_action: string;
 }
 
 export interface VisitorListMatch {
