@@ -293,6 +293,8 @@ pub struct OnboardingSummary {
     pub lowest_signal_bits: f64,
     pub partner_shares_count: usize,
     pub heatmap_interactions_count: usize,
+    pub preview_taps_count: usize,
+    pub heatmap_claim_lift_pp: f64,
     pub biggest_macro_leak_label: String,
     pub biggest_macro_leak_drop_pct: f64,
     pub plain_english_headline: String,
@@ -338,6 +340,7 @@ pub struct AdAttributionRow {
     pub campaign: String,
     pub ad_id: String,
     pub visits: usize,
+    pub quiz_started: usize,
     pub quiz_completed: usize,
     pub offers: usize,
     pub orders: usize,
@@ -467,7 +470,8 @@ pub fn compute_team_report(
     let hot_lead_model = train_hot_lead_model(now_ms, visits, offers, orders);
 
     // 6. Ad Attribution with deconfounded intent_index
-    let ad_attribution = compute_ad_attribution(visits, exposures, offers, orders, &hot_lead_model);
+    let ad_attribution =
+        compute_ad_attribution(visits, exposures, offers, orders, events, &hot_lead_model);
 
     // 7. Ranked Today's Hot Leads (unpurchased, non-unsubscribed, offered in last 24h)
     let hot_leads = score_hot_leads(now_ms, visits, offers, orders, events, &hot_lead_model);
@@ -2059,12 +2063,13 @@ fn compute_funnel_dropoff(
         (String::new(), 0.0)
     };
 
-    // Deduplicate partner shares and heatmap taps by distinct visitor / attempt actor
+    // Deduplicate partner shares, heatmap taps, and preview taps by distinct visitor / attempt actor
     let mut visitor_by_key: HashMap<&str, &str> =
         HashMap::with_capacity(visits.len() + started_attempts.len());
     for v in visits {
         visitor_by_key.insert(v.visit_id.as_str(), v.visitor_id.as_str());
     }
+    let mut completed_visitors: HashSet<&str> = HashSet::new();
     for e in exposures {
         visitor_by_key
             .entry(e.attempt_id.as_str())
@@ -2072,9 +2077,13 @@ fn compute_funnel_dropoff(
         visitor_by_key
             .entry(e.visit_id.as_str())
             .or_insert(e.visitor_id.as_str());
+        if e.step_index == TOTAL_QUIZ_STEPS - 1 && e.answered_at.is_some() {
+            completed_visitors.insert(e.visitor_id.as_str());
+        }
     }
     let mut visitor_by_offer: HashMap<&str, &str> = HashMap::with_capacity(offers.len());
     let mut visitor_by_person: HashMap<&str, &str> = HashMap::with_capacity(offers.len());
+    let mut claimed_visitors: HashSet<&str> = HashSet::with_capacity(offers.len());
     for o in offers {
         let resolved_visitor = visitor_by_key
             .get(o.attempt_id.as_str())
@@ -2083,15 +2092,19 @@ fn compute_funnel_dropoff(
         if let Some(vid) = resolved_visitor {
             visitor_by_offer.insert(o.offer_id.as_str(), vid);
             visitor_by_person.entry(o.person_id.as_str()).or_insert(vid);
+            claimed_visitors.insert(vid);
         }
     }
     let mut partner_share_actors: HashSet<(u8, &str)> = HashSet::new();
     let mut heatmap_tap_actors: HashSet<(u8, &str)> = HashSet::new();
+    let mut preview_tap_actors: HashSet<(u8, &str)> = HashSet::new();
     for ev in events {
         let target = if ev.event_type == "partner_link_shared" {
             Some(&mut partner_share_actors)
         } else if ev.event_type == "result_heatmap_tapped" {
             Some(&mut heatmap_tap_actors)
+        } else if ev.event_type == "preview_pattern_tapped" {
+            Some(&mut preview_tap_actors)
         } else {
             None
         };
@@ -2122,6 +2135,39 @@ fn compute_funnel_dropoff(
     }
     let partner_shares_count = partner_share_actors.len();
     let heatmap_interactions_count = heatmap_tap_actors.len();
+    let preview_taps_count = preview_tap_actors.len();
+
+    let mut tapped_total = 0_usize;
+    let mut tapped_claimed = 0_usize;
+    let mut untapped_total = 0_usize;
+    let mut untapped_claimed = 0_usize;
+    for &vid in &completed_visitors {
+        let tapped = heatmap_tap_actors.contains(&(0_u8, vid));
+        let claimed = claimed_visitors.contains(vid);
+        if tapped {
+            tapped_total += 1;
+            if claimed {
+                tapped_claimed += 1;
+            }
+        } else {
+            untapped_total += 1;
+            if claimed {
+                untapped_claimed += 1;
+            }
+        }
+    }
+    let heatmap_claim_lift_pp = if tapped_total > 0 && untapped_total > 0 {
+        let tapped_pct = (tapped_claimed as f64 / tapped_total as f64) * 100.0;
+        let untapped_pct = (untapped_claimed as f64 / untapped_total as f64) * 100.0;
+        let diff = tapped_pct - untapped_pct;
+        if diff.is_finite() {
+            diff
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
 
     // Largest stage-to-stage macro funnel leak across the 5 consecutive stage transitions
     let macro_transitions = [
@@ -2227,6 +2273,8 @@ fn compute_funnel_dropoff(
         lowest_signal_bits,
         partner_shares_count,
         heatmap_interactions_count,
+        preview_taps_count,
+        heatmap_claim_lift_pp,
         biggest_macro_leak_label,
         biggest_macro_leak_drop_pct,
         plain_english_headline,
@@ -2257,6 +2305,7 @@ fn median_i64(values: &mut [i64]) -> i64 {
 #[derive(Default)]
 struct AdBucket {
     visits: usize,
+    quiz_started: usize,
     quiz_completed: usize,
     offers: usize,
     discount_sum: i64,
@@ -2273,6 +2322,7 @@ fn compute_ad_attribution(
     exposures: &[RecordExposure],
     offers: &[RecordOffer],
     orders: &[RecordOrder],
+    events: &[RecordEvent],
     hot_lead_model: &crate::hot_leads::HotLeadModel,
 ) -> Vec<AdAttributionRow> {
     const DEFAULT_AD_KEY: (&str, &str, &str) = ("direct", "organic", "none");
@@ -2291,11 +2341,30 @@ fn compute_ad_attribution(
         visit_key_map.insert(v.visit_id.as_str(), key);
     }
 
-    // Completed quiz attempts per ad key
+    // Started and completed quiz attempts per ad key
+    let mut started_visits: HashSet<&str> = HashSet::new();
     let mut completed_visits: HashSet<&str> = HashSet::new();
     for e in exposures {
+        started_visits.insert(e.visit_id.as_str());
         if e.step_index == TOTAL_QUIZ_STEPS - 1 && e.answered_at.is_some() {
             completed_visits.insert(e.visit_id.as_str());
+        }
+    }
+    for ev in events {
+        if ev.event_type == "quiz_started" || ev.event_type == "question_answered" {
+            if let Some(vid) = ev.visit_id.as_deref() {
+                started_visits.insert(vid);
+            }
+        }
+    }
+    for o in offers {
+        started_visits.insert(o.visit_id.as_str());
+    }
+    for vid in started_visits {
+        if let Some(&key) = visit_key_map.get(vid) {
+            if let Some(bucket) = buckets.get_mut(&key) {
+                bucket.quiz_started += 1;
+            }
         }
     }
     for vid in completed_visits {
@@ -2404,6 +2473,7 @@ fn compute_ad_attribution(
             campaign: campaign.to_string(),
             ad_id: ad_id.to_string(),
             visits: bucket.visits,
+            quiz_started: bucket.quiz_started,
             quiz_completed: bucket.quiz_completed,
             offers: bucket.offers,
             orders: bucket.orders,
@@ -2773,8 +2843,181 @@ mod tests {
             .contains("Pending 7d maturity"));
         assert_eq!(summary.heatmap_interactions_count, 2);
         assert_eq!(summary.partner_shares_count, 1);
+        assert_eq!(summary.preview_taps_count, 0);
+        assert!(summary.heatmap_claim_lift_pp.abs() < 1e-12);
         assert_eq!(summary.biggest_macro_leak_label, "Checkout -> Paid");
         assert!((summary.biggest_macro_leak_drop_pct - 100.0).abs() < 1e-9);
         assert!(summary.plain_english_headline.contains("Checkout -> Paid"));
+    }
+
+    #[test]
+    fn onboarding_summary_preview_taps_heatmap_lift_and_ad_quiz_started() {
+        let now = 1_750_000_000_000_i64;
+        let mk_visit = |i: usize, src: &str, camp: &str, ad: &str| RecordVisit {
+            visit_id: format!("v{i}"),
+            visitor_id: format!("u{i}"),
+            started_at: now - 60_000,
+            utm_source: Some(src.to_string()),
+            utm_medium: None,
+            utm_campaign: Some(camp.to_string()),
+            utm_content: None,
+            ad_id: Some(ad.to_string()),
+            referrer: None,
+            is_synthetic: false,
+        };
+        let visits = [
+            mk_visit(1, "meta", "c1", "ad1"),
+            mk_visit(2, "meta", "c1", "ad1"),
+            mk_visit(3, "meta", "c1", "ad1"),
+            mk_visit(4, "meta", "c1", "ad1"),
+            mk_visit(5, "google", "c2", "ad2"),
+            mk_visit(6, "google", "c2", "ad2"),
+        ];
+
+        let mut exposures = Vec::new();
+        for (aid, vid, uid) in [("a1", "v1", "u1"), ("a2", "v2", "u2"), ("a3", "v3", "u3")] {
+            for step in 0..TOTAL_QUIZ_STEPS {
+                let shown = now - 50_000 + (step as i64) * 3_000;
+                let branch = if step == 1 { "heat_trap" } else { "core" };
+                exposures.push(RecordExposure {
+                    attempt_id: aid.to_string(),
+                    visit_id: vid.to_string(),
+                    visitor_id: uid.to_string(),
+                    step_index: step,
+                    question_key: format!("q{step}"),
+                    branch_key: branch.to_string(),
+                    shown_at: shown,
+                    answered_at: Some(shown + 2_000),
+                    answer_index: Some(0),
+                    latency_ms: Some(2_000),
+                    is_synthetic: false,
+                });
+            }
+        }
+
+        let offers = [RecordOffer {
+            offer_id: "o1".to_string(),
+            attempt_id: "a1".to_string(),
+            visit_id: "v1".to_string(),
+            person_id: "p1".to_string(),
+            email: "u1@example.com".to_string(),
+            offer_code: "CODE300".to_string(),
+            arm: "random_holdout".to_string(),
+            discount_cents: 300,
+            list_price_cents: TEST_PRICE_CENTS,
+            final_price_cents: TEST_PRICE_CENTS - 300,
+            propensity_score: 1.0 / 3.0,
+            policy_version: "v1".to_string(),
+            segment_key: SegmentKey::HighIntentLowFriction,
+            answers: BTreeMap::new(),
+            offered_at: now - 10_000,
+            reminder_opt_in: false,
+            unsubscribed: false,
+            reminder_status: "none".to_string(),
+            is_retake_return: false,
+            is_synthetic: false,
+        }];
+
+        let events = [
+            // Heatmap taps: u1 (claimed) + u2 (not claimed); u3 did not tap (not claimed)
+            RecordEvent {
+                event_id: "ev-hm-1a".to_string(),
+                person_id: None,
+                visit_id: Some("v1".to_string()),
+                offer_id: None,
+                event_type: "result_heatmap_tapped".to_string(),
+                occurred_at: now - 12_000,
+                is_synthetic: false,
+            },
+            RecordEvent {
+                event_id: "ev-hm-1b".to_string(),
+                person_id: None,
+                visit_id: Some("a1".to_string()),
+                offer_id: None,
+                event_type: "result_heatmap_tapped".to_string(),
+                occurred_at: now - 11_000,
+                is_synthetic: false,
+            },
+            RecordEvent {
+                event_id: "ev-hm-2".to_string(),
+                person_id: None,
+                visit_id: Some("a2".to_string()),
+                offer_id: None,
+                event_type: "result_heatmap_tapped".to_string(),
+                occurred_at: now - 10_500,
+                is_synthetic: false,
+            },
+            // Preview taps: u1 twice (dedupes to 1) + u6 once + 1 anonymous = 3 distinct actors
+            RecordEvent {
+                event_id: "ev-prev-1a".to_string(),
+                person_id: None,
+                visit_id: Some("v1".to_string()),
+                offer_id: None,
+                event_type: "preview_pattern_tapped".to_string(),
+                occurred_at: now - 58_000,
+                is_synthetic: false,
+            },
+            RecordEvent {
+                event_id: "ev-prev-1b".to_string(),
+                person_id: None,
+                visit_id: Some("a1".to_string()),
+                offer_id: None,
+                event_type: "preview_pattern_tapped".to_string(),
+                occurred_at: now - 57_000,
+                is_synthetic: false,
+            },
+            RecordEvent {
+                event_id: "ev-prev-6".to_string(),
+                person_id: None,
+                visit_id: Some("v6".to_string()),
+                offer_id: None,
+                event_type: "preview_pattern_tapped".to_string(),
+                occurred_at: now - 56_000,
+                is_synthetic: false,
+            },
+            RecordEvent {
+                event_id: "ev-prev-anon".to_string(),
+                person_id: None,
+                visit_id: None,
+                offer_id: None,
+                event_type: "preview_pattern_tapped".to_string(),
+                occurred_at: now - 55_000,
+                is_synthetic: false,
+            },
+            // Event-only quiz start for google visit v5 (no exposures recorded yet)
+            RecordEvent {
+                event_id: "ev-qs-5".to_string(),
+                person_id: None,
+                visit_id: Some("v5".to_string()),
+                offer_id: None,
+                event_type: "quiz_started".to_string(),
+                occurred_at: now - 40_000,
+                is_synthetic: false,
+            },
+        ];
+
+        let report =
+            compute_team_report("live", now, &visits, &exposures, &offers, &[], &events, &[]);
+        let summary = &report.funnel_dropoff.onboarding_summary;
+
+        assert_eq!(summary.preview_taps_count, 3);
+        assert_eq!(summary.heatmap_interactions_count, 2);
+        // 1/2 (50%) tapped completers claimed vs 0/1 (0%) untapped completers -> +50.0 pp
+        assert!((summary.heatmap_claim_lift_pp - 50.0).abs() < 1e-9);
+
+        let meta_row = report.ad_attribution.iter().find(|r| r.source == "meta");
+        let google_row = report.ad_attribution.iter().find(|r| r.source == "google");
+        assert!(meta_row.is_some());
+        assert!(google_row.is_some());
+        if let Some(m) = meta_row {
+            assert_eq!(m.visits, 4);
+            assert_eq!(m.quiz_started, 3);
+            assert_eq!(m.quiz_completed, 3);
+        }
+        if let Some(g) = google_row {
+            assert_eq!(g.visits, 2);
+            assert_eq!(g.quiz_started, 1);
+            assert_eq!(g.quiz_completed, 0);
+        }
     }
 }

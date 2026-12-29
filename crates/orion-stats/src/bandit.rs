@@ -12,9 +12,7 @@ use std::collections::BTreeMap;
 pub const PRIOR_ALPHA: f64 = 1.0;
 pub const PRIOR_BETA: f64 = 7.0;
 
-/// Legacy constant retained for API compatibility (win probabilities are now computed
-/// analytically via `causal_engine::exact_beta_win_probs`).
-pub const THOMPSON_MC_DRAWS: usize = 4_000;
+const STACK_TIER_CAP: usize = DISCOUNT_TIERS_CENTS.len();
 
 /// Profit-neutral weak Beta prior (`alpha + beta = 8.0`) per discount tier.
 /// Each tier starts at identical prior expected net contribution (`110¢`):
@@ -306,33 +304,60 @@ pub struct PolicySegmentAllocation {
 /// via `causal_engine::exact_beta_win_probs` (deterministic, zero RNG).
 pub fn thompson_win_probabilities(arms: &[BetaArm]) -> BTreeMap<i64, f64> {
     let mut probs = BTreeMap::new();
-    let eligible: Vec<&BetaArm> = arms.iter().filter(|a| a.is_eligible()).collect();
-    if eligible.is_empty() {
-        for &d in &DISCOUNT_TIERS_CENTS {
-            probs.insert(d, 1.0 / (DISCOUNT_TIERS_CENTS.len() as f64));
-        }
-        return probs;
-    }
-
-    let arm_specs: Vec<(f64, f64, f64)> = eligible
-        .iter()
-        .map(|arm| (arm.alpha, arm.beta, arm.margin_cents() / 100.0))
-        .collect();
-    let raw_probs = exact_beta_win_probs(&arm_specs);
+    let mut stack_discounts = [0_i64; STACK_TIER_CAP];
+    let mut stack_specs = [(0.0_f64, 0.0_f64, 0.0_f64); STACK_TIER_CAP];
+    let mut eligible_len = 0_usize;
+    let mut overflow_discounts: Vec<i64> = Vec::new();
+    let mut overflow_specs: Vec<(f64, f64, f64)> = Vec::new();
 
     for arm in arms {
         if !arm.is_eligible() {
             probs.insert(arm.discount_cents, 0.0);
+            continue;
+        }
+        let spec = (arm.alpha, arm.beta, arm.margin_cents() / 100.0);
+        if eligible_len < STACK_TIER_CAP && overflow_specs.is_empty() {
+            stack_discounts[eligible_len] = arm.discount_cents;
+            stack_specs[eligible_len] = spec;
+            eligible_len += 1;
+        } else {
+            if overflow_specs.is_empty() {
+                overflow_discounts.extend_from_slice(&stack_discounts[..eligible_len]);
+                overflow_specs.extend_from_slice(&stack_specs[..eligible_len]);
+            }
+            overflow_discounts.push(arm.discount_cents);
+            overflow_specs.push(spec);
+            eligible_len += 1;
         }
     }
+
+    if eligible_len == 0 {
+        probs.clear();
+        let uniform = 1.0 / (DISCOUNT_TIERS_CENTS.len() as f64);
+        for &d in &DISCOUNT_TIERS_CENTS {
+            probs.insert(d, uniform);
+        }
+        return probs;
+    }
+
+    let (discounts, specs): (&[i64], &[(f64, f64, f64)]) = if overflow_specs.is_empty() {
+        (
+            &stack_discounts[..eligible_len],
+            &stack_specs[..eligible_len],
+        )
+    } else {
+        (&overflow_discounts, &overflow_specs)
+    };
+    let raw_probs = exact_beta_win_probs(specs);
+
     let mut eligible_sum = 0.0_f64;
-    for (arm, raw_p) in eligible.iter().zip(raw_probs) {
+    for (&discount_cents, raw_p) in discounts.iter().zip(raw_probs) {
         let p = if raw_p.is_finite() && raw_p >= 0.0 {
             raw_p
         } else {
             0.0
         };
-        *probs.entry(arm.discount_cents).or_insert(0.0) += p;
+        *probs.entry(discount_cents).or_insert(0.0) += p;
         eligible_sum += p;
     }
     if eligible_sum > 0.0 && eligible_sum.is_finite() {
@@ -342,9 +367,9 @@ pub fn thompson_win_probabilities(arms: &[BetaArm]) -> BTreeMap<i64, f64> {
             }
         }
     } else {
-        let uniform = 1.0 / (eligible.len() as f64);
-        for arm in &eligible {
-            *probs.entry(arm.discount_cents).or_insert(0.0) += uniform;
+        let uniform = 1.0 / (discounts.len() as f64);
+        for &discount_cents in discounts {
+            *probs.entry(discount_cents).or_insert(0.0) += uniform;
         }
     }
     probs
@@ -396,7 +421,6 @@ fn assign_discount_with_segment<R: Rng>(
     let uniform_prob = 1.0 / n_tiers;
 
     // 30% pure uniform random holdout for unbiased causal inference & intent leaderboard.
-    // Checked before allocating `eligible` so holdout draws do zero extra heap allocation.
     if rng.gen::<f64>() < RANDOM_HOLDOUT_PROB {
         let idx = rng.gen_range(0..DISCOUNT_TIERS_CENTS.len());
         return AssignmentDecision {
@@ -411,10 +435,24 @@ fn assign_discount_with_segment<R: Rng>(
 
     // Oneshot protection: underwater discount arms are never eligible for bandit selection
     // (random holdout already draws exclusively from `DISCOUNT_TIERS_CENTS`).
-    let eligible: Vec<&BetaArm> = segment_posteriors
+    let eligible_count = segment_posteriors
         .iter()
         .filter(|a| a.is_eligible())
-        .collect();
+        .count();
+
+    // 10% internal uniform exploration floor (pity timer) inside the bandit arm so no tier starves
+    let explore_roll = rng.gen::<f64>() < BANDIT_EXPLORE_FLOOR;
+    if eligible_count == 0 {
+        let idx = rng.gen_range(0..DISCOUNT_TIERS_CENTS.len());
+        return AssignmentDecision {
+            arm: "bandit".to_string(),
+            discount_cents: DISCOUNT_TIERS_CENTS[idx],
+            propensity_score: uniform_prob,
+            is_exploration: true,
+            policy_version: policy_version.to_string(),
+            segment,
+        };
+    }
 
     let computed_probs;
     let win_probs: &BTreeMap<i64, f64> = match cached_win_probs {
@@ -424,24 +462,21 @@ fn assign_discount_with_segment<R: Rng>(
             &computed_probs
         }
     };
+    let eligible_uniform = 1.0 / (eligible_count as f64);
 
-    // 10% internal uniform exploration floor (pity timer) inside the bandit arm so no tier starves
-    if rng.gen::<f64>() < BANDIT_EXPLORE_FLOOR || eligible.is_empty() {
-        let (discount, propensity) = if eligible.is_empty() {
-            let idx = rng.gen_range(0..DISCOUNT_TIERS_CENTS.len());
-            (DISCOUNT_TIERS_CENTS[idx], uniform_prob)
-        } else {
-            let idx = rng.gen_range(0..eligible.len());
-            let d = eligible[idx].discount_cents;
-            let eligible_uniform = 1.0 / (eligible.len() as f64);
-            let ts_p = *win_probs.get(&d).unwrap_or(&0.0);
-            let p = BANDIT_EXPLORE_FLOOR * eligible_uniform + (1.0 - BANDIT_EXPLORE_FLOOR) * ts_p;
-            (d, p.clamp(BANDIT_EXPLORE_FLOOR * eligible_uniform, 1.0))
-        };
+    if explore_roll {
+        let idx = rng.gen_range(0..eligible_count);
+        let d = segment_posteriors
+            .iter()
+            .filter(|a| a.is_eligible())
+            .nth(idx)
+            .map_or(DISCOUNT_TIERS_CENTS[0], |a| a.discount_cents);
+        let ts_p = *win_probs.get(&d).unwrap_or(&0.0);
+        let p = BANDIT_EXPLORE_FLOOR * eligible_uniform + (1.0 - BANDIT_EXPLORE_FLOOR) * ts_p;
         return AssignmentDecision {
             arm: "bandit".to_string(),
-            discount_cents: discount,
-            propensity_score: propensity,
+            discount_cents: d,
+            propensity_score: p.clamp(BANDIT_EXPLORE_FLOOR * eligible_uniform, 1.0),
             is_exploration: true,
             policy_version: policy_version.to_string(),
             segment,
@@ -449,18 +484,19 @@ fn assign_discount_with_segment<R: Rng>(
     }
 
     // Thompson-Sample expected net contribution over eligible arms only.
-    let mut best_discount = eligible[0].discount_cents;
+    let mut picked = false;
+    let mut best_discount = DISCOUNT_TIERS_CENTS[0];
     let mut best_ev = f64::NEG_INFINITY;
-    for arm in &eligible {
+    for arm in segment_posteriors.iter().filter(|a| a.is_eligible()) {
         let theta = sample_beta(rng, arm.alpha, arm.beta);
         let ev = theta * arm.margin_cents();
-        if ev > best_ev {
+        if !picked || ev > best_ev {
+            picked = true;
             best_ev = ev;
             best_discount = arm.discount_cents;
         }
     }
 
-    let eligible_uniform = 1.0 / (eligible.len() as f64);
     let ts_p = *win_probs.get(&best_discount).unwrap_or(&0.0);
     let propensity = BANDIT_EXPLORE_FLOOR * eligible_uniform + (1.0 - BANDIT_EXPLORE_FLOOR) * ts_p;
 
@@ -705,6 +741,40 @@ mod tests {
         assert_eq!(same_probs.len(), 1);
         let p_only = same_probs.get(&600).copied().unwrap_or(-1.0);
         assert!((p_only - 1.0).abs() < 1e-12);
+
+        // Overflow fallback (> STACK_TIER_CAP eligible arms) sums duplicate tiers cleanly.
+        let overflow_arms = [
+            BetaArm {
+                discount_cents: 300,
+                alpha: 10.0,
+                beta: 30.0,
+            },
+            BetaArm {
+                discount_cents: 300,
+                alpha: 12.0,
+                beta: 28.0,
+            },
+            BetaArm {
+                discount_cents: 600,
+                alpha: 15.0,
+                beta: 25.0,
+            },
+            BetaArm {
+                discount_cents: 1000,
+                alpha: 20.0,
+                beta: 20.0,
+            },
+            BetaArm {
+                discount_cents: 1800,
+                alpha: 99.0,
+                beta: 1.0,
+            },
+        ];
+        let ov_probs = thompson_win_probabilities(&overflow_arms);
+        assert_eq!(ov_probs.len(), 4);
+        assert!(ov_probs.get(&1800).copied().unwrap_or(-1.0).abs() < 1e-12);
+        let ov_total: f64 = ov_probs.values().sum();
+        assert!((ov_total - 1.0).abs() < 1e-9);
     }
 
     #[test]

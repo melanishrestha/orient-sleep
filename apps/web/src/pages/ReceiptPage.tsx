@@ -386,12 +386,14 @@ export function ReceiptPage() {
     .filter((part) => part.length > 0 && part !== 'none')
     .join(' · ');
 
-  const [shareCopied, setShareCopied] = useState<boolean>(false);
+  const [shareStatus, setShareStatus] = useState<'idle' | 'copied' | 'shared'>(
+    'idle'
+  );
   const shareTimerRef = useRef<number | null>(null);
   const activeOrderId = activeReceipt?.order_id ?? '';
 
   useEffect(() => {
-    setShareCopied(false);
+    setShareStatus('idle');
     return () => {
       if (shareTimerRef.current !== null) {
         window.clearTimeout(shareTimerRef.current);
@@ -402,37 +404,87 @@ export function ReceiptPage() {
 
   async function handleSharePartnerLink(): Promise<void> {
     if (!activeReceipt) return;
-    trackOnboardingEvent('partner_link_shared', { surface: 'receipt' });
     const shortOrder = formatShortOrder(activeReceipt.order_id);
     const shareUrl = `${window.location.origin}/?utm_source=referral&utm_medium=buyer_share&utm_campaign=post_order&ad_id=buyer_${shortOrder}`;
-    try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error('Clipboard API unavailable');
+
+    function markShared(status: 'copied' | 'shared'): void {
+      trackOnboardingEvent('partner_link_shared', { surface: 'receipt' });
+      setShareStatus(status);
+      if (shareTimerRef.current !== null) {
+        window.clearTimeout(shareTimerRef.current);
       }
-      await navigator.clipboard.writeText(shareUrl);
-    } catch {
+      shareTimerRef.current = window.setTimeout(() => {
+        setShareStatus('idle');
+        shareTimerRef.current = null;
+      }, 2400);
+    }
+
+    const isTouchDevice =
+      (typeof window.matchMedia === 'function' &&
+        window.matchMedia('(pointer: coarse)').matches) ||
+      (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0);
+
+    if (
+      isTouchDevice &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.share === 'function'
+    ) {
       try {
-        const el = document.createElement('textarea');
-        el.value = shareUrl;
-        el.setAttribute('readonly', '');
-        el.style.position = 'fixed';
-        el.style.opacity = '0';
-        document.body.appendChild(el);
-        el.select();
-        document.execCommand('copy');
-        document.body.removeChild(el);
-      } catch {
-        // ignore fallback copy errors
+        await navigator.share({
+          title: 'Orient 45-Second Sleep Check',
+          text: 'Check if overnight bed heat is behind your wake-ups (45s quiz).',
+          url: shareUrl,
+        });
+        markShared('shared');
+        return;
+      } catch (err) {
+        if (
+          err !== null &&
+          typeof err === 'object' &&
+          'name' in err &&
+          (err as { name?: unknown }).name === 'AbortError'
+        ) {
+          return;
+        }
+        // Fall through to clipboard copy if Web Share API fails
       }
     }
-    setShareCopied(true);
-    if (shareTimerRef.current !== null) {
-      window.clearTimeout(shareTimerRef.current);
+
+    let copiedOk = false;
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+        copiedOk = true;
+      } catch {
+        // Fall through to legacy selection copy
+      }
     }
-    shareTimerRef.current = window.setTimeout(() => {
-      setShareCopied(false);
-      shareTimerRef.current = null;
-    }, 2400);
+
+    if (!copiedOk && document.body) {
+      const el = document.createElement('textarea');
+      el.value = shareUrl;
+      el.setAttribute('readonly', '');
+      el.style.position = 'fixed';
+      el.style.opacity = '0';
+      document.body.appendChild(el);
+      try {
+        el.focus();
+        el.select();
+        copiedOk = document.execCommand('copy');
+      } catch {
+        copiedOk = false;
+      } finally {
+        document.body.removeChild(el);
+      }
+    }
+
+    if (copiedOk) {
+      markShared('copied');
+    }
   }
 
   return (
@@ -770,7 +822,7 @@ export function ReceiptPage() {
                   style={{
                     flex: '1 1 170px',
                     minHeight: 46,
-                    ...(shareCopied
+                    ...(shareStatus !== 'idle'
                       ? {
                           background: 'var(--status-green-bg)',
                           borderColor: 'rgba(34, 100, 70, 0.3)',
@@ -780,7 +832,11 @@ export function ReceiptPage() {
                       : {}),
                   }}
                 >
-                  {shareCopied ? 'Copied ✓' : 'Share with a partner'}
+                  {shareStatus === 'shared'
+                    ? 'Shared ✓'
+                    : shareStatus === 'copied'
+                      ? 'Copied ✓'
+                      : 'Share with a partner'}
                 </button>
               </div>
               <button

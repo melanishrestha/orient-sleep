@@ -268,6 +268,8 @@ export interface OnboardingSummary {
   plain_english_headline: string;
   biggest_macro_leak_label?: string;
   biggest_macro_leak_drop_pct?: number;
+  preview_taps_count?: number;
+  heatmap_claim_lift_pp?: number;
 }
 
 export interface FunnelDropoffReport {
@@ -281,6 +283,7 @@ export interface AdAttributionRow {
   campaign: string;
   ad_id: string;
   visits: number;
+  quiz_started?: number;
   quiz_completed: number;
   offers: number;
   orders: number;

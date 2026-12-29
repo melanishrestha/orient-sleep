@@ -84,19 +84,21 @@ Output ONLY one valid JSON object (no markdown fences, no commentary) with exact
 - "advisor_question": <=13 words, 1 sharp question for their 30-min call
 - "curve_profile": exactly one of "heat_spike", "rem_3am", "delayed_onset", "flat_recovery"`;
 
-const TEAM_MEMO_SYSTEM_PROMPT = `Write a blunt, numbers-first executive funnel & CAC readout for Orient Sleep (Cosene voice).
-Product: $25 1-night underarm thermal test + 30-min advisor call, bandit $3/$6/$10 single-use codes, 30% random holdout.
+const TEAM_MEMO_SYSTEM_PROMPT = `Write a blunt, numbers-first, plain-English executive readout for Orient Sleep (Cosene voice).
+Product: $25 1-night underarm thermal patch + 30-min advisor call, smart pricing ($3/$6/$10 single-use codes) vs 30% fair random split.
 
 Rules:
-- Cite ONLY numbers in the JSON payload. Lead with exact numbers and channel names.
-- When ad/CAC fields exist, explicitly name worst_ad to PAUSE (wasted CAC), best_ad to SCALE (highest break-even Max CPA), and zero_cac_share_pct pulling blended CAC toward $0.
-- Separate FDR-significant signals from directional ones. If srm_passed is false, lead with SRM failure and block policy trust.
-- Zero filler, zero exclamation marks, zero AI clichés.
+- Cite ONLY numbers in the JSON payload. Lead with exact numbers, steps, and channel names.
+- Use instant plain English: say "proven signal" (not "FDR"), "fair split check" (not "SRM"), and "smart pricing" (not "bandit").
+- When onboarding data exists, surface the exact top leak (biggest_macro_leak_label/drop_pct or biggest_drop_step, plus slowest_step or median_quiz_seconds), strong vs weak signal question, and heatmap/partner-share engagement (heatmap_claim_lift_pp, partner_shares_count).
+- When ad/CAC data exists, explicitly name worst_ad to PAUSE (wasted CAC), best_ad to SCALE (highest break-even Max CPA), and zero_cac_share_pct pulling blended CAC toward $0.
+- If srm_passed is false, lead with "fair split check failed" and warn not to trust smart pricing updates yet.
+- Zero filler, zero raw statistical jargon, zero exclamation marks, zero AI clichés.
 
 Output ONLY one valid JSON object (no markdown fences, no commentary) with exact keys:
-- "headline": 4–8 words max, numbers-first verdict
-- "bullets": JSON array of EXACTLY 3 strings (<=14 words each, numbers first): (1) funnel volume, conv%, net rev, bandit lift & SRM status, (2) top deconfounded signal (+pp/FDR) vs. worst drop step, (3) PAUSE worst_ad, SCALE best_ad (Max CPA), zero_cac_share_pct toward $0 CAC
-- "next_action": <=16 words, 1 concrete move naming exact channel or step`;
+- "headline": 4–8 words max, plain-English numbers-first verdict
+- "bullets": JSON array of EXACTLY 3 strings (<=16 words each, numbers first): (1) funnel volume, conv%, net rev, smart pricing lift & fair split check status, (2) top proven/directional buyer signal + top onboarding leak (macro drop, step friction, or heatmap lift), (3) PAUSE worst_ad, SCALE best_ad (Max CPA), zero_cac_share_pct & partner shares toward $0 CAC
+- "next_action": <=16 words, 1 concrete highest-leverage growth move naming exact channel or onboarding leak`;
 
 function formatUsd(cents: number): string {
   const dollars = Math.floor(Math.max(0, cents) / 100);
@@ -388,6 +390,24 @@ export interface TeamExecutiveMemoAdChannel {
   action: string;
 }
 
+export interface TeamExecutiveMemoOnboarding {
+  median_quiz_seconds: number;
+  biggest_macro_leak_label: string;
+  biggest_macro_leak_drop_pct: number;
+  biggest_drop_step: string;
+  biggest_drop_rate: number;
+  slowest_step: string;
+  slowest_step_seconds: number;
+  highest_signal_question: string;
+  highest_signal_bits: number;
+  lowest_signal_question: string;
+  lowest_signal_bits: number;
+  partner_shares_count: number;
+  heatmap_interactions_count: number;
+  heatmap_claim_lift_pp?: number;
+  plain_english_headline: string;
+}
+
 export interface TeamExecutiveMemoInput {
   scope: string;
   kpis: Record<string, unknown>;
@@ -398,7 +418,10 @@ export interface TeamExecutiveMemoInput {
   zero_cac_share_pct?: number;
   best_ad?: TeamExecutiveMemoAdChannel | null;
   worst_ad?: TeamExecutiveMemoAdChannel | null;
+  onboarding?: TeamExecutiveMemoOnboarding | null;
 }
+
+export type TeamMemoInput = TeamExecutiveMemoInput;
 
 export interface TeamExecutiveMemoResult {
   source: "claude" | "fallback";
@@ -654,6 +677,59 @@ function normalizeAdChannel(
   };
 }
 
+interface NormalizedOnboarding {
+  median_quiz_seconds: number;
+  biggest_macro_leak_label: string;
+  biggest_macro_leak_drop_pct: number;
+  biggest_drop_step: string;
+  biggest_drop_rate: number;
+  slowest_step: string;
+  slowest_step_seconds: number;
+  highest_signal_question: string;
+  highest_signal_bits: number;
+  lowest_signal_question: string;
+  lowest_signal_bits: number;
+  partner_shares_count: number;
+  heatmap_interactions_count: number;
+  heatmap_claim_lift_pp: number | null;
+  plain_english_headline: string;
+}
+
+function normalizeOnboarding(
+  raw: TeamExecutiveMemoOnboarding | null | undefined
+): NormalizedOnboarding | null {
+  if (!raw || typeof raw !== "object") return null;
+  const roundTo = (v: unknown, digits: number, min = 0): number => {
+    if (typeof v !== "number" || !Number.isFinite(v)) return min;
+    const factor = 10 ** digits;
+    return Math.round(Math.max(min, v) * factor) / factor;
+  };
+  const cleanStr = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+  const liftRaw = raw.heatmap_claim_lift_pp;
+  const heatmap_claim_lift_pp =
+    typeof liftRaw === "number" && Number.isFinite(liftRaw)
+      ? Math.round(liftRaw * 10) / 10
+      : null;
+
+  return {
+    median_quiz_seconds: roundTo(raw.median_quiz_seconds, 1),
+    biggest_macro_leak_label: cleanStr(raw.biggest_macro_leak_label),
+    biggest_macro_leak_drop_pct: Math.min(100, roundTo(raw.biggest_macro_leak_drop_pct, 1)),
+    biggest_drop_step: cleanStr(raw.biggest_drop_step),
+    biggest_drop_rate: Math.min(1, roundTo(raw.biggest_drop_rate, 4)),
+    slowest_step: cleanStr(raw.slowest_step),
+    slowest_step_seconds: roundTo(raw.slowest_step_seconds, 1),
+    highest_signal_question: cleanStr(raw.highest_signal_question),
+    highest_signal_bits: roundTo(raw.highest_signal_bits, 4),
+    lowest_signal_question: cleanStr(raw.lowest_signal_question),
+    lowest_signal_bits: roundTo(raw.lowest_signal_bits, 4),
+    partner_shares_count: Math.max(0, Math.round(roundTo(raw.partner_shares_count, 0))),
+    heatmap_interactions_count: Math.max(0, Math.round(roundTo(raw.heatmap_interactions_count, 0))),
+    heatmap_claim_lift_pp,
+    plain_english_headline: cleanStr(raw.plain_english_headline),
+  };
+}
+
 function buildTeamMemoFallback(input: TeamExecutiveMemoInput): TeamExecutiveMemoResult {
   const scopeLabel = input.scope.trim().toLowerCase() === "real" ? "Live" : "Synthetic";
   const visits = Math.max(0, Math.round(readFiniteNumber(input.kpis, "total_visits")));
@@ -680,16 +756,48 @@ function buildTeamMemoFallback(input: TeamExecutiveMemoInput): TeamExecutiveMemo
   const worstAd = normalizeAdChannel(input.worst_ad);
   const hasCacData = zeroCacPct !== null || bestAd !== null || worstAd !== null;
 
-  const banditSummary = !input.srm_passed
-    ? `SRM FAILED (${liftStr}/claimant untrusted)`
+  const ob = normalizeOnboarding(input.onboarding);
+  const hasMacroLeak =
+    ob !== null &&
+    ob.biggest_macro_leak_label.length > 0 &&
+    ob.biggest_macro_leak_label.toLowerCase() !== "none yet" &&
+    ob.biggest_macro_leak_drop_pct > 0;
+  const hasStepDrop =
+    ob !== null &&
+    ob.biggest_drop_step.length > 0 &&
+    ob.biggest_drop_step.toLowerCase() !== "none yet" &&
+    ob.biggest_drop_rate > 0;
+  const stepDropPct = hasStepDrop && ob ? ob.biggest_drop_rate * 100 : 0;
+  const macroDominates =
+    hasMacroLeak && ob !== null && (!hasStepDrop || ob.biggest_macro_leak_drop_pct >= stepDropPct);
+  const topLeakLabel =
+    macroDominates && ob
+      ? `${ob.biggest_macro_leak_label} (${ob.biggest_macro_leak_drop_pct.toFixed(1)}% drop)`
+      : hasStepDrop && ob
+        ? `${ob.biggest_drop_step} (${stepDropPct.toFixed(1)}% drop)`
+        : dropStep;
+  const topLeakShort =
+    macroDominates && ob
+      ? ob.biggest_macro_leak_label
+      : hasStepDrop && ob
+        ? ob.biggest_drop_step
+        : dropStep;
+  const heatmapLift =
+    ob && ob.heatmap_claim_lift_pp !== null && Math.abs(ob.heatmap_claim_lift_pp) >= 0.1
+      ? ob.heatmap_claim_lift_pp
+      : null;
+  const partnerShares = ob ? ob.partner_shares_count : 0;
+
+  const pricingSummary = !input.srm_passed
+    ? `fair split check failed (${liftStr}/claimant untrusted)`
     : liftRounded !== 0
-      ? `bandit ${liftStr}/claimant (SRM ok)`
-      : `bandit flat (SRM ok)`;
+      ? `smart pricing ${liftStr}/claimant (fair split ok)`
+      : `smart pricing flat (fair split ok)`;
 
   const bullet1 =
     visits > 0
       ? hasCacData
-        ? `${visits} visits, ${orders} orders (${convPct}%, ${formatUsd(netRevCents)} rev); ${banditSummary}.`
+        ? `${visits} visits, ${orders} orders (${convPct}%, ${formatUsd(netRevCents)} rev); ${pricingSummary}.`
         : `${visits} visits, ${quizCompleted} finishes (${quizPct}%), ${orders} orders (${convPct}%, ${formatUsd(netRevCents)} rev).`
       : `0 ${scopeLabel.toLowerCase()} visits yet; run a quiz pass or inspect Synthetic Replay.`;
 
@@ -701,14 +809,20 @@ function buildTeamMemoFallback(input: TeamExecutiveMemoInput): TeamExecutiveMemo
     return bAbs - aAbs;
   });
   const topSignal = signals[0];
+  const heatNote =
+    heatmapLift !== null
+      ? `; heatmap ${heatmapLift >= 0 ? "+" : ""}${heatmapLift.toFixed(1)}pp claims`
+      : "";
   let bullet2: string;
   if (topSignal && topSignal.label.trim()) {
     const safeLiftPp = Number.isFinite(topSignal.lift_pp) ? topSignal.lift_pp : 0;
     const sign = safeLiftPp >= 0 ? "+" : "";
-    const sigTag = topSignal.significant ? "FDR" : "directional";
-    bullet2 = `${sign}${safeLiftPp.toFixed(1)}pp lift on "${topSignal.label.trim()}" (${sigTag}); worst drop: ${dropStep}.`;
+    const sigTag = topSignal.significant ? "proven signal" : "directional";
+    bullet2 = `${sign}${safeLiftPp.toFixed(1)}pp on "${topSignal.label.trim()}" (${sigTag}); top leak: ${topLeakLabel}${heatNote}.`;
+  } else if (ob && ob.median_quiz_seconds > 0) {
+    bullet2 = `${Math.round(ob.median_quiz_seconds)}s median quiz; top leak: ${topLeakLabel}${heatNote} (signals maturing).`;
   } else {
-    bullet2 = `0 mature answer signals yet; worst drop-off: ${dropStep}.`;
+    bullet2 = `0 proven buyer signals yet; top onboarding leak: ${topLeakLabel}${heatNote}.`;
   }
 
   let bullet3: string;
@@ -723,40 +837,43 @@ function buildTeamMemoFallback(input: TeamExecutiveMemoInput): TeamExecutiveMemo
       cacParts.push(`${verb} ${bestAd.label} (${formatMaxCpa(bestAd.maxCacCents)})`);
     }
     if (zeroCacPct !== null) {
-      cacParts.push(`${zeroCacPct.toFixed(1)}% $0-CAC share`);
+      const shareSuffix = partnerShares > 0 ? `, ${partnerShares} partner shares` : "";
+      cacParts.push(`${zeroCacPct.toFixed(1)}% $0-CAC share${shareSuffix}`);
     }
     bullet3 = `${cacParts.join(" · ")}.`;
   } else {
     bullet3 = !input.srm_passed
-      ? `SRM FAILED — split drift blocks policy promotion (${liftStr}/claimant untrusted).`
+      ? `Fair split check failed — split drift blocks smart pricing updates (${liftStr}/claimant untrusted).`
       : liftRounded > 0
-        ? `SRM ok: bandit ${liftStr}/claimant vs holdout above $25 margin floor.`
+        ? `Fair split ok: smart pricing ${liftStr}/claimant vs fair split above $25 margin floor.`
         : liftRounded < 0
-          ? `SRM ok: bandit ${liftStr}/claimant vs holdout; keep holdout exploring.`
-          : `SRM ok: bandit flat (${liftStr}/claimant) pending mature 7d orders.`;
+          ? `Fair split ok: smart pricing ${liftStr}/claimant vs fair split; keep exploring.`
+          : `Fair split ok: smart pricing flat (${liftStr}/claimant) pending mature 7d orders.`;
   }
 
   const headline = !input.srm_passed
-    ? `SRM alert blocks ${scopeLabel.toLowerCase()} policy promotion`
+    ? `Fair split check failed on ${scopeLabel.toLowerCase()} data`
     : visits === 0
       ? `0 ${scopeLabel.toLowerCase()} visits recorded yet`
       : worstAd && worstAd.action === "pause"
-        ? `Pause ${worstAd.label}; push $0-CAC referrals`
+        ? `Pause ${worstAd.label}; fix ${topLeakShort}`
         : liftRounded > 0
-          ? `Bandit ${liftStr}/claimant; fix ${dropStep}`
-          : `Fix ${dropStep} while outcomes mature`;
+          ? `Smart pricing ${liftStr}/claimant; fix ${topLeakShort}`
+          : `Fix ${topLeakShort} while orders mature`;
 
   const next_action = !input.srm_passed
-    ? "Audit holdout split and event logging before promoting any discount policy."
+    ? "Audit fair split logging before turning on any smart pricing update."
     : worstAd && worstAd.action === "pause" && bestAd
-      ? `Pause ${worstAd.label} (${formatMaxCpa(worstAd.maxCacCents)} Max CPA), shift spend to ${bestAd.label}, grow $0-CAC referrals.`
+      ? `Pause ${worstAd.label} (${formatMaxCpa(worstAd.maxCacCents)} Max CPA), scale ${bestAd.label}, fix ${topLeakShort}.`
       : worstAd && worstAd.action === "pause"
-        ? `Pause ${worstAd.label} (${formatMaxCpa(worstAd.maxCacCents)} Max CPA) to cut wasted CAC; fix ${dropStep}.`
-        : bestAd
-          ? `Scale ${bestAd.label} (${formatMaxCpa(bestAd.maxCacCents)} Max CPA) and push $0-CAC referrals.`
-          : input.top_drop_step.trim()
-            ? `Cut friction at ${dropStep}, then re-check 7d conversion and FDR signals.`
-            : "Collect mature 7d holdout orders before tightening bandit discount tiers.";
+        ? `Pause ${worstAd.label} (${formatMaxCpa(worstAd.maxCacCents)} Max CPA) to cut wasted CAC; fix ${topLeakShort}.`
+        : hasMacroLeak || hasStepDrop
+          ? `Fix ${topLeakLabel}${bestAd ? ` and scale ${bestAd.label} (${formatMaxCpa(bestAd.maxCacCents)} Max CPA)` : ""}.`
+          : bestAd
+            ? `Scale ${bestAd.label} (${formatMaxCpa(bestAd.maxCacCents)} Max CPA) and grow partner shares.`
+            : input.top_drop_step.trim()
+              ? `Cut friction at ${dropStep}, then re-check 7d conversion and proven signals.`
+              : "Collect mature 7d fair-split orders before tightening smart pricing discounts.";
 
   return {
     source: "fallback",
@@ -780,6 +897,7 @@ export async function writeTeamExecutiveMemo(
     return fallback;
   }
 
+  const onboarding = normalizeOnboarding(input.onboarding);
   const payload = {
     scope: input.scope,
     kpis: input.kpis,
@@ -793,6 +911,7 @@ export async function writeTeamExecutiveMemo(
         : null,
     best_ad: input.best_ad ?? null,
     worst_ad: input.worst_ad ?? null,
+    onboarding,
   };
 
   const model = env.ANTHROPIC_MODEL?.trim() || DEFAULT_ANTHROPIC_MODEL;
@@ -802,7 +921,7 @@ export async function writeTeamExecutiveMemo(
       model,
       system: TEAM_MEMO_SYSTEM_PROMPT,
       userContent: `Orient Sleep ${input.scope} funnel snapshot:\n${JSON.stringify(payload)}`,
-      maxTokens: 320,
+      maxTokens: 340,
       temperature: 0.25,
       timeoutMs: TEAM_MEMO_TIMEOUT_MS,
     });

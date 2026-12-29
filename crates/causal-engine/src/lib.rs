@@ -9,7 +9,8 @@ pub use heavy_ranker::{
 };
 pub use logistic::{
     compute_roc_auc, cross_validate_logistic, evaluate_predictions, logit, sigmoid,
-    CalibrationMetrics, LogisticModel, SparseExample,
+    CalibratedLogisticModel, CalibrationMetrics, LogisticModel, SparseExample,
+    AUTO_CALIBRATED_LAMBDA_GRID,
 };
 
 use rand::Rng;

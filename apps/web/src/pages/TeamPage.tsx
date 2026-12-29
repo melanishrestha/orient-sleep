@@ -112,6 +112,16 @@ const frictionMeta = (label: string | undefined): { label: string; slug: Frictio
   return { label: clean, slug: 'healthy' };
 };
 
+const infoGainMeta = (
+  bits: number | null | undefined
+): { label: string; cls: string; bitsText: string } | null => {
+  if (bits == null || !Number.isFinite(bits) || bits <= 0) return null;
+  const bitsText = `${bits.toFixed(3)} bits`;
+  if (bits >= 0.015) return { label: 'Strong', cls: 'ci-pill-green', bitsText };
+  if (bits >= 0.004) return { label: 'Moderate', cls: 'ci-pill-blue', bitsText };
+  return { label: 'Weak', cls: 'ci-pill-neutral', bitsText };
+};
+
 const BRANCH_LABELS: Record<string, string> = {
   heat_trap: 'Heat Trap',
   wake_3am: '3 AM Wake',
@@ -169,7 +179,7 @@ export function TeamPage() {
   const [intentSort, setIntentSort] = useState<'lift' | 'deconf' | 'n'>('lift');
 
   // Attribution sort
-  const [adSort, setAdSort] = useState<keyof AdAttributionRow>('net_rev_per_visitor_cents');
+  const [adSort, setAdSort] = useState<keyof AdAttributionRow>('max_cac_cents');
 
   // Claude 3-bullet analyst readout state
   const [aiMemo, setAiMemo] = useState<TeamAiMemoResponse | null>(null);
@@ -741,20 +751,6 @@ export function TeamPage() {
             const topAd = rep.ad_attribution[0];
             const hasMature = rep.kpis.mature_offers > 0;
             const liftCents = Number.isFinite(rep.kpis.bandit_lift_cents) ? rep.kpis.bandit_lift_cents : 0;
-            const banditVerdictClause =
-              liftCents < 0 ? (
-                <>
-                  trails by{' '}
-                  <span className="ci-verdict-accent" style={{ color: '#fca5a5' }}>
-                    {fmtUsd(Math.abs(liftCents))}/offer
-                  </span>{' '}
-                  vs uniform random pricing
-                </>
-              ) : (
-                <>
-                  adds <span className="ci-verdict-accent">{fmtUsd(liftCents, true)}/offer</span> over uniform random pricing
-                </>
-              );
 
             const activeAiMemo = aiMemo && aiMemo.scope === scope ? aiMemo : null;
             const obSummary = rep.funnel_dropoff.onboarding_summary;
@@ -968,60 +964,46 @@ export function TeamPage() {
                   </article>
                 </div>
 
-                {/* Executive Obsidian Verdict Card */}
-                <section className="ci-verdict">
-                  <div className="ci-verdict-top">
-                    <span className="ci-obs-eyebrow">
-                      {scope === 'synthetic'
-                        ? '30-DAY SUMMARY · SIMULATED COHORT (FAKE DATA)'
-                        : 'LIVE FUNNEL SUMMARY · REAL TRAFFIC'}
-                    </span>
-                    <span className="ci-obs-mono">
-                      {srmStatus.state === 'pending'
-                        ? `Fair Split Check · SRM n=${srmTotalN(rep.srm.arm_split)}`
-                        : srmStatus.state === 'pass'
-                          ? `Fair Split Check · SRM p=${fmtP(srmStatus.minP)}`
-                          : `Fair Split Check · SRM ALERT p=${fmtP(srmStatus.minP)}`}
-                    </span>
-                  </div>
-                  <h2
-                    className="ci-verdict-headline"
-                    title={verifiedTop ? `BH-FDR q=${fmtP(verifiedTop.fdr_q_value)}` : undefined}
-                  >
-                    {hasMature && verifiedTop ? (
-                      <>
-                        &ldquo;{verifiedTop.short_tag}&rdquo; (+{verifiedTop.lift_pp.toFixed(1)}pp
-                        {verifiedTop.step_index === 1 ? ', within-branch' : ''}) is the strongest proven
-                        price-adjusted buying signal, while smart pricing {banditVerdictClause}.
-                      </>
-                    ) : hasMature && topSig ? (
-                      <>
-                        &ldquo;{topSig.short_tag}&rdquo; ({topSig.lift_pp >= 0 ? '+' : ''}{topSig.lift_pp.toFixed(1)}pp, n={fmtInt(topSig.mature_random_n)}
-                        {topSig.step_index === 1 ? ', within-branch' : ''}) leads directional price-adjusted
-                        holdout lift while smart pricing {banditVerdictClause}.
-                      </>
-                    ) : (
-                      <>
-                        Live funnel captured {fmtInt(rep.kpis.total_offers)} offers and{' '}
-                        {fmtInt(rep.kpis.total_orders)} Stripe test {rep.kpis.total_orders === 1 ? 'order' : 'orders'}{' '}
-                        ({fmtUsd(rep.kpis.total_net_revenue_cents)} net). Signal rankings mature after 7 days.
-                      </>
-                    )}
-                  </h2>
-                  <div className="ci-verdict-actions">
-                    <button type="button" className="ci-obs-btn" onClick={() => setTab('pricing')}>
-                      Pricing &amp; Bandit Studio →
+                {/* Compact Quick Actions Bar */}
+                <div className="ci-controls" style={{ justifyContent: 'space-between' }}>
+                  <div className="ci-controls">
+                    <button type="button" className="ci-btn-ink ci-btn-xs" onClick={() => setTab('pricing')}>
+                      Pricing Studio →
                     </button>
-                    <button type="button" className="ci-obs-btn-ghost" onClick={() => setTab('people')}>
+                    <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setTab('people')}>
                       Hot Leads ({fmtInt(rep.hot_leads.length)})
                     </button>
-                    {topAd && (
-                      <button type="button" className="ci-obs-btn-ghost" onClick={() => setTab('acquisition')}>
-                        Top Channel: {topAd.source} ({fmtUsd(topAd.net_rev_per_visitor_cents)}/vis)
+                    <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setTab('acquisition')}>
+                      {topAd
+                        ? `Top Channel: ${topAd.source} (${fmtUsd(adMaxCacCents(topAd))}/vis)`
+                        : 'Funnel & Ads →'}
+                    </button>
+                  </div>
+                  <div className="ci-controls">
+                    {scope === 'synthetic' ? (
+                      <button
+                        type="button"
+                        className="ci-btn-silver ci-btn-xs"
+                        disabled={busyAction}
+                        onClick={() => void handleSimulateStep()}
+                      >
+                        {busyAction ? 'Simulating…' : '+ Simulate 500'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="ci-btn-silver ci-btn-xs"
+                        disabled={busyAction}
+                        onClick={() => void handleManualRefit()}
+                      >
+                        {busyAction ? 'Refitting…' : 'Refit Live Policy'}
                       </button>
                     )}
+                    <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => void loadReport(scope)}>
+                      Refresh
+                    </button>
                   </div>
-                </section>
+                </div>
 
                 {/* 4 Elevated Studio KPIs */}
                 <section className="ci-kpi-grid">
@@ -1064,7 +1046,7 @@ export function TeamPage() {
                       >
                         {hasMature ? fmtUsd(rep.kpis.bandit_lift_cents, true) : 'Collecting'}
                       </span>
-                      {rep.model_calibration?.method === 'l2_logistic_cv5' && (
+                      {rep.model_calibration && rep.model_calibration.method.startsWith('l2_logistic_cv') && (
                         <span className="ci-pill ci-pill-green mono">AUC {rep.model_calibration.roc_auc.toFixed(2)}</span>
                       )}
                     </div>
@@ -1484,6 +1466,9 @@ export function TeamPage() {
                       <div className="ci-pulse-item">
                         <span className="ci-pulse-label">Median Quiz Time</span>
                         <strong className="ci-pulse-val mono">{fmtSeconds(ob.median_quiz_seconds)}</strong>
+                        {typeof ob.preview_taps_count === 'number' && ob.preview_taps_count > 0 && (
+                          <span className="ci-pulse-sub mono">{fmtInt(ob.preview_taps_count)} preview taps</span>
+                        )}
                       </div>
                       <div className="ci-pulse-item">
                         <span className="ci-pulse-label">Top Drop-off</span>
@@ -1512,6 +1497,17 @@ export function TeamPage() {
                       <div className="ci-pulse-item">
                         <span className="ci-pulse-label">Heatmap Taps</span>
                         <strong className="ci-pulse-val mono">{fmtInt(ob.heatmap_interactions_count)}</strong>
+                        {typeof ob.heatmap_claim_lift_pp === 'number' &&
+                          Number.isFinite(ob.heatmap_claim_lift_pp) &&
+                          Math.abs(ob.heatmap_claim_lift_pp) >= 0.05 && (
+                            <span
+                              className={`ci-pulse-sub mono ${ob.heatmap_claim_lift_pp > 0 ? 'ci-good' : 'ci-bad'}`}
+                              title="Offer-claim rate lift for heatmap tappers vs non-tappers"
+                            >
+                              {ob.heatmap_claim_lift_pp > 0 ? '+' : ''}
+                              {ob.heatmap_claim_lift_pp.toFixed(1)} pp claim
+                            </span>
+                          )}
                       </div>
                     </div>
                     {ob.plain_english_headline && (
@@ -1612,6 +1608,7 @@ export function TeamPage() {
                       <tbody>
                         {rep.funnel_dropoff.steps.map((s) => {
                           const fm = frictionMeta(s.friction_label);
+                          const ig = infoGainMeta(s.info_gain_bits);
                           return (
                             <tr key={`${s.step_index}-${s.branch_key}`}>
                               <td>
@@ -1635,10 +1632,18 @@ export function TeamPage() {
                                 </div>
                               </td>
                               <td className="ci-num ci-muted">{fmtLatency(s.median_latency_ms)}</td>
-                              <td className="ci-num mono">
-                                {s.info_gain_bits != null && Number.isFinite(s.info_gain_bits)
-                                  ? `${s.info_gain_bits.toFixed(3)} bits`
-                                  : '—'}
+                              <td
+                                className="ci-num"
+                                title={ig ? `Shannon information gain: ${ig.bitsText}` : 'No mature holdout signal yet'}
+                              >
+                                {ig ? (
+                                  <div style={{ display: 'inline-flex', flexDirection: 'column', alignItems: 'flex-end', gap: 2 }}>
+                                    <span className={`ci-pill ${ig.cls}`}>{ig.label}</span>
+                                    <span className="ci-muted mono" style={{ fontSize: 10.5 }}>{ig.bitsText}</span>
+                                  </div>
+                                ) : (
+                                  <span className="ci-muted mono">—</span>
+                                )}
                               </td>
                               <td>
                                 <span className={`ci-friction-pill ci-friction-${fm.slug}`}>{fm.label}</span>
@@ -1655,7 +1660,6 @@ export function TeamPage() {
                   <div className="ci-card-head">
                     <h3 className="ci-card-title">Ad Link Attribution</h3>
                     <select className="ci-select" value={adSort} onChange={(e) => setAdSort(e.target.value as keyof AdAttributionRow)} aria-label="Sort ads">
-                      <option value="net_rev_per_visitor_cents">Sort: Net Rev / Visitor</option>
                       <option value="max_cac_cents">Sort: Max CPA</option>
                       <option value="intent_index">Sort: Intent Index</option>
                       <option value="orders">Sort: Orders</option>
@@ -1668,12 +1672,12 @@ export function TeamPage() {
                         <tr>
                           <th>Source · Campaign · Ad</th>
                           <th className="ci-num">Visits</th>
-                          <th className="ci-num">Quiz %</th>
+                          <th className="ci-num" title="Share of visitors who started the quiz (landing pass rate)">Start %</th>
+                          <th className="ci-num" title="Share of visitors who finished all 7 quiz questions">Quiz %</th>
                           <th className="ci-num">Offers</th>
                           <th className="ci-num">Orders</th>
                           <th className="ci-num">Net Rev</th>
-                          <th className="ci-num">Rev / Vis</th>
-                          <th className="ci-num">Max CPA</th>
+                          <th className="ci-num" title="Break-even Max CPA per visitor (net revenue per visit)">Max CPA</th>
                           <th className="ci-num">Intent Index</th>
                           <th>Action</th>
                         </tr>
@@ -1684,6 +1688,8 @@ export function TeamPage() {
                         ) : (
                           sortedAds.map((a) => {
                             const actionMeta = CHANNEL_ACTION_META[adChannelAction(a)];
+                            const hasStart = typeof a.quiz_started === 'number' && Number.isFinite(a.quiz_started);
+                            const startRate = a.visits > 0 && hasStart ? (a.quiz_started ?? 0) / a.visits : null;
                             const quizRate = a.visits > 0 ? a.quiz_completed / a.visits : 0;
                             return (
                               <tr key={`${a.source}-${a.campaign}-${a.ad_id}`}>
@@ -1692,13 +1698,22 @@ export function TeamPage() {
                                   <span className="ci-muted mono" style={{ fontSize: 11.5 }}> · {a.campaign} · {a.ad_id}</span>
                                 </td>
                                 <td className="ci-num">{fmtInt(a.visits)}</td>
+                                <td
+                                  className="ci-num ci-muted"
+                                  title={
+                                    hasStart
+                                      ? `${fmtInt(a.quiz_started ?? 0)} of ${fmtInt(a.visits)} started quiz`
+                                      : 'Quiz start count pending'
+                                  }
+                                >
+                                  {startRate != null ? fmtPct(startRate) : '—'}
+                                </td>
                                 <td className="ci-num" title={`${fmtInt(a.quiz_completed)} of ${fmtInt(a.visits)} completed quiz`}>
                                   {a.visits > 0 ? fmtPct(quizRate) : '—'}
                                 </td>
                                 <td className="ci-num">{fmtInt(a.offers)}</td>
                                 <td className="ci-num" style={{ fontWeight: 600 }}>{fmtInt(a.orders)}</td>
                                 <td className="ci-num">{fmtUsd(a.net_revenue_cents)}</td>
-                                <td className="ci-num" style={{ fontWeight: 600 }}>{fmtUsd(a.net_rev_per_visitor_cents)}</td>
                                 <td className="ci-num" style={{ fontWeight: 600 }}>{fmtUsd(adMaxCacCents(a))}</td>
                                 <td className="ci-num">
                                   <span className={`ci-pill mono ${a.intent_index >= 105 ? 'ci-pill-green' : a.intent_index < 90 ? 'ci-pill-amber' : 'ci-pill-neutral'}`}>
@@ -1791,14 +1806,14 @@ export function TeamPage() {
                     <span className="ci-kpi-label">Buyer Score Accuracy</span>
                     <div className="ci-kpi-row">
                       <span className="ci-kpi-val">
-                        {cal?.method === 'l2_logistic_cv5' ? cal.roc_auc.toFixed(3) : 'Prior'}
+                        {cal && cal.method.startsWith('l2_logistic_cv') ? cal.roc_auc.toFixed(3) : 'Prior'}
                       </span>
                       <span className="ci-pill ci-pill-blue mono">
-                        {cal?.method === 'l2_logistic_cv5' ? 'ROC-AUC · 5-fold' : `n=${cal?.sample_n ?? 0}`}
+                        {cal && cal.method.startsWith('l2_logistic_cv') ? 'ROC-AUC · 5-fold' : `n=${cal?.sample_n ?? 0}`}
                       </span>
                     </div>
                     <span className="ci-kpi-sub mono">
-                      {cal?.method === 'l2_logistic_cv5'
+                      {cal && cal.method.startsWith('l2_logistic_cv')
                         ? `Brier ${cal.brier_score.toFixed(3)} · ECE ${cal.ece.toFixed(3)}`
                         : 'Trains automatically at ≥30 mature holdout'}
                     </span>

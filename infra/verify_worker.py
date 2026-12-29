@@ -214,7 +214,7 @@ def main():
         print("[PASS 8/10] Unsubscribe GET is prefetch-safe read-only; POST unsubscribes idempotently")
 
         # 9. Manual policy refit + AI executive memo endpoints protected by TEAM_KEY + SRM gate + bot/honeypot guards + calibration
-        assert syn1["model_calibration"]["roc_auc"] > 0.55 and syn1["model_calibration"]["method"] == "l2_logistic_cv5"
+        assert syn1["model_calibration"]["roc_auc"] > 0.55 and syn1["model_calibration"]["method"] == "l2_logistic_cv5_temp"
         assert req("POST", "/api/team/refit")[0] == 401
         st, refit = req("POST", "/api/team/refit", {}, headers=hdr)
         assert st == 200 and refit["ok"] is True and refit["promoted"] is True and refit["srm_blocked"] is False

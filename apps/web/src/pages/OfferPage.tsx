@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import type { OfferSummary, SleepBrief } from '../api/types';
-import { trackOnboardingEvent } from '../api/track';
+import {
+  flushPendingOnboardingEvents,
+  trackOnboardingEvent,
+} from '../api/track';
 import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
 
@@ -18,6 +21,7 @@ interface ApplyLookupResponse {
   reason?: string;
   error?: string;
   message?: string;
+  attempt_id?: string | null;
   code?: string;
   offer_id?: string;
   list_price_cents?: number;
@@ -107,7 +111,12 @@ export function OfferPage() {
 
   useEffect(() => {
     if (queryAttempt) {
-      sessionStorage.setItem(STORAGE_KEYS.attemptId, queryAttempt);
+      try {
+        sessionStorage.setItem(STORAGE_KEYS.attemptId, queryAttempt);
+      } catch {
+        // ignore storage errors
+      }
+      flushPendingOnboardingEvents('', queryAttempt);
     }
 
     if (!queryCode) return;
@@ -181,6 +190,16 @@ export function OfferPage() {
         };
 
         if (!cancelled) {
+          const hydratedAttemptId =
+            typeof data.attempt_id === 'string' ? data.attempt_id.trim() : '';
+          if (hydratedAttemptId) {
+            try {
+              sessionStorage.setItem(STORAGE_KEYS.attemptId, hydratedAttemptId);
+            } catch {
+              // ignore storage errors
+            }
+            flushPendingOnboardingEvents('', hydratedAttemptId);
+          }
           setOffer(hydrated);
           if (data.email) {
             setEmail(data.email);
@@ -209,21 +228,42 @@ export function OfferPage() {
 
   async function handleCopyCode() {
     if (!offer?.code) return;
-    trackOnboardingEvent('offer_code_copied');
-    try {
-      await navigator.clipboard.writeText(offer.code);
-      setCopied(true);
-    } catch {
+    let copiedOk = false;
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      try {
+        await navigator.clipboard.writeText(offer.code);
+        copiedOk = true;
+      } catch {
+        // Fall through to legacy selection copy
+      }
+    }
+
+    if (!copiedOk && document.body) {
       const el = document.createElement('textarea');
       el.value = offer.code;
+      el.setAttribute('readonly', '');
       el.style.position = 'fixed';
       el.style.opacity = '0';
       document.body.appendChild(el);
-      el.select();
-      document.execCommand('copy');
-      document.body.removeChild(el);
-      setCopied(true);
+      try {
+        el.focus();
+        el.select();
+        copiedOk = document.execCommand('copy');
+      } catch {
+        copiedOk = false;
+      } finally {
+        document.body.removeChild(el);
+      }
     }
+
+    if (!copiedOk) return;
+
+    trackOnboardingEvent('offer_code_copied');
+    setCopied(true);
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
     }
@@ -621,18 +661,20 @@ export function OfferPage() {
                   role="alert"
                   style={{ border: '1px solid rgba(153, 62, 75, 0.24)' }}
                 >
-                  <strong>
-                    We couldn&rsquo;t deliver your email
-                    {email ? ` to ${email}` : ''}.
-                  </strong>{' '}
                   {offer.redeemed ? (
-                    <>You can still view a local copy of your message below.</>
+                    <>
+                      <strong>
+                        Email delivery failed{email ? ` (${email})` : ''}
+                      </strong>{' '}
+                      — a local copy is available below.
+                    </>
                   ) : (
                     <>
-                      Your personal code{' '}
-                      <strong className="mono">{offer.code}</strong> is still
-                      active above — copy it now or continue straight to
-                      checkout so you don&rsquo;t lose it.
+                      <strong>
+                        Email delivery failed{email ? ` (${email})` : ''}
+                      </strong>{' '}
+                      — code <strong className="mono">{offer.code}</strong>{' '}
+                      still works right now.
                     </>
                   )}
                 </div>
@@ -709,7 +751,7 @@ export function OfferPage() {
                       ) : (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                           <p style={{ margin: 0, fontWeight: 500 }}>
-                            {brief?.headline || 'Sleep Brief & code'}
+                            {brief?.headline || 'Your sleep profile & code'}
                           </p>
                           <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>
                             {offer.redeemed ? (

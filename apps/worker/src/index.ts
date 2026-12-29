@@ -64,6 +64,11 @@ const SECURITY_HEADERS: Record<string, string> = {
   "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 };
 
+const API_CSP = "default-src 'none'; frame-ancestors 'none'";
+const SPA_CSP =
+  "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const HSTS_HEADER = "max-age=31536000; includeSubDomains";
+
 const ALLOWED_ONBOARDING_EVENTS = new Set<string>([
   "preview_pattern_tapped",
   "result_heatmap_tapped",
@@ -100,9 +105,17 @@ function effectiveCheckoutMode(env: WorkerEnv): CheckoutMode {
   return "test_builtin";
 }
 
-function withSecurityHeaders(res: Response): Response {
+function withSecurityHeaders(res: Response, csp: string): Response {
   const headers = new Headers(res.headers);
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
+  headers.set("Content-Security-Policy", csp);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
+function withTransportSecurity(res: Response, isHttps: boolean): Response {
+  if (!isHttps) return res;
+  const headers = new Headers(res.headers);
+  headers.set("Strict-Transport-Security", HSTS_HEADER);
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
@@ -112,6 +125,7 @@ function jsonResponse(body: unknown, status = 200): Response {
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "private, no-store",
+      "Content-Security-Policy": API_CSP,
       ...SECURITY_HEADERS,
     },
   });
@@ -453,6 +467,57 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
       ? { label: worstRow.label, max_cac_cents: worstRow.max_cac_cents, action: worstRow.action }
       : null;
 
+  const rawOnboarding = isRecord(rawFunnel) ? rawFunnel["onboarding_summary"] : null;
+  let onboarding:
+    | {
+        median_quiz_seconds: number;
+        biggest_macro_leak_label: string;
+        biggest_macro_leak_drop_pct: number;
+        biggest_drop_step: string;
+        biggest_drop_rate: number;
+        slowest_step: string;
+        slowest_step_seconds: number;
+        highest_signal_question: string;
+        highest_signal_bits: number;
+        lowest_signal_question: string;
+        lowest_signal_bits: number;
+        partner_shares_count: number;
+        heatmap_interactions_count: number;
+        heatmap_claim_lift_pp?: number;
+        plain_english_headline: string;
+      }
+    | undefined;
+  if (isRecord(rawOnboarding)) {
+    const readNum = (key: string): number => {
+      const val = rawOnboarding[key];
+      return typeof val === "number" && Number.isFinite(val) ? val : 0;
+    };
+    const readStr = (key: string): string => {
+      const val = rawOnboarding[key];
+      return typeof val === "string" ? val.trim() : "";
+    };
+    const rawLift = rawOnboarding["heatmap_claim_lift_pp"];
+    onboarding = {
+      median_quiz_seconds: readNum("median_quiz_seconds"),
+      biggest_macro_leak_label: readStr("biggest_macro_leak_label"),
+      biggest_macro_leak_drop_pct: readNum("biggest_macro_leak_drop_pct"),
+      biggest_drop_step: readStr("biggest_drop_step"),
+      biggest_drop_rate: readNum("biggest_drop_rate"),
+      slowest_step: readStr("slowest_step"),
+      slowest_step_seconds: readNum("slowest_step_seconds"),
+      highest_signal_question: readStr("highest_signal_question"),
+      highest_signal_bits: readNum("highest_signal_bits"),
+      lowest_signal_question: readStr("lowest_signal_question"),
+      lowest_signal_bits: readNum("lowest_signal_bits"),
+      partner_shares_count: Math.max(0, Math.round(readNum("partner_shares_count"))),
+      heatmap_interactions_count: Math.max(0, Math.round(readNum("heatmap_interactions_count"))),
+      ...(typeof rawLift === "number" && Number.isFinite(rawLift)
+        ? { heatmap_claim_lift_pp: rawLift }
+        : {}),
+      plain_english_headline: readStr("plain_english_headline"),
+    };
+  }
+
   return {
     scope,
     kpis,
@@ -463,6 +528,7 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     zero_cac_share_pct,
     best_ad,
     worst_ad,
+    ...(onboarding ? { onboarding } : {}),
   };
 }
 
@@ -1041,6 +1107,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
           "Content-Type": "text/csv; charset=utf-8",
           "Content-Disposition": `attachment; filename="orient-${scope}-visitors.csv"`,
           "Cache-Control": "private, no-store",
+          "Content-Security-Policy": API_CSP,
           ...SECURITY_HEADERS,
         },
       });
@@ -1072,6 +1139,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
         "Content-Type": "text/csv; charset=utf-8",
         "Content-Disposition": `attachment; filename="orient-${scope}-intent.csv"`,
         "Cache-Control": "private, no-store",
+        "Content-Security-Policy": API_CSP,
         ...SECURITY_HEADERS,
       },
     });
@@ -1083,9 +1151,11 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
+    const isHttps = url.protocol === "https:";
+    let response: Response;
     try {
       if (url.pathname === "/health" && (request.method === "GET" || request.method === "HEAD")) {
-        return jsonResponse({
+        response = jsonResponse({
           ok: true,
           mode: "test",
           checkout: effectiveCheckoutMode(env),
@@ -1093,6 +1163,7 @@ export default {
           service: "orient-sleep-cf-wasm",
           release: env.RELEASE_ID || "orient-v2-wasm",
         });
+        return withTransportSecurity(response, isHttps);
       }
 
       const webhookOrPublic =
@@ -1108,16 +1179,19 @@ export default {
       if (isInviteMode && !webhookOrPublic) {
         if (!inviteToken) {
           if (url.pathname.startsWith("/api/")) {
-            return jsonResponse({ error: "Site invite access is not configured.", code: "invite_unconfigured" }, 503);
+            response = jsonResponse({ error: "Site invite access is not configured.", code: "invite_unconfigured" }, 503);
+          } else {
+            response = new Response("Site invite access is not configured.", {
+              status: 503,
+              headers: {
+                ...SECURITY_HEADERS,
+                "Content-Security-Policy": API_CSP,
+                "Content-Type": "text/plain; charset=utf-8",
+                "Cache-Control": "private, no-store",
+              },
+            });
           }
-          return new Response("Site invite access is not configured.", {
-            status: 503,
-            headers: {
-              ...SECURITY_HEADERS,
-              "Content-Type": "text/plain; charset=utf-8",
-              "Cache-Control": "private, no-store",
-            },
-          });
+          return withTransportSecurity(response, isHttps);
         }
 
         if (url.pathname.startsWith("/visit/") && (request.method === "GET" || request.method === "HEAD")) {
@@ -1127,61 +1201,71 @@ export default {
           if (await timingSafeEqualStr(candidate, inviteToken)) {
             const dest = url.searchParams.get("view") === "team" ? "/team" : "/";
             url.searchParams.delete("view");
-            return new Response(null, {
+            response = new Response(null, {
               status: 303,
               headers: {
                 ...SECURITY_HEADERS,
+                "Content-Security-Policy": API_CSP,
                 "Cache-Control": "private, no-store",
                 Location: `${dest}${url.search}`,
                 "Set-Cookie": `__Host-orient=${inviteToken}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=86400`,
               },
             });
+          } else {
+            response = new Response("Private Orient Sleep preview. Open your invitation link to continue.", {
+              status: 403,
+              headers: {
+                ...SECURITY_HEADERS,
+                "Content-Security-Policy": API_CSP,
+                "Content-Type": "text/plain; charset=utf-8",
+                "Cache-Control": "private, no-store",
+              },
+            });
           }
-          return new Response("Private Orient Sleep preview. Open your invitation link to continue.", {
-            status: 403,
-            headers: {
-              ...SECURITY_HEADERS,
-              "Content-Type": "text/plain; charset=utf-8",
-              "Cache-Control": "private, no-store",
-            },
-          });
+          return withTransportSecurity(response, isHttps);
         }
 
         const cookieVal = parseCookie(request.headers.get("Cookie"), "__Host-orient") || "";
         if (!(await timingSafeEqualStr(cookieVal, inviteToken))) {
-          return new Response("Private Orient Sleep preview. Open your invitation link to continue.", {
+          response = new Response("Private Orient Sleep preview. Open your invitation link to continue.", {
             status: 403,
             headers: {
               ...SECURITY_HEADERS,
+              "Content-Security-Policy": API_CSP,
               "Content-Type": "text/plain; charset=utf-8",
               "Cache-Control": "private, no-store",
             },
           });
+          return withTransportSecurity(response, isHttps);
         }
       }
 
       if (url.pathname.startsWith("/api/")) {
-        return await handleApi(request, env, url);
+        response = await handleApi(request, env, url);
+      } else {
+        const assetRes = await env.ASSETS.fetch(request);
+        const assetContentType = (assetRes.headers.get("Content-Type") || "").toLowerCase();
+        const assetCsp = assetContentType.includes("text/html") || !assetContentType ? SPA_CSP : API_CSP;
+        response = withSecurityHeaders(assetRes, assetCsp);
       }
-
-      return withSecurityHeaders(await env.ASSETS.fetch(request));
     } catch (err) {
       if (err instanceof HttpError || err instanceof UpstreamHttpError) {
-        return jsonResponse({ error: err.message, code: err.code }, err.status);
+        response = jsonResponse({ error: err.message, code: err.code }, err.status);
+      } else if (err instanceof WasmDispatchError) {
+        response = jsonResponse({ error: err.message, code: "wasm_error" }, err.status);
+      } else {
+        console.error(
+          JSON.stringify({
+            event: "unhandled_worker_error",
+            path: url.pathname,
+            method: request.method,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+        response = jsonResponse({ error: "Internal server error.", code: "internal_error" }, 500);
       }
-      if (err instanceof WasmDispatchError) {
-        return jsonResponse({ error: err.message, code: "wasm_error" }, err.status);
-      }
-      console.error(
-        JSON.stringify({
-          event: "unhandled_worker_error",
-          path: url.pathname,
-          method: request.method,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      );
-      return jsonResponse({ error: "Internal server error.", code: "internal_error" }, 500);
     }
+    return withTransportSecurity(response, isHttps);
   },
 
   async email(message: ForwardableEmailMessage, env: WorkerEnv): Promise<void> {

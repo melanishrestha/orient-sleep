@@ -626,26 +626,53 @@ impl LogisticModel {
             };
         }
 
-        let mut best_lambda = DEFAULT_AUTO_LAMBDA;
-        let mut best_loss = f64::INFINITY;
-        let mut best_k = 5_usize;
-        let mut best_oof_logits: Vec<(f64, bool)> = Vec::new();
-
-        for lambda in AUTO_CALIBRATED_LAMBDA_GRID {
-            let (k, oof_logits) = collect_oof_logits(n_features, examples, lambda, 5, max_passes);
-            let raw_preds = logits_to_preds(&oof_logits, 1.0);
-            let metrics = evaluate_predictions(&raw_preds, "oof_grid");
-            if metrics.log_loss.is_finite() && metrics.log_loss < best_loss {
-                best_loss = metrics.log_loss;
-                best_lambda = lambda;
-                best_k = k;
-                best_oof_logits = oof_logits;
+        let k = 5_usize.min(n);
+        let fold_of = stratified_fold_assignments(examples, k);
+        let mut oof_labels: Vec<bool> = Vec::with_capacity(n);
+        let mut train_set: Vec<&SparseExample> = Vec::with_capacity(n);
+        let mut test_set: Vec<&SparseExample> = Vec::with_capacity(n / k + 1);
+        for fold in 0..k {
+            for (ex, &assigned_fold) in examples.iter().zip(fold_of.iter()) {
+                if assigned_fold == fold {
+                    oof_labels.push(ex.label);
+                }
             }
         }
 
+        let mut best_lambda = DEFAULT_AUTO_LAMBDA;
+        let mut best_loss = f64::INFINITY;
+        let mut cur_logits: Vec<f64> = Vec::with_capacity(n);
+        let mut best_logits: Vec<f64> = Vec::with_capacity(n);
+
+        for lambda in AUTO_CALIBRATED_LAMBDA_GRID {
+            cur_logits.clear();
+            for fold in 0..k {
+                train_set.clear();
+                test_set.clear();
+                for (ex, &assigned_fold) in examples.iter().zip(fold_of.iter()) {
+                    if assigned_fold == fold {
+                        test_set.push(ex);
+                    } else {
+                        train_set.push(ex);
+                    }
+                }
+                let model = Self::train_refs(n_features, &train_set, lambda, max_passes);
+                for &ex in &test_set {
+                    cur_logits.push(model.linear_score(&ex.features));
+                }
+            }
+            let log_loss = mean_log_loss_from_logits(&cur_logits, &oof_labels);
+            if log_loss.is_finite() && log_loss < best_loss {
+                best_loss = log_loss;
+                best_lambda = lambda;
+                std::mem::swap(&mut best_logits, &mut cur_logits);
+            }
+        }
+
+        let best_oof_logits: Vec<_> = best_logits.into_iter().zip(oof_labels).collect();
         let temperature = fit_temperature_newton(&best_oof_logits);
         let calibrated_preds = logits_to_preds(&best_oof_logits, temperature);
-        let method = format!("l2_logistic_cv{best_k}_temp");
+        let method = format!("l2_logistic_cv{k}_temp");
         let calibration = evaluate_predictions(&calibrated_preds, &method);
         let model = Self::train(n_features, examples, best_lambda, max_passes);
 
@@ -837,6 +864,26 @@ fn collect_oof_logits(
     }
 
     (k, oof_logits)
+}
+
+/// Zero-allocation mean binary cross-entropy computed directly from raw logits.
+fn mean_log_loss_from_logits(logits: &[f64], labels: &[bool]) -> f64 {
+    let n = logits.len().min(labels.len());
+    if n == 0 {
+        return f64::INFINITY;
+    }
+    let mut sum = 0.0_f64;
+    for (&z, &y_bool) in logits.iter().zip(labels.iter()) {
+        let zc = if z.is_finite() { z } else { 0.0 };
+        let log1p_exp = if zc > 0.0 {
+            zc + (-zc).exp().ln_1p()
+        } else {
+            zc.exp().ln_1p()
+        };
+        let y = if y_bool { 1.0 } else { 0.0 };
+        sum += log1p_exp - y * zc;
+    }
+    sum / n as f64
 }
 
 /// 1D damped Newton solver for temperature scaling `p = sigmoid(z / T)` with `T in [0.5, 2.5]`.
@@ -1307,6 +1354,12 @@ mod tests {
         let expected_t = 2.0 / 4.0_f64.ln();
         assert!((t_int - expected_t).abs() < 1e-5);
         assert!(eval_ll(&interior_logits, t_int) < eval_ll(&interior_logits, 1.0));
+        let zs: Vec<f64> = interior_logits.iter().map(|&(z, _)| z).collect();
+        let ys: Vec<bool> = interior_logits.iter().map(|&(_, y)| y).collect();
+        let fast_ll = mean_log_loss_from_logits(&zs, &ys);
+        assert!((fast_ll - eval_ll(&interior_logits, 1.0)).abs() < 1e-12);
+        assert!(mean_log_loss_from_logits(&[], &[]).is_infinite());
+        assert!(mean_log_loss_from_logits(&[f64::NAN], &[true]).is_finite());
 
         // Overconfident logits clamp cleanly at TEMP_MAX = 2.5 and improve log-loss.
         let mut over_logits = Vec::with_capacity(100);

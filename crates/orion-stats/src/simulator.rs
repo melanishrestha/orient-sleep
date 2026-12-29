@@ -14,7 +14,9 @@ use orion_core::{
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 
 pub const SYSTEM_PRICE_CENTS: i64 = 249_500; // $2,495 Orion Sleep System
 
@@ -444,14 +446,33 @@ struct ResultEngagementCtx<'a> {
     offer_id: Option<&'a str>,
 }
 
+#[inline]
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn splitmix64_unit_f64(state: &mut u64) -> f64 {
+    (splitmix64_next(state) >> 11) as f64 / 9_007_199_254_740_992.0
+}
+
+#[inline]
+fn splitmix64_range_i64(state: &mut u64, lo: i64, hi_exclusive: i64) -> i64 {
+    let span = hi_exclusive.saturating_sub(lo).max(1) as u64;
+    lo.saturating_add((splitmix64_next(state) % span) as i64)
+}
+
 /// Emit realistic `/result` heatmap-tap and partner-share micro-telemetry events using an
-/// independent deterministic RNG derived from `(seq, visit_ts)` so the primary
+/// independent deterministic SplitMix64 mixer derived from `(seq, visit_ts)` so the primary
 /// visitor/offer/order RNG stream remains bit-for-bit unchanged.
 fn emit_result_engagement_events(ctx: &ResultEngagementCtx<'_>, events: &mut Vec<RecordEvent>) {
-    let ev_seed = 0x51A0_EA17_2026_0001_u64
+    let mut ev_state = 0x51A0_EA17_2026_0001_u64
         ^ (ctx.seq as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (ctx.visit_ts as u64).rotate_left(19);
-    let mut ev_rng = StdRng::seed_from_u64(ev_seed);
 
     let q1 = ctx.answers.get(&0).copied().unwrap_or(0);
     let q2 = ctx.answers.get(&1).copied().unwrap_or(0);
@@ -476,8 +497,8 @@ fn emit_result_engagement_events(ctx: &ResultEngagementCtx<'_>, events: &mut Vec
         2 => 0.04, // 4-5 nights/wk
         _ => 0.0,
     };
-    if ev_rng.gen::<f64>() < heatmap_prob.clamp(0.22, 0.78) {
-        let tap_delay = ev_rng.gen_range(2_500..16_000);
+    if splitmix64_unit_f64(&mut ev_state) < heatmap_prob.clamp(0.22, 0.78) {
+        let tap_delay = splitmix64_range_i64(&mut ev_state, 2_500, 16_000);
         let tap_ts = ctx.result_ts.saturating_add(tap_delay).min(ctx.now_ms);
         events.push(RecordEvent {
             event_id: format!("syn-ev-hm-{}", ctx.seq),
@@ -507,8 +528,8 @@ fn emit_result_engagement_events(ctx: &ResultEngagementCtx<'_>, events: &mut Vec
     if ctx.offer_id.is_some() {
         share_prob += 0.02;
     }
-    if ev_rng.gen::<f64>() < share_prob.clamp(0.02, 0.36) {
-        let share_delay = ev_rng.gen_range(9_000..42_000);
+    if splitmix64_unit_f64(&mut ev_state) < share_prob.clamp(0.02, 0.36) {
+        let share_delay = splitmix64_range_i64(&mut ev_state, 9_000, 42_000);
         let share_ts = ctx
             .share_anchor_ts
             .saturating_add(share_delay)
@@ -848,28 +869,50 @@ fn simulate_visitor<R: Rng>(
     }
 }
 
-fn build_policy_point(
+#[inline]
+fn converted_within_7d(ts: i64, offered_at: i64, as_of_ms: i64) -> bool {
+    ts <= as_of_ms && ts >= offered_at && ts.saturating_sub(offered_at) <= SEVEN_DAYS_MS
+}
+
+fn index_new_orders_owned(order_ts: &mut HashMap<String, i64>, orders: &[RecordOrder]) {
+    for ord in orders {
+        order_ts
+            .entry(ord.offer_id.clone())
+            .and_modify(|ts| {
+                if ord.ordered_at < *ts {
+                    *ts = ord.ordered_at;
+                }
+            })
+            .or_insert(ord.ordered_at);
+    }
+}
+
+fn build_order_ts_index(orders: &[RecordOrder]) -> HashMap<&str, i64> {
+    let mut order_ts: HashMap<&str, i64> = HashMap::with_capacity(orders.len());
+    for ord in orders {
+        order_ts
+            .entry(ord.offer_id.as_str())
+            .and_modify(|ts| {
+                if ord.ordered_at < *ts {
+                    *ts = ord.ordered_at;
+                }
+            })
+            .or_insert(ord.ordered_at);
+    }
+    order_ts
+}
+
+fn build_policy_point<K>(
     policy: &BanditPolicy,
     day_index: usize,
     timestamp_ms: i64,
     offers: &[RecordOffer],
-    orders: &[RecordOrder],
+    order_ts: &HashMap<K, i64>,
     eval_as_of_ms: i64,
-) -> PolicyPoint {
-    let mut order_ts: HashMap<&str, i64> = HashMap::new();
-    for ord in orders {
-        if ord.ordered_at <= eval_as_of_ms {
-            order_ts
-                .entry(ord.offer_id.as_str())
-                .and_modify(|ts| {
-                    if ord.ordered_at < *ts {
-                        *ts = ord.ordered_at;
-                    }
-                })
-                .or_insert(ord.ordered_at);
-        }
-    }
-
+) -> PolicyPoint
+where
+    K: Borrow<str> + Eq + Hash,
+{
     // Aggregate expected allocation shares across all segments weighted by empirical segment traffic
     let mut seg_counts: HashMap<SegmentKey, usize> = HashMap::new();
     let mut mature_obs = 0_usize;
@@ -887,8 +930,7 @@ fn build_policy_point(
         let is_mature = eval_as_of_ms.saturating_sub(o.offered_at) >= SEVEN_DAYS_MS;
         let conv = order_ts
             .get(o.offer_id.as_str())
-            .map(|&ts| ts >= o.offered_at && ts.saturating_sub(o.offered_at) <= SEVEN_DAYS_MS)
-            .unwrap_or(false);
+            .is_some_and(|&ts| converted_within_7d(ts, o.offered_at, eval_as_of_ms));
 
         if is_mature {
             mature_obs += 1;
@@ -966,34 +1008,22 @@ fn build_policy_point(
     }
 }
 
-fn collect_mature_observations(
+fn collect_mature_observations<K>(
     offers: &[RecordOffer],
-    orders: &[RecordOrder],
+    order_ts: &HashMap<K, i64>,
     as_of_ms: i64,
     min_age_ms: i64,
-) -> Vec<OfferObservation> {
-    let mut order_ts: HashMap<&str, i64> = HashMap::new();
-    for ord in orders {
-        if ord.ordered_at <= as_of_ms {
-            order_ts
-                .entry(ord.offer_id.as_str())
-                .and_modify(|ts| {
-                    if ord.ordered_at < *ts {
-                        *ts = ord.ordered_at;
-                    }
-                })
-                .or_insert(ord.ordered_at);
-        }
-    }
-
+) -> Vec<OfferObservation>
+where
+    K: Borrow<str> + Eq + Hash,
+{
     offers
         .iter()
         .filter(|o| o.offered_at <= as_of_ms && as_of_ms.saturating_sub(o.offered_at) >= min_age_ms)
         .map(|o| {
             let conv = order_ts
                 .get(o.offer_id.as_str())
-                .map(|&ts| ts >= o.offered_at && ts.saturating_sub(o.offered_at) <= SEVEN_DAYS_MS)
-                .unwrap_or(false);
+                .is_some_and(|&ts| converted_within_7d(ts, o.offered_at, as_of_ms));
             OfferObservation {
                 segment: o.segment_key,
                 discount_cents: o.discount_cents,
@@ -1017,8 +1047,10 @@ pub fn generate_synthetic_dataset(now_ms: i64, n_visitors: usize, seed: u64) -> 
     let mut exposures = Vec::with_capacity(n_visitors * 6);
     let mut offers = Vec::with_capacity(n_visitors / 2);
     let mut orders = Vec::with_capacity(n_visitors / 8);
-    let mut events = Vec::with_capacity(n_visitors);
+    let mut events = Vec::with_capacity(n_visitors.saturating_mul(4));
     let mut policy_history = Vec::with_capacity(5);
+    let mut order_ts: HashMap<String, i64> = HashMap::with_capacity(n_visitors / 8);
+    let mut indexed_orders = 0_usize;
 
     let start_ms = now_ms.saturating_sub(30 * ONE_DAY_MS);
     let mut current_policy = BanditPolicy::default_prior("v1-day1");
@@ -1027,7 +1059,7 @@ pub fn generate_synthetic_dataset(now_ms: i64, n_visitors: usize, seed: u64) -> 
         1,
         start_ms,
         &offers,
-        &orders,
+        &order_ts,
         start_ms,
     ));
 
@@ -1091,14 +1123,18 @@ pub fn generate_synthetic_dataset(now_ms: i64, n_visitors: usize, seed: u64) -> 
         } else {
             SEVEN_DAYS_MS
         };
-        let obs = collect_mature_observations(&offers, &orders, refit_ts, min_age);
+        if let Some(new_orders) = orders.get(indexed_orders..) {
+            index_new_orders_owned(&mut order_ts, new_orders);
+        }
+        indexed_orders = orders.len();
+        let obs = collect_mature_observations(&offers, &order_ts, refit_ts, min_age);
         current_policy = refit_from_observations(&obs, next_ver);
         policy_history.push(build_policy_point(
             &current_policy,
             next_day_label,
             refit_ts,
             &offers,
-            &orders,
+            &order_ts,
             refit_ts,
         ));
     }
@@ -1145,6 +1181,9 @@ pub fn append_synthetic_batch(
 ) -> PolicyPoint {
     let mut rng = StdRng::seed_from_u64(dataset.next_seed);
     dataset.next_seed = dataset.next_seed.wrapping_add(10_007);
+    dataset
+        .events
+        .reserve(additional_visitors.saturating_mul(4));
 
     let mut seq = dataset.total_generated_visitors + 1;
 
@@ -1202,16 +1241,16 @@ pub fn append_synthetic_batch(
         .unwrap_or(31);
     let next_version = format!("v{}-batch{}", next_ver_num, next_ver_num);
 
-    let mature_obs =
-        collect_mature_observations(&dataset.offers, &dataset.orders, now_ms, SEVEN_DAYS_MS);
-    dataset.current_policy = refit_from_observations(&mature_obs, &next_version);
+    let order_ts = build_order_ts_index(&dataset.orders);
+    let obs = collect_mature_observations(&dataset.offers, &order_ts, now_ms, SEVEN_DAYS_MS);
+    dataset.current_policy = refit_from_observations(&obs, &next_version);
 
     let point = build_policy_point(
         &dataset.current_policy,
         next_day_index,
         now_ms,
         &dataset.offers,
-        &dataset.orders,
+        &order_ts,
         now_ms,
     );
     dataset.policy_history.push(point.clone());

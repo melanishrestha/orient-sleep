@@ -11,14 +11,12 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use causal_engine::{
-    cross_validate_logistic, ActionProbs, ActionWeights, CalibrationMetrics, HeavyRankerScorer,
-    LogisticModel, SparseExample,
-};
 pub use causal_engine::{logit, sigmoid};
+use causal_engine::{
+    ActionProbs, ActionWeights, CalibrationMetrics, HeavyRankerScorer, LogisticModel, SparseExample,
+};
 
 const DOWNSTREAM_SHRINKAGE_M: f64 = 10.0;
-const HOT_LEAD_L2_LAMBDA: f64 = 4.0;
 
 #[allow(clippy::identity_op)]
 const EV_CHECKOUT: u8 = 1 << 0;
@@ -193,8 +191,9 @@ impl HotLeadModel {
     }
 }
 
-/// Train a jointly L2-regularized Newton-Raphson logistic propensity model strictly from the mature
-/// `random_holdout` cohort (via `causal-engine`) with 5-fold cross-validated calibration metrics.
+/// Train an auto-calibrated L2-regularized Newton-Raphson logistic propensity model strictly from
+/// the mature `random_holdout` cohort (via `causal-engine`, 5-fold CV lambda grid + 1D Newton
+/// temperature scaling).
 pub fn train_hot_lead_model(
     now_ms: i64,
     visits: &[RecordVisit],
@@ -324,26 +323,33 @@ pub fn train_hot_lead_model(
         });
     }
 
-    // Joint L2-regularized Newton-Raphson MLE + 5-fold out-of-sample calibration metrics.
-    let trained = LogisticModel::train(n_features, &sparse_examples, HOT_LEAD_L2_LAMBDA, 80);
-    let calibration = cross_validate_logistic(n_features, &sparse_examples, HOT_LEAD_L2_LAMBDA, 5);
+    // Auto-calibrated L2 logistic MLE (5-fold CV lambda grid + 1D Newton temperature scaling).
+    let calibrated = LogisticModel::train_auto_calibrated(n_features, &sparse_examples, 80);
+    let temperature = if calibrated.temperature.is_finite() && calibrated.temperature > 0.0 {
+        calibrated.temperature.clamp(0.5, 2.5)
+    } else {
+        1.0
+    };
+    let trained = calibrated.model;
+    let calibration = calibrated.calibration;
+    let calibrated_intercept = trained.intercept / temperature;
 
     let mut quiz_weights = BTreeMap::new();
     for ((step, branch, opt_idx), (idx, label)) in quiz_feat_idx {
-        let w = trained.weights.get(idx).copied().unwrap_or(0.0);
+        let w = trained.weights.get(idx).copied().unwrap_or(0.0) / temperature;
         quiz_weights.insert((step, Cow::Borrowed(branch), opt_idx), (w, label));
     }
 
     let mut ad_source_weights = BTreeMap::new();
     for (src, idx) in src_feat_idx {
-        let w = trained.weights.get(idx).copied().unwrap_or(0.0);
+        let w = trained.weights.get(idx).copied().unwrap_or(0.0) / temperature;
         let label = friendly_source_label(src.as_ref());
         ad_source_weights.insert(src.into_owned(), (w, label));
     }
 
     let mut discount_weights = BTreeMap::new();
     for (d, idx) in disc_feat_idx {
-        let w = trained.weights.get(idx).copied().unwrap_or(0.0);
+        let w = trained.weights.get(idx).copied().unwrap_or(0.0) / temperature;
         discount_weights.insert(d, w);
     }
 
@@ -403,7 +409,7 @@ pub fn train_hot_lead_model(
     HotLeadModel {
         trained_sample_n: n_total,
         base_rate,
-        calibrated_intercept: trained.intercept,
+        calibrated_intercept,
         calibration,
         quiz_weights,
         ad_source_weights,
@@ -1025,5 +1031,68 @@ mod tests {
             assert!(first.buy_probability < second.buy_probability);
             assert!(first.expected_ltv_cents > second.expected_ltv_cents);
         }
+    }
+
+    #[test]
+    fn train_hot_lead_model_applies_auto_calibrated_temperature_scaling() {
+        let mature_ts = TEST_NOW_MS - SEVEN_DAYS_MS - 3_600_000;
+        let mut visits = Vec::with_capacity(60);
+        let mut offers = Vec::with_capacity(60);
+        let mut orders = Vec::new();
+
+        for i in 0..60_usize {
+            let id = format!("cal-{i}");
+            let pid = format!("p-cal-{i}");
+            let is_high_intent = i % 2 == 0;
+            let src = if is_high_intent { "google" } else { "tiktok" };
+            visits.push(mk_test_visit(&id, src));
+
+            let mut offer = mk_test_offer(&id, &pid, 600, true, false);
+            offer.offered_at = mature_ts;
+            offer.answers.insert(0, 0);
+            offer.answers.insert(6, if is_high_intent { 0 } else { 3 });
+            offers.push(offer);
+
+            let converted = if is_high_intent {
+                i % 10 != 0
+            } else {
+                i % 20 == 1
+            };
+            if converted {
+                orders.push(RecordOrder {
+                    order_id: format!("ord-{id}"),
+                    offer_id: id.clone(),
+                    person_id: pid,
+                    visit_id: format!("vis-{id}"),
+                    offer_code: format!("CODE-{id}"),
+                    list_price_cents: 2500,
+                    discount_cents: 600,
+                    net_paid_cents: 1900,
+                    cogs_cents: ESTIMATED_COGS_CENTS,
+                    ordered_at: mature_ts + 1_800_000,
+                    advisor_call_booked: false,
+                    system_ordered: false,
+                    system_revenue_cents: 0,
+                    is_synthetic: false,
+                });
+            }
+        }
+
+        let model = train_hot_lead_model(TEST_NOW_MS, &visits, &offers, &orders);
+        assert_eq!(model.trained_sample_n, 60);
+        assert_eq!(model.calibration.method, "l2_logistic_cv5_temp");
+        assert!(model.calibrated_intercept.is_finite());
+        assert!(model.calibration.roc_auc > 0.75);
+        assert!(model.calibration.brier_score.is_finite() && model.calibration.ece.is_finite());
+
+        let mut high_ans = BTreeMap::new();
+        high_ans.insert(0, 0);
+        high_ans.insert(6, 0);
+        let mut low_ans = BTreeMap::new();
+        low_ans.insert(0, 0);
+        low_ans.insert(6, 3);
+        let p_high = model.quiz_only_propensity(&high_ans);
+        let p_low = model.quiz_only_propensity(&low_ans);
+        assert!(p_high.is_finite() && p_low.is_finite() && p_high > p_low + 0.30);
     }
 }

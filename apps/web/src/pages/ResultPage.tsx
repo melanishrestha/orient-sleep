@@ -119,6 +119,19 @@ function loadStoredBranchKey(): string | null {
   }
 }
 
+function hasStoredOffer(): boolean {
+  try {
+    const raw = sessionStorage.getItem(STORAGE_KEYS.offer);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { code?: unknown } | null;
+    return Boolean(
+      parsed && typeof parsed.code === 'string' && parsed.code.trim().length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
 function extractOfferFromResponse(
   raw: ClaimApiResponse,
   email: string
@@ -154,6 +167,7 @@ export function ResultPage() {
     loadStoredAnswers
   );
   const [branchKey, setBranchKey] = useState<string | null>(loadStoredBranchKey);
+  const [hasClaimedOffer, setHasClaimedOffer] = useState<boolean>(hasStoredOffer);
   const [loadingBrief, setLoadingBrief] = useState(false);
   const [briefError, setBriefError] = useState<string | null>(null);
 
@@ -246,11 +260,17 @@ export function ResultPage() {
   }, [turnstileSiteKey, brief]);
 
   useEffect(() => {
-    if (brief) return;
+    const storedBrief = loadStoredBrief();
+    if (storedBrief) return;
+
     const attemptId = sessionStorage.getItem(STORAGE_KEYS.attemptId);
-    if (!attemptId) return;
+    if (!attemptId) {
+      setBrief(null);
+      return;
+    }
 
     let cancelled = false;
+    setBrief(null);
     setLoadingBrief(true);
     setBriefError(null);
 
@@ -261,7 +281,7 @@ export function ResultPage() {
     })
       .then(async (res) => {
         if (!res.ok) {
-          throw new Error(`Could not load your Sleep Brief (${res.status})`);
+          throw new Error(`Could not load your sleep profile (${res.status})`);
         }
         const data = (await res.json()) as SleepBrief | QuizResultResponse;
         let resolvedBrief: SleepBrief;
@@ -281,25 +301,38 @@ export function ResultPage() {
         }
 
         if (!cancelled) {
+          try {
+            sessionStorage.setItem(
+              STORAGE_KEYS.brief,
+              JSON.stringify(resolvedBrief)
+            );
+            if (resolvedAnswers) {
+              sessionStorage.setItem(
+                STORAGE_KEYS.answers,
+                JSON.stringify(resolvedAnswers)
+              );
+            }
+            if (resolvedBranchKey) {
+              sessionStorage.setItem(STORAGE_KEYS.branchKey, resolvedBranchKey);
+            }
+          } catch {
+            // ignore storage quota restrictions
+          }
           setBrief(resolvedBrief);
-          sessionStorage.setItem(STORAGE_KEYS.brief, JSON.stringify(resolvedBrief));
           if (resolvedAnswers) {
             setAnswers(resolvedAnswers);
-            sessionStorage.setItem(
-              STORAGE_KEYS.answers,
-              JSON.stringify(resolvedAnswers)
-            );
           }
           if (resolvedBranchKey) {
             setBranchKey(resolvedBranchKey);
-            sessionStorage.setItem(STORAGE_KEYS.branchKey, resolvedBranchKey);
           }
         }
       })
       .catch((err) => {
         if (!cancelled) {
           setBriefError(
-            err instanceof Error ? err.message : 'Unable to recover your Sleep Brief.'
+            err instanceof Error
+              ? err.message
+              : 'Unable to recover your sleep profile.'
           );
         }
       })
@@ -310,7 +343,7 @@ export function ResultPage() {
     return () => {
       cancelled = true;
     };
-  }, [brief]);
+  }, []);
 
   const trimmedEmail = email.trim();
   const isEmailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail);
@@ -378,6 +411,7 @@ export function ResultPage() {
 
       sessionStorage.setItem(STORAGE_KEYS.email, trimmed);
       sessionStorage.setItem(STORAGE_KEYS.offer, JSON.stringify(storedOffer));
+      setHasClaimedOffer(true);
 
       navigate('/offer');
     } catch (err) {
@@ -399,9 +433,15 @@ export function ResultPage() {
             <span className="os-brand-sep" aria-hidden="true"> · </span>
             <span className="os-brand-sub">Sleep Summary</span>
           </Link>
-          <Link to="/quiz" className="os-team-link">
-            Review Quiz
-          </Link>
+          {hasClaimedOffer ? (
+            <Link to="/offer" className="os-team-link">
+              View Code →
+            </Link>
+          ) : (
+            <Link to="/quiz?review=1" className="os-team-link">
+              Review Quiz
+            </Link>
+          )}
         </div>
       </header>
 

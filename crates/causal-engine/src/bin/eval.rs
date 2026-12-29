@@ -1,10 +1,9 @@
 //! Fast deterministic offline replay and autoresearch benchmark for causal-engine (Cosene METRIC format).
 
 use causal_engine::{
-    cross_validate_logistic, evaluate_policy_counterfactual, rank_probes_by_info_gain, sigmoid,
-    ActionProbs, ActionWeights, BanditArmSpec, ContextualBanditEngine, EngineObservation,
-    HeavyRankerScorer, LoggedBanditEvent, ProbeCandidate, ProbeOptionDist, SparseExample,
-    SrmPromotionGate,
+    evaluate_policy_counterfactual, rank_probes_by_info_gain, sigmoid, ActionProbs, ActionWeights,
+    BanditArmSpec, ContextualBanditEngine, EngineObservation, HeavyRankerScorer, LoggedBanditEvent,
+    LogisticModel, ProbeCandidate, ProbeOptionDist, SparseExample, SrmPromotionGate,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -161,7 +160,8 @@ fn main() {
         });
     }
 
-    let cv = cross_validate_logistic(8, &ml_examples, 1.5, 5);
+    let calibrated = LogisticModel::train_auto_calibrated(8, &ml_examples, 80);
+    let cv = calibrated.calibration;
     let ope = evaluate_policy_counterfactual(&logged, |ctx, arm| {
         let best_arm = match ctx {
             "sure_thing" | "browser" => 300,

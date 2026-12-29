@@ -188,7 +188,7 @@ class HttpClient:
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url.rstrip("/")
 
-    def request_timed(
+    def request_with_headers(
         self,
         method: str,
         path: str,
@@ -196,7 +196,7 @@ class HttpClient:
         headers: dict[str, str] | None = None,
         raw_body: str | bytes | None = None,
         timeout: float = 20.0,
-    ) -> tuple[int, object, float]:
+    ) -> tuple[int, object, dict[str, str], float]:
         hdrs = dict(headers or {})
         data: bytes | None = None
         if raw_body is not None:
@@ -221,17 +221,38 @@ class HttpClient:
             with urllib.request.urlopen(req_obj, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
+                resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
                 try:
-                    return resp.status, json.loads(raw), elapsed_ms
+                    return resp.status, json.loads(raw), resp_hdrs, elapsed_ms
                 except Exception:
-                    return resp.status, raw, elapsed_ms
+                    return resp.status, raw, resp_hdrs, elapsed_ms
         except urllib.error.HTTPError as err:
             raw = err.read().decode("utf-8", errors="replace")
             elapsed_ms = (time.monotonic() - t0) * 1000.0
+            resp_hdrs = {k.lower(): v for k, v in err.headers.items()} if err.headers else {}
             try:
-                return err.code, json.loads(raw), elapsed_ms
+                return err.code, json.loads(raw), resp_hdrs, elapsed_ms
             except Exception:
-                return err.code, raw, elapsed_ms
+                return err.code, raw, resp_hdrs, elapsed_ms
+
+    def request_timed(
+        self,
+        method: str,
+        path: str,
+        body: object = None,
+        headers: dict[str, str] | None = None,
+        raw_body: str | bytes | None = None,
+        timeout: float = 20.0,
+    ) -> tuple[int, object, float]:
+        st, payload, _, elapsed_ms = self.request_with_headers(
+            method,
+            path,
+            body=body,
+            headers=headers,
+            raw_body=raw_body,
+            timeout=timeout,
+        )
+        return st, payload, elapsed_ms
 
     def req(
         self,
@@ -683,10 +704,63 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             f"Expected warm /api/health median < 50.0ms, got median={health_ms:.1f}ms "
             f"(min={health_min_ms:.1f}ms, max={health_max_ms:.1f}ms; samples=[{samples_fmt}])"
         )
+        # Verify strict security headers on both SPA HTML (GET /) and API JSON (GET /api/health).
+        st_root, root_body, root_hdrs, _ = client.request_with_headers("GET", "/")
+        assert st_root == 200 and "Dual-Zone" not in str(root_body) and "50°F" not in str(root_body), (
+            f"GET / failed or leaked legacy copy: status={st_root}"
+        )
+        st_h_hdr, _, api_hdrs, _ = client.request_with_headers("GET", "/api/health")
+        assert st_h_hdr == 200
+        for label, hmap, expected_csp_token in (
+            ("GET /", root_hdrs, "default-src 'self'"),
+            ("GET /api/health", api_hdrs, "default-src 'none'"),
+        ):
+            csp = hmap.get("content-security-policy", "")
+            assert expected_csp_token in csp and "frame-ancestors 'none'" in csp, (
+                f"{label} missing expected Content-Security-Policy ({expected_csp_token!r}): {csp!r}"
+            )
+            assert hmap.get("x-content-type-options", "").lower() == "nosniff", (
+                f"{label} missing X-Content-Type-Options: nosniff ({hmap.get('x-content-type-options')!r})"
+            )
+            assert hmap.get("x-frame-options", "").upper() == "DENY", (
+                f"{label} missing X-Frame-Options: DENY ({hmap.get('x-frame-options')!r})"
+            )
+            assert hmap.get("referrer-policy", "").lower() == "strict-origin-when-cross-origin", (
+                f"{label} missing Referrer-Policy ({hmap.get('referrer-policy')!r})"
+            )
+            assert "camera=()" in hmap.get("permissions-policy", ""), (
+                f"{label} missing Permissions-Policy ({hmap.get('permissions-policy')!r})"
+            )
+
+        st_schema, schema = client.req("GET", "/api/quiz/schema")
+        assert (
+            st_schema == 200
+            and isinstance(schema, dict)
+            and schema.get("total_steps") == 7
+            and schema.get("list_price_cents") == 2500
+            and schema.get("discount_tiers_cents") == [300, 600, 1000]
+            and isinstance(schema.get("q2_branches"), dict)
+            and len(schema["q2_branches"]) == 4
+            and isinstance(schema.get("shared_questions"), list)
+            and len(schema["shared_questions"]) == 5
+        ), f"Unexpected /api/quiz/schema payload: {st_schema} {schema}"
+
+        st_cfg, cfg = client.req("GET", "/api/config")
+        assert (
+            st_cfg == 200
+            and isinstance(cfg, dict)
+            and cfg.get("list_price_cents") == 2500
+            and cfg.get("discount_tiers_cents") == [300, 600, 1000]
+            and cfg.get("checkout_mode") == "stripe-test"
+            and cfg.get("team_key_required") is True
+            and cfg.get("email_live") is False
+            and cfg.get("ai_live") is False
+        ), f"Unexpected /api/config payload: {st_cfg} {cfg}"
+
         print(
             f"  [OK 3.2] /api/health healthy (5 warm keep-alive calls: "
-            f"min={health_min_ms:.1f}ms, median={health_ms:.1f}ms <50ms, max={health_max_ms:.1f}ms; "
-            f"stripe-test, team_protected=True)"
+            f"min={health_min_ms:.1f}ms, median={health_ms:.1f}ms <50ms, max={health_max_ms:.1f}ms), "
+            f"CSP/security headers (GET / & API), /api/quiz/schema & /api/config OK"
         )
 
         # 3.3 Fail-closed TEAM_KEY matrix across ALL team routes (missing auth + wrong Bearer -> 401).
@@ -716,7 +790,10 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         assert len(syn1["intent_leaderboard"]) == 40, (
             f"Expected 40 intent_leaderboard rows, got {len(syn1['intent_leaderboard'])}"
         )
-        assert syn1["model_calibration"]["roc_auc"] > 0.55 and syn1["model_calibration"]["method"] == "l2_logistic_cv5"
+        assert (
+            syn1["model_calibration"]["roc_auc"] > 0.55
+            and syn1["model_calibration"]["method"] == "l2_logistic_cv5_temp"
+        ), f"Expected auto-calibrated l2_logistic_cv5_temp with AUC > 0.55, got: {syn1['model_calibration']}"
 
         ad_rows = syn1.get("ad_attribution")
         assert isinstance(ad_rows, list) and len(ad_rows) >= 6, f"Expected >=6 ad_attribution rows: {ad_rows}"
@@ -923,14 +1000,57 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
                 body={"attempt_id": att1, "step_index": step, "answer_index": 0},
             )[0] == 200
 
-        st, brief = client.req("POST", "/api/quiz/result", body={"attempt_id": att1})
-        assert st == 200 and isinstance(brief, dict), f"/api/quiz/result failed: {st} {brief}"
-        assert brief.get("branch_key") == "wake_3am" and brief["brief"]["headline"]
-        assert isinstance(brief.get("answers"), dict) and len(brief["answers"]) == 7, (
-            f"Expected all 7 answers in /api/quiz/result payload, got: {brief.get('answers')}"
+        st, brief0 = client.req("POST", "/api/quiz/result", body={"attempt_id": att1})
+        assert st == 200 and isinstance(brief0, dict), f"/api/quiz/result failed: {st} {brief0}"
+        assert brief0.get("cached") is False and brief0.get("branch_key") == "wake_3am" and brief0["brief"]["headline"]
+        assert isinstance(brief0.get("answers"), dict) and len(brief0["answers"]) == 7 and brief0["answers"].get("6") == 0, (
+            f"Expected all 7 answers with Q7=0 in initial /api/quiz/result payload, got: {brief0.get('answers')}"
         )
 
-        # Onboarding micro-telemetry: adversarial rejection + valid real-visitor recording.
+        # Post-result answer edit must invalidate v2_ai_results (cached=False + updated answer).
+        assert client.req(
+            "POST",
+            "/api/quiz/answer",
+            body={"attempt_id": att1, "step_index": 6, "answer_index": 2},
+        )[0] == 200
+        st, brief_edit = client.req("POST", "/api/quiz/result", body={"attempt_id": att1})
+        assert (
+            st == 200
+            and isinstance(brief_edit, dict)
+            and brief_edit.get("cached") is False
+            and isinstance(brief_edit.get("answers"), dict)
+            and brief_edit["answers"].get("6") == 2
+        ), f"Post-result Q7 edit must regenerate uncached brief with Q7=2: {st} {brief_edit}"
+
+        # Immediate repeat without answer change hits cache (cached=True).
+        st, brief_cached = client.req("POST", "/api/quiz/result", body={"attempt_id": att1})
+        assert st == 200 and isinstance(brief_cached, dict) and brief_cached.get("cached") is True, (
+            f"Repeat /api/quiz/result without edits should return cached=True: {st} {brief_cached}"
+        )
+
+        # Changing Q1 branch post-result clears Q2 -> /api/quiz/result must return 400 until Q2 is re-answered.
+        st, sw_post = client.req("POST", "/api/quiz/answer", body={"attempt_id": att1, "step_index": 0, "answer_index": 2})
+        assert st == 200 and isinstance(sw_post, dict) and sw_post.get("branch_key") == "sleep_onset"
+        assert client.req("POST", "/api/quiz/result", body={"attempt_id": att1})[0] == 400, (
+            "Q1 branch-switch post-result clears Q2 and must reject /api/quiz/result with 400 until Q2 is answered"
+        )
+
+        # Switch back to wake_3am + re-answer Q2 -> regenerates fresh uncached brief with all 7 answers.
+        st, sw_back = client.req("POST", "/api/quiz/answer", body={"attempt_id": att1, "step_index": 0, "answer_index": 1})
+        assert st == 200 and isinstance(sw_back, dict) and sw_back.get("branch_key") == "wake_3am"
+        assert client.req("POST", "/api/quiz/answer", body={"attempt_id": att1, "step_index": 1, "answer_index": 0})[0] == 200
+        st, brief = client.req("POST", "/api/quiz/result", body={"attempt_id": att1})
+        assert st == 200 and isinstance(brief, dict), f"Post-rebranch /api/quiz/result failed: {st} {brief}"
+        assert (
+            brief.get("cached") is False
+            and brief.get("branch_key") == "wake_3am"
+            and brief["brief"]["headline"]
+            and isinstance(brief.get("answers"), dict)
+            and len(brief["answers"]) == 7
+            and brief["answers"].get("6") == 2
+        ), f"Unexpected post-rebranch /api/quiz/result payload: {brief}"
+
+        # Onboarding micro-telemetry: adversarial rejection + null/null no-op + flush + tap cap + dedupe.
         assert client.req(
             "POST",
             "/api/event",
@@ -957,19 +1077,67 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             },
         )[0] == 400, "POST /api/event meta string >120 chars must return 400"
 
-        st_hm, ev_hm = client.req(
+        st_null, ev_null = client.req(
+            "POST",
+            "/api/event",
+            body={"visitor_id": None, "attempt_id": None, "event_type": "preview_pattern_tapped"},
+        )
+        assert (
+            st_null == 200
+            and isinstance(ev_null, dict)
+            and ev_null.get("ok") is True
+            and ev_null.get("recorded") is False
+        ), f"POST /api/event with null/null visitor must gracefully return recorded=False: {st_null} {ev_null}"
+
+        st_prev, ev_prev = client.req(
+            "POST",
+            "/api/event",
+            body={
+                "visitor_id": v1["visitor_id"],
+                "attempt_id": att1,
+                "event_type": "preview_pattern_tapped",
+                "meta": {"pattern": "rem_3am"},
+            },
+        )
+        assert (
+            st_prev == 200
+            and isinstance(ev_prev, dict)
+            and ev_prev.get("ok") is True
+            and ev_prev.get("recorded") is True
+        ), f"Valid preview_pattern_tapped event failed: {st_prev} {ev_prev}"
+
+        # Interactive tap cap: first 10 result_heatmap_tapped calls record, 11th caps cleanly (recorded=False).
+        for tap_idx in range(10):
+            st_hm, ev_hm = client.req(
+                "POST",
+                "/api/event",
+                body={
+                    "visitor_id": v1["visitor_id"],
+                    "attempt_id": att1,
+                    "event_type": "result_heatmap_tapped",
+                    "meta": {"slot": tap_idx},
+                },
+            )
+            assert st_hm == 200 and isinstance(ev_hm, dict) and ev_hm.get("ok") is True and ev_hm.get("recorded") is True, (
+                f"Valid result_heatmap_tapped #{tap_idx + 1} failed: {st_hm} {ev_hm}"
+            )
+        st_hm11, ev_hm11 = client.req(
             "POST",
             "/api/event",
             body={
                 "visitor_id": v1["visitor_id"],
                 "attempt_id": att1,
                 "event_type": "result_heatmap_tapped",
-                "meta": {"slot": 5},
+                "meta": {"slot": 10},
             },
         )
-        assert st_hm == 200 and isinstance(ev_hm, dict) and ev_hm.get("ok") is True and ev_hm.get("recorded") is True, (
-            f"Valid result_heatmap_tapped event failed: {st_hm} {ev_hm}"
-        )
+        assert (
+            st_hm11 == 200
+            and isinstance(ev_hm11, dict)
+            and ev_hm11.get("ok") is True
+            and ev_hm11.get("recorded") is False
+        ), f"11th result_heatmap_tapped for same visitor must cap (recorded=False): {st_hm11} {ev_hm11}"
+
         st_sh, ev_sh = client.req(
             "POST",
             "/api/event",
@@ -1279,8 +1447,26 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             f"Expected neutralized campaign starting with \"'=\", got {alice_csv.get('campaign')!r}"
         )
 
+        st, vis_exp_json = client.req("GET", "/api/team/export?scope=real&dataset=visitors&format=json", headers=hdr)
+        assert (
+            st == 200
+            and isinstance(vis_exp_json, dict)
+            and isinstance(vis_exp_json.get("matches"), list)
+            and len(vis_exp_json["matches"]) == len(dict_rows)
+        ), f"Real visitors export JSON/CSV row count mismatch: json={vis_exp_json}, csv_rows={len(dict_rows)}"
+
         st, csv_intent = client.req("GET", "/api/team/export?scope=synthetic&dataset=intent&format=csv", headers=hdr)
-        assert st == 200 and "deconfounded_rate" in str(csv_intent)
+        assert st == 200 and isinstance(csv_intent, str) and "deconfounded_rate" in csv_intent
+        csv_intent_rows = list(csv.DictReader(io.StringIO(csv_intent)))
+        st, json_intent = client.req("GET", "/api/team/export?scope=synthetic&dataset=intent&format=json", headers=hdr)
+        assert (
+            st == 200
+            and isinstance(json_intent, dict)
+            and json_intent.get("scope") == "synthetic"
+            and isinstance(json_intent.get("intent_leaderboard"), list)
+            and len(json_intent["intent_leaderboard"]) == 40
+            and len(csv_intent_rows) == 40
+        ), f"Synthetic intent export JSON/CSV parity failed (csv={len(csv_intent_rows)}, json={st})"
 
         st, real_rep = client.req("GET", "/api/team/report?scope=real", headers=hdr)
         assert st == 200 and isinstance(real_rep, dict), f"Real report failed: {st} {real_rep}"
@@ -1299,6 +1485,8 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and real_onb["partner_shares_count"] == 1
             and isinstance(real_onb.get("heatmap_interactions_count"), int)
             and real_onb["heatmap_interactions_count"] == 1
+            and isinstance(real_onb.get("preview_taps_count"), int)
+            and real_onb["preview_taps_count"] == 1
             and isinstance(real_onb.get("plain_english_headline"), str)
             and bool(real_onb["plain_english_headline"].strip())
             and isinstance(real_onb.get("biggest_macro_leak_label"), str)
@@ -1336,9 +1524,11 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             for ev in real_xr.get("events", [])
             if isinstance(ev, dict)
         }
-        assert "result_heatmap_tapped" in xray_event_types and "partner_link_shared" in xray_event_types, (
-            f"Real Visitor X-Ray timeline missing onboarding events: {sorted(str(x) for x in xray_event_types)}"
-        )
+        assert (
+            "preview_pattern_tapped" in xray_event_types
+            and "result_heatmap_tapped" in xray_event_types
+            and "partner_link_shared" in xray_event_types
+        ), f"Real Visitor X-Ray timeline missing onboarding events: {sorted(str(x) for x in xray_event_types)}"
 
         unsub_tok = str(c1["unsubscribe_token"])
         unsub_path = f"/api/unsubscribe/{urllib.parse.quote(unsub_tok, safe='')}"
@@ -1525,7 +1715,20 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and rem_b_after.get("sent") == 0
             and rem_b_after.get("preview") == 0
         ), f"Bounced lead must stay suppressed on subsequent reminder trigger: {st} {rem_b_after}"
-        print("  [OK 3.9] Reminder trigger (0 redeemed/unsub, 1->0 idempotent) + Resend Svix HMAC (401x4, delivered/bounced auto-suppress) OK")
+
+        # Synthetic simulation step (run after warm-cache SLAs) must increment cohort visitor count cleanly.
+        base_syn_visits = int(syn1["kpis"]["total_visits"])
+        st, sim_rep = client.req("POST", "/api/team/simulate-step", body={}, headers=hdr)
+        assert (
+            st == 200
+            and isinstance(sim_rep, dict)
+            and sim_rep.get("scope") == "synthetic"
+            and int(sim_rep.get("kpis", {}).get("total_visits", 0)) > base_syn_visits
+        ), f"POST /api/team/simulate-step did not increment synthetic visits ({base_syn_visits}): {st} {sim_rep}"
+        print(
+            f"  [OK 3.9] Reminder trigger (0 redeemed/unsub, 1->0 idempotent) + Resend Svix HMAC "
+            f"(401x4, delivered/bounced auto-suppress) + simulate-step ({base_syn_visits}->{sim_rep['kpis']['total_visits']}) OK"
+        )
 
         metrics["gate3_health_ms"] = round(health_ms, 2)
         metrics["gate3_synthetic_cold_ms"] = round(cold_ms, 2)
