@@ -351,15 +351,19 @@ try {
 
   // Screen: one bad line and the whole reply gives way to the rules, unchanged. These need the usual simulated items.
   const LIFT = "smart_pricing_vs_random";
-  const [seen, wants, worst_channel, unsure] = [
-    sim.working.find((i) => i.claim_key === "answer_predicts_buying"), sim.working.find((i) => i.claim_key === "needs_big_discount"),
+  const [seen, worst_channel, unsure] = [
+    sim.working.find((i) => i.claim_key === "answer_predicts_buying"),
     sim.not_working.find((i) => i.claim_key === "channel_value"), sim.uncertain.find((i) => i.claim_key === "answer_predicts_buying"),
   ];
-  // The simulation moves with the date, so the pricing line is pinned to a clear win here.
+  // The simulation moves with the date, so the pricing line is pinned to a clear win here, and the
+  // answer most moved by a bigger discount is pinned as needing one.
   const pinned = change((rep) => {
     for (const tier of rep.bandit_comparison.price_tiers) tier.bandit_orders_7d = Math.round(tier.bandit_orders_7d * 1.2);
+    const moved = rep.proof.discount_response.filter((row) => row.result).sort((a, b) => b.result.uplift_pp - a.result.uplift_pp)[0];
+    moved.result.need = "needs_discount";
   });
   const base = (await verdict("report for the wording checks", "synthetic", rulesOnly, "rules", pinned)).v;
+  const wants = base.working.find((i) => i.claim_key === "needs_big_discount");
   assert.ok(seen && wants && worst_channel && base.working.some((i) => i.id === LIFT));
   const lift = base.working.find((i) => i.id === LIFT).value_text;
   const answered = `People who answer "${seen.subject}"`;
