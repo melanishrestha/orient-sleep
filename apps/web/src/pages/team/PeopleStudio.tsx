@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import type {
   CalibrationMetrics,
   HotLeadRow,
@@ -28,10 +29,9 @@ interface Props {
   onSendReminder: (email: string) => void;
 }
 
-const fmtInt = (n: number) => Math.round(Number.isFinite(n) ? n : 0).toLocaleString('en-US');
-const fmtPct = (v: number) => `${((Number.isFinite(v) ? v : 0) * 100).toFixed(1)}%`;
+const fmtInt = (n: number) => n.toLocaleString('en-US');
 const fmtUsd = (cents: number) =>
-  `$${(Math.abs(Number.isFinite(cents) ? cents : 0) / 100).toLocaleString('en-US', {
+  `$${(cents / 100).toLocaleString('en-US', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
@@ -46,7 +46,11 @@ function formatEventDetail(detail: Record<string, unknown>): string {
     if (k === 'synthetic' || v === null || v === undefined || v === '') continue;
     parts.push(`${k}: ${String(v)}`);
   }
-  return parts.length > 0 ? parts.slice(0, 4).join(' · ') : '—';
+  return parts.slice(0, 4).join(' · ');
+}
+
+function FakeBadge() {
+  return <span className="ci-pill ci-pill-amber">FAKE</span>;
 }
 
 export function PeopleStudio({
@@ -59,7 +63,7 @@ export function PeopleStudio({
   onSearchChange,
   selectedEmail,
   onSelectEmail,
-  xray,
+  xray: detail,
   xrayLoading,
   xrayError,
   onRetryXray,
@@ -71,6 +75,56 @@ export function PeopleStudio({
   const [listMode, setListMode] = useState<'leads' | 'all'>(() =>
     searchQ.trim().length > 0 ? 'all' : hotLeads.length > 0 ? 'leads' : 'all'
   );
+
+  const [params, setParams] = useSearchParams();
+  const previousScope = useRef(scope);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const activeRow = useRef<HTMLButtonElement>(null);
+  const backButton = useRef<HTMLButtonElement>(null);
+  const simulated = scope === 'synthetic';
+  const trained = calibration?.method.startsWith('l2_logistic_cv');
+  const fmtPct = (v: number) => `${(v * 100).toFixed(trained ? 1 : 0)}%`;
+  const people = listMode === 'leads' ? hotLeads : visitors;
+  const xray =
+    detail?.scope === scope && detail.is_synthetic === simulated && detail.email === selectedEmail?.toLowerCase()
+      ? detail
+      : null;
+
+  useEffect(() => {
+    if (!params.has('email')) return;
+    const next = new URLSearchParams(params);
+    next.delete('email');
+    next.set('tab', 'people');
+    next.set('scope', scope);
+    setParams(next, { replace: true });
+  }, [params, scope, setParams]);
+
+  useLayoutEffect(() => {
+    if (previousScope.current !== scope) {
+      previousScope.current = scope;
+      onSearchChange('');
+    }
+  }, [scope, onSearchChange]);
+
+  useEffect(() => {
+    if (people[0] && !people.some((person) => person.email === selectedEmail)) {
+      onSelectEmail(people[0].email);
+    }
+  }, [people, selectedEmail, onSelectEmail]);
+
+  function selectPerson(email: string) {
+    onSelectEmail(email);
+    if (backButton.current?.offsetHeight) {
+      backButton.current.focus({ preventScroll: true });
+      backButton.current.scrollIntoView({ block: 'start' });
+    }
+  }
+
+  function backToList() {
+    const row = activeRow.current ?? searchInput.current;
+    row?.focus({ preventScroll: true });
+    row?.scrollIntoView({ block: 'center' });
+  }
 
   const resolveAnswerLabel = (step: number, idx: number, branchKey: string | null) => {
     if (!schema) return { title: `Question ${step + 1}`, answer: `Option ${idx + 1}` };
@@ -85,7 +139,6 @@ export function PeopleStudio({
   };
 
   const selectedLead = xray ? hotLeads.find((l) => l.email === xray.email) ?? null : null;
-  const isSyntheticXray = Boolean(xray && (scope === 'synthetic' || xray.is_synthetic));
   const hasReminderJob = Boolean(
     xray?.email_jobs.some((j) => j.job_type === 'reminder_48h' && j.status !== 'failed')
   );
@@ -112,15 +165,23 @@ export function PeopleStudio({
   );
 
   return (
-    <section className="ci-people-grid">
-      {/* Left Master List: Hot Leads & All Visitors */}
+    <section
+      className="ci-people-grid"
+      onCopy={(event) => {
+        if (!simulated) return;
+        const text = window.getSelection()?.toString();
+        if (!text || text.includes('FAKE')) return;
+        if (event.target === searchInput.current && !text.includes('@')) return;
+        event.clipboardData.setData('text/plain', `FAKE · ${text}`);
+        event.preventDefault();
+      }}
+    >
       <aside className="ci-card ci-people-rail">
         <div className="ci-people-head">
-          <div className="ci-seg ci-seg-full" role="tablist" aria-label="People list mode">
+          <div className="ci-seg ci-seg-full" role="group" aria-label="People list mode">
             <button
               type="button"
-              role="tab"
-              aria-selected={listMode === 'leads'}
+              aria-pressed={listMode === 'leads'}
               className="ci-seg-btn"
               data-active={listMode === 'leads'}
               onClick={() => setListMode('leads')}
@@ -129,37 +190,56 @@ export function PeopleStudio({
             </button>
             <button
               type="button"
-              role="tab"
-              aria-selected={listMode === 'all'}
+              aria-pressed={listMode === 'all'}
               className="ci-seg-btn"
               data-active={listMode === 'all'}
               onClick={() => setListMode('all')}
             >
-              All Visitors <span className="ci-inline-badge">{fmtInt(visitorsTotal)}</span>
+              {searchQ.trim() ? 'Matches' : 'All Claimants'}
+              <span className="ci-inline-badge">
+                {visitors.length < visitorsTotal && `${fmtInt(visitors.length)} / `}
+                {fmtInt(visitorsTotal)}
+              </span>
             </button>
           </div>
 
           {listMode === 'all' ? (
-            <input
-              type="search"
-              className="ci-input"
-              style={{ width: '100%' }}
-              placeholder="Search email, code, or source…"
-              value={searchQ}
-              onChange={(e) => onSearchChange(e.target.value)}
-            />
+            <div className="ci-people-search">
+              <input
+                ref={searchInput}
+                type="search"
+                className="ci-input"
+                aria-label="Search email, code, or source"
+                placeholder="Search email, code, or source…"
+                autoComplete="off"
+                value={searchQ}
+                onChange={(e) => onSearchChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.preventDefault();
+                }}
+              />
+              {searchQ && (
+                <button
+                  type="button"
+                  className="ci-btn-silver"
+                  onClick={() => {
+                    onSearchChange('');
+                    searchInput.current?.focus();
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </div>
           ) : (
             calibration && (
               <div
                 className="ci-cal-strip mono"
-                style={{ flexWrap: 'wrap', gap: '2px 8px' }}
-                title="5-fold CV calibration of the base L2 logistic model (before live behavioral boosts)"
+                title={trained ? 'Calibration of the base L2 logistic model (before live behavioral boosts)' : undefined}
               >
+                <span>{trained ? 'L2 CV (base)' : 'Prior · untrained'}</span>
                 <span>
-                  {calibration.method.startsWith('l2_logistic_cv') ? 'L2 CV5 (base)' : 'Prior'}
-                </span>
-                <span>
-                  {calibration.method.startsWith('l2_logistic_cv')
+                  {trained
                     ? `AUC ${calibration.roc_auc.toFixed(3)} · Brier ${calibration.brier_score.toFixed(3)} · ECE ${calibration.ece.toFixed(3)}`
                     : `n=${calibration.sample_n}`}
                 </span>
@@ -174,7 +254,7 @@ export function PeopleStudio({
               <div className="ci-empty-state">
                 <p>No unpurchased 24h hot leads.</p>
                 <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setListMode('all')}>
-                  Browse All Visitors →
+                  Browse All Claimants →
                 </button>
               </div>
             ) : (
@@ -183,30 +263,28 @@ export function PeopleStudio({
                 return (
                   <button
                     key={lead.person_id}
+                    ref={active ? activeRow : null}
+                    aria-current={active}
                     type="button"
                     className="ci-person-row"
-                    data-active={active}
-                    onClick={() => onSelectEmail(lead.email)}
+                    onClick={() => selectPerson(lead.email)}
                   >
                     <div className="ci-person-top">
                       <span className="ci-person-rank mono">#{idx + 1}</span>
                       <strong className="ci-person-email">{lead.email}</strong>
-                      {(scope === 'synthetic' || lead.is_synthetic) && (
-                        <span className="ci-pill ci-pill-amber" title="Simulated synthetic visitor">
-                          FAKE
-                        </span>
-                      )}
-                      <span className="ci-prob-num mono">{fmtPct(lead.buy_probability)}</span>
+                      {(simulated || lead.is_synthetic) && <FakeBadge />}
+                      <span className="ci-prob-num mono">{!trained && 'Prior '}{fmtPct(lead.buy_probability)}</span>
                     </div>
                     <div className="ci-prob-track">
                       <div
                         className="ci-prob-fill"
-                        style={{ width: `${Math.min(100, Math.max(4, lead.buy_probability * 100))}%` }}
+                        style={{ width: `${lead.buy_probability * 100}%` }}
                       />
                     </div>
+                    <div className="ci-person-meta mono">{lead.source} · -{fmtUsd(lead.discount_cents)}</div>
                     <div className="ci-person-meta">
-                      <span className="mono">{lead.source} · -{fmtUsd(lead.discount_cents)}</span>
-                      <span className="mono">Est. {fmtUsd(lead.expected_test_margin_cents)}</span>
+                      <span>Est. margin after unsubscribe penalty</span>
+                      <span className="mono">{fmtUsd(lead.expected_test_margin_cents)}</span>
                     </div>
                     {lead.reasons[0] && (
                       <div className="ci-chips" style={{ marginTop: 4 }}>
@@ -222,23 +300,22 @@ export function PeopleStudio({
               })
             )
           ) : visitors.length === 0 ? (
-            <div className="ci-empty-state">No matching visitors ({fmtInt(visitorsTotal)} total).</div>
+            <div className="ci-empty-state" role="status">
+              {searchQ.trim() ? 'No matching claimants.' : 'No claimants.'}
+            </div>
           ) : (
             visitors.map((v) => (
               <button
                 key={v.person_id}
+                ref={selectedEmail === v.email ? activeRow : null}
+                aria-current={selectedEmail === v.email}
                 type="button"
                 className="ci-person-row"
-                data-active={selectedEmail === v.email}
-                onClick={() => onSelectEmail(v.email)}
+                onClick={() => selectPerson(v.email)}
               >
                 <div className="ci-person-top">
                   <strong className="ci-person-email">{v.email}</strong>
-                  {(scope === 'synthetic' || v.is_synthetic) && (
-                    <span className="ci-pill ci-pill-amber" title="Simulated synthetic visitor">
-                      FAKE
-                    </span>
-                  )}
+                  {(simulated || v.is_synthetic) && <FakeBadge />}
                   <span className={`ci-pill ${v.purchased ? 'ci-pill-green' : v.unsubscribed ? 'ci-pill-red' : 'ci-pill-neutral'}`}>
                     {v.purchased ? 'Paid' : v.unsubscribed ? 'Unsub' : `-$${v.discount_cents / 100}`}
                   </span>
@@ -253,20 +330,24 @@ export function PeopleStudio({
         </div>
       </aside>
 
-      {/* Right Detail Studio: Full Visitor X-Ray */}
       <div className="ci-xray-pane">
+        {people.length > 0 && (
+          <button ref={backButton} className="ci-btn-silver ci-people-back" type="button" onClick={backToList}>
+            ↑ Back to list
+          </button>
+        )}
         {xrayLoading ? (
           <div className="ci-card ci-empty-state">Loading complete visitor timeline…</div>
         ) : xrayError ? (
           <div className="ci-card ci-empty-state">
-            <span>Unable to load visitor X-Ray: {xrayError}</span>
+            <span>Unable to load visitor X-Ray.</span>
             <button type="button" className="ci-btn-silver ci-btn-xs" onClick={onRetryXray}>
               Retry
             </button>
           </div>
         ) : !xray ? (
           <div className="ci-card ci-empty-state">
-            Select any hot lead or visitor on the left to inspect their end-to-end journey from first ad click to order.
+            Select a hot lead or claimant.
           </div>
         ) : (
           <>
@@ -275,17 +356,13 @@ export function PeopleStudio({
                 <div style={{ minWidth: 0 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <h2 className="ci-xray-email">{xray.email}</h2>
-                    {isSyntheticXray && (
-                      <span className="ci-pill ci-pill-amber" title="Simulated synthetic visitor">
-                        FAKE
-                      </span>
-                    )}
+                    {simulated && <FakeBadge />}
                     <span className={`ci-pill ${xray.order ? 'ci-pill-green' : xray.unsubscribed_at ? 'ci-pill-red' : 'ci-pill-neutral'}`}>
                       {xray.order ? `Paid ${fmtUsd(xray.order.net_cents)}` : xray.unsubscribed_at ? 'Unsubscribed' : 'Unpurchased'}
                     </span>
                     {selectedLead && (
                       <span className="ci-pill ci-pill-blue mono">
-                        Buy Prob {fmtPct(selectedLead.buy_probability)}
+                        {trained ? 'Buy Prob' : 'Prior'} {fmtPct(selectedLead.buy_probability)}
                       </span>
                     )}
                   </div>
@@ -340,12 +417,12 @@ export function PeopleStudio({
             </article>
 
             {xray.ai_result && (
-              <article className="ci-card ci-brief-obsidian">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <article className="ci-card ci-card-head ci-brief-obsidian">
+                <div className="ci-brief-meta">
                   <span className="ci-obs-eyebrow">PERSONALIZED SLEEP BRIEF · {xray.ai_result.result_source.toUpperCase()}</span>
                   <span className="ci-obs-mono">{xray.ai_result.model_id}</span>
                 </div>
-                <h3 className="ci-obs-title">{xray.ai_result.headline}</h3>
+                <h3 className="ci-card-title">{xray.ai_result.headline}</h3>
                 <p className="ci-obs-body">{xray.ai_result.pattern_summary}</p>
               </article>
             )}
@@ -359,12 +436,12 @@ export function PeopleStudio({
                 {xray.branch_key && <span className="ci-pill ci-pill-blue mono">Q2: {xray.branch_key}</span>}
               </div>
               <div className="ci-table-wrap">
-                <table className="ci-table">
+                <table className="ci-table ci-quiz-table">
                   <thead>
                     <tr>
                       <th>Step</th>
                       <th>Selected Answer</th>
-                      <th className="ci-num" style={{ width: 140 }}>Latency</th>
+                      <th className="ci-num">Latency</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -400,13 +477,13 @@ export function PeopleStudio({
             <article className="ci-card">
               <div className="ci-card-head">
                 <div>
-                  <h3 className="ci-card-title">Delivery &amp; Event Timeline</h3>
+                  <h3 className="ci-card-title">Delivery &amp; Event Timeline {simulated && <FakeBadge />}</h3>
                   <p className="ci-card-sub">{xray.events.length} chronological events recorded for this person.</p>
                 </div>
               </div>
               {xray.email_jobs.length > 0 && (
-                <div className="ci-table-wrap" style={{ borderBottom: '1px solid rgba(15,23,42,0.06)' }}>
-                  <table className="ci-table">
+                <div className="ci-table-wrap">
+                  <table className="ci-table ci-jobs-table">
                     <thead>
                       <tr><th>Email Job</th><th>Status</th><th>Sent</th><th>Opened / Clicked</th></tr>
                     </thead>
@@ -420,8 +497,10 @@ export function PeopleStudio({
                             </span>
                             {j.last_error && <span className="ci-bad" style={{ marginLeft: 8, fontSize: 11 }}>{j.last_error}</span>}
                           </td>
-                          <td className="mono ci-muted">{fmtTime(j.sent_at)}</td>
-                          <td className="mono ci-muted">{j.opened_at ? 'Opened' : '—'} / {j.clicked_at ? 'Clicked' : '—'}</td>
+                          <td className="mono ci-muted"><span>Sent </span>{fmtTime(j.sent_at)}</td>
+                          <td className="mono ci-muted">
+                            {[j.opened_at && 'Opened', j.clicked_at && 'Clicked'].filter(Boolean).join(' / ') || '—'}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -429,16 +508,22 @@ export function PeopleStudio({
                 </div>
               )}
               <div className="ci-timeline">
-                {xray.events.map((ev) => (
-                  <div key={ev.id} className="ci-timeline-row">
-                    <span className="ci-tl-dot" aria-hidden="true" />
-                    <span className="mono ci-muted">{fmtTime(ev.occurred_at)}</span>
-                    <span className="mono ci-tl-type">{ev.event_type}</span>
-                    <span className="ci-muted ci-tl-detail">{formatEventDetail(ev.detail)}</span>
-                  </div>
-                ))}
+                {xray.events.map((ev) => {
+                  const detailText = formatEventDetail(ev.detail);
+                  return (
+                    <div key={ev.id} className="ci-timeline-row">
+                      <span className="ci-tl-dot" aria-hidden="true" />
+                      <span className="mono ci-muted">{fmtTime(ev.occurred_at)}</span>
+                      <span className="mono ci-tl-type">{ev.event_type}</span>
+                      {detailText && <span className="ci-muted ci-tl-detail">{detailText}</span>}
+                    </div>
+                  );
+                })}
               </div>
             </article>
+            <button className="ci-btn-silver ci-people-back" type="button" onClick={backToList}>
+              ↑ Back to list
+            </button>
           </>
         )}
       </div>
