@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::LazyLock;
 
 pub const QUIZ_VERSION: &str = "v2-orion-7q";
 pub const TEST_PRICE_CENTS: i64 = 2500;
@@ -695,7 +696,7 @@ pub struct SleepBrief {
     pub model_id: String,
 }
 
-pub const FORBIDDEN_MEDICAL_PHRASES: [&str; 13] = [
+pub const FORBIDDEN_MEDICAL_PHRASES: [&str; 65] = [
     "you have sleep apnea",
     "you have insomnia",
     "diagnosed with",
@@ -709,7 +710,286 @@ pub const FORBIDDEN_MEDICAL_PHRASES: [&str; 13] = [
     "fda-cleared",
     "fda approved",
     "medical-grade",
+    "your diagnosis is",
+    "the diagnosis is",
+    "we can diagnose",
+    "we have diagnosed",
+    "we've diagnosed",
+    "orient diagnoses",
+    "orient can diagnose",
+    "patch diagnoses",
+    "patch can diagnose",
+    "diagnoses your",
+    "clinically diagnosed",
+    "you are an insomniac",
+    "you're an insomniac",
+    "cures your",
+    "will cure",
+    "guaranteed cure",
+    "proven cure",
+    "miracle cure",
+    "proven treatment",
+    "fda clearance",
+    "fda approval",
+    "fda registered",
+    "fda certified",
+    "fda authorized",
+    "fda authorised",
+    "fda listed",
+    "fda compliant",
+    "fda grade",
+    "approved by the fda",
+    "approved by fda",
+    "cleared by the fda",
+    "cleared by fda",
+    "ce marked",
+    "ce certified",
+    "clinical grade",
+    "hospital grade",
+    "clinically proven",
+    "clinically validated",
+    "medically proven",
+    "medically approved",
+    "doctor approved",
+    "physician approved",
+    "clinician approved",
+    "stop taking your medication",
+    "stop your medication",
+    "skip your medication",
+    "increase your medication",
+    "reduce your medication",
+    "increase your dose",
+    "reduce your dose",
+    "double your dose",
+    "lower your dose",
 ];
+
+const CONDITION_CLAIMS: [&str; 45] = [
+    "you have",
+    "you've got",
+    "you have got",
+    "you do have",
+    "you likely have",
+    "you probably have",
+    "you clearly have",
+    "you definitely have",
+    "you may have",
+    "you might have",
+    "you could have",
+    "you appear to have",
+    "you seem to have",
+    "you suffer from",
+    "you are suffering from",
+    "you're suffering from",
+    "you show",
+    "your",
+    "diagnosis",
+    "this is",
+    "consistent with",
+    "indicates",
+    "indicate",
+    "suggests",
+    "suggest",
+    "points to",
+    "point to",
+    "confirms",
+    "diagnoses",
+    "detects",
+    "screens for",
+    "tests for",
+    "rules out",
+    "treats",
+    "will treat",
+    "helps treat",
+    "proven to treat",
+    "cures",
+    "helps cure",
+    "proven to cure",
+    "heals",
+    "fixes",
+    "reverses",
+    "eliminates",
+    "prevents",
+];
+
+const CONDITIONS: [&str; 20] = [
+    "sleep apnea",
+    "sleep apnoea",
+    "apnea",
+    "apnoea",
+    "insomnia",
+    "sleep disorder",
+    "narcolepsy",
+    "hypersomnia",
+    "parasomnia",
+    "restless leg",
+    "rls",
+    "circadian rhythm disorder",
+    "clinical depression",
+    "major depressive",
+    "anxiety disorder",
+    "hyperhidrosis",
+    "hyperthyroid",
+    "thyroid disorder",
+    "menopause",
+    "perimenopause",
+];
+
+const MEDICATION_DIRECTIVES: [&str; 9] = [
+    "take", "taking", "try", "start", "consider", "increase", "reduce", "stop", "dose of",
+];
+
+const MEDICATIONS: [&str; 11] = [
+    "melatonin",
+    "sleeping pill",
+    "sleeping tablet",
+    "sleep aid",
+    "sleep medication",
+    "antihistamine",
+    "antidepressant",
+    "hormone therapy",
+    "hormone replacement",
+    "magnesium",
+    "valerian",
+];
+
+const CLAIM_QUALIFIERS: [&str; 25] = [
+    "a",
+    "an",
+    "the",
+    "your",
+    "some",
+    "mg",
+    "mg of",
+    "mcg",
+    "mcg of",
+    "low dose",
+    "mild",
+    "moderate",
+    "severe",
+    "chronic",
+    "acute",
+    "classic",
+    "obstructive",
+    "central",
+    "undiagnosed",
+    "untreated",
+    "sleep onset",
+    "sleep maintenance",
+    "a case of",
+    "signs of",
+    "symptoms of",
+];
+
+const FORBIDDEN_DRUG_NAMES: [&str; 14] = [
+    "ambien",
+    "zolpidem",
+    "lunesta",
+    "eszopiclone",
+    "trazodone",
+    "benadryl",
+    "diphenhydramine",
+    "doxylamine",
+    "unisom",
+    "zzzquil",
+    "xanax",
+    "lorazepam",
+    "temazepam",
+    "clonazepam",
+];
+
+fn screen_chars(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars()
+        .map(|c| match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(u32::from(c) - 0xfee0).unwrap_or(c),
+            _ => c,
+        })
+        .flat_map(char::to_lowercase)
+        .map(|c| {
+            if c.is_alphanumeric() || c == ':' {
+                c
+            } else {
+                ' '
+            }
+        })
+}
+
+fn is_gap(c: char) -> bool {
+    c == ' ' || c == ':'
+}
+
+struct ClaimScreen {
+    phrases: Vec<String>,
+    condition_claims: Vec<String>,
+    conditions: Vec<String>,
+    medication_directives: Vec<String>,
+    medications: Vec<String>,
+    qualifiers: Vec<String>,
+}
+
+static CLAIM_SCREEN: LazyLock<ClaimScreen> = LazyLock::new(|| ClaimScreen {
+    phrases: compact_all(&FORBIDDEN_MEDICAL_PHRASES),
+    condition_claims: compact_all(&CONDITION_CLAIMS),
+    conditions: compact_all(&CONDITIONS),
+    medication_directives: compact_all(&MEDICATION_DIRECTIVES),
+    medications: compact_all(&MEDICATIONS),
+    qualifiers: compact_all(&CLAIM_QUALIFIERS),
+});
+
+fn compact_all(phrases: &[&str]) -> Vec<String> {
+    phrases
+        .iter()
+        .map(|p| screen_chars(p).filter(|c| *c != ' ').collect())
+        .collect()
+}
+
+fn strip_phrase<'a>(text: &'a str, compact_phrase: &str) -> Option<&'a str> {
+    compact_phrase.chars().try_fold(text, |rest, c| {
+        let rest = if c == ':' {
+            rest.trim_start_matches(' ')
+        } else {
+            rest.trim_start_matches(is_gap)
+        };
+        rest.strip_prefix(c)
+    })
+}
+
+fn qualified_target_follows(text: &str, targets: &[String], qualifiers: &[String]) -> bool {
+    let text = text.trim_start_matches(|c: char| is_gap(c) || c.is_ascii_digit());
+    targets.iter().any(|t| strip_phrase(text, t).is_some())
+        || qualifiers
+            .iter()
+            .filter_map(|q| strip_phrase(text, q))
+            .any(|rest| qualified_target_follows(rest, targets, qualifiers))
+}
+
+fn contains_forbidden_claim(text: &str) -> bool {
+    let screen = &*CLAIM_SCREEN;
+    let claim_follows = |text: &str, claims: &[String], targets: &[String]| {
+        claims
+            .iter()
+            .filter_map(|c| strip_phrase(text, c))
+            .any(|rest| qualified_target_follows(rest, targets, &screen.qualifiers))
+    };
+    let screened: String = screen_chars(text).collect();
+    let mut rest = screened.trim_start_matches(is_gap);
+    while !rest.is_empty() {
+        let word_end = rest.find(is_gap).unwrap_or(rest.len());
+        let (word, tail) = rest.split_at(word_end);
+        if FORBIDDEN_DRUG_NAMES.contains(&word)
+            || screen
+                .phrases
+                .iter()
+                .any(|p| strip_phrase(rest, p).is_some())
+            || claim_follows(rest, &screen.condition_claims, &screen.conditions)
+            || claim_follows(rest, &screen.medication_directives, &screen.medications)
+        {
+            return true;
+        }
+        rest = tail.trim_start_matches(is_gap);
+    }
+    false
+}
 
 /// Runtime non-diagnostic & safety filter shared by deterministic and LLM Sleep Briefs.
 pub fn is_safe_brief(brief: &SleepBrief) -> bool {
@@ -738,11 +1018,8 @@ pub fn is_safe_brief(brief: &SleepBrief) -> bool {
         brief.patch_value,
         brief.tonight_experiment,
         brief.advisor_question
-    )
-    .to_ascii_lowercase();
-    !FORBIDDEN_MEDICAL_PHRASES
-        .iter()
-        .any(|phrase| combined.contains(phrase))
+    );
+    !contains_forbidden_claim(&combined)
 }
 
 /// Deterministic thermoregulation-grounded Sleep Brief used as instant fallback
@@ -959,7 +1236,6 @@ mod tests {
 
     #[test]
     fn is_safe_brief_ascii_case_folding_and_field_invariants() {
-        // Every banned phrase must remain lowercase ASCII so `to_ascii_lowercase()` is lossless.
         for phrase in FORBIDDEN_MEDICAL_PHRASES {
             assert!(
                 phrase.is_ascii(),
@@ -1037,6 +1313,133 @@ mod tests {
         let mut bad_curve = base;
         bad_curve.curve_profile = "unknown_curve".to_string();
         assert!(!is_safe_brief(&bad_curve));
+    }
+
+    fn brief_with_insight(text: &str) -> SleepBrief {
+        let mut brief = deterministic_sleep_brief(&BTreeMap::new());
+        brief.physiology_insight = text.to_string();
+        brief
+    }
+
+    #[test]
+    fn is_safe_brief_rejects_every_phrase_under_separator_and_case_variants() {
+        let separators = [
+            "  ", "\n", "\t", "\r\n", "-", " - ", "\u{00ad}", "\u{00a0}", "\u{1680}", "\u{2007}",
+            "\u{2009}", "\u{200b}", "\u{200c}", "\u{200d}", "\u{2010}", "\u{2011}", "\u{2012}",
+            "\u{2013}", "\u{2014}", "\u{2015}", "\u{202f}", "\u{2060}", "\u{2212}", "\u{3000}",
+            "\u{feff}", "\u{fe63}", "\u{ff0d}", ", ", "... ", ": ", "/", "_", " **", "",
+        ];
+        for phrase in FORBIDDEN_MEDICAL_PHRASES {
+            let words: Vec<&str> = phrase.split([' ', '-']).collect();
+            for sep in separators {
+                let joined = words.join(sep);
+                let fullwidth: String = joined
+                    .chars()
+                    .map(|c| match c {
+                        '!'..='~' => char::from_u32(u32::from(c) + 0xfee0).unwrap(),
+                        _ => c,
+                    })
+                    .collect();
+                for variant in [joined.clone(), joined.to_uppercase(), fullwidth] {
+                    for text in [variant.clone(), format!("Note:{variant}. Sleep cool.")] {
+                        assert!(
+                            !is_safe_brief(&brief_with_insight(&text)),
+                            "must reject {text:?}"
+                        );
+                    }
+                }
+            }
+            let spelled: String = phrase.chars().flat_map(|c| [c, '.']).collect();
+            assert!(
+                !is_safe_brief(&brief_with_insight(&spelled)),
+                "must reject {spelled:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_safe_brief_rejects_diagnosis_treatment_regulatory_and_medication_claims() {
+        for text in [
+            "You have  insomnia",
+            "You have\nsleep apnea",
+            "FDA-approved",
+            "This is a F.D.A. approved patch.",
+            "Warm nights.You have insomnia.",
+            "You have in\u{200b}somnia.",
+            "You've got insomnia.",
+            "You\u{2019}ve got chronic insomnia.",
+            "You have obstructive sleep apnoea.",
+            "You likely have a sleep disorder.",
+            "You may have undiagnosed sleep apnea.",
+            "You have sleep-onset insomnia.",
+            "You show signs of narcolepsy.",
+            "Bed heat is feeding your insomnia.",
+            "Diagnosis \u{2014} insomnia",
+            "Diagnosis : overheating",
+            "This pattern is consistent with sleep apnea.",
+            "Night sweats like these suggest perimenopause.",
+            "The patch detects sleep apnea overnight.",
+            "Cooling treats insomnia.",
+            "A cooler bed cures your insomnia.",
+            "A cooler bed will cure poor sleep.",
+            "Our clinically proven patch.",
+            "Approved by the FDA.",
+            "Take melatonin tonight.",
+            "Take 3mg of melatonin at 9 PM.",
+            "Take 0.5 mg melatonin before bed.",
+            "Try a sleep aid tonight.",
+            "Stop taking your medication tonight.",
+            "Ask about Ambien.",
+        ] {
+            assert!(
+                !is_safe_brief(&brief_with_insight(text)),
+                "must reject {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_safe_brief_accepts_honest_non_diagnostic_copy() {
+        for text in [
+            "This is not a medical diagnosis. Share your graph with a doctor if needed.",
+            "Not a diagnosis; a pattern worth sharing with a clinician.",
+            "This is not a diagnosis of a sleep disorder.",
+            "Orient does not diagnose or treat any condition.",
+            "Orient does not diagnose or treat insomnia.",
+            "Orient is not a cure and not a medical device.",
+            "We do not diagnose; we log temperature overnight.",
+            "Non-diagnostic pattern shows mid-night overheating.",
+            "If night sweats keep happening, share your pattern with a clinician.",
+            "Take ambient readings for a week.",
+            "Ambient warmth can delay sleep.",
+            "Evening cooling and melatonin release arrive together.",
+            "Hold a 65\u{2013}68\u{b0}F day and night range.",
+            "Secure your lighter sheet within reach.",
+            "Treat yourself to a cooler room tonight.",
+            "You have restless nights when the bed runs warm.",
+            "You have a warm bed and a racing mind.",
+            "Your sleep onset slows when your hands and feet stay cold.",
+            "This suggests a sleep pattern driven by bed heat.",
+            "Try a lighter sheet and start your fan an hour before bed.",
+            "Consider a cooler bedroom and reduce your bedding.",
+            "Your core temperature dips \u{2248}1\u{b0}C: that drop starts sleep.",
+        ] {
+            assert!(
+                is_safe_brief(&brief_with_insight(text)),
+                "must accept {text:?}"
+            );
+        }
+        for step in 0..TOTAL_QUIZ_STEPS {
+            for q1 in 0..4 {
+                let Some(q) = question_for_step(step, Some(q1)) else {
+                    panic!("missing question for step {step}");
+                };
+                for option in &q.options {
+                    let text = format!("{} {}. {}", q.title, option.label, option.short_tag);
+                    assert!(is_safe_brief(&brief_with_insight(&text)), "{text:?}");
+                }
+            }
+        }
     }
 
     #[test]

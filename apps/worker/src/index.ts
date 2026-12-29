@@ -33,6 +33,8 @@ import {
   fetchStripeTestCheckoutSession,
   isAiLive,
   isEmailLive,
+  sanitizeChannelLabel,
+  type SrmState,
   UpstreamHttpError,
   writeTeamExecutiveMemo,
 } from "./integrations";
@@ -287,27 +289,15 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
   const top_signals = parsedSignals.slice(0, 5);
 
   const rawKpiLift = kpis["bandit_lift_cents"];
-  let bandit_lift_cents = typeof rawKpiLift === "number" && Number.isFinite(rawKpiLift) ? rawKpiLift : 0;
-  const rawBanditComp = report["bandit_comparison"];
-  const rawNestedOpe = isRecord(rawBanditComp) ? rawBanditComp["off_policy_eval"] : null;
-  const rawTopOpe = report["off_policy_eval"];
-  const offPolicyEval = isRecord(rawNestedOpe) ? rawNestedOpe : isRecord(rawTopOpe) ? rawTopOpe : null;
-  const rawPolicies = offPolicyEval ? offPolicyEval["policies"] : null;
-  if (Array.isArray(rawPolicies)) {
-    for (const pol of rawPolicies) {
-      if (!isRecord(pol) || pol["policy_key"] !== "current_bandit") continue;
-      const rawOpeLift = pol["lift_vs_best_static_cents"];
-      if (typeof rawOpeLift === "number" && Number.isFinite(rawOpeLift)) {
-        bandit_lift_cents = rawOpeLift;
-      }
-      break;
-    }
-  }
-
+  const bandit_lift_cents = typeof rawKpiLift === "number" && Number.isFinite(rawKpiLift) ? rawKpiLift : 0;
   const rawSrm = report["srm"];
-  const rawArmSplit = isRecord(rawSrm) ? rawSrm["arm_split"] : null;
-  const rawPassed = isRecord(rawArmSplit) ? rawArmSplit["passed"] : null;
-  const srm_passed = typeof rawPassed === "boolean" ? rawPassed : true;
+  const srmState = (key: string): SrmState => {
+    const split = isRecord(rawSrm) ? rawSrm[key] : null;
+    if (!isRecord(split)) return "pending";
+    if (split["passed"] === false) return "failed";
+    return Number(split["total_n"]) >= 20 && split["passed"] === true ? "passed" : "pending";
+  };
+  const srm = { arm_split: srmState("arm_split"), random_price_split: srmState("random_price_split") };
 
   const rawFunnel = report["funnel_dropoff"];
   const rawSteps = isRecord(rawFunnel) ? rawFunnel["steps"] : null;
@@ -401,7 +391,7 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     } else if (adId && adId.toLowerCase() !== "none") {
       labelParts.push(adId);
     }
-    const label = labelParts.join(" / ") || "direct";
+    const label = sanitizeChannelLabel(labelParts.join(" / ") || "direct");
 
     parsedAds.push({ label, visits, max_cac_cents, is_zero_cac, action });
   }
@@ -411,7 +401,7 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
 
   let bestRow: ParsedAdRow | null = null;
   for (const ad of parsedAds) {
-    if (ad.visits <= 0) continue;
+    if (ad.visits <= 0 || ad.max_cac_cents <= 0 || (ad.action !== "scale" && ad.action !== "organic")) continue;
     if (
       bestRow === null ||
       ad.max_cac_cents > bestRow.max_cac_cents ||
@@ -426,29 +416,25 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
 
   let worstRow: ParsedAdRow | null = null;
   for (const ad of parsedAds) {
-    if (ad.is_zero_cac || ad.action === "organic") continue;
-    if (ad.visits < 20 && ad.action !== "pause") continue;
+    if (ad.action !== "pause") continue;
     if (
       worstRow === null ||
       ad.max_cac_cents < worstRow.max_cac_cents ||
-      (ad.max_cac_cents === worstRow.max_cac_cents &&
-        ((ad.action === "pause" && worstRow.action !== "pause") ||
-          (ad.action === worstRow.action && ad.visits > worstRow.visits)))
+      (ad.max_cac_cents === worstRow.max_cac_cents && ad.visits > worstRow.visits)
     ) {
       worstRow = ad;
     }
   }
-  const worst_ad: { label: string; max_cac_cents: number; action: string } | null =
-    worstRow && (worstRow.action === "pause" || worstRow !== bestRow)
-      ? { label: worstRow.label, max_cac_cents: worstRow.max_cac_cents, action: worstRow.action }
-      : null;
+  const worst_ad: { label: string; max_cac_cents: number; action: string } | null = worstRow
+    ? { label: worstRow.label, max_cac_cents: worstRow.max_cac_cents, action: worstRow.action }
+    : null;
 
   return {
     scope,
     kpis,
     top_signals,
     bandit_lift_cents,
-    srm_passed,
+    srm,
     top_drop_step,
     zero_cac_share_pct,
     best_ad,
@@ -827,6 +813,12 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       await checkRateLimit(env.REQUESTS, `unsub:${clientIp}`, "Too many requests. Please wait a moment and try again.");
     }
     const token = decodeUriParam(path.slice("/api/unsubscribe/".length));
+    if (method === "GET" && (request.headers.get("Accept") || "").includes("text/html")) {
+      return new Response(null, {
+        status: 302,
+        headers: { ...SECURITY_HEADERS, "Cache-Control": "private, no-store", Location: `/unsubscribe/${encodeURIComponent(token)}` },
+      });
+    }
     return jsonResponse(await unsubscribeByToken(env.DB, token, method === "POST" ? "apply" : "check"));
   }
 
