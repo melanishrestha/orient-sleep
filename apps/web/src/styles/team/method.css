@@ -3,11 +3,11 @@
 }
 
 .ci-plan-card ul {
-  margin: 10px 0 0;
+  margin: 8px 0 0;
   padding-left: 18px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 5px;
   color: var(--color-app-text);
 }
 

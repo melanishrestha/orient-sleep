@@ -10,11 +10,11 @@ use orion_stats::{
     append_synthetic_batch, assign_discount_for_context, compute_team_report,
     generate_synthetic_dataset, policy_allocation_summary, refit_from_observations,
     AssignmentDecision, BanditPolicy, OfferObservation, PolicyPoint, RecordEvent, RecordExposure,
-    RecordOffer, RecordOrder, RecordVisit, SegmentKey, SyntheticDataset, TeamReport,
+    RecordOffer, RecordOrder, RecordVisit, SegmentKey, SrmCheck, SyntheticDataset, TeamReport,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
@@ -65,6 +65,21 @@ struct Envelope {
 }
 
 #[derive(Serialize)]
+struct OkEnvelope<'a, T: Serialize> {
+    ok: bool,
+    data: &'a T,
+}
+
+#[derive(Serialize)]
+struct ConstantsOutput {
+    quiz_version: &'static str,
+    total_steps: usize,
+    list_price_cents: i64,
+    cogs_cents: i64,
+    discount_tiers_cents: [i64; 3],
+}
+
+#[derive(Serialize)]
 struct DispatchError {
     ok: bool,
     status: u16,
@@ -72,7 +87,7 @@ struct DispatchError {
 }
 
 fn ok_json<T: Serialize>(data: &T) -> String {
-    serde_json::to_string(&json!({ "ok": true, "data": data }))
+    serde_json::to_string(&OkEnvelope { ok: true, data })
         .unwrap_or_else(|e| err_json(500, &format!("Serialization error: {e}")))
 }
 
@@ -91,13 +106,13 @@ pub fn dispatch_json(raw: &str) -> String {
         Err(e) => return err_json(400, &format!("Invalid WASM request JSON: {e}")),
     };
     match env.op.as_str() {
-        "constants" => ok_json(&json!({
-            "quiz_version": QUIZ_VERSION,
-            "total_steps": TOTAL_QUIZ_STEPS,
-            "list_price_cents": TEST_PRICE_CENTS,
-            "cogs_cents": ESTIMATED_COGS_CENTS,
-            "discount_tiers_cents": DISCOUNT_TIERS_CENTS,
-        })),
+        "constants" => ok_json(&ConstantsOutput {
+            quiz_version: QUIZ_VERSION,
+            total_steps: TOTAL_QUIZ_STEPS,
+            list_price_cents: TEST_PRICE_CENTS,
+            cogs_cents: ESTIMATED_COGS_CENTS,
+            discount_tiers_cents: DISCOUNT_TIERS_CENTS,
+        }),
         "quiz_schema" => ok_json(&quiz_schema()),
         "validate_answer" => op_validate_answer(env.payload),
         "deterministic_brief" => op_deterministic_brief(env.payload),
@@ -214,6 +229,12 @@ struct AnswersInput {
     answers: BTreeMap<usize, usize>,
 }
 
+#[derive(Serialize)]
+struct DeterministicBriefOutput<'a> {
+    branch_key: &'a str,
+    brief: SleepBrief,
+}
+
 fn op_deterministic_brief(payload: Value) -> String {
     let input: AnswersInput = match serde_json::from_value(payload) {
         Ok(v) => v,
@@ -225,7 +246,7 @@ fn op_deterministic_brief(payload: Value) -> String {
         .map(|&q1| branch_key_for_q1(q1))
         .unwrap_or("heat_trap");
     let brief = deterministic_sleep_brief(&input.answers);
-    ok_json(&json!({ "branch_key": branch_key, "brief": brief }))
+    ok_json(&DeterministicBriefOutput { branch_key, brief })
 }
 
 #[derive(Deserialize)]
@@ -233,12 +254,18 @@ struct BriefCheckInput {
     brief: SleepBrief,
 }
 
+#[derive(Serialize)]
+struct SafeBriefOutput {
+    safe: bool,
+}
+
 fn op_check_safe_brief(payload: Value) -> String {
     let input: BriefCheckInput = match serde_json::from_value(payload) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid brief payload: {e}")),
     };
-    ok_json(&json!({ "safe": is_safe_brief(&input.brief) }))
+    let safe = is_safe_brief(&input.brief);
+    ok_json(&SafeBriefOutput { safe })
 }
 
 #[derive(Deserialize)]
@@ -301,6 +328,17 @@ struct RawObservation {
     converted_7d: bool,
 }
 
+#[derive(Serialize)]
+struct RefitPolicyOutput {
+    policy: BanditPolicy,
+    snapshot: PolicyPoint,
+    promoted: bool,
+    srm_blocked: bool,
+    srm_reason: String,
+    arm_srm: SrmCheck,
+    holdout_srm: SrmCheck,
+}
+
 fn op_refit_policy(payload: Value) -> String {
     let input: RefitPolicyInput = match serde_json::from_value(payload) {
         Ok(v) => v,
@@ -360,15 +398,15 @@ fn op_refit_policy(payload: Value) -> String {
         random_net_contribution_cents: input.random_net_contribution_cents,
         segment_winners,
     };
-    ok_json(&json!({
-        "policy": policy,
-        "snapshot": snapshot,
-        "promoted": !srm_blocked,
-        "srm_blocked": srm_blocked,
-        "srm_reason": gate.reason,
-        "arm_srm": gate.arm_srm,
-        "holdout_srm": gate.holdout_srm,
-    }))
+    ok_json(&RefitPolicyOutput {
+        policy,
+        snapshot,
+        promoted: !srm_blocked,
+        srm_blocked,
+        srm_reason: gate.reason,
+        arm_srm: gate.arm_srm,
+        holdout_srm: gate.holdout_srm,
+    })
 }
 
 #[derive(Deserialize)]
@@ -451,45 +489,154 @@ fn op_build_real_report(payload: Value) -> String {
     ok_json(&report)
 }
 
-thread_local! {
-    static SYNTHETIC_DS_CACHE: RefCell<Option<(i64, u32, SyntheticDataset)>> = const { RefCell::new(None) };
+struct SyntheticSearchIndex {
+    visit_idx_by_id: HashMap<String, usize>,
+    order_idx_by_offer: HashMap<String, usize>,
+    offer_idx_by_email: HashMap<String, usize>,
 }
 
-fn with_synthetic_dataset<T>(
+struct SyntheticXRayIndex {
+    exposure_idxs_by_attempt: HashMap<String, Vec<usize>>,
+    event_idxs_by_person: HashMap<String, Vec<usize>>,
+    event_idxs_by_visit: HashMap<String, Vec<usize>>,
+}
+
+struct SyntheticCacheEntry {
     now_ms: i64,
     extra_batches: u32,
-    f: impl FnOnce(&SyntheticDataset) -> T,
+    dataset: SyntheticDataset,
+    report_json: Option<String>,
+    search_index: Option<SyntheticSearchIndex>,
+    xray_index: Option<SyntheticXRayIndex>,
+}
+
+impl SyntheticCacheEntry {
+    fn ensure_search_index(&mut self) {
+        if self.search_index.is_some() {
+            return;
+        }
+        let ds = &self.dataset;
+        let mut visit_idx_by_id = HashMap::with_capacity(ds.visits.len());
+        for (idx, visit) in ds.visits.iter().enumerate() {
+            visit_idx_by_id.entry(visit.visit_id.clone()).or_insert(idx);
+        }
+        let mut order_idx_by_offer = HashMap::with_capacity(ds.orders.len());
+        for (idx, order) in ds.orders.iter().enumerate() {
+            order_idx_by_offer
+                .entry(order.offer_id.clone())
+                .or_insert(idx);
+        }
+        let mut offer_idx_by_email = HashMap::with_capacity(ds.offers.len());
+        for (idx, offer) in ds.offers.iter().enumerate() {
+            offer_idx_by_email
+                .entry(offer.email.to_ascii_lowercase())
+                .or_insert(idx);
+        }
+        self.search_index = Some(SyntheticSearchIndex {
+            visit_idx_by_id,
+            order_idx_by_offer,
+            offer_idx_by_email,
+        });
+    }
+
+    fn ensure_xray_index(&mut self) {
+        if self.xray_index.is_some() {
+            return;
+        }
+        let ds = &self.dataset;
+        let mut exposure_idxs_by_attempt: HashMap<String, Vec<usize>> =
+            HashMap::with_capacity(ds.visits.len());
+        for (idx, exposure) in ds.exposures.iter().enumerate() {
+            if let Some(bucket) = exposure_idxs_by_attempt.get_mut(exposure.attempt_id.as_str()) {
+                bucket.push(idx);
+            } else {
+                let mut bucket = Vec::with_capacity(TOTAL_QUIZ_STEPS);
+                bucket.push(idx);
+                exposure_idxs_by_attempt.insert(exposure.attempt_id.clone(), bucket);
+            }
+        }
+        let mut event_idxs_by_person: HashMap<String, Vec<usize>> =
+            HashMap::with_capacity(ds.offers.len());
+        let mut event_idxs_by_visit: HashMap<String, Vec<usize>> =
+            HashMap::with_capacity(ds.visits.len());
+        for (idx, event) in ds.events.iter().enumerate() {
+            if let Some(pid) = event.person_id.as_deref() {
+                if let Some(bucket) = event_idxs_by_person.get_mut(pid) {
+                    bucket.push(idx);
+                } else {
+                    event_idxs_by_person.insert(pid.to_string(), vec![idx]);
+                }
+            }
+            if let Some(vid) = event.visit_id.as_deref() {
+                if let Some(bucket) = event_idxs_by_visit.get_mut(vid) {
+                    bucket.push(idx);
+                } else {
+                    event_idxs_by_visit.insert(vid.to_string(), vec![idx]);
+                }
+            }
+        }
+        self.xray_index = Some(SyntheticXRayIndex {
+            exposure_idxs_by_attempt,
+            event_idxs_by_person,
+            event_idxs_by_visit,
+        });
+    }
+}
+
+thread_local! {
+    static SYNTHETIC_DS_CACHE: RefCell<Option<SyntheticCacheEntry>> = const { RefCell::new(None) };
+}
+
+fn with_synthetic_cache<T>(
+    now_ms: i64,
+    extra_batches: u32,
+    f: impl FnOnce(&mut SyntheticCacheEntry) -> T,
 ) -> T {
     let clamped = extra_batches.min(MAX_SYNTHETIC_EXTRA_BATCHES);
     SYNTHETIC_DS_CACHE.with(|cell| {
         let mut guard = cell.borrow_mut();
         let needs_rebuild = match guard.as_ref() {
-            Some((cached_now, cached_batches, _)) => {
-                *cached_now != now_ms || clamped < *cached_batches
-            }
+            Some(entry) => entry.now_ms != now_ms || clamped < entry.extra_batches,
             None => true,
         };
         if needs_rebuild {
+            *guard = None;
+        }
+        let entry = guard.get_or_insert_with(|| {
             let mut ds =
                 generate_synthetic_dataset(now_ms, SYNTHETIC_INITIAL_VISITORS, SYNTHETIC_SEED);
             for _ in 0..clamped {
                 append_synthetic_batch(&mut ds, now_ms, 500);
             }
-            *guard = Some((now_ms, clamped, ds));
-        } else if let Some((_, cached_batches, ds)) = guard.as_mut() {
-            while *cached_batches < clamped {
-                append_synthetic_batch(ds, now_ms, 500);
-                *cached_batches += 1;
+            SyntheticCacheEntry {
+                now_ms,
+                extra_batches: clamped,
+                dataset: ds,
+                report_json: None,
+                search_index: None,
+                xray_index: None,
             }
+        });
+        if entry.extra_batches < clamped {
+            while entry.extra_batches < clamped {
+                append_synthetic_batch(&mut entry.dataset, now_ms, 500);
+                entry.extra_batches += 1;
+            }
+            entry.report_json = None;
+            entry.search_index = None;
+            entry.xray_index = None;
         }
-        if let Some((_, _, ds)) = guard.as_ref() {
-            f(ds)
-        } else {
-            let fallback =
-                generate_synthetic_dataset(now_ms, SYNTHETIC_INITIAL_VISITORS, SYNTHETIC_SEED);
-            f(&fallback)
-        }
+        f(entry)
     })
+}
+
+#[cfg(test)]
+fn with_synthetic_dataset<T>(
+    now_ms: i64,
+    extra_batches: u32,
+    f: impl FnOnce(&SyntheticDataset) -> T,
+) -> T {
+    with_synthetic_cache(now_ms, extra_batches, |entry| f(&entry.dataset))
 }
 
 #[derive(Deserialize)]
@@ -504,18 +651,23 @@ fn op_synthetic_report(payload: Value) -> String {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid synthetic_report payload: {e}")),
     };
-    with_synthetic_dataset(input.now_ms, input.extra_batches, |ds| {
+    with_synthetic_cache(input.now_ms, input.extra_batches, |entry| {
+        if let Some(cached) = entry.report_json.as_ref() {
+            return cached.clone();
+        }
         let report = compute_team_report(
             "synthetic",
             input.now_ms,
-            &ds.visits,
-            &ds.exposures,
-            &ds.offers,
-            &ds.orders,
-            &ds.events,
-            &ds.policy_history,
+            &entry.dataset.visits,
+            &entry.dataset.exposures,
+            &entry.dataset.offers,
+            &entry.dataset.orders,
+            &entry.dataset.events,
+            &entry.dataset.policy_history,
         );
-        ok_json(&report)
+        let serialized = ok_json(&report);
+        entry.report_json = Some(serialized.clone());
+        serialized
     })
 }
 
@@ -531,19 +683,26 @@ struct SyntheticVisitorsInput {
 }
 
 #[derive(Serialize)]
-struct VisitorSearchMatch {
-    email: String,
-    person_id: String,
-    offer_code: String,
+struct VisitorSearchMatch<'a> {
+    email: &'a str,
+    person_id: &'a str,
+    offer_code: &'a str,
     discount_cents: i64,
-    arm: String,
+    arm: &'a str,
     purchased: bool,
     unsubscribed: bool,
     offered_at: i64,
-    source: String,
-    campaign: String,
-    ad_id: String,
+    source: &'a str,
+    campaign: &'a str,
+    ad_id: &'a str,
     is_synthetic: bool,
+}
+
+#[derive(Serialize)]
+struct SyntheticVisitorsOutput<'a> {
+    scope: &'static str,
+    total: usize,
+    matches: Vec<VisitorSearchMatch<'a>>,
 }
 
 const MAX_SYNTHETIC_VISITOR_MATCHES: usize = 50;
@@ -562,10 +721,13 @@ fn op_synthetic_visitors(payload: Value) -> String {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid synthetic_visitors payload: {e}")),
     };
-    with_synthetic_dataset(input.now_ms, input.extra_batches, |ds| {
+    with_synthetic_cache(input.now_ms, input.extra_batches, |entry| {
+        entry.ensure_search_index();
+        let ds = &entry.dataset;
+        let Some(search_idx) = entry.search_index.as_ref() else {
+            return err_json(500, "Synthetic search index unavailable.");
+        };
         let q = input.query.trim().to_ascii_lowercase();
-        let visit_by_id: HashMap<&str, &RecordVisit> =
-            ds.visits.iter().map(|v| (v.visit_id.as_str(), v)).collect();
 
         let mut matched: Vec<&RecordOffer> = ds
             .offers
@@ -574,8 +736,10 @@ fn op_synthetic_visitors(payload: Value) -> String {
                 if q.is_empty() {
                     return true;
                 }
-                let src = visit_by_id
+                let src = search_idx
+                    .visit_idx_by_id
                     .get(o.visit_id.as_str())
+                    .and_then(|&idx| ds.visits.get(idx))
                     .and_then(|v| v.utm_source.as_deref())
                     .unwrap_or("direct");
                 contains_ascii_case_insensitive(&o.email, &q)
@@ -595,38 +759,37 @@ fn op_synthetic_visitors(payload: Value) -> String {
         };
         top.sort_by_key(|o| std::cmp::Reverse(o.offered_at));
 
-        let ordered_offers: HashMap<&str, bool> = if top.is_empty() {
-            HashMap::new()
-        } else {
-            ds.orders
-                .iter()
-                .map(|o| (o.offer_id.as_str(), true))
-                .collect()
-        };
-        let matches: Vec<VisitorSearchMatch> = top
+        let matches: Vec<VisitorSearchMatch<'_>> = top
             .iter()
             .copied()
             .map(|o| {
-                let v = visit_by_id.get(o.visit_id.as_str());
+                let v = search_idx
+                    .visit_idx_by_id
+                    .get(o.visit_id.as_str())
+                    .and_then(|&idx| ds.visits.get(idx));
                 VisitorSearchMatch {
-                    email: o.email.clone(),
-                    person_id: o.person_id.clone(),
-                    offer_code: o.offer_code.clone(),
+                    email: o.email.as_str(),
+                    person_id: o.person_id.as_str(),
+                    offer_code: o.offer_code.as_str(),
                     discount_cents: o.discount_cents,
-                    arm: o.arm.clone(),
-                    purchased: ordered_offers.contains_key(o.offer_id.as_str()),
+                    arm: o.arm.as_str(),
+                    purchased: search_idx
+                        .order_idx_by_offer
+                        .contains_key(o.offer_id.as_str()),
                     unsubscribed: o.unsubscribed,
                     offered_at: o.offered_at,
-                    source: v
-                        .and_then(|x| x.utm_source.clone())
-                        .unwrap_or_else(|| "direct".to_string()),
-                    campaign: v.and_then(|x| x.utm_campaign.clone()).unwrap_or_default(),
-                    ad_id: v.and_then(|x| x.ad_id.clone()).unwrap_or_default(),
+                    source: v.and_then(|x| x.utm_source.as_deref()).unwrap_or("direct"),
+                    campaign: v.and_then(|x| x.utm_campaign.as_deref()).unwrap_or(""),
+                    ad_id: v.and_then(|x| x.ad_id.as_deref()).unwrap_or(""),
                     is_synthetic: true,
                 }
             })
             .collect();
-        ok_json(&json!({ "scope": "synthetic", "total": total, "matches": matches }))
+        ok_json(&SyntheticVisitorsOutput {
+            scope: "synthetic",
+            total,
+            matches,
+        })
     })
 }
 
@@ -638,62 +801,177 @@ struct SyntheticXRayInput {
     email: String,
 }
 
+#[derive(Serialize)]
+struct SyntheticEventDetail {
+    synthetic: bool,
+}
+
+#[derive(Serialize)]
+struct XRayEvent<'a> {
+    id: &'a str,
+    event_type: &'a str,
+    detail: SyntheticEventDetail,
+    occurred_at: i64,
+}
+
+#[derive(Serialize)]
+struct XRayExposure<'a> {
+    step_index: usize,
+    question_key: &'a str,
+    branch_key: &'a str,
+    answer_index: Option<usize>,
+    latency_ms: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct XRayEmailJob {
+    id: String,
+    job_type: &'static str,
+    status: &'static str,
+    provider_message_id: String,
+    created_at: i64,
+    sent_at: i64,
+    delivered_at: i64,
+    opened_at: Option<i64>,
+    clicked_at: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct XRayAttribution<'a> {
+    utm_source: &'a str,
+    utm_medium: &'a str,
+    utm_campaign: &'a str,
+    utm_content: &'a str,
+    ad_id: &'a str,
+    referrer: &'a str,
+}
+
+#[derive(Serialize)]
+struct XRayOffer<'a> {
+    offer_id: &'a str,
+    code: &'a str,
+    list_price_cents: i64,
+    discount_cents: i64,
+    final_price_cents: i64,
+    arm: &'a str,
+    policy_version: &'a str,
+    propensity_score: f64,
+    is_exploration: bool,
+    retake_count: i64,
+    unsubscribe_token: String,
+    issued_at: i64,
+}
+
+#[derive(Serialize)]
+struct XRayOrder<'a> {
+    order_id: &'a str,
+    gross_cents: i64,
+    discount_cents: i64,
+    net_cents: i64,
+    payment_mode: &'static str,
+    payment_ref: String,
+    purchased_at: i64,
+}
+
+#[derive(Serialize)]
+struct SyntheticXRayOutput<'a> {
+    scope: &'static str,
+    is_synthetic: bool,
+    visitor_id: &'a str,
+    person_id: &'a str,
+    email: &'a str,
+    created_at: i64,
+    reminder_opt_in: bool,
+    unsubscribed_at: Option<i64>,
+    attribution: XRayAttribution<'a>,
+    branch_key: Option<&'static str>,
+    answers: &'a BTreeMap<usize, usize>,
+    exposures: Vec<XRayExposure<'a>>,
+    ai_result: SleepBrief,
+    offer: XRayOffer<'a>,
+    order: Option<XRayOrder<'a>>,
+    email_jobs: Vec<XRayEmailJob>,
+    events: Vec<XRayEvent<'a>>,
+}
+
 fn op_synthetic_xray(payload: Value) -> String {
     let input: SyntheticXRayInput = match serde_json::from_value(payload) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid synthetic_xray payload: {e}")),
     };
-    with_synthetic_dataset(input.now_ms, input.extra_batches, |ds| {
-        let target = input.email.trim();
-        let Some(offer) = ds
-            .offers
-            .iter()
-            .find(|o| o.email.eq_ignore_ascii_case(target))
+    with_synthetic_cache(input.now_ms, input.extra_batches, |entry| {
+        entry.ensure_search_index();
+        entry.ensure_xray_index();
+        let ds = &entry.dataset;
+        let (Some(search_idx), Some(xray_idx)) =
+            (entry.search_index.as_ref(), entry.xray_index.as_ref())
         else {
+            return err_json(500, "Synthetic X-Ray index unavailable.");
+        };
+
+        let target_lower = input.email.trim().to_ascii_lowercase();
+        let Some(&offer_idx) = search_idx.offer_idx_by_email.get(target_lower.as_str()) else {
             return err_json(404, "Synthetic visitor not found.");
         };
-        let visit = ds.visits.iter().find(|v| v.visit_id == offer.visit_id);
-        let order = ds.orders.iter().find(|o| o.offer_id == offer.offer_id);
+        let Some(offer) = ds.offers.get(offer_idx) else {
+            return err_json(404, "Synthetic visitor not found.");
+        };
+        let visit = search_idx
+            .visit_idx_by_id
+            .get(offer.visit_id.as_str())
+            .and_then(|&idx| ds.visits.get(idx));
+        let order = search_idx
+            .order_idx_by_offer
+            .get(offer.offer_id.as_str())
+            .and_then(|&idx| ds.orders.get(idx));
+
+        let mut event_idxs: Vec<usize> = Vec::new();
+        if let Some(list) = xray_idx.event_idxs_by_person.get(offer.person_id.as_str()) {
+            event_idxs.extend_from_slice(list);
+        }
+        if let Some(list) = xray_idx.event_idxs_by_visit.get(offer.visit_id.as_str()) {
+            event_idxs.extend_from_slice(list);
+        }
+        event_idxs.sort_unstable();
+        event_idxs.dedup();
+
         let mut unsub_event_ts: Option<i64> = None;
-        let mut events: Vec<Value> = Vec::new();
-        for e in &ds.events {
-            if e.person_id.as_deref() == Some(offer.person_id.as_str())
-                || e.visit_id.as_deref() == Some(offer.visit_id.as_str())
-            {
+        let mut events: Vec<XRayEvent<'_>> = Vec::with_capacity(event_idxs.len());
+        for idx in event_idxs {
+            if let Some(e) = ds.events.get(idx) {
                 if e.event_type == "unsubscribe" && unsub_event_ts.is_none() {
                     unsub_event_ts = Some(e.occurred_at);
                 }
-                events.push(json!({
-                    "id": e.event_id,
-                    "event_type": e.event_type,
-                    "detail": { "synthetic": true },
-                    "occurred_at": e.occurred_at,
-                }));
+                events.push(XRayEvent {
+                    id: e.event_id.as_str(),
+                    event_type: e.event_type.as_str(),
+                    detail: SyntheticEventDetail { synthetic: true },
+                    occurred_at: e.occurred_at,
+                });
             }
         }
-        events.sort_by_key(|e| e["occurred_at"].as_i64().unwrap_or(0));
+        events.sort_by_key(|e| e.occurred_at);
 
-        let mut exposures: Vec<Value> = ds
-            .exposures
-            .iter()
-            .filter(|e| e.attempt_id == offer.attempt_id)
-            .map(|e| {
-                json!({
-                    "step_index": e.step_index,
-                    "question_key": e.question_key,
-                    "branch_key": e.branch_key,
-                    "answer_index": e.answer_index,
-                    "latency_ms": e.latency_ms,
-                })
+        let mut exposures: Vec<XRayExposure<'_>> = xray_idx
+            .exposure_idxs_by_attempt
+            .get(offer.attempt_id.as_str())
+            .map(|idxs| {
+                idxs.iter()
+                    .filter_map(|&idx| ds.exposures.get(idx))
+                    .map(|e| XRayExposure {
+                        step_index: e.step_index,
+                        question_key: e.question_key.as_str(),
+                        branch_key: e.branch_key.as_str(),
+                        answer_index: e.answer_index,
+                        latency_ms: e.latency_ms,
+                    })
+                    .collect()
             })
-            .collect();
-        exposures.sort_by_key(|e| e["step_index"].as_u64().unwrap_or(0));
+            .unwrap_or_default();
+        exposures.sort_by_key(|e| e.step_index);
 
         let brief = deterministic_sleep_brief(&offer.answers);
-        let branch_key = offer
-            .answers
-            .get(&0)
-            .map(|&q1| branch_key_for_q1(q1).to_string());
+        let branch_key = offer.answers.get(&0).map(|&q1| branch_key_for_q1(q1));
 
         let welcome_created_at = offer.offered_at.min(input.now_ms);
         let welcome_sent_at = welcome_created_at.saturating_add(1_200).min(input.now_ms);
@@ -711,17 +989,17 @@ fn op_synthetic_xray(payload: Value) -> String {
             None
         };
 
-        let mut email_jobs = vec![json!({
-            "id": format!("sim-welcome-{}", offer.offer_id),
-            "job_type": "welcome_code",
-            "status": "sent",
-            "provider_message_id": format!("sim_msg_{}", offer.offer_id),
-            "created_at": welcome_created_at,
-            "sent_at": welcome_sent_at,
-            "delivered_at": welcome_delivered_at,
-            "opened_at": welcome_opened_at,
-            "clicked_at": welcome_clicked_at,
-        })];
+        let mut email_jobs = vec![XRayEmailJob {
+            id: format!("sim-welcome-{}", offer.offer_id),
+            job_type: "welcome_code",
+            status: "sent",
+            provider_message_id: format!("sim_msg_{}", offer.offer_id),
+            created_at: welcome_created_at,
+            sent_at: welcome_sent_at,
+            delivered_at: welcome_delivered_at,
+            opened_at: Some(welcome_opened_at),
+            clicked_at: welcome_clicked_at,
+        }];
         if offer.reminder_status.starts_with("sent") {
             let rem_floor = offer.offered_at.min(input.now_ms);
             let rem_cap = input.now_ms.saturating_sub(4_000).max(rem_floor);
@@ -731,66 +1009,68 @@ fn op_synthetic_xray(payload: Value) -> String {
                 .clamp(rem_floor, rem_cap);
             let rem_sent_at = rem_created_at.saturating_add(1_000).min(input.now_ms);
             let rem_delivered_at = rem_created_at.saturating_add(4_000).min(input.now_ms);
-            email_jobs.push(json!({
-                "id": format!("sim-rem-{}", offer.offer_id),
-                "job_type": "reminder_48h",
-                "status": "sent",
-                "provider_message_id": format!("sim_rem_{}", offer.offer_id),
-                "created_at": rem_created_at,
-                "sent_at": rem_sent_at,
-                "delivered_at": rem_delivered_at,
-                "opened_at": Value::Null,
-                "clicked_at": Value::Null,
-            }));
+            email_jobs.push(XRayEmailJob {
+                id: format!("sim-rem-{}", offer.offer_id),
+                job_type: "reminder_48h",
+                status: "sent",
+                provider_message_id: format!("sim_rem_{}", offer.offer_id),
+                created_at: rem_created_at,
+                sent_at: rem_sent_at,
+                delivered_at: rem_delivered_at,
+                opened_at: None,
+                clicked_at: None,
+            });
         }
 
-        ok_json(&json!({
-            "scope": "synthetic",
-            "is_synthetic": true,
-            "visitor_id": visit.map(|v| v.visitor_id.as_str()).unwrap_or(""),
-            "person_id": offer.person_id,
-            "email": offer.email,
-            "created_at": visit.map(|v| v.started_at).unwrap_or(offer.offered_at),
-            "reminder_opt_in": offer.reminder_opt_in,
-            "unsubscribed_at": unsubscribed_at,
-            "attribution": {
-                "utm_source": visit.and_then(|v| v.utm_source.clone()).unwrap_or_else(|| "direct".to_string()),
-                "utm_medium": visit.and_then(|v| v.utm_medium.clone()).unwrap_or_default(),
-                "utm_campaign": visit.and_then(|v| v.utm_campaign.clone()).unwrap_or_default(),
-                "utm_content": visit.and_then(|v| v.utm_content.clone()).unwrap_or_default(),
-                "ad_id": visit.and_then(|v| v.ad_id.clone()).unwrap_or_default(),
-                "referrer": visit.and_then(|v| v.referrer.clone()).unwrap_or_default(),
+        ok_json(&SyntheticXRayOutput {
+            scope: "synthetic",
+            is_synthetic: true,
+            visitor_id: visit.map(|v| v.visitor_id.as_str()).unwrap_or(""),
+            person_id: offer.person_id.as_str(),
+            email: offer.email.as_str(),
+            created_at: visit.map(|v| v.started_at).unwrap_or(offer.offered_at),
+            reminder_opt_in: offer.reminder_opt_in,
+            unsubscribed_at,
+            attribution: XRayAttribution {
+                utm_source: visit
+                    .and_then(|v| v.utm_source.as_deref())
+                    .unwrap_or("direct"),
+                utm_medium: visit.and_then(|v| v.utm_medium.as_deref()).unwrap_or(""),
+                utm_campaign: visit.and_then(|v| v.utm_campaign.as_deref()).unwrap_or(""),
+                utm_content: visit.and_then(|v| v.utm_content.as_deref()).unwrap_or(""),
+                ad_id: visit.and_then(|v| v.ad_id.as_deref()).unwrap_or(""),
+                referrer: visit.and_then(|v| v.referrer.as_deref()).unwrap_or(""),
             },
-            "branch_key": branch_key,
-            "answers": offer.answers,
-            "exposures": exposures,
-            "ai_result": brief,
-            "offer": {
-                "offer_id": offer.offer_id,
-                "code": offer.offer_code,
-                "list_price_cents": offer.list_price_cents,
-                "discount_cents": offer.discount_cents,
-                "final_price_cents": offer.final_price_cents,
-                "arm": offer.arm,
-                "policy_version": offer.policy_version,
-                "propensity_score": offer.propensity_score,
-                "is_exploration": offer.arm == "random_holdout",
-                "retake_count": i64::from(offer.is_retake_return),
-                "unsubscribe_token": format!("synthetic-{}", offer.offer_id),
-                "issued_at": offer.offered_at,
+            branch_key,
+            answers: &offer.answers,
+            exposures,
+            ai_result: brief,
+            offer: XRayOffer {
+                offer_id: offer.offer_id.as_str(),
+                code: offer.offer_code.as_str(),
+                list_price_cents: offer.list_price_cents,
+                discount_cents: offer.discount_cents,
+                final_price_cents: offer.final_price_cents,
+                arm: offer.arm.as_str(),
+                policy_version: offer.policy_version.as_str(),
+                propensity_score: offer.propensity_score,
+                is_exploration: offer.arm == "random_holdout",
+                retake_count: i64::from(offer.is_retake_return),
+                unsubscribe_token: format!("synthetic-{}", offer.offer_id),
+                issued_at: offer.offered_at,
             },
-            "order": order.map(|o| json!({
-                "order_id": o.order_id,
-                "gross_cents": o.list_price_cents,
-                "discount_cents": o.discount_cents,
-                "net_cents": o.net_paid_cents,
-                "payment_mode": "synthetic_seed",
-                "payment_ref": format!("synth_{}", o.order_id),
-                "purchased_at": o.ordered_at,
-            })),
-            "email_jobs": email_jobs,
-            "events": events,
-        }))
+            order: order.map(|o| XRayOrder {
+                order_id: o.order_id.as_str(),
+                gross_cents: o.list_price_cents,
+                discount_cents: o.discount_cents,
+                net_cents: o.net_paid_cents,
+                payment_mode: "synthetic_seed",
+                payment_ref: format!("synth_{}", o.order_id),
+                purchased_at: o.ordered_at,
+            }),
+            email_jobs,
+            events,
+        })
     })
 }
 
@@ -798,6 +1078,11 @@ fn op_synthetic_xray(payload: Value) -> String {
 struct SeedInput {
     seed_lo: u32,
     seed_hi: u32,
+}
+
+#[derive(Serialize)]
+struct GeneratedCodeOutput {
+    code: String,
 }
 
 fn op_generate_code(payload: Value) -> String {
@@ -812,12 +1097,18 @@ fn op_generate_code(payload: Value) -> String {
         let idx = rng.gen_range(0..CODE_ALPHABET.len());
         suffix.push(CODE_ALPHABET[idx] as char);
     }
-    ok_json(&json!({ "code": format!("ORION-{suffix}") }))
+    let code = format!("ORION-{suffix}");
+    ok_json(&GeneratedCodeOutput { code })
 }
 
 #[derive(Deserialize)]
 struct EmailInput {
     email: String,
+}
+
+#[derive(Serialize)]
+struct CanonicalEmailOutput {
+    email_normalized: String,
 }
 
 fn is_mailable_domain(domain: &str) -> bool {
@@ -865,12 +1156,15 @@ fn op_canonical_email(payload: Value) -> String {
     if !valid {
         return err_json(400, "Please enter a valid email address.");
     }
-    ok_json(&json!({ "email_normalized": normalized }))
+    ok_json(&CanonicalEmailOutput {
+        email_normalized: normalized,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn canonical_email(email: &str) -> Value {
         serde_json::from_str(&dispatch_json(
@@ -1162,7 +1456,7 @@ mod tests {
             synth_val["data"]["model_calibration"]["method"]
                 .as_str()
                 .unwrap(),
-            "l2_logistic_cv5"
+            "l2_logistic_cv5_temp"
         );
 
         // SRM promotion gate blocks skewed arm splits and promotes balanced splits
@@ -1371,6 +1665,91 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn synthetic_cache_reuses_report_json_and_indexes_xray_without_duplicates() {
+        let now_ms = 1_798_500_000_000_i64;
+        let req_b0 =
+            r#"{"op":"synthetic_report","payload":{"now_ms":1798500000000,"extra_batches":0}}"#;
+        let first = dispatch_json(req_b0);
+        let second = dispatch_json(req_b0);
+        assert_eq!(first, second);
+
+        let req_b1 =
+            r#"{"op":"synthetic_report","payload":{"now_ms":1798500000000,"extra_batches":1}}"#;
+        let expanded = dispatch_json(req_b1);
+        assert_ne!(first, expanded);
+        let parsed_expanded = serde_json::from_str::<Value>(&expanded);
+        assert!(parsed_expanded.is_ok());
+        if let Ok(val) = parsed_expanded {
+            assert_eq!(val["ok"], true);
+            assert_eq!(val["data"]["kpis"]["total_visits"], 4100);
+        }
+
+        let target_email = with_synthetic_dataset(now_ms, 1, |ds| {
+            ds.offers
+                .last()
+                .map(|o| o.email.clone())
+                .unwrap_or_default()
+        });
+        assert!(!target_email.is_empty());
+
+        let xray_raw = dispatch_json(
+            &json!({
+                "op": "synthetic_xray",
+                "payload": {
+                    "now_ms": now_ms,
+                    "extra_batches": 1,
+                    "email": target_email.to_ascii_uppercase()
+                }
+            })
+            .to_string(),
+        );
+        let parsed_xray = serde_json::from_str::<Value>(&xray_raw);
+        assert!(parsed_xray.is_ok());
+        if let Ok(xray) = parsed_xray {
+            assert_eq!(xray["ok"], true);
+            assert_eq!(
+                xray["data"]["email"].as_str().map(str::to_ascii_lowercase),
+                Some(target_email.to_ascii_lowercase())
+            );
+            let events_opt = xray["data"]["events"].as_array();
+            assert!(events_opt.is_some());
+            if let Some(events) = events_opt {
+                let mut seen_ids = std::collections::HashSet::with_capacity(events.len());
+                let mut prev_ts = i64::MIN;
+                for ev in events {
+                    let ts = ev["occurred_at"].as_i64().unwrap_or(i64::MIN);
+                    assert!(ts >= prev_ts);
+                    prev_ts = ts;
+                    if let Some(id) = ev["id"].as_str() {
+                        assert!(seen_ids.insert(id.to_string()));
+                    }
+                }
+            }
+            let exposures_opt = xray["data"]["exposures"].as_array();
+            assert!(exposures_opt.is_some());
+            if let Some(exposures) = exposures_opt {
+                assert!(!exposures.is_empty());
+                let mut prev_step = 0_u64;
+                for ex in exposures {
+                    let step = ex["step_index"].as_u64().unwrap_or(0);
+                    assert!(step >= prev_step);
+                    prev_step = step;
+                }
+            }
+        }
+
+        let missing_raw = dispatch_json(
+            r#"{"op":"synthetic_xray","payload":{"now_ms":1798500000000,"extra_batches":1,"email":"nobody@invalid.test"}}"#,
+        );
+        let parsed_missing = serde_json::from_str::<Value>(&missing_raw);
+        assert!(parsed_missing.is_ok());
+        if let Ok(missing) = parsed_missing {
+            assert_eq!(missing["ok"], false);
+            assert_eq!(missing["status"], 404);
         }
     }
 }

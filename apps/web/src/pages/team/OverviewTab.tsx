@@ -1,8 +1,25 @@
 import { useState, type Dispatch, type SetStateAction } from 'react';
-import type { IntentSignalRow, Scope, TeamReport, TeamTab } from '../../api/types';
+import type { AdAttributionRow, IntentSignalRow, Scope, TeamReport, TeamTab } from '../../api/types';
 import { ConfidenceWhisker } from '../../components/ConfidenceWhisker';
 import { PolicyEvolutionChart } from '../../components/PolicyEvolutionChart';
-import { adReadable, BRANCH_LABELS, fmtInt, fmtP, fmtRate, fmtUsd, hasSample, liftReadable, trainedModel, type IntentSort } from './shared';
+import {
+  adIsZeroCac,
+  adReadable,
+  adVerdict,
+  BRANCH_LABELS,
+  displayTag,
+  fmtInt,
+  fmtLatency,
+  fmtP,
+  fmtPct,
+  fmtRate,
+  fmtUsd,
+  hasSample,
+  liftReadable,
+  onboardingFindings,
+  trainedModel,
+  type IntentSort,
+} from './shared';
 
 const PREVIEW_ROWS = 10;
 const questionKey = (row: IntentSignalRow) => `${row.question_key}:${row.branch_key}`;
@@ -16,6 +33,11 @@ interface Props {
   setOnlyMisleading: Dispatch<SetStateAction<boolean>>;
   intentSort: IntentSort;
   setIntentSort: (sort: IntentSort) => void;
+  busyAction: boolean;
+  refreshing: boolean;
+  handleSimulateStep: () => Promise<void>;
+  handleManualRefit: () => Promise<void>;
+  onRefresh: () => void;
 }
 
 export function OverviewTab({
@@ -28,6 +50,11 @@ export function OverviewTab({
   setOnlyMisleading,
   intentSort,
   setIntentSort,
+  busyAction,
+  refreshing,
+  handleSimulateStep,
+  handleManualRefit,
+  onRefresh,
 }: Props) {
   const [expanded, setExpanded] = useState(false);
   const { intent_leaderboard: signals, kpis, bandit_comparison: comparison } = rep;
@@ -76,68 +103,126 @@ export function OverviewTab({
   const topSignals = rankedSignals.slice(0, 6);
   const fdrSig = rankedSignals.filter((row) => row.fdr_significant).length;
   const topSig = rankedSignals.find((row) => row.lift_pp > 0);
-  const verifiedTop = topSig?.fdr_significant ? topSig : null;
-  const topAd = rep.ad_attribution[0];
-  const banditVerdictClause =
-    liftCents < 0 ? (
-      <>
-        trails by{' '}
-        <span className="ci-verdict-accent" style={{ color: '#fca5a5' }}>
-          {fmtUsd(Math.abs(liftCents))}/offer
-        </span>{' '}
-        vs uniform random pricing
-      </>
-    ) : (
-      <>
-        adds <span className="ci-verdict-accent">{fmtUsd(liftCents, true)}/offer</span> over uniform random pricing
-      </>
-    );
+  const misleadingCount = signals.filter((row) => canCompare(row) && row.naive_misleading).length;
+
+  const found = onboardingFindings(rep);
+  const { leak, drop, slow, dropName, slowName, highName, lowName } = found;
+  const rankedAds = rep.ad_attribution
+    .filter((a) => a.visits > 0 && a.max_cac_cents != null && adReadable(rep, a))
+    .sort((a, b) => (b.max_cac_cents ?? 0) - (a.max_cac_cents ?? 0));
+  const topAd = rankedAds[0];
+  const zeroCacAd = rankedAds.find(adIsZeroCac);
+  const pauseAd = rep.ad_attribution.find((a) => adVerdict(rep, a) === 'pause');
+  const perVisit = (a: AdAttributionRow) => `${fmtUsd(a.max_cac_cents ?? NaN)}/vis`;
+
+  const workingHeadline = topSig
+    ? `“${topSig.short_tag}” (+${topSig.lift_pp.toFixed(1)}pp)`
+    : kpis.total_orders > 0
+      ? `${fmtInt(kpis.total_orders)} ${scope === 'real' ? 'live' : 'simulated'} ${kpis.total_orders === 1 ? 'order' : 'orders'} (${fmtUsd(kpis.total_net_revenue_cents)})`
+      : scope === 'real' ? 'Collecting live signals' : 'Collecting';
+  const channelNote = zeroCacAd
+    ? `${displayTag(zeroCacAd.source)} drives $0-CAC traffic at ${perVisit(zeroCacAd)}.`
+    : topAd
+      ? `${displayTag(topAd.source)} leads channels at ${perVisit(topAd)}.`
+      : 'Share a link to rank channel value.';
+  const workingDetail = topSig
+    ? `${topSig.fdr_significant ? 'Top proven buyer answer after price adjustment' : 'Directional lift after price adjustment, not proven'}${topSig.step_index === 1 ? ' (within-branch)' : ''}, and ${channelNote}`
+    : `${fmtInt(kpis.total_offers)} ${kpis.total_offers === 1 ? 'offer' : 'offers'} claimed so far; ${channelNote}`;
+
+  const stepLeak = drop && `${dropName} (${fmtPct(drop.dropoff_rate)} drop)`;
+  const leakHeadline = leak
+    ? `${leak.label} (-${leak.dropPct.toFixed(0)}%)`
+    : stepLeak
+      ?? (slow
+        ? `${slowName} (${fmtLatency(slow.median_latency_ms)} wait)`
+        : hasSample(kpis.total_visits) ? 'No drop-off leak yet' : 'Collecting');
+  const leakDetail = leak && stepLeak
+    ? `Biggest stage drop is ${leak.label} (${leak.dropPct.toFixed(1)}% lost); top quiz-step drop is ${stepLeak}.`
+    : found.headline
+      ?? (leak
+        ? `${leak.dropPct.toFixed(1)}% of visitors drop between ${leak.label}.`
+        : drop
+          ? `${fmtInt(drop.dropped)} of ${fmtInt(drop.shown)} people left on this question.`
+          : 'Drop-off and hesitation alerts populate as visitors answer the quiz.');
+
+  const pricingSummary = !hasLift
+    ? '7-day outcomes keep building'
+    : liftCents >= 0
+      ? `smart pricing adds ${fmtUsd(liftCents, true)}/offer`
+      : `smart pricing trails by ${fmtUsd(Math.abs(liftCents))}/offer`;
+  const pauseSource = pauseAd && displayTag(pauseAd.source);
+  const nextHeadline = pauseAd
+    ? `Pause ${pauseSource} (${displayTag(pauseAd.campaign)})`
+    : lowName
+      ? `Simplify ${lowName}`
+      : !highName
+        ? 'Collect 7-day purchase maturity'
+        : hasLift && liftCents > 0
+          ? 'Keep smart pricing live'
+          : hasLift && liftCents < 0
+            ? 'Hold discounts & collect sample'
+            : 'Grow $0-CAC partner referrals';
+  const nextDetail = !highName
+    ? pauseAd
+      ? `Cut low-yield ${pauseSource} spend and grow ${zeroCacAd ? 'free referral shares' : 'top ads'}; waiting for 7-day purchase maturity to rank question signal.`
+      : 'Waiting for 7-day purchase maturity to rank question signal.'
+    : pauseAd
+      ? `Cut low-yield ${pauseSource} spend, shift focus to ${zeroCacAd ? 'free referral shares' : 'top ads'}${lowName ? `, and trim ${lowName}` : ''}; ${pricingSummary}.`
+      : lowName
+        ? `Keep ${highName}, tighten weak ${lowName}, and grow ${zeroCacAd ? 'free partner shares' : 'top ads'} while ${pricingSummary}.`
+        : `Grow ${zeroCacAd ? 'free partner shares' : 'top-converting ads'} to lower acquisition cost while ${pricingSummary}.`;
 
   return (
     <>
-      {/* Executive Obsidian Verdict Card */}
-      <section className="ci-verdict">
-        <span className="ci-obs-eyebrow">
-          {scope === 'synthetic'
-            ? '30-DAY CAUSAL BRIEF · SIMULATED COHORT (FAKE DATA)'
-            : 'LIVE FUNNEL BRIEF · REAL TRAFFIC'}
-        </span>
-        <h2 className="ci-verdict-headline">
-          {hasLift && verifiedTop ? (
-            <>
-              &ldquo;{verifiedTop.short_tag}&rdquo; (+{verifiedTop.lift_pp.toFixed(1)}pp, {fmtP(verifiedTop.fdr_q_value, 'q')}
-              {verifiedTop.step_index === 1 ? ', within-branch' : ''}) is the strongest BH-FDR verified
-              price-deconfounded buying signal, while Thompson Sampling {banditVerdictClause}.
-            </>
-          ) : hasLift && topSig ? (
-            <>
-              &ldquo;{topSig.short_tag}&rdquo; (+{topSig.lift_pp.toFixed(1)}pp, n={fmtInt(topSig.mature_random_n)}
-              {topSig.step_index === 1 ? ', within-branch' : ''}) leads directional price-deconfounded
-              holdout lift while Thompson Sampling {banditVerdictClause}.
-            </>
-          ) : (
-            <>
-              {scope === 'real' && 'Live funnel captured '}{fmtInt(kpis.total_offers)}{' '}
-              {kpis.total_offers === 1 ? 'offer' : 'offers'} and{' '}
-              {fmtInt(kpis.total_orders)} Stripe test {kpis.total_orders === 1 ? 'order' : 'orders'}
-              {kpis.total_offers > 0 && ` (${fmtUsd(kpis.total_net_revenue_cents)} net)`}.{!hasMature && ' Causal rankings mature after 7 days.'}
-            </>
-          )}
-        </h2>
-        <div className="ci-verdict-actions">
-          <button type="button" className="ci-obs-btn" onClick={() => setTab('pricing')}>
-            Pricing &amp; Bandit Studio →
+      {/* 3 Plain-English Executive Decision Cards */}
+      <section className="ci-plain-grid" aria-label="Executive Decision Summary">
+        {[
+          { kicker: 'What’s Working', headline: workingHeadline, detail: workingDetail },
+          { kicker: 'Biggest Onboarding Leak', headline: leakHeadline, detail: leakDetail },
+          { kicker: 'What To Do Next', headline: nextHeadline, detail: nextDetail },
+        ].map(({ kicker, headline, detail }) => (
+          <article key={kicker} className="ci-plain-card">
+            <span className="ci-plain-kicker">{kicker}</span>
+            <strong className="ci-plain-headline">{headline}</strong>
+            <p className="ci-plain-detail">{detail}</p>
+          </article>
+        ))}
+      </section>
+
+      {/* Compact Quick Actions Bar */}
+      <div className="ci-controls" style={{ justifyContent: 'space-between' }}>
+        <div className="ci-controls">
+          <button type="button" className="ci-btn-ink ci-btn-xs" onClick={() => setTab('pricing')}>
+            Pricing Studio →
           </button>
-          <button type="button" className="ci-obs-btn-ghost" onClick={() => setTab('people')}>
+          <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setTab('people')}>
             Hot Leads ({fmtInt(rep.hot_leads.length)})
           </button>
-          {hasLift && topAd && adReadable(rep, topAd) && topAd.visits > 0 && (
-            <button type="button" className="ci-obs-btn-ghost" onClick={() => setTab('acquisition')}>
-              Top Channel: {topAd.source} ({fmtUsd(topAd.net_rev_per_visitor_cents)}/vis)
-            </button>
-          )}
+          <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setTab('acquisition')}>
+            {topAd ? `Top Channel: ${displayTag(topAd.source)} (${perVisit(topAd)})` : 'Funnel & Ads →'}
+          </button>
         </div>
-      </section>
+        <div className="ci-controls">
+          <button
+            type="button"
+            className="ci-btn-silver ci-btn-xs"
+            disabled={busyAction || refreshing}
+            onClick={() => void (scope === 'synthetic' ? handleSimulateStep() : handleManualRefit())}
+          >
+            {scope === 'synthetic'
+              ? busyAction ? 'Simulating…' : '+ Simulate 500'
+              : busyAction ? 'Refitting…' : 'Refit Live Policy'}
+          </button>
+          <button
+            type="button"
+            className="ci-btn-silver ci-btn-xs"
+            disabled={busyAction || refreshing}
+            onClick={onRefresh}
+          >
+            Refresh
+          </button>
+        </div>
+      </div>
 
       {/* 4 Elevated Studio KPIs */}
       <section className="ci-kpi-grid">
@@ -172,7 +257,7 @@ export function OverviewTab({
         </article>
 
         <article className="ci-kpi">
-          <span className="ci-kpi-label">Bandit Lift vs Random</span>
+          <span className="ci-kpi-label">Smart Pricing Lift</span>
           <div className="ci-kpi-row">
             <span
               className={`ci-kpi-val ${
@@ -185,7 +270,7 @@ export function OverviewTab({
               <span className="ci-pill ci-pill-green mono">AUC {rep.model_calibration.roc_auc.toFixed(2)}</span>
             )}
           </div>
-          <span className="ci-kpi-sub">{hasLift ? '70% Thompson Sampling vs 30% holdout' : armCounts}</span>
+          <span className="ci-kpi-sub">{hasLift ? '70% smart pricing vs 30% random holdout' : armCounts}</span>
         </article>
       </section>
 
@@ -193,11 +278,24 @@ export function OverviewTab({
       <section className="ci-grid-2 ci-overview-spotlights">
         <article className="ci-card">
           <div className="ci-card-head">
-            <div>
-              <h3 className="ci-card-title">Strongest Buying Signals</h3>
-              <p className="ci-card-sub">
-                Price-deconfounded lift on the 30% random holdout ({rankedSignals.length > 0 && `${fdrSig} BH-FDR significant · `}Q2 rows compare within-branch).
-              </p>
+            <h3 className="ci-card-title">Proven Signals</h3>
+            <div className="ci-controls">
+              {rankedSignals.length > 0 && (
+                <span
+                  className="ci-pill ci-pill-green mono"
+                  title="BH-FDR adjusted statistically significant buying signals"
+                >
+                  {fdrSig} Proven
+                </span>
+              )}
+              {misleadingCount > 0 && (
+                <span
+                  className="ci-pill ci-pill-amber"
+                  title="Signals where raw conversion is confounded by personalized discounts"
+                >
+                  {misleadingCount} discount effect
+                </span>
+              )}
             </div>
           </div>
           <div className="ci-spotlight-list">
@@ -216,8 +314,11 @@ export function OverviewTab({
                     </div>
                   </div>
                   <ConfidenceWhisker significant={sig.fdr_significant} liftPp={sig.lift_pp} lowPp={sig.ci_low_pp} highPp={sig.ci_high_pp} />
-                  <span className={`ci-pill mono ${sig.fdr_significant ? 'ci-pill-green' : 'ci-pill-neutral'}`}>
-                    {sig.fdr_significant ? fmtP(sig.fdr_q_value, 'q') : 'n.s.'}
+                  <span
+                    className={`ci-pill mono ${sig.fdr_significant ? 'ci-pill-green' : 'ci-pill-neutral'}`}
+                    title={`BH-FDR ${fmtP(sig.fdr_q_value, 'q')}`}
+                  >
+                    {sig.fdr_significant ? 'Proven' : 'Not proven'}
                   </span>
                 </div>
               ))
@@ -227,10 +328,7 @@ export function OverviewTab({
 
         <article className="ci-card">
           <div className="ci-card-head">
-            <div>
-              <h3 className="ci-card-title">Bandit Learning Trajectory</h3>
-              <p className="ci-card-sub">Discount mix adaptation vs uniform random profit baseline.</p>
-            </div>
+            <h3 className="ci-card-title">Bandit Learning Trajectory</h3>
           </div>
           <PolicyEvolutionChart rep={rep} />
         </article>
@@ -238,12 +336,7 @@ export function OverviewTab({
 
       <section className="ci-card ci-signals">
         <div className="ci-card-head">
-          <div>
-            <h3 className="ci-card-title">All Quiz Signals ({filteredIntent.length})</h3>
-            <p className="ci-card-sub">
-              Compare naive conversion (distorted by personalized discounts) against price-deconfounded holdout lift (Q2 rows compare within-branch).
-            </p>
-          </div>
+          <h3 className="ci-card-title">All Quiz Signals ({filteredIntent.length})</h3>
           <div className="ci-controls">
             <select
               className="ci-select"
@@ -277,12 +370,13 @@ export function OverviewTab({
               className="ci-btn-silver"
               data-active={onlyMisleading}
               aria-pressed={onlyMisleading}
+              title="Show only answers where raw conversion is confounded by personalized discounts"
               onClick={() => {
                 setExpanded(false);
                 setOnlyMisleading((v) => !v);
               }}
             >
-              Confounded Only ({misleadingRows.length})
+              Discount effect ({misleadingRows.length})
             </button>
           </div>
         </div>
@@ -294,8 +388,8 @@ export function OverviewTab({
               <thead>
                 <tr>
                   <th>Answer</th>
-                  <th className="ci-num">Naive</th>
-                  <th className="ci-num">Price-Deconfounded</th>
+                  <th className="ci-num" title="Raw unadjusted conversion rate (naive)">Raw</th>
+                  <th className="ci-num" title="Price-deconfounded conversion rate on 30% random holdout">Price-Adjusted</th>
                   <th>Lift (95% CI)</th>
                   <th>Status</th>
                 </tr>
@@ -312,11 +406,11 @@ export function OverviewTab({
                         · {row.answer_label}
                       </div>
                     </td>
-                    <td className="ci-num ci-muted" data-label="Naive">
+                    <td className="ci-num ci-muted" data-label="Raw">
                       {fmtRate(row.naive_rate, row.sample_n)}
                       <div className="ci-sample">n={fmtInt(row.sample_n)}</div>
                     </td>
-                    <td className="ci-num" data-label="Price-Deconfounded">
+                    <td className="ci-num" data-label="Price-Adjusted">
                       <strong>{fmtRate(row.deconfounded_rate, row.mature_random_n)}</strong>
                       <div className="ci-sample">Holdout n={fmtInt(row.mature_random_n)}</div>
                     </td>
@@ -330,13 +424,17 @@ export function OverviewTab({
                         {!canCompare(row) ? (
                           <span className="ci-pill ci-pill-neutral">Collecting</span>
                         ) : row.fdr_significant ? (
-                          <span className="ci-pill ci-pill-green mono">{fmtP(row.fdr_q_value, 'q')}</span>
+                          <span className="ci-pill ci-pill-green mono" title={`BH-FDR ${fmtP(row.fdr_q_value, 'q')}`}>
+                            Proven
+                          </span>
                         ) : (
-                          <span className="ci-pill ci-pill-neutral">n.s.</span>
+                          <span className="ci-pill ci-pill-neutral" title={`Not statistically significant (BH-FDR ${fmtP(row.fdr_q_value, 'q')})`}>
+                            Not proven
+                          </span>
                         )}
                         {canCompare(row) && row.naive_misleading && (
-                          <span className="ci-pill ci-pill-amber" title={row.misleading_reason ?? 'Confounded by bandit'}>
-                            Confounded
+                          <span className="ci-pill ci-pill-amber" title={row.misleading_reason ?? 'Confounded by personalized discounts'}>
+                            Discount effect
                           </span>
                         )}
                       </div>

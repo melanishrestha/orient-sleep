@@ -20,6 +20,7 @@ import {
   QUIZ_VERSION,
   realVisitorXRay,
   recordAnswer,
+  recordOnboardingEvent,
   recordStripeTestOrder,
   refitAndPersistRealPolicy,
   searchRealVisitors,
@@ -66,6 +67,20 @@ const SECURITY_HEADERS: Record<string, string> = {
   "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 };
 
+const API_CSP = "default-src 'none'; frame-ancestors 'none'";
+const SPA_CSP =
+  "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const HSTS_HEADER = "max-age=31536000; includeSubDomains";
+
+const ALLOWED_ONBOARDING_EVENTS = new Set<string>([
+  "preview_pattern_tapped",
+  "result_heatmap_tapped",
+  "result_details_toggled",
+  "partner_link_shared",
+  "offer_code_copied",
+  "checkout_page_viewed",
+]);
+
 // Bounded 2-entry isolate cache for deterministic synthetic WASM reports (5-min bucket, zero PII).
 const SYNTHETIC_CACHE = new Map<string, Record<string, unknown>>();
 const SYNTHETIC_BUCKET_MS = 5 * 60_000;
@@ -108,9 +123,17 @@ function effectiveCheckoutMode(env: WorkerEnv): CheckoutMode {
   return "test_builtin";
 }
 
-function withSecurityHeaders(res: Response): Response {
+function withSecurityHeaders(res: Response, csp: string): Response {
   const headers = new Headers(res.headers);
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
+  headers.set("Content-Security-Policy", csp);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
+function withTransportSecurity(res: Response, isHttps: boolean): Response {
+  if (!isHttps) return res;
+  const headers = new Headers(res.headers);
+  headers.set("Strict-Transport-Security", HSTS_HEADER);
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
@@ -120,6 +143,7 @@ function jsonResponse(body: unknown, status = 200): Response {
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "private, no-store",
+      "Content-Security-Policy": API_CSP,
       ...SECURITY_HEADERS,
     },
   });
@@ -282,8 +306,6 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 
 const MIN_SAMPLE = 20;
 
-const MEMO_MIN_SAMPLE = 20;
-
 function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string, unknown>) {
   const rawKpis = report["kpis"];
   const kpis: Record<string, unknown> = isRecord(rawKpis) ? rawKpis : {};
@@ -299,7 +321,7 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
   for (const item of leaderboard) {
     if (!isRecord(item)) continue;
     const matureN = Number(item["mature_random_n"]);
-    if (!(matureN >= MEMO_MIN_SAMPLE && (groupN.get(groupKey(item)) ?? 0) - matureN >= MEMO_MIN_SAMPLE)) continue;
+    if (!(matureN >= MIN_SAMPLE && (groupN.get(groupKey(item)) ?? 0) - matureN >= MIN_SAMPLE)) continue;
     const rawShortTag = item["short_tag"];
     const rawAnswerLabel = item["answer_label"];
     const rawQuestionKey = item["question_key"];
@@ -324,7 +346,7 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
   const comparison = isRecord(report["bandit_comparison"]) ? report["bandit_comparison"] : {};
   const lift_readable = ["bandit", "random_holdout"].every((arm) => {
     const metrics = comparison[arm];
-    return isRecord(metrics) && Number(metrics["mature_offers"]) >= MEMO_MIN_SAMPLE;
+    return isRecord(metrics) && Number(metrics["mature_offers"]) >= MIN_SAMPLE;
   });
   const rawSrm = report["srm"];
   const srmState = (key: string): SrmState => {
@@ -463,6 +485,57 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     ? { label: worstRow.label, max_cac_cents: worstRow.max_cac_cents, action: worstRow.action }
     : null;
 
+  const rawOnboarding = isRecord(rawFunnel) ? rawFunnel["onboarding_summary"] : null;
+  let onboarding:
+    | {
+        median_quiz_seconds: number;
+        biggest_macro_leak_label: string;
+        biggest_macro_leak_drop_pct: number;
+        biggest_drop_step: string;
+        biggest_drop_rate: number;
+        slowest_step: string;
+        slowest_step_seconds: number;
+        highest_signal_question: string;
+        highest_signal_bits: number;
+        lowest_signal_question: string;
+        lowest_signal_bits: number;
+        partner_shares_count: number;
+        heatmap_interactions_count: number;
+        heatmap_claim_lift_pp?: number;
+        plain_english_headline: string;
+      }
+    | undefined;
+  if (isRecord(rawOnboarding)) {
+    const readNum = (key: string): number => {
+      const val = rawOnboarding[key];
+      return typeof val === "number" && Number.isFinite(val) ? val : 0;
+    };
+    const readStr = (key: string): string => {
+      const val = rawOnboarding[key];
+      return typeof val === "string" ? val.trim() : "";
+    };
+    const signalReadable = groupN.size > 0 && [...groupN.values()].every((n) => n >= MIN_SAMPLE);
+    const tapped = readNum("heatmap_interactions_count");
+    const heatmapReadable = tapped >= MIN_SAMPLE && Number(kpis["quiz_completed"]) - tapped >= MIN_SAMPLE;
+    onboarding = {
+      median_quiz_seconds: readNum("median_quiz_seconds"),
+      biggest_macro_leak_label: readStr("biggest_macro_leak_label"),
+      biggest_macro_leak_drop_pct: readNum("biggest_macro_leak_drop_pct"),
+      biggest_drop_step: readStr("biggest_drop_step"),
+      biggest_drop_rate: readNum("biggest_drop_rate"),
+      slowest_step: readStr("slowest_step"),
+      slowest_step_seconds: readNum("slowest_step_seconds"),
+      highest_signal_question: signalReadable ? readStr("highest_signal_question") : "",
+      highest_signal_bits: signalReadable ? readNum("highest_signal_bits") : 0,
+      lowest_signal_question: signalReadable ? readStr("lowest_signal_question") : "",
+      lowest_signal_bits: signalReadable ? readNum("lowest_signal_bits") : 0,
+      partner_shares_count: Math.max(0, Math.round(readNum("partner_shares_count"))),
+      heatmap_interactions_count: Math.max(0, Math.round(tapped)),
+      ...(heatmapReadable ? { heatmap_claim_lift_pp: readNum("heatmap_claim_lift_pp") } : {}),
+      plain_english_headline: signalReadable ? readStr("plain_english_headline") : "",
+    };
+  }
+
   return {
     scope,
     kpis,
@@ -474,6 +547,7 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     zero_cac_share_pct,
     best_ad,
     worst_ad,
+    ...(onboarding ? { onboarding } : {}),
   };
 }
 
@@ -486,12 +560,11 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   const checkoutMode = effectiveCheckoutMode(env);
 
   if (path === "/api/health" && (method === "GET" || method === "HEAD")) {
-    let dbOk = false;
+    let dbPromise: Promise<{ ok: number } | null> | null = null;
     try {
-      const row = await env.DB.prepare("SELECT 1 AS ok").first<{ ok: number }>();
-      dbOk = row?.ok === 1;
+      dbPromise = env.DB.prepare("SELECT 1 AS ok").first<{ ok: number }>();
     } catch {
-      dbOk = false;
+      dbPromise = null;
     }
     let wasmOk = false;
     try {
@@ -499,6 +572,15 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       wasmOk = typeof constants.total_steps === "number" && constants.total_steps > 0;
     } catch {
       wasmOk = false;
+    }
+    let dbOk = false;
+    if (dbPromise) {
+      try {
+        const row = await dbPromise;
+        dbOk = row?.ok === 1;
+      } catch {
+        dbOk = false;
+      }
     }
     const ok = dbOk && wasmOk;
     return jsonResponse(
@@ -571,6 +653,65 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       };
     }
     return jsonResponse(await startVisit(env.DB, { visitor_id: visitorId, attribution }));
+  }
+
+  if (path === "/api/event" && method === "POST") {
+    const body = await readJsonObject(request, 4_096);
+    const eventType = readRequiredString(body, "event_type").trim();
+    if (!ALLOWED_ONBOARDING_EVENTS.has(eventType)) {
+      throw new HttpError(400, "Unsupported onboarding event_type.", "bad_request");
+    }
+    const rawVisitorId = readOptionalNullableString(body, "visitor_id");
+    const rawAttemptId = readOptionalNullableString(body, "attempt_id");
+    const visitorId = rawVisitorId && rawVisitorId.trim() ? rawVisitorId.trim() : null;
+    const attemptId = rawAttemptId && rawAttemptId.trim() ? rawAttemptId.trim() : null;
+    if (visitorId && visitorId.length > 128) {
+      throw new HttpError(400, "Field 'visitor_id' is too long.", "bad_request");
+    }
+    if (attemptId && attemptId.length > 128) {
+      throw new HttpError(400, "Field 'attempt_id' is too long.", "bad_request");
+    }
+    const rawMeta = body["meta"];
+    let meta: Record<string, string | number | boolean> | null = null;
+    if (rawMeta !== undefined && rawMeta !== null) {
+      if (!isRecord(rawMeta)) {
+        throw new HttpError(400, "Field 'meta' must be an object.", "bad_request");
+      }
+      const entries = Object.entries(rawMeta);
+      if (entries.length > 8) {
+        throw new HttpError(400, "Field 'meta' may contain at most 8 keys.", "bad_request");
+      }
+      const sanitized: Record<string, string | number | boolean> = {};
+      for (const [k, v] of entries) {
+        if (!k || k.length > 48 || k === "__proto__" || k === "constructor" || k === "prototype" || containsEmailMarker(k)) {
+          throw new HttpError(400, "Invalid key in field 'meta'.", "bad_request");
+        }
+        if (typeof v === "string") {
+          if (v.length > 120) {
+            throw new HttpError(400, "Field 'meta' string values must be at most 120 characters.", "bad_request");
+          }
+          sanitized[k] = containsEmailMarker(v) ? "redacted" : v;
+        } else if (typeof v === "number") {
+          if (!Number.isFinite(v)) {
+            throw new HttpError(400, "Field 'meta' numeric values must be finite.", "bad_request");
+          }
+          sanitized[k] = v;
+        } else if (typeof v === "boolean") {
+          sanitized[k] = v;
+        } else {
+          throw new HttpError(400, "Field 'meta' values must be string, number, or boolean.", "bad_request");
+        }
+      }
+      meta = entries.length > 0 ? sanitized : null;
+    }
+    return jsonResponse(
+      await recordOnboardingEvent(env.DB, {
+        visitorId,
+        attemptId,
+        eventType,
+        meta,
+      })
+    );
   }
 
   if (path === "/api/quiz/answer" && method === "POST") {
@@ -851,7 +992,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     if (method === "GET" && (request.headers.get("Accept") || "").includes("text/html")) {
       return new Response(null, {
         status: 302,
-        headers: { ...SECURITY_HEADERS, "Cache-Control": "private, no-store", Location: `/unsubscribe/${encodeURIComponent(token)}` },
+        headers: { ...SECURITY_HEADERS, "Content-Security-Policy": API_CSP, "Cache-Control": "private, no-store", Location: `/unsubscribe/${encodeURIComponent(token)}` },
       });
     }
     return jsonResponse(await unsubscribeByToken(env.DB, token, method === "POST" ? "apply" : "check"));
@@ -986,6 +1127,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
           "Content-Disposition": `attachment; filename="orient-${scope}-visitors.csv"`,
           "X-Total-Count": String(res.total),
           "Cache-Control": "private, no-store",
+          "Content-Security-Policy": API_CSP,
           ...SECURITY_HEADERS,
         },
       });
@@ -1021,6 +1163,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
         "Content-Type": "text/csv; charset=utf-8",
         "Content-Disposition": `attachment; filename="orient-${scope}-intent.csv"`,
         "Cache-Control": "private, no-store",
+        "Content-Security-Policy": API_CSP,
         ...SECURITY_HEADERS,
       },
     });
@@ -1032,9 +1175,11 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
+    const isHttps = url.protocol === "https:";
+    let response: Response;
     try {
       if (url.pathname === "/health" && (request.method === "GET" || request.method === "HEAD")) {
-        return jsonResponse({
+        response = jsonResponse({
           ok: true,
           mode: "test",
           checkout: effectiveCheckoutMode(env),
@@ -1042,6 +1187,7 @@ export default {
           service: "orient-sleep-cf-wasm",
           release: env.RELEASE_ID || "orient-v2-wasm",
         });
+        return withTransportSecurity(response, isHttps);
       }
 
       const webhookOrPublic =
@@ -1057,16 +1203,19 @@ export default {
       if (isInviteMode && !webhookOrPublic) {
         if (!inviteToken) {
           if (url.pathname.startsWith("/api/")) {
-            return jsonResponse({ error: "Site invite access is not configured.", code: "invite_unconfigured" }, 503);
+            response = jsonResponse({ error: "Site invite access is not configured.", code: "invite_unconfigured" }, 503);
+          } else {
+            response = new Response("Site invite access is not configured.", {
+              status: 503,
+              headers: {
+                ...SECURITY_HEADERS,
+                "Content-Security-Policy": API_CSP,
+                "Content-Type": "text/plain; charset=utf-8",
+                "Cache-Control": "private, no-store",
+              },
+            });
           }
-          return new Response("Site invite access is not configured.", {
-            status: 503,
-            headers: {
-              ...SECURITY_HEADERS,
-              "Content-Type": "text/plain; charset=utf-8",
-              "Cache-Control": "private, no-store",
-            },
-          });
+          return withTransportSecurity(response, isHttps);
         }
 
         if (url.pathname.startsWith("/visit/") && (request.method === "GET" || request.method === "HEAD")) {
@@ -1076,61 +1225,71 @@ export default {
           if (await timingSafeEqualStr(candidate, inviteToken)) {
             const dest = url.searchParams.get("view") === "team" ? "/team" : "/";
             url.searchParams.delete("view");
-            return new Response(null, {
+            response = new Response(null, {
               status: 303,
               headers: {
                 ...SECURITY_HEADERS,
+                "Content-Security-Policy": API_CSP,
                 "Cache-Control": "private, no-store",
                 Location: `${dest}${url.search}`,
                 "Set-Cookie": `__Host-orient=${inviteToken}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=86400`,
               },
             });
+          } else {
+            response = new Response("Private Orient Sleep preview. Open your invitation link to continue.", {
+              status: 403,
+              headers: {
+                ...SECURITY_HEADERS,
+                "Content-Security-Policy": API_CSP,
+                "Content-Type": "text/plain; charset=utf-8",
+                "Cache-Control": "private, no-store",
+              },
+            });
           }
-          return new Response("Private Orient Sleep preview. Open your invitation link to continue.", {
-            status: 403,
-            headers: {
-              ...SECURITY_HEADERS,
-              "Content-Type": "text/plain; charset=utf-8",
-              "Cache-Control": "private, no-store",
-            },
-          });
+          return withTransportSecurity(response, isHttps);
         }
 
         const cookieVal = parseCookie(request.headers.get("Cookie"), "__Host-orient") || "";
         if (!(await timingSafeEqualStr(cookieVal, inviteToken))) {
-          return new Response("Private Orient Sleep preview. Open your invitation link to continue.", {
+          response = new Response("Private Orient Sleep preview. Open your invitation link to continue.", {
             status: 403,
             headers: {
               ...SECURITY_HEADERS,
+              "Content-Security-Policy": API_CSP,
               "Content-Type": "text/plain; charset=utf-8",
               "Cache-Control": "private, no-store",
             },
           });
+          return withTransportSecurity(response, isHttps);
         }
       }
 
       if (url.pathname.startsWith("/api/")) {
-        return await handleApi(request, env, url);
+        response = await handleApi(request, env, url);
+      } else {
+        const assetRes = await env.ASSETS.fetch(request);
+        const assetContentType = (assetRes.headers.get("Content-Type") || "").toLowerCase();
+        const assetCsp = assetContentType.includes("text/html") || !assetContentType ? SPA_CSP : API_CSP;
+        response = withSecurityHeaders(assetRes, assetCsp);
       }
-
-      return withSecurityHeaders(await env.ASSETS.fetch(request));
     } catch (err) {
       if (err instanceof HttpError || err instanceof UpstreamHttpError) {
-        return jsonResponse({ error: err.message, code: err.code }, err.status);
+        response = jsonResponse({ error: err.message, code: err.code }, err.status);
+      } else if (err instanceof WasmDispatchError) {
+        response = jsonResponse({ error: err.message, code: "wasm_error" }, err.status);
+      } else {
+        console.error(
+          JSON.stringify({
+            event: "unhandled_worker_error",
+            path: url.pathname,
+            method: request.method,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+        response = jsonResponse({ error: "Internal server error.", code: "internal_error" }, 500);
       }
-      if (err instanceof WasmDispatchError) {
-        return jsonResponse({ error: err.message, code: "wasm_error" }, err.status);
-      }
-      console.error(
-        JSON.stringify({
-          event: "unhandled_worker_error",
-          path: url.pathname,
-          method: request.method,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      );
-      return jsonResponse({ error: "Internal server error.", code: "internal_error" }, 500);
     }
+    return withTransportSecurity(response, isHttps);
   },
 
   async email(message: ForwardableEmailMessage, env: WorkerEnv): Promise<void> {

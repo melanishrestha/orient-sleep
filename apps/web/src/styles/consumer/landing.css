@@ -7,6 +7,7 @@
   font-family: var(--font-sans);
   display: flex;
   flex-direction: column;
+  overflow-x: clip;
 }
 
 .cos-header {
@@ -104,7 +105,7 @@
   width: 100%;
   max-width: 1440px;
   margin: 0 auto;
-  padding: 52px var(--gutter) 0;
+  padding: 36px var(--gutter) 0;
 }
 
 .cos-intent-pill {
@@ -112,7 +113,7 @@
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  margin: 0 0 14px;
+  margin: 0 0 10px;
   padding: 4px 10px;
   border-radius: 999px;
   background: #eef6ff;
@@ -125,7 +126,7 @@
 }
 
 .cos-hero-h1 {
-  margin: 0 0 14px;
+  margin: 0 0 10px;
   font-family: var(--font-sans);
   font-size: clamp(28px, calc(26px + (100vw - 640px) * 0.015), 42px);
   font-weight: 500;
@@ -145,7 +146,7 @@
 }
 
 .cos-hero-actions {
-  margin-top: 24px;
+  margin-top: 18px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -198,22 +199,6 @@
   filter: brightness(0.97);
 }
 
-.cos-action-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0 4px;
-  font-size: 14px;
-  letter-spacing: var(--tracking-tight-4);
-  color: var(--color-muted);
-  text-decoration: none;
-  transition: color 150ms ease;
-}
-
-.cos-action-link:hover {
-  color: var(--color-ink);
-}
-
 .cos-error-note {
   margin: 12px 0 0;
   font-size: 13px;
@@ -224,7 +209,7 @@
 .cos-stage-section {
   width: 100%;
   max-width: 1440px;
-  margin: 44px auto 84px;
+  margin: 28px auto 56px;
   padding: 0 var(--gutter);
 }
 
@@ -234,35 +219,13 @@
   border-radius: 2px;
 }
 
-/* Two-Tone Statement & Editorial Sections */
+/* Editorial Sections */
 .cos-section {
   width: 100%;
   scroll-margin-top: calc(var(--site-bar) + 1px);
   max-width: 1440px;
   margin: 0 auto;
-  padding: 0 var(--gutter) 96px;
-}
-
-.cos-statement-wrap {
-  padding-bottom: 84px;
-}
-
-.cos-statement {
-  margin: 0;
-  max-width: 1040px;
-  font-family: var(--font-sans);
-  font-size: clamp(22px, 2.3vw, 30px);
-  font-weight: 500;
-  line-height: 1.33;
-  letter-spacing: -0.022em;
-}
-
-.cos-ink-lead {
-  color: #1d1d1f;
-}
-
-.cos-ink-dim {
-  color: var(--color-muted);
+  padding: 0 var(--gutter) 56px;
 }
 
 .cos-eyebrow {
@@ -299,19 +262,12 @@
   color: transparent;
 }
 
-.cos-lead {
-  margin: 12px 0 0;
-  font-size: 15px;
-  line-height: 1.58;
-  color: var(--color-muted);
-}
-
 /* 2-Column Asymmetric Numbered Workflow */
 .cos-workflow-grid {
   display: grid;
   grid-template-columns: minmax(0, 420px) minmax(0, 1fr);
   align-items: start;
-  gap: 56px;
+  gap: 36px;
 }
 
 .cos-step-list {
@@ -324,7 +280,7 @@
   display: grid;
   grid-template-columns: 44px minmax(0, 1fr);
   gap: 16px;
-  padding: 22px 0;
+  padding: 16px 0;
   border-bottom: 1px solid var(--color-hairline-soft);
 }
 
@@ -335,7 +291,7 @@
 }
 
 .cos-step-body h3 {
-  margin: 0 0 6px;
+  margin: 0 0 4px;
   font-family: var(--font-sans);
   font-size: 18px;
   font-weight: 500;
@@ -347,13 +303,13 @@
   margin: 0;
   font-family: var(--font-ui);
   font-size: 14.5px;
-  line-height: 1.58;
+  line-height: 1.54;
   color: var(--color-nav);
 }
 
 /* Minimal Hairline Spec Table */
 .cos-table-wrap {
-  margin-top: 24px;
+  margin-top: 16px;
   width: 100%;
   overflow-x: auto;
   border-top: 1px solid var(--color-hairline);
@@ -369,7 +325,7 @@
 
 .cos-table th {
   text-align: left;
-  padding: 13px 16px;
+  padding: 10px 14px;
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 500;
@@ -381,10 +337,10 @@
 }
 
 .cos-table td {
-  padding: 16px;
+  padding: 12px 14px;
   border-bottom: 1px solid var(--color-hairline-soft);
   vertical-align: top;
-  line-height: 1.5;
+  line-height: 1.48;
 }
 
 .cos-table tbody tr:last-child td {
@@ -417,7 +373,7 @@
 .cos-faq-summary {
   list-style: none;
   cursor: pointer;
-  padding: 18px 0;
+  padding: 14px 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -466,10 +422,10 @@
 }
 
 .cos-faq-answer {
-  margin: 0 0 18px;
+  margin: 0 0 14px;
   font-family: var(--font-ui);
   font-size: 14.5px;
-  line-height: 1.62;
+  line-height: 1.56;
   color: var(--color-nav);
   max-width: 68ch;
 }
@@ -479,7 +435,7 @@
   width: 100%;
   max-width: 1440px;
   margin: 0 auto;
-  padding: 56px var(--gutter) 84px;
+  padding: 36px var(--gutter) 52px;
   border-top: 1px solid var(--color-hairline-soft);
 }
 
@@ -492,7 +448,7 @@
   width: 100%;
   max-width: 1440px;
   margin: 0 auto;
-  padding: 24px var(--gutter);
+  padding: 18px var(--gutter);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -534,7 +490,7 @@
 @media (max-width: 960px) {
   .cos-workflow-grid {
     grid-template-columns: 1fr;
-    gap: 28px;
+    gap: 18px;
   }
 }
 
@@ -543,7 +499,6 @@
   .cos-btn-ink-nav,
   .cos-btn-dark,
   .cos-btn-silver-lg,
-  .cos-action-link,
   .cos-footer-links a {
     min-height: 44px;
   }
@@ -564,16 +519,19 @@
     justify-content: space-between;
   }
   .cos-hero {
-    padding-top: 32px;
+    padding-top: 22px;
   }
   .cos-stage-section {
-    margin: 28px auto 56px;
+    margin: 20px auto 38px;
   }
   .cos-stage-backdrop {
     padding: 12px;
   }
   .cos-section {
-    padding-bottom: 64px;
+    padding-bottom: 40px;
+  }
+  .cos-closing {
+    padding: 28px var(--gutter) 40px;
   }
   .cos-table :is(th, td) {
     padding-inline: 8px;
@@ -589,7 +547,6 @@
 .cos-btn-ink-nav:focus-visible,
 .cos-btn-dark:focus-visible,
 .cos-btn-silver-lg:focus-visible,
-.cos-action-link:focus-visible,
 .cos-faq-summary:focus-visible,
 .cos-footer-links a:focus-visible {
   outline: 2px solid var(--color-ink);

@@ -28,10 +28,9 @@ function StatusCard({ label, value, status, children }: {
 function SplitCard({ name, check, status, mature, total, minN, ran }: ReturnType<typeof srmSummary>['splits'][number]) {
   return (
     <StatusCard label={name} value={ran ? fmtP(check.p_value) : `n=${total}`} status={status}>
-      <span className="ci-kpi-sub">SRM ≥{minN} offers{ran && ` · n=${total}`}</span>
+      <span className="ci-kpi-sub">≥{minN} offers{ran && ` · n=${total}`}</span>
       <span className="ci-kpi-sub mono">
-        {ran && `χ²=${check.chi_square.toFixed(2)} · `}
-        {check.observed.length === 3 && '$3/$6/$10 '}obs [{check.observed.join(' / ')}]
+        SRM · {ran && `χ²=${check.chi_square.toFixed(2)} · `}obs [{check.observed.join(' / ')}]
       </span>
       {ran && status === 'Collecting' && (
         <span className="ci-kpi-sub">Mature [{mature.join(' / ')}] · ≥{MIN_SAMPLE} each</span>
@@ -74,13 +73,13 @@ export function MethodTab({ rep }: { rep: TeamReport }) {
         <SplitCard {...arm} />
         <SplitCard {...tiers} />
         <StatusCard
-          label="L2 Logistic 5-Fold CV"
+          label="Buyer Score Accuracy"
           value={trained ? cal.roc_auc.toFixed(3) : `n=${rep.model_calibration?.sample_n ?? random_holdout.mature_offers}`}
           status={!trained ? 'Collecting' : cal.brier_skill_score > 0 ? 'Healthy' : 'ALERT'}
         >
           {trained ? (
             <>
-              <span className="ci-kpi-sub">ROC-AUC · n={cal.sample_n}</span>
+              <span className="ci-kpi-sub">ROC-AUC · 5-fold · n={cal.sample_n}</span>
               <span className="ci-kpi-sub mono">
                 Brier {cal.brier_score.toFixed(3)} · ECE {cal.ece.toFixed(3)} · Brier skill {cal.brier_skill_score.toFixed(3)}
               </span>
@@ -90,11 +89,11 @@ export function MethodTab({ rep }: { rep: TeamReport }) {
           )}
         </StatusCard>
         <StatusCard
-          label="SRM Promotion Gate"
+          label="Auto-Safety Gate"
           value={`n=${rep.srm.promotion_gate?.total_n ?? arm.total}`}
           status={srmGate(rep, summary)}
         >
-          <span className="ci-kpi-sub">≥{rep.srm.promotion_gate?.min_n ?? 30} offers · blocks at p &lt; 0.01</span>
+          <span className="ci-kpi-sub">≥{rep.srm.promotion_gate?.min_n ?? 30} offers · Blocks pricing updates if SRM p &lt; 0.01</span>
           {tiers.status === 'Collecting' && <span className="ci-kpi-sub">Holdout · n={tiers.n}/{MIN_SAMPLE}</span>}
           {gate?.srm_blocked && <span className="ci-kpi-sub">{gate.srm_reason}</span>}
           {rep.scope === 'synthetic' && <span className="ci-kpi-sub mono">{policy_history.at(-1)?.policy_version}</span>}
@@ -102,38 +101,38 @@ export function MethodTab({ rep }: { rep: TeamReport }) {
       </section>
 
       <section className="ci-plan-grid">
-        <PlanSection phone={phone} first title="1. How Discounts Are Assigned">
+        <PlanSection phone={phone} first title="1. Discount Assignment">
           <ul>
-            <li><strong>30% Uniform Random Holdout:</strong> Equal probability ($3, $6, or $10 off $25; exact propensity 1/3). Keeps buying-intent rankings price-deconfounded.</li>
-            <li><strong>70% Contextual Thompson Sampling:</strong> Optimizes conversion × ($25 − $11 COGS − credit) with a $4 margin floor and 10% exploration floor.</li>
-            <li><strong>Direct Feature Exclusion:</strong> Clinical answers (Q1, Q2, Q4) never enter pricing logic — only commercial context (Q3, Q5, Q6, Q7) enters the bandit, verified across all 16,384 answer paths.</li>
-            <li><strong>Immutable First-Claim Lock:</strong> One code per normalized email; retakes always return the original offer.</li>
+            <li><strong>30% Random Holdout:</strong> Uniform $3/$6/$10 off $25 (propensity 1/3); price-adjusted intent.</li>
+            <li><strong>70% Smart Pricing:</strong> Profit-optimal ($25 − $11 − credit), 10% exploration, SRM-gated.</li>
+            <li><strong>Direct Exclusion:</strong> Q3/Q5/Q6/Q7 only; clinical Q1/Q2/Q4 excluded across 16,384 paths.</li>
+            <li><strong>First-Claim Lock:</strong> One immutable code per normalized email across retakes.</li>
           </ul>
         </PlanSection>
 
-        <PlanSection phone={phone} title="2. What We Record">
+        <PlanSection phone={phone} title="2. Data Logged">
           <ul>
-            <li>First-touch UTM attribution (<code className="mono">utm_source</code>, <code className="mono">utm_campaign</code>, <code className="mono">ad_id</code>) carried through Stripe Test checkout.</li>
-            <li>Branch-aware question exposures &amp; tap latencies across all 7 steps + 4 isolated Q2 branches.</li>
-            <li>Zero-PII Sleep Briefs, offer arm, policy version, propensity score, email delivery/unsubscribes, and single-use order records.</li>
-            <li>Hard <code className="mono">is_synthetic</code> isolation between seeded simulation and real traffic.</li>
+            <li>First-touch UTM (<code className="mono">utm_source</code>, <code className="mono">utm_campaign</code>, <code className="mono">ad_id</code>) through Stripe Test checkout.</li>
+            <li>Branch-isolated exposures &amp; tap latencies across 7 steps, 4 Q2 branches.</li>
+            <li>Zero-PII briefs, arm, policy version, propensity, email status, single-use orders.</li>
+            <li>Hard <code className="mono">is_synthetic</code> separation between seeded simulation and live traffic.</li>
           </ul>
         </PlanSection>
 
-        <PlanSection phone={phone} title="3. What We CAN Conclude After 30 Days">
+        <PlanSection phone={phone} title="3. Valid After 30 Days">
           <ul>
-            <li>Which quiz answers genuinely predict buying (price-stratified holdout + BH-FDR control across all 40 options).</li>
-            <li>Price elasticity across $22, $19, and $15, plus counterfactual policy value via 2-fold cross-fitted Doubly Robust AIPW &amp; SNIPS.</li>
-            <li>Whether adaptive discounts outperform uniform random on net contribution per claimant, audited by chi-square SRM.</li>
-            <li>Exact question/branch drop-off bottlenecks and net revenue per visitor by ad link.</li>
+            <li>Price-adjusted buying signals across 40 answers (holdout + BH-FDR).</li>
+            <li>Elasticity across $22/$19/$15 and what-if policy value (IPW / DR, SNIPS).</li>
+            <li>Smart pricing vs random net profit lift, verified by Fair Split Check (SRM).</li>
+            <li>Question drop-off bottlenecks, break-even Max CPA, and ad-channel verdicts.</li>
           </ul>
         </PlanSection>
 
-        <PlanSection phone={phone} title="4. What We CANNOT Conclude Yet">
+        <PlanSection phone={phone} title="4. Out of Scope (Month 1)">
           <ul>
-            <li><strong>Predictive ≠ Causal Copy Lift:</strong> Seeing an answer predict purchase doesn&rsquo;t prove changing copy creates demand (requires randomized quiz A/B).</li>
-            <li><strong>No $0-Credit / No-Quiz Cell:</strong> Active offers carry $3/$6/$10 credits, measuring relative discount lift rather than absolute quiz incrementality.</li>
-            <li><strong>Sparse High-Order Slices:</strong> 3- and 4-way ad × branch × price slices remain exploratory until Month 2 volume.</li>
+            <li><strong>Predictive ≠ Causal Copy:</strong> Quiz copy lift requires randomized A/B tests.</li>
+            <li><strong>No $0 / No-Quiz Cell:</strong> Measures relative $3/$6/$10 discount lift only.</li>
+            <li><strong>Sparse Slices:</strong> Multi-way ad × branch × price needs Month 2 volume.</li>
           </ul>
         </PlanSection>
       </section>

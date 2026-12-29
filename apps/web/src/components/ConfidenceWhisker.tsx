@@ -29,6 +29,7 @@ export function ConfidenceWhisker({
   const span = domainMax - domainMin;
   const w = 148;
   const h = 18;
+  const cy = h / 2;
   const pad = 6;
   const toX = (val: number) => pad + ((Math.max(domainMin, Math.min(domainMax, val)) - domainMin) / span) * (w - pad * 2);
 
@@ -41,22 +42,24 @@ export function ConfidenceWhisker({
   const x1 = toX(low);
   const x2 = toX(high);
   const xMid = toX(liftPp);
-  const scaleLabel = `[${domainMin > 0 ? `+${domainMin}` : domainMin}, ${domainMax > 0 ? `+${domainMax}` : domainMax}] pp`;
+  const ciText = `[${fmtSigned(low)}, ${fmtSigned(high)}]`;
 
   return (
     <div
       className="ci-whisker"
       role="img"
       aria-label={`Lift ${fmtSigned(liftPp)} percentage points, 95% confidence interval ${fmtSigned(low)} to ${fmtSigned(high)} percentage points`}
-      title={`Unadjusted 95% CI: [${fmtSigned(low)}, ${fmtSigned(high)}] pp (scale ${scaleLabel}${clippedLow || clippedHigh ? '; clipped at edge' : ''})`}
+      title={`95% CI ${ciText} pp${clippedLow || clippedHigh ? ' · clipped' : ''}`}
     >
       <svg width="100%" viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
-        <line x1={pad} y1={h / 2} x2={w - pad} y2={h / 2} stroke="var(--color-hairline-soft)" strokeWidth={1} />
-        <line x1={zeroX} y1={2} x2={zeroX} y2={h - 2} stroke="var(--color-hairline)" strokeWidth={1} strokeDasharray="2 2" />
-        <line x1={x1} y1={h / 2} x2={x2} y2={h / 2} stroke={stroke} strokeWidth={2} strokeLinecap="round" />
+        <line x1={pad} y1={cy} x2={w - pad} y2={cy} stroke="var(--color-hairline-soft)" strokeWidth={1} />
+        {domainMin <= 0 && domainMax >= 0 && (
+          <line x1={zeroX} y1={2} x2={zeroX} y2={h - 2} stroke="var(--color-hairline)" strokeWidth={1} strokeDasharray="2 2" />
+        )}
+        <line x1={x1} y1={cy} x2={x2} y2={cy} stroke={stroke} strokeWidth={2} strokeLinecap="round" />
         {clippedLow ? (
           <polyline
-            points={`${x1 + 3.5},${h / 2 - 3.5} ${x1},${h / 2} ${x1 + 3.5},${h / 2 + 3.5}`}
+            points={`${x1 + 3.5},${cy - 3.5} ${x1},${cy} ${x1 + 3.5},${cy + 3.5}`}
             fill="none"
             stroke={stroke}
             strokeWidth={1.25}
@@ -64,11 +67,11 @@ export function ConfidenceWhisker({
             strokeLinejoin="round"
           />
         ) : (
-          <line x1={x1} y1={h / 2 - 3.5} x2={x1} y2={h / 2 + 3.5} stroke={stroke} strokeWidth={1.25} />
+          <line x1={x1} y1={cy - 3.5} x2={x1} y2={cy + 3.5} stroke={stroke} strokeWidth={1.25} />
         )}
         {clippedHigh ? (
           <polyline
-            points={`${x2 - 3.5},${h / 2 - 3.5} ${x2},${h / 2} ${x2 - 3.5},${h / 2 + 3.5}`}
+            points={`${x2 - 3.5},${cy - 3.5} ${x2},${cy} ${x2 - 3.5},${cy + 3.5}`}
             fill="none"
             stroke={stroke}
             strokeWidth={1.25}
@@ -76,13 +79,13 @@ export function ConfidenceWhisker({
             strokeLinejoin="round"
           />
         ) : (
-          <line x1={x2} y1={h / 2 - 3.5} x2={x2} y2={h / 2 + 3.5} stroke={stroke} strokeWidth={1.25} />
+          <line x1={x2} y1={cy - 3.5} x2={x2} y2={cy + 3.5} stroke={stroke} strokeWidth={1.25} />
         )}
-        <circle cx={xMid} cy={h / 2} r={3} fill={stroke} />
+        <circle cx={xMid} cy={cy} r={3} fill={stroke} />
       </svg>
       <div className="ci-whisker-meta mono">
         <span className={`ci-val-${tone}`}>{fmtSigned(liftPp)} pp</span>
-        <span className="ci-range">[{fmtSigned(low)}, {fmtSigned(high)}]</span>
+        <span className="ci-range">{ciText}</span>
       </div>
     </div>
   );

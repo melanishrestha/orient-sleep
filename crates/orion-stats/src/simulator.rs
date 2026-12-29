@@ -14,7 +14,9 @@ use orion_core::{
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 
 pub const SYSTEM_PRICE_CENTS: i64 = 249_500; // $2,495 Orion Sleep System
 
@@ -431,6 +433,119 @@ fn make_offer_code(visitor_seq: usize, discount_cents: i64) -> String {
     format!("ORION{}-{}", tier, suffix)
 }
 
+struct ResultEngagementCtx<'a> {
+    seq: usize,
+    visit_ts: i64,
+    result_ts: i64,
+    share_anchor_ts: i64,
+    now_ms: i64,
+    ad: &'a AdProfile,
+    answers: &'a BTreeMap<usize, usize>,
+    visit_id: &'a str,
+    person_id: Option<&'a str>,
+    offer_id: Option<&'a str>,
+}
+
+#[inline]
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn splitmix64_unit_f64(state: &mut u64) -> f64 {
+    (splitmix64_next(state) >> 11) as f64 / 9_007_199_254_740_992.0
+}
+
+#[inline]
+fn splitmix64_range_i64(state: &mut u64, lo: i64, hi_exclusive: i64) -> i64 {
+    let span = hi_exclusive.saturating_sub(lo).max(1) as u64;
+    lo.saturating_add((splitmix64_next(state) % span) as i64)
+}
+
+/// Emit realistic `/result` heatmap-tap and partner-share micro-telemetry events using an
+/// independent deterministic SplitMix64 mixer derived from `(seq, visit_ts)` so the primary
+/// visitor/offer/order RNG stream remains bit-for-bit unchanged.
+fn emit_result_engagement_events(ctx: &ResultEngagementCtx<'_>, events: &mut Vec<RecordEvent>) {
+    let mut ev_state = 0x51A0_EA17_2026_0001_u64
+        ^ (ctx.seq as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (ctx.visit_ts as u64).rotate_left(19);
+
+    let q1 = ctx.answers.get(&0).copied().unwrap_or(0);
+    let q2 = ctx.answers.get(&1).copied().unwrap_or(0);
+    let q3 = ctx.answers.get(&2).copied().unwrap_or(0);
+    let q4 = ctx.answers.get(&3).copied().unwrap_or(1);
+
+    // Heatmap interaction correlates with quiz completion + thermal discomfort severity.
+    let mut heatmap_prob = 0.34_f64;
+    heatmap_prob += match q1 {
+        0 => 0.18, // Midnight heat trap
+        1 => 0.12, // 3 AM wake-ups
+        2 => 0.04, // Slow sleep onset
+        _ => 0.0,  // Unrefreshed mornings
+    };
+    heatmap_prob += match (q1, q2) {
+        (0, 3) => 0.10, // Sudden hot flashes
+        (0, 1) | (1, 0) | (2, 0) => 0.07,
+        _ => 0.0,
+    };
+    heatmap_prob += match q4 {
+        3 => 0.08, // 6-7 nights/wk
+        2 => 0.04, // 4-5 nights/wk
+        _ => 0.0,
+    };
+    if splitmix64_unit_f64(&mut ev_state) < heatmap_prob.clamp(0.22, 0.78) {
+        let tap_delay = splitmix64_range_i64(&mut ev_state, 2_500, 16_000);
+        let tap_ts = ctx.result_ts.saturating_add(tap_delay).min(ctx.now_ms);
+        events.push(RecordEvent {
+            event_id: format!("syn-ev-hm-{}", ctx.seq),
+            person_id: ctx.person_id.map(str::to_string),
+            visit_id: Some(ctx.visit_id.to_string()),
+            offer_id: ctx.offer_id.map(str::to_string),
+            event_type: "result_heatmap_tapped".to_string(),
+            occurred_at: tap_ts,
+            is_synthetic: true,
+        });
+    }
+
+    // Partner link sharing correlates with Q3 shared-bed conflict + zero-CAC referral traffic.
+    let mut share_prob = 0.035_f64;
+    share_prob += match q3 {
+        1 => 0.13, // Opposite-temp couple
+        2 => 0.07, // Restless partner impact
+        3 => 0.02, // Aligned couple
+        _ => 0.0,  // Solo sleeper
+    };
+    if ctx.ad.source.eq_ignore_ascii_case("referral") {
+        share_prob += 0.09;
+    }
+    if q1 == 0 || q1 == 1 {
+        share_prob += 0.02;
+    }
+    if ctx.offer_id.is_some() {
+        share_prob += 0.02;
+    }
+    if splitmix64_unit_f64(&mut ev_state) < share_prob.clamp(0.02, 0.36) {
+        let share_delay = splitmix64_range_i64(&mut ev_state, 9_000, 42_000);
+        let share_ts = ctx
+            .share_anchor_ts
+            .saturating_add(share_delay)
+            .min(ctx.now_ms);
+        events.push(RecordEvent {
+            event_id: format!("syn-ev-share-{}", ctx.seq),
+            person_id: ctx.person_id.map(str::to_string),
+            visit_id: Some(ctx.visit_id.to_string()),
+            offer_id: ctx.offer_id.map(str::to_string),
+            event_type: "partner_link_shared".to_string(),
+            occurred_at: share_ts,
+            is_synthetic: true,
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn simulate_visitor<R: Rng>(
     rng: &mut R,
@@ -548,6 +663,21 @@ fn simulate_visitor<R: Rng>(
         _ => 0.62,
     };
     if rng.gen::<f64>() > (base_claim_p * ad.offer_claim_mult).clamp(0.40, 0.95) {
+        emit_result_engagement_events(
+            &ResultEngagementCtx {
+                seq,
+                visit_ts,
+                result_ts: cursor_ts,
+                share_anchor_ts: cursor_ts,
+                now_ms,
+                ad,
+                answers: &answers,
+                visit_id: &visit_id,
+                person_id: None,
+                offer_id: None,
+            },
+            events,
+        );
         return;
     }
 
@@ -602,6 +732,22 @@ fn simulate_visitor<R: Rng>(
         is_retake_return,
         is_synthetic: true,
     });
+
+    emit_result_engagement_events(
+        &ResultEngagementCtx {
+            seq,
+            visit_ts,
+            result_ts: cursor_ts,
+            share_anchor_ts: offered_at,
+            now_ms,
+            ad,
+            answers: &answers,
+            visit_id: &visit_id,
+            person_id: Some(person_id.as_str()),
+            offer_id: Some(offer_id.as_str()),
+        },
+        events,
+    );
 
     if unsubscribed {
         events.push(RecordEvent {
@@ -723,28 +869,50 @@ fn simulate_visitor<R: Rng>(
     }
 }
 
-fn build_policy_point(
+#[inline]
+fn converted_within_7d(ts: i64, offered_at: i64, as_of_ms: i64) -> bool {
+    ts <= as_of_ms && ts >= offered_at && ts.saturating_sub(offered_at) <= SEVEN_DAYS_MS
+}
+
+fn index_new_orders_owned(order_ts: &mut HashMap<String, i64>, orders: &[RecordOrder]) {
+    for ord in orders {
+        order_ts
+            .entry(ord.offer_id.clone())
+            .and_modify(|ts| {
+                if ord.ordered_at < *ts {
+                    *ts = ord.ordered_at;
+                }
+            })
+            .or_insert(ord.ordered_at);
+    }
+}
+
+fn build_order_ts_index(orders: &[RecordOrder]) -> HashMap<&str, i64> {
+    let mut order_ts: HashMap<&str, i64> = HashMap::with_capacity(orders.len());
+    for ord in orders {
+        order_ts
+            .entry(ord.offer_id.as_str())
+            .and_modify(|ts| {
+                if ord.ordered_at < *ts {
+                    *ts = ord.ordered_at;
+                }
+            })
+            .or_insert(ord.ordered_at);
+    }
+    order_ts
+}
+
+fn build_policy_point<K>(
     policy: &BanditPolicy,
     day_index: usize,
     timestamp_ms: i64,
     offers: &[RecordOffer],
-    orders: &[RecordOrder],
+    order_ts: &HashMap<K, i64>,
     eval_as_of_ms: i64,
-) -> PolicyPoint {
-    let mut order_ts: HashMap<&str, i64> = HashMap::new();
-    for ord in orders {
-        if ord.ordered_at <= eval_as_of_ms {
-            order_ts
-                .entry(ord.offer_id.as_str())
-                .and_modify(|ts| {
-                    if ord.ordered_at < *ts {
-                        *ts = ord.ordered_at;
-                    }
-                })
-                .or_insert(ord.ordered_at);
-        }
-    }
-
+) -> PolicyPoint
+where
+    K: Borrow<str> + Eq + Hash,
+{
     // Aggregate expected allocation shares across all segments weighted by empirical segment traffic
     let mut seg_counts: HashMap<SegmentKey, usize> = HashMap::new();
     let mut mature_obs = 0_usize;
@@ -762,8 +930,7 @@ fn build_policy_point(
         let is_mature = eval_as_of_ms.saturating_sub(o.offered_at) >= SEVEN_DAYS_MS;
         let conv = order_ts
             .get(o.offer_id.as_str())
-            .map(|&ts| ts >= o.offered_at && ts.saturating_sub(o.offered_at) <= SEVEN_DAYS_MS)
-            .unwrap_or(false);
+            .is_some_and(|&ts| converted_within_7d(ts, o.offered_at, eval_as_of_ms));
 
         if is_mature {
             mature_obs += 1;
@@ -841,34 +1008,22 @@ fn build_policy_point(
     }
 }
 
-fn collect_mature_observations(
+fn collect_mature_observations<K>(
     offers: &[RecordOffer],
-    orders: &[RecordOrder],
+    order_ts: &HashMap<K, i64>,
     as_of_ms: i64,
     min_age_ms: i64,
-) -> Vec<OfferObservation> {
-    let mut order_ts: HashMap<&str, i64> = HashMap::new();
-    for ord in orders {
-        if ord.ordered_at <= as_of_ms {
-            order_ts
-                .entry(ord.offer_id.as_str())
-                .and_modify(|ts| {
-                    if ord.ordered_at < *ts {
-                        *ts = ord.ordered_at;
-                    }
-                })
-                .or_insert(ord.ordered_at);
-        }
-    }
-
+) -> Vec<OfferObservation>
+where
+    K: Borrow<str> + Eq + Hash,
+{
     offers
         .iter()
         .filter(|o| o.offered_at <= as_of_ms && as_of_ms.saturating_sub(o.offered_at) >= min_age_ms)
         .map(|o| {
             let conv = order_ts
                 .get(o.offer_id.as_str())
-                .map(|&ts| ts >= o.offered_at && ts.saturating_sub(o.offered_at) <= SEVEN_DAYS_MS)
-                .unwrap_or(false);
+                .is_some_and(|&ts| converted_within_7d(ts, o.offered_at, as_of_ms));
             OfferObservation {
                 segment: o.segment_key,
                 discount_cents: o.discount_cents,
@@ -892,8 +1047,10 @@ pub fn generate_synthetic_dataset(now_ms: i64, n_visitors: usize, seed: u64) -> 
     let mut exposures = Vec::with_capacity(n_visitors * 6);
     let mut offers = Vec::with_capacity(n_visitors / 2);
     let mut orders = Vec::with_capacity(n_visitors / 8);
-    let mut events = Vec::with_capacity(n_visitors);
+    let mut events = Vec::with_capacity(n_visitors.saturating_mul(4));
     let mut policy_history = Vec::with_capacity(5);
+    let mut order_ts: HashMap<String, i64> = HashMap::with_capacity(n_visitors / 8);
+    let mut indexed_orders = 0_usize;
 
     let start_ms = now_ms.saturating_sub(30 * ONE_DAY_MS);
     let mut current_policy = BanditPolicy::default_prior("v1-day1");
@@ -902,7 +1059,7 @@ pub fn generate_synthetic_dataset(now_ms: i64, n_visitors: usize, seed: u64) -> 
         1,
         start_ms,
         &offers,
-        &orders,
+        &order_ts,
         start_ms,
     ));
 
@@ -966,14 +1123,18 @@ pub fn generate_synthetic_dataset(now_ms: i64, n_visitors: usize, seed: u64) -> 
         } else {
             SEVEN_DAYS_MS
         };
-        let obs = collect_mature_observations(&offers, &orders, refit_ts, min_age);
+        if let Some(new_orders) = orders.get(indexed_orders..) {
+            index_new_orders_owned(&mut order_ts, new_orders);
+        }
+        indexed_orders = orders.len();
+        let obs = collect_mature_observations(&offers, &order_ts, refit_ts, min_age);
         current_policy = refit_from_observations(&obs, next_ver);
         policy_history.push(build_policy_point(
             &current_policy,
             next_day_label,
             refit_ts,
             &offers,
-            &orders,
+            &order_ts,
             refit_ts,
         ));
     }
@@ -1020,6 +1181,9 @@ pub fn append_synthetic_batch(
 ) -> PolicyPoint {
     let mut rng = StdRng::seed_from_u64(dataset.next_seed);
     dataset.next_seed = dataset.next_seed.wrapping_add(10_007);
+    dataset
+        .events
+        .reserve(additional_visitors.saturating_mul(4));
 
     let mut seq = dataset.total_generated_visitors + 1;
 
@@ -1077,18 +1241,126 @@ pub fn append_synthetic_batch(
         .unwrap_or(31);
     let next_version = format!("v{}-batch{}", next_ver_num, next_ver_num);
 
-    let mature_obs =
-        collect_mature_observations(&dataset.offers, &dataset.orders, now_ms, SEVEN_DAYS_MS);
-    dataset.current_policy = refit_from_observations(&mature_obs, &next_version);
+    let order_ts = build_order_ts_index(&dataset.orders);
+    let obs = collect_mature_observations(&dataset.offers, &order_ts, now_ms, SEVEN_DAYS_MS);
+    dataset.current_policy = refit_from_observations(&obs, &next_version);
 
     let point = build_policy_point(
         &dataset.current_policy,
         next_day_index,
         now_ms,
         &dataset.offers,
-        &dataset.orders,
+        &order_ts,
         now_ms,
     );
     dataset.policy_history.push(point.clone());
     point
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simulator_emits_correlated_heatmap_and_partner_share_events_deterministically() {
+        let now_ms = 1_767_000_000_000_i64;
+        let ds1 = generate_synthetic_dataset(now_ms, 1800, 2026);
+        let ds2 = generate_synthetic_dataset(now_ms, 1800, 2026);
+
+        assert_eq!(ds1.visits.len(), ds2.visits.len());
+        assert_eq!(ds1.offers.len(), ds2.offers.len());
+        assert_eq!(ds1.orders.len(), ds2.orders.len());
+        assert_eq!(ds1.events.len(), ds2.events.len());
+
+        let completed_visits: std::collections::HashSet<&str> = ds1
+            .exposures
+            .iter()
+            .filter(|e| e.step_index == TOTAL_QUIZ_STEPS - 1 && e.answered_at.is_some())
+            .map(|e| e.visit_id.as_str())
+            .collect();
+        let heatmap_visits: std::collections::HashSet<&str> = ds1
+            .events
+            .iter()
+            .filter(|e| e.event_type == "result_heatmap_tapped")
+            .filter_map(|e| e.visit_id.as_deref())
+            .collect();
+        let share_visits: std::collections::HashSet<&str> = ds1
+            .events
+            .iter()
+            .filter(|e| e.event_type == "partner_link_shared")
+            .filter_map(|e| e.visit_id.as_deref())
+            .collect();
+
+        assert!(!heatmap_visits.is_empty());
+        assert!(!share_visits.is_empty());
+        assert!(heatmap_visits.is_subset(&completed_visits));
+        assert!(share_visits.is_subset(&completed_visits));
+
+        let visit_sources: HashMap<&str, &str> = ds1
+            .visits
+            .iter()
+            .filter_map(|v| v.utm_source.as_deref().map(|s| (v.visit_id.as_str(), s)))
+            .collect();
+
+        // Heat trap (q1=0) taps the heatmap more often than morning fog (q1=3).
+        let mut heat_total = 0_usize;
+        let mut heat_tapped = 0_usize;
+        let mut fog_total = 0_usize;
+        let mut fog_tapped = 0_usize;
+
+        // Shared-bed conflict (q3=1) or referral shares more than solo paid (q3=0).
+        let mut couple_or_ref_total = 0_usize;
+        let mut couple_or_ref_shared = 0_usize;
+        let mut solo_paid_total = 0_usize;
+        let mut solo_paid_shared = 0_usize;
+
+        for offer in &ds1.offers {
+            let vid = offer.visit_id.as_str();
+            let q1 = offer.answers.get(&0).copied().unwrap_or(0);
+            let q3 = offer.answers.get(&2).copied().unwrap_or(0);
+            let src = visit_sources.get(vid).copied().unwrap_or("");
+            let is_ref = src.eq_ignore_ascii_case("referral");
+
+            if q1 == 0 {
+                heat_total += 1;
+                if heatmap_visits.contains(vid) {
+                    heat_tapped += 1;
+                }
+            } else if q1 == 3 {
+                fog_total += 1;
+                if heatmap_visits.contains(vid) {
+                    fog_tapped += 1;
+                }
+            }
+
+            if q3 == 1 || is_ref {
+                couple_or_ref_total += 1;
+                if share_visits.contains(vid) {
+                    couple_or_ref_shared += 1;
+                }
+            } else if q3 == 0 {
+                solo_paid_total += 1;
+                if share_visits.contains(vid) {
+                    solo_paid_shared += 1;
+                }
+            }
+        }
+
+        assert!(heat_total > 50 && fog_total > 50);
+        assert!(couple_or_ref_total > 50 && solo_paid_total > 50);
+
+        let heat_rate = heat_tapped as f64 / heat_total as f64;
+        let fog_rate = fog_tapped as f64 / fog_total as f64;
+        assert!(
+            heat_rate > fog_rate + 0.10,
+            "Expected heat heatmap rate ({heat_rate:.3}) > fog ({fog_rate:.3})"
+        );
+
+        let share_hi_rate = couple_or_ref_shared as f64 / couple_or_ref_total as f64;
+        let share_lo_rate = solo_paid_shared as f64 / solo_paid_total as f64;
+        assert!(
+            share_hi_rate > share_lo_rate + 0.05,
+            "Expected couple/referral share ({share_hi_rate:.3}) > solo ({share_lo_rate:.3})"
+        );
+    }
 }

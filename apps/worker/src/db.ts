@@ -218,6 +218,112 @@ export async function startVisit(
   };
 }
 
+const SINGLETON_ONBOARDING_CAP = 1;
+const INTERACTIVE_ONBOARDING_CAP = 10;
+const ONBOARDING_EVENT_CAPS: Readonly<Record<string, number>> = {
+  partner_link_shared: SINGLETON_ONBOARDING_CAP,
+  offer_code_copied: SINGLETON_ONBOARDING_CAP,
+  checkout_page_viewed: SINGLETON_ONBOARDING_CAP,
+  preview_pattern_tapped: INTERACTIVE_ONBOARDING_CAP,
+  result_heatmap_tapped: INTERACTIVE_ONBOARDING_CAP,
+  result_details_toggled: INTERACTIVE_ONBOARDING_CAP,
+};
+
+export async function recordOnboardingEvent(
+  db: D1Database,
+  input: {
+    visitorId: string | null;
+    attemptId: string | null;
+    eventType: string;
+    meta: Record<string, string | number | boolean> | null;
+  }
+): Promise<{ ok: boolean; recorded: boolean }> {
+  const eventType = cleanStr(input.eventType);
+  const cleanAttemptId = nonEmptyOrNull(input.attemptId);
+  const cleanVisitorId = nonEmptyOrNull(input.visitorId);
+  if (!eventType || (!cleanAttemptId && !cleanVisitorId)) {
+    return { ok: true, recorded: false };
+  }
+
+  let resolvedVisitorId: string | null = null;
+  let resolvedPersonId: string | null = null;
+  let resolvedAttemptId: string | null = null;
+
+  if (cleanAttemptId) {
+    const attempt = await db
+      .prepare(
+        `SELECT a.id,
+                a.visitor_id,
+                COALESCE(
+                  a.person_id,
+                  (SELECT p.id
+                   FROM v2_people p
+                   WHERE p.first_visitor_id = a.visitor_id AND p.is_synthetic = 0
+                   ORDER BY p.created_at DESC
+                   LIMIT 1)
+                ) AS person_id
+         FROM v2_quiz_attempts a
+         WHERE a.id = ?1 AND a.is_synthetic = 0`
+      )
+      .bind(cleanAttemptId)
+      .first<{ id: string; visitor_id: string; person_id: string | null }>();
+    if (attempt) {
+      resolvedVisitorId = attempt.visitor_id;
+      resolvedPersonId = attempt.person_id;
+      resolvedAttemptId = attempt.id;
+    }
+  }
+
+  if (!resolvedVisitorId && cleanVisitorId) {
+    const visitor = await db
+      .prepare(
+        `SELECT v.id,
+                (SELECT p.id
+                 FROM v2_people p
+                 WHERE p.first_visitor_id = v.id AND p.is_synthetic = 0
+                 ORDER BY p.created_at DESC
+                 LIMIT 1) AS person_id
+         FROM v2_visitors v
+         WHERE v.id = ?1 AND v.is_synthetic = 0`
+      )
+      .bind(cleanVisitorId)
+      .first<{ id: string; person_id: string | null }>();
+    if (visitor) {
+      resolvedVisitorId = visitor.id;
+      resolvedPersonId = visitor.person_id;
+    }
+  }
+
+  if (!resolvedVisitorId) {
+    return { ok: true, recorded: false };
+  }
+
+  const maxPerVisitor = ONBOARDING_EVENT_CAPS[eventType] ?? INTERACTIVE_ONBOARDING_CAP;
+  const detail: Record<string, unknown> = input.meta ? { ...input.meta } : {};
+  const insertRes = await db
+    .prepare(
+      `INSERT INTO v2_events (visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at, is_synthetic)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, 0
+       WHERE (
+         SELECT COUNT(*)
+         FROM v2_events
+         WHERE visitor_id = ?1 AND event_type = ?4 AND is_synthetic = 0
+       ) < ?7`
+    )
+    .bind(
+      resolvedVisitorId,
+      resolvedPersonId,
+      resolvedAttemptId,
+      eventType,
+      JSON.stringify(detail),
+      nowMs(),
+      maxPerVisitor
+    )
+    .run();
+
+  return { ok: true, recorded: (insertRes.meta?.changes ?? 0) === 1 };
+}
+
 export async function recordAnswer(
   db: D1Database,
   req: { attempt_id: string; step_index: number; answer_index: number; latency_ms?: number | null }
@@ -289,7 +395,7 @@ export async function recordAnswer(
     const expBranch = req.step_index === 1 ? validated.branch_key : "core";
 
     const answersJson = JSON.stringify(validated.answers);
-    const [updateRes] = await db.batch([
+    const casStmts: D1PreparedStatement[] = [
       db
         .prepare(
           `UPDATE v2_quiz_attempts
@@ -299,10 +405,15 @@ export async function recordAnswer(
              AND NOT EXISTS (SELECT 1 FROM v2_offers WHERE first_attempt_id = ?5 AND is_synthetic = 0)`
         )
         .bind(answersJson, validated.branch_key, completedAt, ts, attempt.id, attempt.answers_json),
-      db
-        .prepare("DELETE FROM v2_ai_results WHERE attempt_id = ?1 AND changes() = 1 AND ?2 <> ?3")
-        .bind(attempt.id, attempt.answers_json, answersJson),
-    ]);
+    ];
+    if (attempt.completed_at !== null) {
+      casStmts.push(
+        db
+          .prepare("DELETE FROM v2_ai_results WHERE attempt_id = ?1 AND changes() = 1 AND ?2 <> ?3")
+          .bind(attempt.id, attempt.answers_json, answersJson)
+      );
+    }
+    const [updateRes] = await db.batch(casStmts);
 
     if ((updateRes?.meta?.changes ?? 0) !== 1) {
       const lockedNow = await db
@@ -704,7 +815,7 @@ export async function claimOffer(
       }
     }
 
-    const redactRetakeSecrets = isEmailLive(env) && isGenuineRetake;
+    const redactRetakeSecrets = isGenuineRetake;
     return {
       offer_id: existing.id,
       code: existing.code,
@@ -840,6 +951,22 @@ export async function claimOffer(
         .bind(emailNorm)
         .first<ExistingOfferRow>();
       if (raced) return buildExistingReturn(raced);
+
+      const racedAttempt = await db
+        .prepare("SELECT email_normalized FROM v2_offers WHERE first_attempt_id = ?1 AND is_synthetic = 0")
+        .bind(attempt.id)
+        .first<{ email_normalized: string }>();
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (
+        (racedAttempt && racedAttempt.email_normalized !== emailNorm) ||
+        errMsg.includes("first_attempt_id")
+      ) {
+        throw new HttpError(
+          409,
+          "This quiz attempt already claimed a discount code.",
+          "attempt_already_claimed"
+        );
+      }
     }
     throw err;
   }
@@ -899,6 +1026,7 @@ export async function applyCode(db: D1Database, attemptId: string, rawCode: stri
       redeemed: false,
       code,
       offer_id: null,
+      attempt_id: null,
       list_price_cents: TEST_PRICE_CENTS,
       discount_cents: 0,
       final_price_cents: TEST_PRICE_CENTS,
@@ -930,6 +1058,7 @@ export async function applyCode(db: D1Database, attemptId: string, rawCode: stri
       redeemed: false,
       code,
       offer_id: null,
+      attempt_id: null,
       list_price_cents: TEST_PRICE_CENTS,
       discount_cents: 0,
       final_price_cents: TEST_PRICE_CENTS,
@@ -943,6 +1072,7 @@ export async function applyCode(db: D1Database, attemptId: string, rawCode: stri
       redeemed: true,
       code: offer.code,
       offer_id: offer.id,
+      attempt_id: offer.first_attempt_id ?? null,
       list_price_cents: offer.list_price_cents,
       discount_cents: 0,
       final_price_cents: offer.list_price_cents,
@@ -967,6 +1097,7 @@ export async function applyCode(db: D1Database, attemptId: string, rawCode: stri
     redeemed: false,
     code: offer.code,
     offer_id: offer.id,
+    attempt_id: offer.first_attempt_id ?? null,
     list_price_cents: offer.list_price_cents,
     discount_cents: offer.discount_cents,
     final_price_cents: finalPrice,
@@ -1527,6 +1658,7 @@ export async function sendDueReminders(
   targetEmail: string | null
 ) {
   const ts = nowMs();
+  const staleCutoff = ts - 300_000;
   const origin = publicOrigin.trim().replace(/\/+$/, "");
 
   const eligibleRes = targetEmail
@@ -1558,12 +1690,16 @@ export async function sendDueReminders(
              AND NOT EXISTS (
                SELECT 1 FROM v2_email_jobs ej
                WHERE ej.offer_id = o.id AND ej.job_type = 'reminder_48h'
-                 AND (ej.status IN ('queued', 'sent', 'preview', 'suppressed') OR ej.attempts >= 3)
+                 AND (
+                   ej.status IN ('sent', 'preview', 'suppressed')
+                   OR ej.attempts >= 3
+                   OR (ej.status = 'queued' AND ej.created_at > ?2)
+                 )
              )
            ORDER BY o.issued_at ASC
            LIMIT 25`
         )
-        .bind(ts - FORTY_EIGHT_HOURS_MS)
+        .bind(ts - FORTY_EIGHT_HOURS_MS, staleCutoff)
         .all();
 
   const eligible = eligibleRes.results as Array<{
@@ -1587,11 +1723,18 @@ export async function sendDueReminders(
 
   for (const row of eligible) {
     const existing = await db
-      .prepare("SELECT id, status, attempts, idempotency_key FROM v2_email_jobs WHERE offer_id = ?1 AND job_type = 'reminder_48h' ORDER BY created_at DESC LIMIT 1")
+      .prepare(
+        "SELECT id, status, attempts, created_at, idempotency_key FROM v2_email_jobs WHERE offer_id = ?1 AND job_type = 'reminder_48h' ORDER BY created_at DESC LIMIT 1"
+      )
       .bind(row.offer_id)
-      .first<{ id: string; status: string; attempts: number; idempotency_key: string }>();
+      .first<{ id: string; status: string; attempts: number; created_at: number; idempotency_key: string }>();
 
-    if (existing && (existing.status !== "failed" || existing.attempts >= 3)) {
+    const isReclaimable =
+      existing !== null &&
+      existing.attempts < 3 &&
+      (existing.status === "failed" ||
+        (existing.status === "queued" && existing.created_at <= staleCutoff));
+    if (existing && !isReclaimable) {
       skipped++;
       continue;
     }
@@ -1615,10 +1758,12 @@ export async function sendDueReminders(
       const claimRes = await db
         .prepare(
           `UPDATE v2_email_jobs
-           SET status = 'queued'
-           WHERE id = ?1 AND status = 'failed' AND attempts < 3`
+           SET status = 'queued', created_at = ?3
+           WHERE id = ?1
+             AND attempts < 3
+             AND (status = 'failed' OR (status = 'queued' AND created_at <= ?2))`
         )
-        .bind(existing.id)
+        .bind(existing.id, staleCutoff, ts)
         .run();
       if (claimRes.meta.changes !== 1) {
         skipped++;
@@ -1659,16 +1804,35 @@ export async function sendDueReminders(
 
     const remEvent =
       sendRes.status === "sent" ? "reminder_sent" : sendRes.status === "failed" ? "reminder_failed" : "reminder_preview";
-    await db.batch([
-      db
-        .prepare(
-          `UPDATE v2_email_jobs
-           SET status = ?1, provider_message_id = ?2, attempts = attempts + 1, last_error = ?3, sent_at = ?4
-           WHERE id = ?5 AND status = 'queued'`
-        )
-        .bind(sendRes.status, sendRes.provider_message_id, sendRes.error, sendRes.status === "sent" ? nowMs() : null, jobId),
-      eventStmt(db, row.first_visitor_id, row.person_id, row.first_attempt_id, remEvent, { job_id: jobId, offer_id: row.offer_id, status: sendRes.status, error: sendRes.error }, nowMs()),
-    ]);
+    const updateRes = await db
+      .prepare(
+        `UPDATE v2_email_jobs
+         SET status = ?1, provider_message_id = ?2, attempts = attempts + 1, last_error = ?3, sent_at = ?4
+         WHERE id = ?5 AND status = 'queued'`
+      )
+      .bind(
+        sendRes.status,
+        sendRes.provider_message_id,
+        sendRes.error,
+        sendRes.status === "sent" ? nowMs() : null,
+        jobId
+      )
+      .run();
+
+    if ((updateRes.meta?.changes ?? 0) !== 1) {
+      skipped++;
+      continue;
+    }
+
+    await eventStmt(
+      db,
+      row.first_visitor_id,
+      row.person_id,
+      row.first_attempt_id,
+      remEvent,
+      { job_id: jobId, offer_id: row.offer_id, status: sendRes.status, error: sendRes.error },
+      nowMs()
+    ).run();
 
     if (sendRes.status === "sent") sent++;
     else if (sendRes.status === "preview") preview++;
@@ -1732,47 +1896,51 @@ async function getLiveTelemetry(db: D1Database) {
 
 export async function buildRealReport(db: D1Database) {
   const ts = nowMs();
-  const [visitRes, expRes, offerRes, orderRes, eventRes, snapRes] = await db.batch([
-    db.prepare(
-      `SELECT a.id AS attempt_id, a.visitor_id, a.started_at,
-              v.utm_source, v.utm_medium, v.utm_campaign, v.utm_content, v.ad_id, v.referrer
-       FROM v2_quiz_attempts a
-       JOIN v2_visitors v ON v.id = a.visitor_id
-       WHERE a.is_synthetic = 0 AND v.is_synthetic = 0
-       ORDER BY a.started_at ASC`
-    ),
-    db.prepare(
-      `SELECT attempt_id, step_index, question_key, branch_key, answer_index, shown_at, answered_at, latency_ms
-       FROM v2_question_exposures
-       WHERE is_synthetic = 0 AND state IN ('shown', 'answered')`
-    ),
-    db.prepare(
-      `SELECT o.id AS offer_id, o.first_attempt_id, o.person_id, o.email_normalized,
-              o.code, o.arm, o.discount_cents, o.list_price_cents, o.propensity_score,
-              o.policy_version, o.issued_at, o.retake_count,
-              p.reminder_opt_in, p.unsubscribed_at, a.answers_json,
-              (SELECT status FROM v2_email_jobs ej WHERE ej.offer_id = o.id AND ej.job_type = 'reminder_48h' ORDER BY ej.created_at DESC LIMIT 1) AS rem_status
-       FROM v2_offers o
-       JOIN v2_people p ON p.id = o.person_id
-       JOIN v2_quiz_attempts a ON a.id = o.first_attempt_id
-       WHERE o.is_synthetic = 0
-       ORDER BY o.issued_at ASC`
-    ),
-    db.prepare(
-      `SELECT ord.id AS order_id, ord.offer_id, ord.person_id, o.first_attempt_id, o.code,
-              ord.gross_cents, ord.discount_cents, ord.net_cents, ord.cogs_cents, ord.purchased_at
-       FROM v2_orders ord
-       JOIN v2_offers o ON o.id = ord.offer_id
-       WHERE ord.is_synthetic = 0
-       ORDER BY ord.purchased_at ASC`
-    ),
-    db.prepare(
-      `SELECT id, visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at
-       FROM v2_events
-       WHERE is_synthetic = 0
-       ORDER BY occurred_at ASC, id ASC`
-    ),
-    db.prepare("SELECT weights_json FROM v2_policy_snapshots WHERE is_synthetic = 0 ORDER BY created_at ASC"),
+  const [[visitRes, expRes, offerRes, orderRes, eventRes, snapRes], telemetry] = await Promise.all([
+    db.batch([
+      db.prepare(
+        `SELECT a.id AS attempt_id, a.visitor_id, a.started_at,
+                v.utm_source, v.utm_medium, v.utm_campaign, v.utm_content, v.ad_id, v.referrer
+         FROM v2_quiz_attempts a
+         JOIN v2_visitors v ON v.id = a.visitor_id
+         WHERE a.is_synthetic = 0 AND v.is_synthetic = 0
+         ORDER BY a.started_at ASC`
+      ),
+      db.prepare(
+        `SELECT attempt_id, step_index, question_key, branch_key, answer_index, shown_at, answered_at, latency_ms
+         FROM v2_question_exposures
+         WHERE is_synthetic = 0 AND state IN ('shown', 'answered')`
+      ),
+      db.prepare(
+        `SELECT o.id AS offer_id, o.first_attempt_id, o.person_id, o.email_normalized,
+                o.code, o.arm, o.discount_cents, o.list_price_cents, o.propensity_score,
+                o.policy_version, o.issued_at, o.retake_count,
+                p.reminder_opt_in, p.unsubscribed_at, a.answers_json,
+                (SELECT status FROM v2_email_jobs ej WHERE ej.offer_id = o.id AND ej.job_type = 'reminder_48h' ORDER BY ej.created_at DESC LIMIT 1) AS rem_status
+         FROM v2_offers o
+         JOIN v2_people p ON p.id = o.person_id
+         JOIN v2_quiz_attempts a ON a.id = o.first_attempt_id
+         WHERE o.is_synthetic = 0
+         ORDER BY o.issued_at ASC`
+      ),
+      db.prepare(
+        `SELECT ord.id AS order_id, ord.offer_id, ord.person_id, o.first_attempt_id, o.code,
+                ord.gross_cents, ord.discount_cents, ord.net_cents, ord.cogs_cents, ord.purchased_at
+         FROM v2_orders ord
+         JOIN v2_offers o ON o.id = ord.offer_id
+         WHERE ord.is_synthetic = 0
+         ORDER BY ord.purchased_at ASC`
+      ),
+      db.prepare(
+        `SELECT id, visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at
+         FROM v2_events
+         WHERE is_synthetic = 0
+         ORDER BY occurred_at DESC, id DESC
+         LIMIT 25000`
+      ),
+      db.prepare("SELECT weights_json FROM v2_policy_snapshots WHERE is_synthetic = 0 ORDER BY created_at ASC"),
+    ]),
+    getLiveTelemetry(db),
   ]);
 
   const attemptToVisitor = new Map<string, string>();
@@ -1933,7 +2101,7 @@ export async function buildRealReport(db: D1Database) {
       occurred_at: r.occurred_at,
       is_synthetic: false,
     };
-  });
+  }).reverse();
 
   const policyHistory: unknown[] = [];
   for (const s of (snapRes?.results ?? []) as Array<{ weights_json: string }>) {
@@ -1953,7 +2121,6 @@ export async function buildRealReport(db: D1Database) {
     events,
     policy_history: policyHistory,
   });
-  const telemetry = await getLiveTelemetry(db);
   return { ...report, telemetry };
 }
 
@@ -2056,9 +2223,16 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
     .prepare(
       `SELECT p.id, p.email_normalized, p.first_visitor_id, v.first_seen_at,
               p.reminder_opt_in, p.unsubscribed_at,
-              v.utm_source, v.utm_medium, v.utm_campaign, v.utm_content, v.ad_id, v.referrer
+              v.utm_source, v.utm_medium, v.utm_campaign, v.utm_content, v.ad_id, v.referrer,
+              o.id AS offer_id, o.first_attempt_id AS offer_first_attempt_id, o.code AS offer_code,
+              o.list_price_cents AS offer_list_price_cents, o.discount_cents AS offer_discount_cents,
+              o.arm AS offer_arm, o.policy_version AS offer_policy_version,
+              o.propensity_score AS offer_propensity_score, o.is_exploration AS offer_is_exploration,
+              o.retake_count AS offer_retake_count, o.unsubscribe_token AS offer_unsubscribe_token,
+              o.issued_at AS offer_issued_at
        FROM v2_people p
        JOIN v2_visitors v ON v.id = p.first_visitor_id
+       LEFT JOIN v2_offers o ON o.person_id = p.id AND o.is_synthetic = 0
        WHERE p.email_normalized = ?1 AND p.is_synthetic = 0`
     )
     .bind(email)
@@ -2075,17 +2249,41 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
       utm_content: string;
       ad_id: string;
       referrer: string;
+      offer_id: string | null;
+      offer_first_attempt_id: string | null;
+      offer_code: string | null;
+      offer_list_price_cents: number | null;
+      offer_discount_cents: number | null;
+      offer_arm: string | null;
+      offer_policy_version: string | null;
+      offer_propensity_score: number | null;
+      offer_is_exploration: number | null;
+      offer_retake_count: number | null;
+      offer_unsubscribe_token: string | null;
+      offer_issued_at: number | null;
     }>();
   if (!person) throw new HttpError(404, "Visitor not found.", "not_found");
 
-  const [offerRes, orderRes, jobsRes, eventsRes] = await db.batch([
-    db
-      .prepare(
-        `SELECT id, first_attempt_id, code, list_price_cents, discount_cents, arm, policy_version,
-                propensity_score, is_exploration, retake_count, unsubscribe_token, issued_at
-         FROM v2_offers WHERE person_id = ?1 AND is_synthetic = 0`
-      )
-      .bind(person.id),
+  const offer =
+    person.offer_id !== null
+      ? {
+          id: person.offer_id,
+          first_attempt_id: person.offer_first_attempt_id ?? "",
+          code: person.offer_code ?? "",
+          list_price_cents: person.offer_list_price_cents ?? TEST_PRICE_CENTS,
+          discount_cents: person.offer_discount_cents ?? 0,
+          arm: person.offer_arm ?? "",
+          policy_version: person.offer_policy_version ?? "",
+          propensity_score: person.offer_propensity_score ?? 0,
+          is_exploration: person.offer_is_exploration ?? 0,
+          retake_count: person.offer_retake_count ?? 0,
+          unsubscribe_token: person.offer_unsubscribe_token ?? "",
+          issued_at: person.offer_issued_at ?? 0,
+        }
+      : undefined;
+
+  const attemptId = person.offer_first_attempt_id;
+  const batchStmts: D1PreparedStatement[] = [
     db
       .prepare(
         `SELECT id, gross_cents, discount_cents, net_cents, payment_mode, payment_ref, purchased_at
@@ -2106,44 +2304,27 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
          ORDER BY occurred_at ASC, id ASC`
       )
       .bind(person.id, person.first_visitor_id),
-  ]);
+  ];
+  if (attemptId) {
+    batchStmts.push(
+      db.prepare("SELECT id, answers_json, branch_key FROM v2_quiz_attempts WHERE id = ?1").bind(attemptId),
+      db
+        .prepare(
+          `SELECT headline, pattern_summary, physiology_insight, patch_value,
+                  tonight_experiment, advisor_question, curve_profile, result_source, model_id
+           FROM v2_ai_results WHERE attempt_id = ?1`
+        )
+        .bind(attemptId),
+      db
+        .prepare("SELECT step_index, question_key, branch_key, answer_index, latency_ms FROM v2_question_exposures WHERE attempt_id = ?1 AND state = 'answered' ORDER BY step_index ASC")
+        .bind(attemptId)
+    );
+  }
 
-  const offer = offerRes?.results?.[0] as
-    | {
-        id: string;
-        first_attempt_id: string;
-        code: string;
-        list_price_cents: number;
-        discount_cents: number;
-        arm: string;
-        policy_version: string;
-        propensity_score: number;
-        is_exploration: number;
-        retake_count: number;
-        unsubscribe_token: string;
-        issued_at: number;
-      }
-    | undefined;
+  const [orderRes, jobsRes, eventsRes, attRes, aiRes, expRes] = await db.batch(batchStmts);
   const order = orderRes?.results?.[0] as
     | { id: string; gross_cents: number; discount_cents: number; net_cents: number; payment_mode: string; payment_ref: string; purchased_at: number }
     | undefined;
-
-  const attemptId = offer?.first_attempt_id ?? null;
-  const [attRes, aiRes, expRes] = attemptId
-    ? await db.batch([
-        db.prepare("SELECT id, answers_json, branch_key FROM v2_quiz_attempts WHERE id = ?1").bind(attemptId),
-        db
-          .prepare(
-            `SELECT headline, pattern_summary, physiology_insight, patch_value,
-                    tonight_experiment, advisor_question, curve_profile, result_source, model_id
-             FROM v2_ai_results WHERE attempt_id = ?1`
-          )
-          .bind(attemptId),
-        db
-          .prepare("SELECT step_index, question_key, branch_key, answer_index, latency_ms FROM v2_question_exposures WHERE attempt_id = ?1 AND state = 'answered' ORDER BY step_index ASC")
-          .bind(attemptId),
-      ])
-    : [null, null, null];
 
   const attempt = attRes?.results?.[0] as { id: string; answers_json: string; branch_key: string | null } | undefined;
   const aiResult = (aiRes?.results?.[0] as SleepBrief | undefined) ?? null;

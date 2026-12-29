@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { trackOnboardingEvent } from '../api/track';
+import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
 
 interface StoredReceipt {
@@ -29,7 +31,7 @@ interface StripeStatusResponse {
 
 type StripeFetchState =
   | { kind: 'idle' }
-  | { kind: 'loading'; attempt: number }
+  | { kind: 'loading'; attempt: number; status?: string }
   | { kind: 'resolved'; receipt: StoredReceipt }
   | { kind: 'error'; message: string; isPendingTimeout?: boolean; canRetry: boolean };
 
@@ -49,6 +51,8 @@ const SESSION_KEYS = [
   'orient_sleep_attempt_id',
   'orient_sleep_attribution',
   'orient_sleep_answers',
+  'orient_sleep_pending_answers',
+  'orient_sleep_branch_key',
   'orient_sleep_step',
   'orient_sleep_brief',
   STORAGE_KEYS.email,
@@ -168,7 +172,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
         if (res.status === 202 && (data?.status === 'unpaid' || data?.status === 'processing')) {
           if (attempt < MAX_STRIPE_POLL_ATTEMPTS) {
             nextCheck = window.setTimeout(() => {
-              setStripeState({ kind: 'loading', attempt: attempt + 1 });
+              setStripeState({ kind: 'loading', attempt: attempt + 1, status: data.status });
               void pollStripeStatus(attempt + 1);
             }, STRIPE_POLL_DELAY_MS);
             return;
@@ -238,12 +242,14 @@ function Receipt({ sessionId }: { sessionId: string }) {
     .filter((part) => part.length > 0 && part !== 'none')
     .join(' · ');
 
-  const [shareCopied, setShareCopied] = useState<boolean>(false);
+  const [shareStatus, setShareStatus] = useState<'idle' | 'copied' | 'shared'>(
+    'idle'
+  );
   const shareTimerRef = useRef<number | null>(null);
   const activeOrderId = activeReceipt?.order_id ?? '';
 
   useEffect(() => {
-    setShareCopied(false);
+    setShareStatus('idle');
     return () => {
       if (shareTimerRef.current !== null) {
         window.clearTimeout(shareTimerRef.current);
@@ -255,34 +261,85 @@ function Receipt({ sessionId }: { sessionId: string }) {
   async function handleSharePartnerLink(): Promise<void> {
     if (!activeReceipt) return;
     const shareUrl = `${window.location.origin}/?utm_source=referral&utm_medium=buyer_share&utm_campaign=post_order&ad_id=buyer_share`;
-    try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error('Clipboard API unavailable');
+
+    function markShared(status: 'copied' | 'shared'): void {
+      trackOnboardingEvent('partner_link_shared', { surface: 'receipt' });
+      setShareStatus(status);
+      if (shareTimerRef.current !== null) {
+        window.clearTimeout(shareTimerRef.current);
       }
-      await navigator.clipboard.writeText(shareUrl);
-    } catch {
+      shareTimerRef.current = window.setTimeout(() => {
+        setShareStatus('idle');
+        shareTimerRef.current = null;
+      }, 2400);
+    }
+
+    const isTouchDevice =
+      (typeof window.matchMedia === 'function' &&
+        window.matchMedia('(pointer: coarse)').matches) ||
+      (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0);
+
+    if (
+      isTouchDevice &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.share === 'function'
+    ) {
       try {
-        const el = document.createElement('textarea');
-        el.value = shareUrl;
-        el.setAttribute('readonly', '');
-        el.style.position = 'fixed';
-        el.style.opacity = '0';
-        document.body.appendChild(el);
-        el.select();
-        document.execCommand('copy');
-        document.body.removeChild(el);
-      } catch {
-        // ignore fallback copy errors
+        await navigator.share({
+          title: 'Orient 45-Second Sleep Check',
+          text: 'Check if overnight bed heat is behind your wake-ups (45s quiz).',
+          url: shareUrl,
+        });
+        markShared('shared');
+        return;
+      } catch (err) {
+        if (
+          err !== null &&
+          typeof err === 'object' &&
+          'name' in err &&
+          (err as { name?: unknown }).name === 'AbortError'
+        ) {
+          return;
+        }
+        // Fall through to clipboard copy if Web Share API fails
       }
     }
-    setShareCopied(true);
-    if (shareTimerRef.current !== null) {
-      window.clearTimeout(shareTimerRef.current);
+
+    let copiedOk = false;
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+        copiedOk = true;
+      } catch {
+        // Fall through to legacy selection copy
+      }
     }
-    shareTimerRef.current = window.setTimeout(() => {
-      setShareCopied(false);
-      shareTimerRef.current = null;
-    }, 2400);
+
+    if (!copiedOk && document.body) {
+      const el = document.createElement('textarea');
+      el.value = shareUrl;
+      el.setAttribute('readonly', '');
+      el.style.position = 'fixed';
+      el.style.opacity = '0';
+      document.body.appendChild(el);
+      try {
+        el.focus();
+        el.select();
+        copiedOk = document.execCommand('copy');
+      } catch {
+        copiedOk = false;
+      } finally {
+        document.body.removeChild(el);
+      }
+    }
+
+    if (copiedOk) {
+      markShared('copied');
+    }
   }
 
   return (
@@ -290,10 +347,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
           <Link to="/" className="os-brand-mark" style={{ minHeight: 44 }}>
-            <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
-              <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
-              <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
-            </svg>
+            <OrientMark size={18} />
             <span className="cos-wordmark">orient</span>
             <span className="os-brand-sep"> · </span>
             <span className="os-brand-sub">Receipt</span>
@@ -311,7 +365,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
             role="status"
             aria-live="polite"
             aria-busy="true"
-            style={{ marginTop: 0, gap: 16 }}
+            style={{ marginTop: 0, gap: 14 }}
           >
             <div
               style={{
@@ -340,40 +394,30 @@ function Receipt({ sessionId }: { sessionId: string }) {
                   }}
                 />
                 {stripeState.attempt > 1
-                  ? `Finalizing payment · Check ${stripeState.attempt} of ${MAX_STRIPE_POLL_ATTEMPTS}`
+                  ? `Check ${stripeState.attempt}/${MAX_STRIPE_POLL_ATTEMPTS}${stripeState.status ? ` · ${stripeState.status}` : ''}`
                   : 'Verifying Stripe test session'}
               </span>
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <p className="os-eyebrow">CONFIRMING TEST ORDER</p>
               <h1 className="os-serif-md">
                 {stripeState.attempt > 1
-                  ? 'Finalizing your Stripe test payment…'
-                  : 'Confirming your Stripe test order…'}
+                  ? 'Finalizing test payment…'
+                  : 'Confirming test order…'}
               </h1>
-              <p
-                style={{
-                  margin: 0,
-                  color: 'var(--ink-secondary)',
-                  fontSize: 14.5,
-                  lineHeight: 1.58,
-                }}
-              >
-                Checking your Stripe test payment and recording your single-use code.
-              </p>
             </div>
           </section>
         ) : stripeError ? (
           <section
             className="os-surface-card"
-            style={{ marginTop: 0, gap: 16 }}
+            style={{ marginTop: 0, gap: 14 }}
           >
             <p className="os-eyebrow">STRIPE VERIFICATION</p>
             <h1 className="os-serif-md">
               {stripeError.isPendingTimeout
-                ? 'Still waiting on Stripe test confirmation.'
-                : 'Could not confirm your Stripe test order.'}
+                ? 'Waiting on Stripe confirmation.'
+                : 'Order confirmation failed.'}
             </h1>
             <div
               className={
@@ -385,19 +429,6 @@ function Receipt({ sessionId }: { sessionId: string }) {
             >
               {stripeError.message}
             </div>
-            {stripeError.canRetry && (
-              <p
-                style={{
-                  margin: 0,
-                  color: 'var(--ink-secondary)',
-                  fontSize: 13.5,
-                  lineHeight: 1.55,
-                }}
-              >
-                If your test payment went through, retrying loads your receipt
-                without charging you again.
-              </p>
-            )}
             <div className="os-actions-stack">
               {stripeError.canRetry && (
                 <button
@@ -421,12 +452,9 @@ function Receipt({ sessionId }: { sessionId: string }) {
             </div>
           </section>
         ) : !activeReceipt ? (
-          <section className="os-surface-card" style={{ marginTop: 0 }}>
+          <section className="os-surface-card" style={{ marginTop: 0, gap: 14 }}>
             <p className="os-eyebrow">RECEIPT</p>
             <h1 className="os-serif-md">No test order in this session.</h1>
-            <p style={{ margin: 0, color: 'var(--ink-secondary)', fontSize: 14 }}>
-              Finish the 45-second quiz to unlock a $25 kit test checkout.
-            </p>
             <Link to="/checkout" className="os-btn-secondary">
               Return to Checkout
             </Link>
@@ -637,9 +665,9 @@ function Receipt({ sessionId }: { sessionId: string }) {
                 <Link
                   to={teamHref}
                   className="os-btn-primary"
-                  style={{ flex: '1 1 220px' }}
+                  style={{ flex: '1 1 170px' }}
                 >
-                  Inspect Live Trace in /team →
+                  Inspect in /team →
                 </Link>
                 <button
                   type="button"
@@ -649,9 +677,9 @@ function Receipt({ sessionId }: { sessionId: string }) {
                   }}
                   aria-live="polite"
                   style={{
-                    flex: '1 1 200px',
+                    flex: '1 1 170px',
                     minHeight: 46,
-                    ...(shareCopied
+                    ...(shareStatus !== 'idle'
                       ? {
                           background: 'var(--status-green-bg)',
                           borderColor: 'rgba(34, 100, 70, 0.3)',
@@ -661,9 +689,11 @@ function Receipt({ sessionId }: { sessionId: string }) {
                       : {}),
                   }}
                 >
-                  {shareCopied
-                    ? 'Partner Link Copied ✓'
-                    : 'Share Partner Link ($0 CAC)'}
+                  {shareStatus === 'shared'
+                    ? 'Shared ✓'
+                    : shareStatus === 'copied'
+                      ? 'Copied ✓'
+                      : 'Share with a partner'}
                 </button>
               </div>
               <button

@@ -1,17 +1,22 @@
+.ci-people-grid {
+  gap: 12px;
+}
+
 .ci-people-rail {
   position: sticky;
-  top: 74px;
-  max-height: calc(100vh - 96px);
+  top: 64px;
+  max-height: calc(100vh - 80px);
   min-width: 0;
   display: flex;
   flex-direction: column;
 }
 
 .ci-people-head {
+  padding: 10px;
   border-bottom: var(--section-edge);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .ci-people-head .ci-seg-full {
@@ -58,7 +63,7 @@
 
 .ci-person-row {
   width: 100%;
-  padding: 12px 14px;
+  padding: 9px 12px;
   border: 0;
   border-bottom: var(--section-edge);
   background: transparent;
@@ -67,7 +72,7 @@
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
   transition: background 110ms ease;
 }
 
@@ -139,16 +144,22 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
   overflow-wrap: anywhere;
   container-type: inline-size;
 }
 
+nav.ci-card[aria-label='Onboarding journey'] {
+  border-color: #eaeaea;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .ci-kv-cell {
-  padding: 14px 20px;
+  padding: 10px 16px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
 }
 
 .ci-kv-cell + .ci-kv-cell {
@@ -165,7 +176,8 @@
   color: var(--ink-on-dark);
   flex-direction: column;
   align-items: stretch;
-  gap: 8px;
+  padding: 14px 16px;
+  gap: 6px;
 }
 
 .ci-brief-obsidian .ci-card-title {
@@ -175,7 +187,7 @@
 .ci-obs-body {
   margin: 0;
   font-size: 13px;
-  line-height: 1.55;
+  line-height: 1.5;
 }
 
 .ci-quiz-table {
@@ -201,7 +213,7 @@
 }
 
 .ci-timeline {
-  padding: 10px 20px 14px;
+  padding: 8px 16px 10px;
 }
 
 .ci-timeline-row {
@@ -209,7 +221,7 @@
   grid-template-columns: 10px 118px 155px minmax(0, 1fr);
   align-items: center;
   gap: 10px;
-  padding: 8px 0;
+  padding: 6px 0;
   font-size: 12px;
 }
 
@@ -232,7 +244,7 @@
 @media (max-width: 1080px) {
   .ci-people-rail {
     position: static;
-    max-height: 420px;
+    max-height: 360px;
   }
 
   .ci-people-back {
@@ -275,7 +287,7 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
-    padding: 12px 20px;
+    padding: 8px 16px;
     gap: 6px 10px;
   }
 

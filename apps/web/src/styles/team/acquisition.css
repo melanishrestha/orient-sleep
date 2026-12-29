@@ -7,8 +7,8 @@
 .ci-ad-stats > div {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 16px 20px;
+  gap: 4px;
+  padding: 12px 16px;
   overflow-wrap: anywhere;
 }
 
@@ -25,10 +25,10 @@
 }
 
 .ci-waterfall {
-  padding: 18px 20px;
+  padding: 14px 16px;
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr) max-content max-content;
-  gap: 12px 16px;
+  gap: 9px 16px;
   font-size: 12px;
   text-align: right;
 }
@@ -97,7 +97,7 @@
   min-height: 44px;
 }
 
-@container (max-width: 800px) {
+@container (max-width: 1000px) {
   .ci-ads :is(td, th) {
     padding-inline: 6px;
     font-size: 11px;
@@ -107,7 +107,7 @@
   }
 }
 
-@container (max-width: 700px) {
+@container (max-width: 860px) {
   .ci-acquisition-table thead {
     position: absolute;
     clip-path: inset(50%);
@@ -162,18 +162,172 @@
     grid-template-columns: minmax(0, 1fr);
   }
   .ci-ad-stats > div {
-    padding: 14px;
+    padding: 10px 12px;
   }
   .ci-ad-stats > div + div {
     border-left: none;
     border-top: 1px solid rgba(15, 23, 42, 0.06);
   }
   .ci-waterfall {
-    padding: 16px 12px;
+    padding: 12px;
     column-gap: 8px;
     font-size: 11px;
   }
   .ci-wf-label {
     font-size: 12px;
+  }
+}
+
+/* ── Onboarding Pulse Strip ───────────────────────────────────────────────── */
+
+.ci-pulse-wrap {
+  background: #ffffff;
+  border-color: #eaeaea;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ci-pulse-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  min-width: 0;
+}
+
+.ci-pulse-item {
+  padding: 12px 14px;
+  border-right: 1px solid #eaeaea;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ci-pulse-item:last-child {
+  border-right: none;
+}
+
+.ci-pulse-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: #6e6e73;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ci-pulse-val {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  color: #0a0a0a;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: break-word;
+}
+
+.ci-pulse-val.mono {
+  font-family: var(--font-mono);
+  font-size: 14.5px;
+}
+
+.ci-pulse-sub {
+  font-size: 11px;
+  color: #6e6e73;
+  font-variant-numeric: tabular-nums;
+}
+
+.ci-pulse-headline {
+  margin: 0;
+  padding: 9px 14px;
+  border-top: 1px solid #eaeaea;
+  background: #fafafa;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #3f3f46;
+  overflow-wrap: break-word;
+}
+
+.ci-friction-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.ci-friction-drop {
+  background: #fef2f2;
+  color: #b91c1c;
+  border-color: #fecaca;
+}
+
+.ci-friction-slow {
+  background: #fffbeb;
+  color: #92400e;
+  border-color: #fde68a;
+}
+
+.ci-friction-high {
+  background: #e4f3e9;
+  color: #1f6243;
+  border-color: rgba(31, 98, 67, 0.18);
+}
+
+.ci-friction-low {
+  background: #f4f4f6;
+  color: #52525b;
+  border-color: #e4e4e7;
+}
+
+.ci-friction-healthy {
+  background: #fafafa;
+  color: #3f3f46;
+  border-color: #eaeaea;
+}
+
+@media (max-width: 1080px) {
+  .ci-pulse-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ci-pulse-item {
+    border-right: none;
+    border-bottom: 1px solid #eaeaea;
+  }
+  .ci-pulse-item:nth-child(odd) {
+    border-right: 1px solid #eaeaea;
+  }
+  .ci-pulse-item:last-child {
+    grid-column: 1 / -1;
+    border-right: none;
+    border-bottom: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .ci-pulse-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ci-pulse-item {
+    padding: 10px 12px;
+    border-right: none;
+    border-bottom: 1px solid #eaeaea;
+  }
+  .ci-pulse-item:nth-child(odd) {
+    border-right: none;
+  }
+  .ci-pulse-item:last-child {
+    grid-column: auto;
+    border-bottom: none;
+  }
+  .ci-pulse-headline {
+    padding: 8px 12px;
   }
 }

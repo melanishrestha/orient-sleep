@@ -156,6 +156,7 @@
   background: var(--color-canvas);
   display: flex;
   flex-direction: column;
+  overflow-x: clip;
 }
 
 .os-progress-track {
@@ -451,6 +452,13 @@
 
   .os-kbd-hint {
     display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .os-quiz-main {
+    justify-content: flex-start;
+    padding-top: 16px;
   }
 }
 

@@ -69,6 +69,22 @@ export interface OfferSummary {
 
 export type CheckStatus = 'pending' | 'passed' | 'failed';
 
+export interface CheckoutApplyResponse {
+  valid?: boolean;
+  ok?: boolean;
+  redeemed?: boolean;
+  code?: string;
+  offer_id?: string | null;
+  attempt_id?: string | null;
+  list_price_cents?: number;
+  discount_cents?: number;
+  final_price_cents?: number;
+  reason?: string;
+  error?: string;
+  message?: string;
+  offer?: Partial<OfferSummary>;
+}
+
 export interface SrmCheck {
   observed: number[];
   expected?: number[];
@@ -236,6 +252,35 @@ export interface StepDropoffRow {
   completion_rate: number;
   dropoff_rate: number;
   median_latency_ms: number;
+  info_gain_bits?: number;
+  friction_label?: string;
+}
+
+export type FunnelStepRow = StepDropoffRow;
+
+export interface OnboardingSummary {
+  median_quiz_seconds: number;
+  biggest_drop_step: string;
+  biggest_drop_rate: number;
+  slowest_step: string;
+  slowest_step_seconds: number;
+  highest_signal_question: string;
+  highest_signal_bits: number;
+  lowest_signal_question: string;
+  lowest_signal_bits: number;
+  partner_shares_count: number;
+  heatmap_interactions_count: number;
+  plain_english_headline: string;
+  biggest_macro_leak_label?: string;
+  biggest_macro_leak_drop_pct?: number;
+  preview_taps_count?: number;
+  heatmap_claim_lift_pp?: number;
+}
+
+export interface FunnelDropoffReport {
+  stages: FunnelStage[];
+  steps: StepDropoffRow[];
+  onboarding_summary?: OnboardingSummary;
 }
 
 export interface AdAttributionRow {
@@ -243,6 +288,7 @@ export interface AdAttributionRow {
   campaign: string;
   ad_id: string;
   visits: number;
+  quiz_started?: number;
   quiz_completed: number;
   offers: number;
   mature_offers: number;
@@ -319,7 +365,7 @@ export interface TeamReport {
     };
   };
   policy_summary: PolicySegmentAllocation[];
-  funnel_dropoff: { stages: FunnelStage[]; steps: StepDropoffRow[] };
+  funnel_dropoff: FunnelDropoffReport;
   ad_attribution: AdAttributionRow[];
   hot_leads: HotLeadRow[];
   telemetry?: LiveTelemetry;

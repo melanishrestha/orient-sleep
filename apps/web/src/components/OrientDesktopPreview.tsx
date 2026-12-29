@@ -1,18 +1,19 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
+import { trackOnboardingEvent } from '../api/track';
+import { OrientMark } from './OrientMark';
 import '../styles/desktop-preview.css';
 
-interface OrientDesktopPreviewProps {
+export interface OrientDesktopPreviewProps {
   onStartQuiz: () => void;
   starting: boolean;
 }
 
-type DesktopViewId = 'trace' | 'brief' | 'advisor' | 'wearables';
 type PatternId = 'spike_314' | 'heat_trap' | 'slow_drop' | 'shallow_trough';
 
 interface RawPoint {
-  hour: number; // Hours after 10:00 PM (0 = 10 PM, 8 = 6 AM)
-  deltaC: number; // Core-proxy delta in °C from bedtime baseline
+  hour: number;
+  deltaC: number;
 }
 
 interface CurvePoint {
@@ -28,8 +29,8 @@ interface SplineData {
 }
 
 interface PatternSpec {
+  id: PatternId;
   tabLabel: string;
-  traceSubtitle: string;
   peakValue: string;
   peakSub: string;
   coolZoneValue: string;
@@ -41,19 +42,46 @@ interface PatternSpec {
   windowStartHour: number;
   windowEndHour: number;
   pillText: string;
-  whatHappened: string;
-  whatToDoNext: string;
-  briefHeadline: string;
-  briefBreakdown: string;
-  briefTonightCheck: string;
-  briefAdvisorQuestion: string;
+  finding: string;
+  nextStep: string;
 }
 
-const PLOT_LEFT = 48;
-const RIGHT_MARGIN = 22;
-const PLOT_BOTTOM = 188;
-const ZERO_Y = 78; // 0.0°C bedtime baseline
-const PX_PER_DEG = 88; // 0.5°C = 44px
+interface ChartGeometry {
+  viewBoxW: number;
+  viewBoxH: number;
+  plotLeft: number;
+  plotRight: number;
+  plotWidth: number;
+  plotBottom: number;
+  zeroY: number;
+  pxPerDeg: number;
+  tickStep: number;
+  zoneLabel: string;
+}
+
+const PLOT_LEFT = 50;
+const RIGHT_MARGIN = 24;
+const LABEL_FONT_SIZE = 12;
+const PILL_HEIGHT = 28;
+const PILL_CHAR_WIDTH = 7.4;
+
+// One viewBox unit is one CSS pixel, so labels stay readable at every width.
+function chartGeometry(width: number): ChartGeometry {
+  const plotRight = width - RIGHT_MARGIN;
+  const plotWidth = plotRight - PLOT_LEFT;
+  return {
+    viewBoxW: width,
+    viewBoxH: 236,
+    plotLeft: PLOT_LEFT,
+    plotRight,
+    plotWidth,
+    plotBottom: 196,
+    zeroY: 80,
+    pxPerDeg: 90,
+    tickStep: plotWidth < 200 ? 4 : plotWidth < 420 ? 2 : 1,
+    zoneLabel: plotWidth < 420 ? 'IDEAL -1°C ZONE' : 'IDEAL COOL ZONE (-1.0°C)',
+  };
+}
 
 const Y_TICKS: ReadonlyArray<{ deg: number; label: string }> = [
   { deg: 0.5, label: '+0.5°' },
@@ -94,14 +122,14 @@ const PATTERN_ORDER: readonly PatternId[] = [
 
 const PATTERNS: Record<PatternId, PatternSpec> = {
   spike_314: {
+    id: 'spike_314',
     tabLabel: '3:14 AM Spike',
-    traceSubtitle: 'Underarm core-proxy curve · 1-min resolution',
     peakValue: '+0.6°C',
-    peakSub: '@ 3:14 AM · REM rebound',
+    peakSub: '3:14 AM · REM',
     coolZoneValue: '4h 12m',
-    coolZoneSub: 'Target: 5h+ cool trough',
+    coolZoneSub: 'Target 5h+',
     wakeSpikesValue: '2',
-    wakeSpikesSub: '2:55 – 3:35 AM window',
+    wakeSpikesSub: '2:55–3:35 AM',
     points: [
       { hour: 0.0, deltaC: 0.0 },
       { hour: 0.9, deltaC: -0.36 },
@@ -119,27 +147,18 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
     windowStartHour: 4.45,
     windowEndHour: 5.9,
     pillText: '3:14 AM · +0.6°C',
-    whatHappened:
-      'Cooled normally past midnight, then jumped +0.6°C at 3:14 AM during REM.',
-    whatToDoNext:
-      'Wear the $25 patch one night to prove bed heat sparked that wake-up.',
-    briefHeadline: 'Your 3 AM wake-ups match a mid-REM heat rebound.',
-    briefBreakdown:
-      'REM slows cooling; trapped cover heat jumps +0.6°C around 3 AM and wakes you.',
-    briefTonightCheck:
-      'Cool your bedroom 2°F tonight and note if your 3:14 AM wake-up shifts.',
-    briefAdvisorQuestion:
-      'Did heat rise before my 3:14 AM wake-up, or did something else wake me?',
+    finding: 'Core temp jumped +0.6°C at 3:14 AM during REM.',
+    nextStep: 'Confirm bed heat caused the wake-up in one night.',
   },
   heat_trap: {
+    id: 'heat_trap',
     tabLabel: 'Heat Trap',
-    traceSubtitle: 'Underarm core-proxy curve · microclimate buildup',
     peakValue: '+0.8°C',
-    peakSub: '@ 1:48 AM · cover buildup',
+    peakSub: '1:48 AM · covers',
     coolZoneValue: '2h 40m',
-    coolZoneSub: 'Cut short after midnight',
+    coolZoneSub: 'Cut after midnight',
     wakeSpikesValue: '3',
-    wakeSpikesSub: '1:20 – 4:10 AM window',
+    wakeSpikesSub: '1:20–4:10 AM',
     points: [
       { hour: 0.0, deltaC: 0.02 },
       { hour: 0.95, deltaC: -0.38 },
@@ -156,27 +175,18 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
     windowStartHour: 3.1,
     windowEndHour: 4.55,
     pillText: '1:48 AM · +0.8°C',
-    whatHappened:
-      'Body heat pooled under your covers, spiking bed temp +0.8°C by 1:48 AM.',
-    whatToDoNext:
-      'Log one night on the $25 patch, then pick the fix with your Advisor.',
-    briefHeadline: 'Trapped bed heat pulls you out of deep sleep before 2 AM.',
-    briefBreakdown:
-      'You fall asleep cool, then trapped cover heat spikes +0.8°C before 2 AM.',
-    briefTonightCheck:
-      'Use a lighter top layer tonight and see if you sleep past 2:30 AM.',
-    briefAdvisorQuestion:
-      'Is trapped bedding heat causing my 1:48 AM spike, or room drift?',
+    finding: 'Trapped cover heat spiked +0.8°C by 1:48 AM.',
+    nextStep: 'Log one night, then fix bedding or room temp first.',
   },
   slow_drop: {
+    id: 'slow_drop',
     tabLabel: 'Slow Drop',
-    traceSubtitle: 'Underarm core-proxy curve · delayed cooling onset',
     peakValue: '+65m lag',
-    peakSub: '@ 11:45 PM · slow cool-down',
+    peakSub: '11:45 PM · onset',
     coolZoneValue: '3h 35m',
-    coolZoneSub: 'Cool zone starts 1:15 AM',
+    coolZoneSub: 'Starts 1:15 AM',
     wakeSpikesValue: '1',
-    wakeSpikesSub: 'Delayed sleep onset',
+    wakeSpikesSub: 'Late cool-down',
     points: [
       { hour: 0.0, deltaC: 0.08 },
       { hour: 0.85, deltaC: 0.1 },
@@ -192,27 +202,18 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
     windowStartHour: 0.5,
     windowEndHour: 2.35,
     pillText: '11:45 PM · +65m lag',
-    whatHappened:
-      'Core temp stayed warm past 11:45 PM, delaying your -1.0°C deep-sleep drop.',
-    whatToDoNext:
-      'Confirm late cooling lag with the $25 patch, then tune wind-down on your call.',
-    briefHeadline: 'Your core takes an extra hour to reach deep-sleep cooling.',
-    briefBreakdown:
-      'Deep sleep needs a -1°C drop; staying warm past 11:45 PM delays restorative sleep.',
-    briefTonightCheck:
-      'Shower warm 75 minutes before bed so core temp drops faster at lights out.',
-    briefAdvisorQuestion:
-      'How fast did I cool after lights out, and what closes that 65-minute lag?',
+    finding: 'Core stayed warm past 11:45 PM, delaying deep sleep.',
+    nextStep: 'Measure cooling lag and dial in wind-down timing.',
   },
   shallow_trough: {
+    id: 'shallow_trough',
     tabLabel: 'Shallow Trough',
-    traceSubtitle: 'Underarm core-proxy curve · flat recovery profile',
     peakValue: '-0.4°C min',
-    peakSub: '@ 3:10 AM · shallow band',
+    peakSub: '3:10 AM · flat',
     coolZoneValue: '0h 50m',
-    coolZoneSub: 'Never reached -1.0°C',
+    coolZoneSub: 'Missed -1.0°C',
     wakeSpikesValue: '4',
-    wakeSpikesSub: 'Silent micro-arousals',
+    wakeSpikesSub: 'Micro-arousals',
     points: [
       { hour: 0.0, deltaC: -0.04 },
       { hour: 1.0, deltaC: -0.26 },
@@ -229,77 +230,25 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
     windowStartHour: 4.15,
     windowEndHour: 5.95,
     pillText: '3:10 AM · -0.4°C',
-    whatHappened:
-      'Never reached a -1.0°C cool trough; small heat ripples kept sleep shallow.',
-    whatToDoNext:
-      'One night with the $25 patch shows if flat cooling causes your morning fatigue.',
-    briefHeadline: 'You slept 8 hours without dropping into the cool zone.',
-    briefBreakdown:
-      'Your curve hovered at -0.4°C with 3 AM bumps, never reaching a cool trough.',
-    briefTonightCheck:
-      'Keep the room cool and ditch heavy covers so core temp drops past midnight.',
-    briefAdvisorQuestion:
-      'Is room heat flattening my curve, or should I rule out non-thermal fatigue?',
+    finding: 'Never reached -1.0°C cool zone; sleep stayed shallow.',
+    nextStep: 'Rule heat in or out before buying gear.',
   },
 };
 
-const ADVISOR_STEPS = [
-  {
-    num: '01',
-    time: '0–10 min',
-    title: 'Read your curve',
-    description:
-      'Match your 10 PM–6 AM curve to the exact minutes you woke up.',
-  },
-  {
-    num: '02',
-    time: '10–20 min',
-    title: 'Heat, room, or stress',
-    description:
-      'Separate trapped bed heat from room drift, evening habits, or non-thermal wake-ups.',
-  },
-  {
-    num: '03',
-    time: '20–30 min',
-    title: 'Exact next step',
-    description:
-      'Leave with what to change first, and what not to buy. $25 once.',
-  },
-] as const;
-
-const WEARABLE_ROWS = [
-  {
-    measure: 'Sensor placement',
-    orient: 'Underarm patch inside your bed microclimate',
-    wearable: 'Finger or wrist exposed to room air',
-  },
-  {
-    measure: 'Blanket movement',
-    orient: 'Stays accurate all night under covers',
-    wearable: 'Drops whenever a hand slips outside covers',
-  },
-  {
-    measure: 'Overnight detail',
-    orient: 'Minute-by-minute curve across 2–4 AM spikes',
-    wearable: 'Single nightly average temperature delta',
-  },
-  {
-    measure: 'Cost & review',
-    orient: '$25 once (less quiz credit) + 30-min Advisor call',
-    wearable: '$300–$450 hardware · app score only',
-  },
-] as const;
-
-function hourToX(hour: number, plotWidth: number): number {
-  return PLOT_LEFT + (hour / 8) * plotWidth;
+function hourToX(hour: number, geom: ChartGeometry): number {
+  return geom.plotLeft + (hour / 8) * geom.plotWidth;
 }
 
-function tempToY(deltaC: number): number {
-  return ZERO_Y - deltaC * PX_PER_DEG;
+function xToHour(x: number, geom: ChartGeometry): number {
+  return Math.max(0, Math.min(8, ((x - geom.plotLeft) / geom.plotWidth) * 8));
 }
 
-function yToTemp(y: number): number {
-  return (ZERO_Y - y) / PX_PER_DEG;
+function tempToY(deltaC: number, geom: ChartGeometry): number {
+  return geom.zeroY - deltaC * geom.pxPerDeg;
+}
+
+function yToTemp(y: number, geom: ChartGeometry): number {
+  return (geom.zeroY - y) / geom.pxPerDeg;
 }
 
 function formatClockFromHour(hourOffset: number): string {
@@ -309,256 +258,104 @@ function formatClockFromHour(hourOffset: number): string {
   const mins = clockMinutes % 60;
   const suffix = h24 >= 12 ? 'PM' : 'AM';
   const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
-  const mm = String(mins).padStart(2, '0');
-  return `${h12}:${mm} ${suffix}`;
+  return `${h12}:${String(mins).padStart(2, '0')} ${suffix}`;
 }
 
-function formatSignedTemp(deltaC: number): string {
+function formatSignedDelta(deltaC: number): string {
   const rounded = Math.round(deltaC * 10) / 10;
-  if (Math.abs(rounded) < 0.05) {
-    return '0.0°C';
-  }
-  const sign = rounded > 0 ? '+' : '';
-  return `${sign}${rounded.toFixed(1)}°C`;
+  if (Object.is(rounded, -0) || rounded === 0) return '0.0°C';
+  return `${rounded > 0 ? '+' : ''}${rounded.toFixed(1)}°C`;
 }
 
-/**
- * Fritsch-Carlson monotone cubic Hermite spline.
- * Prevents overshoot at spike peaks and ensures exact alignment between
- * the rendered SVG cubic Bezier path and interactive hover evaluation.
- */
-function buildSpline(rawPoints: readonly RawPoint[], plotWidth: number): SplineData {
-  const points: CurvePoint[] = rawPoints.map((pt) => ({
-    x: hourToX(pt.hour, plotWidth),
-    y: tempToY(pt.deltaC),
+function buildMonotoneSpline(raw: readonly RawPoint[], geom: ChartGeometry): SplineData {
+  const points: CurvePoint[] = raw.map((p) => ({
+    x: hourToX(p.hour, geom),
+    y: tempToY(p.deltaC, geom),
   }));
-
   const n = points.length;
-  if (n === 0) {
-    return { points: [], tangents: [], strokePath: '', areaPath: '' };
-  }
-  if (n === 1) {
-    const p = points[0];
-    const move = p ? `M ${p.x.toFixed(1)} ${p.y.toFixed(1)}` : '';
-    return { points, tangents: [0], strokePath: move, areaPath: '' };
+  if (n < 2) {
+    return { points, tangents: [0], strokePath: '', areaPath: '' };
   }
 
-  const deltas: number[] = [];
+  const dx: number[] = [];
+  const slopes: number[] = [];
   for (let i = 0; i < n - 1; i += 1) {
-    const p0 = points[i];
-    const p1 = points[i + 1];
-    if (p0 && p1 && p1.x !== p0.x) {
-      deltas.push((p1.y - p0.y) / (p1.x - p0.x));
-    } else {
-      deltas.push(0);
-    }
+    const p0 = points[i]!;
+    const p1 = points[i + 1]!;
+    const h = p1.x - p0.x;
+    dx.push(h);
+    slopes.push(h === 0 ? 0 : (p1.y - p0.y) / h);
   }
 
   const tangents: number[] = new Array<number>(n).fill(0);
-  tangents[0] = deltas[0] ?? 0;
-  tangents[n - 1] = deltas[n - 2] ?? 0;
-
+  tangents[0] = slopes[0] ?? 0;
+  tangents[n - 1] = slopes[n - 2] ?? 0;
   for (let i = 1; i < n - 1; i += 1) {
-    const dPrev = deltas[i - 1] ?? 0;
-    const dNext = deltas[i] ?? 0;
-    if (dPrev * dNext <= 0) {
+    const s0 = slopes[i - 1] ?? 0;
+    const s1 = slopes[i] ?? 0;
+    if (s0 * s1 <= 0) {
       tangents[i] = 0;
     } else {
-      tangents[i] = (dPrev + dNext) / 2;
+      const h0 = dx[i - 1] ?? 1;
+      const h1 = dx[i] ?? 1;
+      const w1 = 2 * h1 + h0;
+      const w2 = h1 + 2 * h0;
+      tangents[i] = (w1 + w2) / (w1 / s0 + w2 / s1);
     }
   }
 
+  const first = points[0]!;
+  const last = points[n - 1]!;
+  let strokePath = `M ${first.x.toFixed(1)} ${first.y.toFixed(1)}`;
   for (let i = 0; i < n - 1; i += 1) {
-    const d = deltas[i] ?? 0;
-    if (Math.abs(d) < 1e-9) {
-      tangents[i] = 0;
-      tangents[i + 1] = 0;
-    } else {
-      const a = (tangents[i] ?? 0) / d;
-      const b = (tangents[i + 1] ?? 0) / d;
-      const hypot = Math.hypot(a, b);
-      if (hypot > 3) {
-        const scale = 3 / hypot;
-        tangents[i] = scale * a * d;
-        tangents[i + 1] = scale * b * d;
-      }
-    }
-  }
-
-  const first = points[0];
-  const last = points[n - 1];
-  if (!first || !last) {
-    return { points, tangents, strokePath: '', areaPath: '' };
-  }
-
-  const cmds: string[] = [`M ${first.x.toFixed(1)} ${first.y.toFixed(1)}`];
-  for (let i = 0; i < n - 1; i += 1) {
-    const p0 = points[i];
-    const p1 = points[i + 1];
-    if (!p0 || !p1) continue;
-    const dx = p1.x - p0.x;
+    const p0 = points[i]!;
+    const p1 = points[i + 1]!;
+    const h = dx[i] ?? 0;
     const m0 = tangents[i] ?? 0;
     const m1 = tangents[i + 1] ?? 0;
-    const cp1x = p0.x + dx / 3;
-    const cp1y = p0.y + (m0 * dx) / 3;
-    const cp2x = p1.x - dx / 3;
-    const cp2y = p1.y - (m1 * dx) / 3;
-    cmds.push(
-      `C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`
-    );
+    const cp1x = p0.x + h / 3;
+    const cp1y = p0.y + (m0 * h) / 3;
+    const cp2x = p1.x - h / 3;
+    const cp2y = p1.y - (m1 * h) / 3;
+    strokePath += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
   }
 
-  const strokePath = cmds.join(' ');
-  const areaPath = `${strokePath} L ${last.x.toFixed(1)} ${PLOT_BOTTOM.toFixed(1)} L ${first.x.toFixed(1)} ${PLOT_BOTTOM.toFixed(1)} Z`;
-
+  const areaPath = `${strokePath} L ${last.x.toFixed(1)} ${geom.plotBottom} L ${first.x.toFixed(1)} ${geom.plotBottom} Z`;
   return { points, tangents, strokePath, areaPath };
 }
 
-function evaluateSplineY(spline: SplineData, targetX: number): number {
+function evaluateSplineY(spline: SplineData, targetX: number, fallbackY: number): number {
   const { points, tangents } = spline;
   const n = points.length;
-  const first = points[0];
-  const last = points[n - 1];
-  if (!first || !last) return ZERO_Y;
+  if (n === 0) return fallbackY;
+  const first = points[0]!;
+  const last = points[n - 1]!;
   if (targetX <= first.x) return first.y;
   if (targetX >= last.x) return last.y;
 
+  let seg = 0;
   for (let i = 0; i < n - 1; i += 1) {
-    const p0 = points[i];
-    const p1 = points[i + 1];
-    if (!p0 || !p1) continue;
-    if (targetX >= p0.x && targetX <= p1.x) {
-      const dx = p1.x - p0.x;
-      if (dx <= 0) return p0.y;
-      const t = (targetX - p0.x) / dx;
-      const t2 = t * t;
-      const t3 = t2 * t;
-      const h00 = 2 * t3 - 3 * t2 + 1;
-      const h10 = t3 - 2 * t2 + t;
-      const h01 = -2 * t3 + 3 * t2;
-      const h11 = t3 - t2;
-      const m0 = tangents[i] ?? 0;
-      const m1 = tangents[i + 1] ?? 0;
-      return h00 * p0.y + h10 * dx * m0 + h01 * p1.y + h11 * dx * m1;
+    const p1 = points[i + 1]!;
+    if (targetX <= p1.x) {
+      seg = i;
+      break;
     }
   }
 
-  return last.y;
-}
-
-const VIEW_TITLES: Record<DesktopViewId, { title: string; badge: string }> = {
-  trace: { title: 'Overnight Trace', badge: 'SAMPLE NIGHT' },
-  brief: { title: 'Sleep Brief', badge: '45S QUIZ OUTPUT' },
-  advisor: { title: 'Advisor Call', badge: '30-MIN 1:1' },
-  wearables: { title: 'vs. Wearables', badge: 'UNDERARM PATCH' },
-};
-
-/* Crisp 14px studio icons matching Cosene desktop navigation */
-
-function IconTrace() {
+  const p0 = points[seg]!;
+  const p1 = points[seg + 1]!;
+  const h = p1.x - p0.x;
+  if (h <= 0) return p0.y;
+  const t = (targetX - p0.x) / h;
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const m0 = tangents[seg] ?? 0;
+  const m1 = tangents[seg + 1] ?? 0;
   return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path
-        d="M1.5 9.5h2.7l2-5 2.4 7 2-3.5h3.9"
-        stroke="currentColor"
-        strokeWidth="1.45"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
-function IconBrief() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <rect
-        x="2.75"
-        y="2"
-        width="10.5"
-        height="12"
-        rx="1.6"
-        stroke="currentColor"
-        strokeWidth="1.4"
-      />
-      <path
-        d="M5.25 5.6h5.5M5.25 8.2h5.5M5.25 10.8h3.4"
-        stroke="currentColor"
-        strokeWidth="1.35"
-        strokeLinecap="round"
-      />
-    </svg>
-  );
-}
-
-function IconAdvisor() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path
-        d="M3 8.2a5 5 0 0 1 10 0v2.6a1.4 1.4 0 0 1-1.4 1.4H11V8.6h2M3 8.6h2v3.6H4.4A1.4 1.4 0 0 1 3 10.8V8.2Z"
-        stroke="currentColor"
-        strokeWidth="1.35"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M11 12.2v.4a1.6 1.6 0 0 1-1.6 1.6H8"
-        stroke="currentColor"
-        strokeWidth="1.35"
-        strokeLinecap="round"
-      />
-    </svg>
-  );
-}
-
-function IconCompare() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <rect
-        x="2"
-        y="2.5"
-        width="12"
-        height="11"
-        rx="1.5"
-        stroke="currentColor"
-        strokeWidth="1.4"
-      />
-      <path
-        d="M7.5 2.5v11M2 6.2h12"
-        stroke="currentColor"
-        strokeWidth="1.35"
-      />
-    </svg>
-  );
-}
-
-function PatternKpiStrip({ pattern }: { pattern: PatternSpec }) {
-  return (
-    <div className="cos-desk-kpis">
-      <div className="cos-desk-kpi">
-        <span className="cos-desk-kpi-label">Peak Rebound</span>
-        <span className="cos-desk-kpi-val is-warm">{pattern.peakValue}</span>
-        <span className="cos-desk-kpi-sub">{pattern.peakSub}</span>
-      </div>
-
-      <div className="cos-desk-kpi">
-        <span className="cos-desk-kpi-label">Cool Zone</span>
-        <span className="cos-desk-kpi-val is-cool">{pattern.coolZoneValue}</span>
-        <span className="cos-desk-kpi-sub">{pattern.coolZoneSub}</span>
-      </div>
-
-      <div className="cos-desk-kpi">
-        <span className="cos-desk-kpi-label">Wake Spikes</span>
-        <span className="cos-desk-kpi-val">{pattern.wakeSpikesValue}</span>
-        <span className="cos-desk-kpi-sub">{pattern.wakeSpikesSub}</span>
-      </div>
-
-      <div className="cos-desk-kpi">
-        <span className="cos-desk-kpi-label">Kit Cost</span>
-        <span className="cos-desk-kpi-val">$25 once</span>
-        <span className="cos-desk-kpi-sub">Before quiz credit</span>
-      </div>
-    </div>
+    (2 * t3 - 3 * t2 + 1) * p0.y +
+    (t3 - 2 * t2 + t) * h * m0 +
+    (-2 * t3 + 3 * t2) * p1.y +
+    (t3 - t2) * h * m1
   );
 }
 
@@ -567,16 +364,11 @@ export function OrientDesktopPreview({
   starting,
 }: OrientDesktopPreviewProps) {
   const uid = useId().replace(/:/g, '');
+  const [patternId, setPatternId] = useState<PatternId>('spike_314');
+  const [hoverHour, setHoverHour] = useState<number | null>(null);
+  const [chartWidth, setChartWidth] = useState(880);
   const svgRef = useRef<SVGSVGElement | null>(null);
-
-  const [activeView, setActiveView] = useState<DesktopViewId>('trace');
-  const [activePattern, setActivePattern] = useState<PatternId>('spike_314');
-  const [chartWidth, setChartWidth] = useState(760);
-  const [hoverX, setHoverX] = useState<number | null>(null);
-
-  const pattern = PATTERNS[activePattern];
-  const viewMeta = VIEW_TITLES[activeView];
-  const showPatterns = activeView === 'trace' || activeView === 'brief';
+  const isScrubbingRef = useRef(false);
 
   useLayoutEffect(() => {
     const svg = svgRef.current;
@@ -589,682 +381,446 @@ export function OrientDesktopPreview({
     const observer = new ResizeObserver(measure);
     observer.observe(svg);
     return () => observer.disconnect();
-  }, [activeView]);
+  }, []);
 
-  const plotRight = chartWidth - RIGHT_MARGIN;
-  const plotWidth = plotRight - PLOT_LEFT;
-  const tickStep = plotWidth < 200 ? 4 : plotWidth < 400 ? 2 : 1;
-  const spline = useMemo(() => buildSpline(pattern.points, plotWidth), [pattern, plotWidth]);
-  const ideal = useMemo(() => buildSpline(IDEAL_RAW_POINTS, plotWidth), [plotWidth]);
-  const markerPoint = spline.points[pattern.markerIndex]!;
-  const windowStartX = hourToX(pattern.windowStartHour, plotWidth);
-  const windowEndX = hourToX(pattern.windowEndHour, plotWidth);
-  const windowStartPct = (pattern.windowStartHour / 8) * 100;
-  const windowEndPct = (pattern.windowEndHour / 8) * 100;
-  const leadCoolPct = Math.max(0, windowStartPct - 6);
-  const trailCoolPct = Math.min(100, windowEndPct + 6);
+  const geom = useMemo(() => chartGeometry(chartWidth), [chartWidth]);
+  const visibleHourTicks = HOUR_TICKS.filter((t) => t.hour % geom.tickStep === 0);
 
-  const pillW = Math.ceil(pattern.pillText.length * 7.3 + 30);
-  const pillH = 23;
-  const pillX = Math.max(
-    PLOT_LEFT,
-    Math.min(chartWidth - pillW - 2, markerPoint.x - pillW / 2)
+  const pattern = PATTERNS[patternId];
+  const idealSpline = useMemo(
+    () => buildMonotoneSpline(IDEAL_RAW_POINTS, geom),
+    [geom]
   );
-  const pillY = Math.max(16, markerPoint.y - 46);
-  const stemTopY = pillY + pillH;
+  const activeSpline = useMemo(
+    () => buildMonotoneSpline(pattern.points, geom),
+    [pattern.points, geom]
+  );
 
-  // Interactive hover telemetry point along the spline
-  const hoverSample = useMemo(() => {
-    if (hoverX === null) return null;
-    const clampedX = Math.max(PLOT_LEFT, Math.min(plotRight, hoverX));
-    const y = evaluateSplineY(spline, clampedX);
-    const hour = ((clampedX - PLOT_LEFT) / plotWidth) * 8;
-    const deltaC = yToTemp(y);
-    const isWarm = clampedX >= windowStartX && clampedX <= windowEndX;
+  const markerPoint =
+    activeSpline.points[pattern.markerIndex] ??
+    activeSpline.points[0] ?? { x: geom.plotLeft, y: geom.zeroY };
+
+  const winX1 = hourToX(pattern.windowStartHour, geom);
+  const winX2 = hourToX(pattern.windowEndHour, geom);
+  const winStartPct = (((winX1 - geom.plotLeft) / geom.plotWidth) * 100).toFixed(1);
+  const winMidStartPct = (
+    ((winX1 + (winX2 - winX1) * 0.18 - geom.plotLeft) / geom.plotWidth) *
+    100
+  ).toFixed(1);
+  const winMidEndPct = (
+    ((winX2 - (winX2 - winX1) * 0.18 - geom.plotLeft) / geom.plotWidth) *
+    100
+  ).toFixed(1);
+  const winEndPct = (((winX2 - geom.plotLeft) / geom.plotWidth) * 100).toFixed(1);
+
+  const pillWidth = Math.min(
+    geom.plotWidth - 8,
+    Math.max(136, pattern.pillText.length * PILL_CHAR_WIDTH + 30)
+  );
+  const pillHeight = PILL_HEIGHT;
+  const pillX = Math.min(
+    geom.plotRight - pillWidth - 4,
+    Math.max(geom.plotLeft + 4, markerPoint.x - pillWidth / 2)
+  );
+  const pillY = Math.max(8, markerPoint.y - pillHeight - 16);
+
+  const scrub = useMemo(() => {
+    if (hoverHour === null) return null;
+    const clampedX = hourToX(hoverHour, geom);
+    const y = evaluateSplineY(activeSpline, clampedX, geom.zeroY);
+    const deltaC = yToTemp(y, geom);
+    const inSpikeWindow =
+      hoverHour >= pattern.windowStartHour && hoverHour <= pattern.windowEndHour;
     return {
       x: clampedX,
       y,
-      timeLabel: formatClockFromHour(hour),
-      tempLabel: formatSignedTemp(deltaC),
-      isWarm,
+      clock: formatClockFromHour(hoverHour),
+      deltaLabel: formatSignedDelta(deltaC),
+      inSpikeWindow,
     };
-  }, [hoverX, spline, windowStartX, windowEndX, plotRight, plotWidth]);
+  }, [hoverHour, geom, activeSpline, pattern.windowStartHour, pattern.windowEndHour]);
 
-  function handleChartPointerMove(e: ReactPointerEvent<SVGSVGElement>) {
-    const x = e.clientX - e.currentTarget.getBoundingClientRect().left;
-    setHoverX(x < PLOT_LEFT - 12 || x > plotRight + 12 ? null : x);
+  function updateScrubFromClientX(clientX: number, clearIfOutside: boolean) {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = (clientX - rect.left) / rect.width;
+    const vbX = ratio * geom.viewBoxW;
+    if (clearIfOutside && (vbX < geom.plotLeft - 12 || vbX > geom.plotRight + 12)) {
+      setHoverHour(null);
+      return;
+    }
+    setHoverHour(xToHour(vbX, geom));
   }
 
-  function handlePatternSelect(nextPattern: PatternId) {
-    setActivePattern(nextPattern);
-    setHoverX(null);
+  function handleSvgPointerDown(e: ReactPointerEvent<SVGSVGElement>) {
+    isScrubbingRef.current = true;
+    if (
+      e.pointerType !== 'mouse' &&
+      typeof e.currentTarget.setPointerCapture === 'function'
+    ) {
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore unsupported pointer capture
+      }
+    }
+    updateScrubFromClientX(e.clientX, false);
   }
 
-  const strokeGradId = `desk-stroke-${uid}`;
-  const areaGradId = `desk-area-${uid}`;
-  const windowGradId = `desk-win-${uid}`;
+  function handleSvgPointerMove(e: ReactPointerEvent<SVGSVGElement>) {
+    if (e.pointerType !== 'mouse' && !isScrubbingRef.current) return;
+    updateScrubFromClientX(e.clientX, e.pointerType === 'mouse');
+  }
 
-  const coolBandY = tempToY(-0.72);
-  const coolBandH = tempToY(-1.12) - coolBandY;
+  function handleSvgPointerUp(e: ReactPointerEvent<SVGSVGElement>) {
+    isScrubbingRef.current = false;
+    if (
+      typeof e.currentTarget.hasPointerCapture === 'function' &&
+      e.currentTarget.hasPointerCapture(e.pointerId)
+    ) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore unsupported pointer capture release
+      }
+    }
+  }
+
+  function handleSvgPointerCancel() {
+    isScrubbingRef.current = false;
+  }
+
+  function handleSvgPointerLeave(e: ReactPointerEvent<SVGSVGElement>) {
+    isScrubbingRef.current = false;
+    if (e.pointerType === 'mouse') {
+      setHoverHour(null);
+    }
+  }
+
+  const strokeGradId = `orient-stroke-${uid}`;
+  const areaGradId = `orient-area-${uid}`;
+  const spikeBandId = `orient-band-${uid}`;
+  const coolZoneTop = tempToY(-0.72, geom);
+  const coolZoneBottom = tempToY(-1.14, geom);
 
   return (
-    <div className="cos-desk-win" aria-label="Orient Sleep desktop workspace preview">
-      {/* Left macOS Studio Sidebar */}
-      <aside className="cos-desk-sidebar" aria-label="Workspace sections">
-        <div className="cos-desk-sidebar-head">
-          <div className="cos-desk-head-left">
-            <span className="cos-desk-dots" aria-hidden="true">
-              <i className="cos-desk-dot-r" />
-              <i className="cos-desk-dot-y" />
-              <i className="cos-desk-dot-g" />
-            </span>
-            <span className="cos-desk-brand">
-              <svg
-                width="16"
-                height="11"
-                viewBox="0 0 22 15"
-                fill="none"
-                aria-hidden="true"
+    <div
+      className="or-report"
+      role="region"
+      aria-label="Sample Orient overnight thermal report"
+    >
+      <div className="or-report-head">
+        <div className="or-report-brand">
+          <OrientMark size={17} className="or-report-mark" />
+          <span className="or-report-title">Sample Overnight Report</span>
+          <span className="or-report-tag">1-NIGHT PATCH · 1-MIN</span>
+        </div>
+
+        <div className="or-report-tabs" role="tablist" aria-label="Sample sleep patterns">
+          {PATTERN_ORDER.map((pid) => {
+            const spec = PATTERNS[pid];
+            const selected = patternId === pid;
+            return (
+              <button
+                key={pid}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                className={`or-report-tab ${selected ? 'is-active' : ''}`}
+                onClick={() => {
+                  setPatternId(pid);
+                  setHoverHour(null);
+                  trackOnboardingEvent('preview_pattern_tapped', { pattern: pid });
+                }}
               >
-                <ellipse
-                  cx="11"
-                  cy="7.5"
-                  rx="8.5"
-                  ry="5.5"
-                  stroke="#0a0a0a"
-                  strokeWidth="2.3"
+                {spec.tabLabel}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="or-report-kpis">
+        <div className="or-kpi">
+          <span className="or-kpi-label">Peak</span>
+          <strong className="or-kpi-val is-warm">{pattern.peakValue}</strong>
+          <span className="or-kpi-sub">{pattern.peakSub}</span>
+        </div>
+        <div className="or-kpi">
+          <span className="or-kpi-label">Cool Zone</span>
+          <strong className="or-kpi-val is-cool">{pattern.coolZoneValue}</strong>
+          <span className="or-kpi-sub">{pattern.coolZoneSub}</span>
+        </div>
+        <div className="or-kpi">
+          <span className="or-kpi-label">Wake Spikes</span>
+          <strong className="or-kpi-val">{pattern.wakeSpikesValue}</strong>
+          <span className="or-kpi-sub">{pattern.wakeSpikesSub}</span>
+        </div>
+        <div className="or-kpi">
+          <span className="or-kpi-label">Test Kit</span>
+          <strong className="or-kpi-val">$25 once</strong>
+          <span className="or-kpi-sub">Before quiz credit</span>
+        </div>
+      </div>
+
+      <div className="or-chart-card">
+        <div className="or-chart-bar">
+          <span className="or-chart-caption">Core-proxy delta · 10 PM–6 AM</span>
+          <div className="or-chart-meta">
+            {scrub && (
+              <span className={`or-scrub-pill ${scrub.inSpikeWindow ? 'is-warm' : ''}`}>
+                {scrub.clock} · {scrub.deltaLabel}
+              </span>
+            )}
+            <div className="or-chart-legend" aria-hidden="true">
+              <span><i className="or-sw-cool" />Cool zone</span>
+              <span><i className="or-sw-warm" />Heat spike</span>
+              <span><i className="or-sw-ideal" />Ideal -1°C</span>
+            </div>
+          </div>
+        </div>
+
+        <svg
+          ref={svgRef}
+          viewBox={`0 0 ${geom.viewBoxW} ${geom.viewBoxH}`}
+          className="or-chart-svg"
+          style={{ touchAction: 'pan-y' }}
+          role="img"
+          aria-label={`Overnight temperature curve: ${pattern.tabLabel}, ${pattern.pillText}`}
+          onPointerDown={handleSvgPointerDown}
+          onPointerMove={handleSvgPointerMove}
+          onPointerUp={handleSvgPointerUp}
+          onPointerCancel={handleSvgPointerCancel}
+          onPointerLeave={handleSvgPointerLeave}
+        >
+          <defs>
+            <linearGradient
+              id={strokeGradId}
+              x1={geom.plotLeft}
+              y1="0"
+              x2={geom.plotRight}
+              y2="0"
+              gradientUnits="userSpaceOnUse"
+            >
+              <stop offset="0%" stopColor="#1874ce" />
+              <stop offset={`${winStartPct}%`} stopColor="#1874ce" />
+              <stop offset={`${winMidStartPct}%`} stopColor="#dc4a1f" />
+              <stop offset={`${winMidEndPct}%`} stopColor="#dc4a1f" />
+              <stop offset={`${winEndPct}%`} stopColor="#1874ce" />
+              <stop offset="100%" stopColor="#1874ce" />
+            </linearGradient>
+
+            <linearGradient id={areaGradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#1874ce" stopOpacity="0.1" />
+              <stop offset="100%" stopColor="#1874ce" stopOpacity="0" />
+            </linearGradient>
+
+            <linearGradient id={spikeBandId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#dc4a1f" stopOpacity="0.12" />
+              <stop offset="100%" stopColor="#dc4a1f" stopOpacity="0.015" />
+            </linearGradient>
+          </defs>
+
+          {Y_TICKS.map((tick) => {
+            const y = tempToY(tick.deg, geom);
+            return (
+              <g key={tick.label}>
+                <line
+                  x1={geom.plotLeft}
+                  y1={y}
+                  x2={geom.plotRight}
+                  y2={y}
+                  stroke={tick.deg === 0 ? '#e6e6ea' : '#f4f4f6'}
+                  strokeWidth="1"
                 />
-                <circle cx="11" cy="7.5" r="2.1" fill="#0a0a0a" />
-              </svg>
-              <span>orient</span>
-            </span>
-          </div>
+                <text
+                  x={geom.plotLeft - 8}
+                  y={y + LABEL_FONT_SIZE * 0.35}
+                  textAnchor="end"
+                  fill="#71717a"
+                  fontSize={LABEL_FONT_SIZE}
+                  fontFamily="var(--font-mono)"
+                >
+                  {tick.label}
+                </text>
+              </g>
+            );
+          })}
 
-          <button
-            type="button"
-            className="cos-desk-cta-btn cos-desk-mobile-cta"
-            onClick={onStartQuiz}
-            disabled={starting}
+          <rect
+            x={geom.plotLeft}
+            y={coolZoneTop}
+            width={geom.plotWidth}
+            height={coolZoneBottom - coolZoneTop}
+            fill="#1874ce"
+            fillOpacity="0.045"
+          />
+          <text
+            x={geom.plotLeft + 8}
+            y={coolZoneBottom - 7}
+            fill="var(--status-blue-ink)"
+            fontSize={LABEL_FONT_SIZE}
+            fontWeight="600"
+            letterSpacing="0.04em"
+            fontFamily="var(--font-mono)"
           >
-            {starting ? 'Starting…' : '45s Quiz →'}
-          </button>
-        </div>
+            {geom.zoneLabel}
+          </text>
 
-        <nav className="cos-desk-nav" aria-label="Workspace views">
-          <div className="cos-desk-nav-group">
-            <button
-              type="button"
-              className={`cos-desk-nav-btn ${activeView === 'trace' ? 'is-active' : ''}`}
-              aria-current={activeView === 'trace' ? 'page' : undefined}
-              onClick={() => setActiveView('trace')}
-            >
-              <IconTrace />
-              <span>Overnight Trace</span>
-            </button>
-            <button
-              type="button"
-              className={`cos-desk-nav-btn ${activeView === 'brief' ? 'is-active' : ''}`}
-              aria-current={activeView === 'brief' ? 'page' : undefined}
-              onClick={() => setActiveView('brief')}
-            >
-              <IconBrief />
-              <span>Sleep Brief</span>
-            </button>
-          </div>
+          <rect
+            x={winX1}
+            y={10}
+            width={Math.max(20, winX2 - winX1)}
+            height={geom.plotBottom - 10}
+            fill={`url(#${spikeBandId})`}
+          />
 
-          <div className="cos-desk-nav-group">
-            <span className="cos-desk-nav-label">YOUR KIT</span>
-            <button
-              type="button"
-              className={`cos-desk-nav-btn ${activeView === 'advisor' ? 'is-active' : ''}`}
-              aria-current={activeView === 'advisor' ? 'page' : undefined}
-              onClick={() => setActiveView('advisor')}
-            >
-              <IconAdvisor />
-              <span>Advisor Call</span>
-            </button>
-            <button
-              type="button"
-              className={`cos-desk-nav-btn ${activeView === 'wearables' ? 'is-active' : ''}`}
-              aria-current={activeView === 'wearables' ? 'page' : undefined}
-              onClick={() => setActiveView('wearables')}
-            >
-              <IconCompare />
-              <span>vs. Wearables</span>
-            </button>
-          </div>
-        </nav>
+          <path
+            d={idealSpline.strokePath}
+            fill="none"
+            stroke="var(--color-muted)"
+            strokeWidth="1.25"
+            strokeDasharray="4 4"
+          />
 
-        <div className="cos-desk-sidebar-foot">
-          <span className="cos-desk-kit-pill">
-            <span className="cos-desk-kit-dot" aria-hidden="true" />
-            $25 One-Night Kit
-          </span>
-          <p className="cos-desk-kit-sub">
-            Patch + overnight curve + 30-min Advisor call.
-          </p>
-          <button
-            type="button"
-            className="cos-desk-cta-btn"
-            onClick={onStartQuiz}
-            disabled={starting}
-          >
-            {starting ? 'Starting Quiz…' : 'Take 45s Quiz →'}
-          </button>
-        </div>
-      </aside>
+          <path d={activeSpline.areaPath} fill={`url(#${areaGradId})`} />
 
-      {/* Main White Studio Canvas */}
-      <div className="cos-desk-main">
-        <div className="cos-desk-topbar">
-          <div className="cos-desk-topbar-left">
-            <h2 className="cos-desk-view-title">{viewMeta.title}</h2>
-            <span className="cos-desk-view-badge">{viewMeta.badge}</span>
-          </div>
+          <path
+            d={activeSpline.strokePath}
+            fill="none"
+            stroke={`url(#${strokeGradId})`}
+            strokeWidth="2.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
 
-          {showPatterns && (
-            <div
-              className="cos-desk-seg"
-              role="tablist"
-              aria-label="Overnight thermal patterns"
+          <line
+            x1={markerPoint.x}
+            y1={pillY + pillHeight}
+            x2={markerPoint.x}
+            y2={markerPoint.y - 5}
+            stroke="#dc4a1f"
+            strokeWidth="1"
+            strokeOpacity="0.5"
+          />
+          <line
+            x1={markerPoint.x}
+            y1={markerPoint.y + 6}
+            x2={markerPoint.x}
+            y2={geom.plotBottom}
+            stroke="#dc4a1f"
+            strokeWidth="1"
+            strokeDasharray="2.5 3"
+            strokeOpacity="0.35"
+          />
+
+          <circle cx={markerPoint.x} cy={markerPoint.y} r="7.5" fill="#dc4a1f" fillOpacity="0.16" />
+          <circle
+            cx={markerPoint.x}
+            cy={markerPoint.y}
+            r="4.2"
+            fill="#dc4a1f"
+            stroke="#ffffff"
+            strokeWidth="2"
+          />
+
+          <g>
+            <rect
+              x={pillX}
+              y={pillY}
+              width={pillWidth}
+              height={pillHeight}
+              rx={pillHeight / 2}
+              fill="#ffffff"
+              stroke="rgba(220, 74, 31, 0.34)"
+              strokeWidth="1"
+            />
+            <circle cx={pillX + 12} cy={pillY + pillHeight / 2} r="3.2" fill="#dc4a1f" />
+            <text
+              x={pillX + 22}
+              y={pillY + pillHeight * 0.65}
+              fill="#0a0a0a"
+              fontSize={LABEL_FONT_SIZE}
+              fontWeight="600"
+              fontFamily="var(--font-mono)"
             >
-              {PATTERN_ORDER.map((id) => {
-                const item = PATTERNS[id];
-                const isSelected = activePattern === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    role="tab"
-                    aria-selected={isSelected}
-                    className={`cos-desk-seg-btn ${isSelected ? 'is-active' : ''}`}
-                    onClick={() => handlePatternSelect(id)}
-                  >
-                    {item.tabLabel}
-                  </button>
-                );
-              })}
-            </div>
+              {pattern.pillText}
+            </text>
+          </g>
+
+          {scrub && (
+            <g pointerEvents="none">
+              <line
+                x1={scrub.x}
+                y1={10}
+                x2={scrub.x}
+                y2={geom.plotBottom}
+                stroke="#0a0a0a"
+                strokeOpacity="0.22"
+                strokeWidth="1"
+                strokeDasharray="2 2"
+              />
+              <circle
+                cx={scrub.x}
+                cy={scrub.y}
+                r="4.8"
+                fill={scrub.inSpikeWindow ? '#dc4a1f' : '#1874ce'}
+                stroke="#ffffff"
+                strokeWidth="2"
+              />
+            </g>
           )}
-        </div>
 
-        <div className="cos-desk-body">
-          {showPatterns && <PatternKpiStrip pattern={pattern} />}
-          {/* VIEW 1: OVERNIGHT TRACE */}
-          {activeView === 'trace' && (
-            <>
-              <div className="cos-desk-chart-card">
-                <div className="cos-desk-chart-head">
-                  <span className="cos-desk-chart-title">
-                    {pattern.traceSubtitle}
-                  </span>
-                  {hoverSample ? (
-                    <span
-                      className={`cos-desk-hover-readout ${hoverSample.isWarm ? 'is-warm' : ''}`}
-                    >
-                      {hoverSample.timeLabel} · {hoverSample.tempLabel}
-                    </span>
-                  ) : (
-                    <div className="cos-desk-chart-legend">
-                      <span className="cos-desk-legend-item">
-                        <span className="cos-desk-swatch-cool" />
-                        Cool zone
-                      </span>
-                      <span className="cos-desk-legend-item">
-                        <span className="cos-desk-swatch-warm" />
-                        Heat spike
-                      </span>
-                      <span className="cos-desk-legend-item">
-                        <span className="cos-desk-swatch-ideal" />
-                        Ideal -1°C
-                      </span>
-                    </div>
-                  )}
-                </div>
-
-                <svg
-                  ref={svgRef}
-                  height="224"
-                  className="cos-desk-chart-svg"
-                  role="img"
-                  aria-label={`Overnight core-proxy temperature curve from 10 PM to 6 AM showing ${pattern.tabLabel}: ${pattern.peakValue} ${pattern.peakSub}`}
-                  onPointerMove={handleChartPointerMove}
-                  onPointerLeave={() => setHoverX(null)}
+          {visibleHourTicks.map((tick) => {
+            const x = hourToX(tick.hour, geom);
+            return (
+              <g key={tick.label}>
+                <line
+                  x1={x}
+                  y1={geom.plotBottom}
+                  x2={x}
+                  y2={geom.plotBottom + 4}
+                  stroke="#d4d4d8"
+                  strokeWidth="1"
+                />
+                <text
+                  x={x}
+                  y={geom.plotBottom + 22}
+                  textAnchor="middle"
+                  fill="#71717a"
+                  fontSize={LABEL_FONT_SIZE}
+                  fontFamily="var(--font-mono)"
                 >
-                  <defs>
-                    <linearGradient
-                      id={strokeGradId}
-                      gradientUnits="userSpaceOnUse"
-                      x1={PLOT_LEFT}
-                      y1="0"
-                      x2={plotRight}
-                      y2="0"
-                    >
-                      <stop offset="0%" stopColor="var(--report-blue)" />
-                      <stop offset={`${leadCoolPct.toFixed(1)}%`} stopColor="var(--report-blue)" />
-                      <stop offset={`${windowStartPct.toFixed(1)}%`} stopColor="#dc4a1f" />
-                      <stop offset={`${windowEndPct.toFixed(1)}%`} stopColor="#dc4a1f" />
-                      <stop offset={`${trailCoolPct.toFixed(1)}%`} stopColor="var(--report-blue)" />
-                      <stop offset="100%" stopColor="var(--report-blue)" />
-                    </linearGradient>
+                  {tick.label}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
 
-                    <linearGradient
-                      id={areaGradId}
-                      x1="0%"
-                      y1="0%"
-                      x2="0%"
-                      y2="100%"
-                    >
-                      <stop offset="0%" stopColor="var(--report-blue)" stopOpacity="0.11" />
-                      <stop offset="100%" stopColor="var(--report-blue)" stopOpacity="0.01" />
-                    </linearGradient>
-
-                    <linearGradient
-                      id={windowGradId}
-                      x1="0%"
-                      y1="0%"
-                      x2="0%"
-                      y2="100%"
-                    >
-                      <stop offset="0%" stopColor="#dc4a1f" stopOpacity="0.12" />
-                      <stop offset="100%" stopColor="#dc4a1f" stopOpacity="0.01" />
-                    </linearGradient>
-                  </defs>
-
-                  {/* Cool target band near -1.0°C */}
-                  <rect
-                    x={PLOT_LEFT}
-                    y={coolBandY}
-                    width={plotWidth}
-                    height={coolBandH}
-                    rx="3"
-                    fill="rgba(24, 116, 206, 0.045)"
-                  />
-                  {/* Subtle horizontal gridlines */}
-                  {Y_TICKS.map((tick) => {
-                    const y = tempToY(tick.deg);
-                    return (
-                      <g key={tick.label}>
-                        <line
-                          x1={PLOT_LEFT}
-                          y1={y}
-                          x2={plotRight}
-                          y2={y}
-                          stroke={tick.deg === 0 ? '#ebebf0' : '#f4f4f6'}
-                          strokeWidth="1"
-                        />
-                        <text
-                          x={PLOT_LEFT - 10}
-                          y={y + 3.5}
-                          textAnchor="end"
-                          fill="var(--color-muted)"
-                          fontSize="12"
-                          fontFamily="var(--font-mono)"
-                        >
-                          {tick.label}
-                        </text>
-                      </g>
-                    );
-                  })}
-
-                  {/* Bottom axis baseline */}
-                  <line
-                    x1={PLOT_LEFT}
-                    y1={PLOT_BOTTOM}
-                    x2={plotRight}
-                    y2={PLOT_BOTTOM}
-                    stroke="#ececef"
-                    strokeWidth="1"
-                  />
-
-                  {/* Subtle vertical hourly guides + 10 PM – 6 AM labels */}
-                  {HOUR_TICKS.map((tick) => {
-                    if (tick.hour % tickStep !== 0) return null;
-                    const x = hourToX(tick.hour, plotWidth);
-                    return (
-                      <g key={tick.label}>
-                        <line
-                          x1={x}
-                          y1="20"
-                          x2={x}
-                          y2={PLOT_BOTTOM}
-                          stroke="#f4f4f6"
-                          strokeWidth="1"
-                        />
-                        <line
-                          x1={x}
-                          y1={PLOT_BOTTOM}
-                          x2={x}
-                          y2={PLOT_BOTTOM + 4}
-                          stroke="#d4d4d8"
-                          strokeWidth="1"
-                        />
-                        <text
-                          x={x}
-                          y="208"
-                          textAnchor="middle"
-                          fill="var(--color-muted)"
-                          fontSize="12"
-                          fontFamily="var(--font-mono)"
-                        >
-                          {tick.label}
-                        </text>
-                      </g>
-                    );
-                  })}
-
-                  {/* Warm highlight window behind disruption peak */}
-                  <rect
-                    x={windowStartX}
-                    y="18"
-                    width={windowEndX - windowStartX}
-                    height={PLOT_BOTTOM - 18}
-                    rx="4"
-                    fill={`url(#${windowGradId})`}
-                  />
-
-                  {/* Soft wash under measured curve */}
-                  <path d={spline.areaPath} fill={`url(#${areaGradId})`} />
-
-                  {/* Dashed ideal -1°C circadian baseline */}
-                  <path
-                    d={ideal.strokePath}
-                    fill="none"
-                    stroke="var(--color-muted)"
-                    strokeWidth="1.4"
-                    strokeDasharray="4 4"
-                    strokeLinecap="round"
-                  />
-
-                  {/* Measured curve: #1874ce cool blue -> #dc4a1f warm orange at spike */}
-                  <path
-                    d={spline.strokePath}
-                    fill="none"
-                    stroke={`url(#${strokeGradId})`}
-                    strokeWidth="2.5"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-
-                  {plotWidth >= 730 && (
-                    <text
-                      x={PLOT_LEFT + 8}
-                      y={coolBandY + coolBandH - 7}
-                      fill="var(--status-blue-ink)"
-                      fontSize="12"
-                      fontFamily="var(--font-mono)"
-                    >
-                      IDEAL COOL ZONE (-1.0°C)
-                    </text>
-                  )}
-
-                  {/* Vertical dotted drop from spike peak */}
-                  <line
-                    x1={markerPoint.x}
-                    y1={markerPoint.y + 6}
-                    x2={markerPoint.x}
-                    y2={PLOT_BOTTOM}
-                    stroke="#dc4a1f"
-                    strokeOpacity="0.38"
-                    strokeWidth="1"
-                    strokeDasharray="2 3"
-                  />
-
-                  {/* Spike peak marker */}
-                  <circle
-                    cx={markerPoint.x}
-                    cy={markerPoint.y}
-                    r="8.5"
-                    fill="rgba(220, 74, 31, 0.14)"
-                  />
-                  <circle
-                    cx={markerPoint.x}
-                    cy={markerPoint.y}
-                    r="4.2"
-                    fill="#dc4a1f"
-                    stroke="var(--color-canvas)"
-                    strokeWidth="1.8"
-                  />
-
-                  {/* Callout pill pinned to spike timestamp */}
-                  <line
-                    x1={markerPoint.x}
-                    y1={stemTopY}
-                    x2={markerPoint.x}
-                    y2={markerPoint.y - 6}
-                    stroke="rgba(220, 74, 31, 0.45)"
-                    strokeWidth="1"
-                  />
-                  <g>
-                    <rect
-                      x={pillX}
-                      y={pillY}
-                      width={pillW}
-                      height={pillH}
-                      rx="11.5"
-                      fill="var(--color-canvas)"
-                      stroke="rgba(220, 74, 31, 0.42)"
-                      strokeWidth="1"
-                    />
-                    <circle
-                      cx={pillX + 12}
-                      cy={pillY + pillH / 2}
-                      r="3"
-                      fill="#dc4a1f"
-                    />
-                    <text
-                      x={pillX + 21}
-                      y={pillY + 15}
-                      fill="var(--color-app-strong)"
-                      fontSize="12"
-                      fontFamily="var(--font-mono)"
-                      fontWeight="600"
-                    >
-                      {pattern.pillText}
-                    </text>
-                  </g>
-
-                  {/* Interactive crosshair & tracking dot on pointer hover */}
-                  {hoverSample && (
-                    <g pointerEvents="none">
-                      <line
-                        x1={hoverSample.x}
-                        y1="18"
-                        x2={hoverSample.x}
-                        y2={PLOT_BOTTOM}
-                        stroke="var(--color-muted)"
-                        strokeWidth="1"
-                        strokeDasharray="2 2"
-                      />
-                      <circle
-                        cx={hoverSample.x}
-                        cy={hoverSample.y}
-                        r="4.5"
-                        fill={hoverSample.isWarm ? '#dc4a1f' : '#1874ce'}
-                        stroke="var(--color-canvas)"
-                        strokeWidth="2"
-                      />
-                    </g>
-                  )}
-                </svg>
-              </div>
-
-              <div className="cos-desk-takeaways">
-                <div className="cos-desk-takeaway">
-                  <span className="cos-desk-takeaway-label">What happened</span>
-                  <p className="cos-desk-takeaway-text">
-                    {pattern.whatHappened}
-                  </p>
-                </div>
-                <div className="cos-desk-takeaway">
-                  <span className="cos-desk-takeaway-label">
-                    What to do next
-                  </span>
-                  <p className="cos-desk-takeaway-text">
-                    {pattern.whatToDoNext}
-                  </p>
-                </div>
-              </div>
-            </>
-          )}
-
-          {/* VIEW 2: SLEEP BRIEF */}
-          {activeView === 'brief' && (
-            <div className="cos-desk-brief">
-              <div className="cos-desk-brief-hero">
-                <span className="cos-desk-brief-kicker">
-                  Sample · {pattern.tabLabel}
-                </span>
-                <h3 className="cos-desk-brief-headline">
-                  {pattern.briefHeadline}
-                </h3>
-              </div>
-
-              <div className="cos-desk-brief-breakdown">
-                <span className="cos-desk-takeaway-label">
-                  Plain-English Breakdown
-                </span>
-                <p className="cos-desk-brief-copy">{pattern.briefBreakdown}</p>
-              </div>
-
-              <div className="cos-desk-brief-grid">
-                <div className="cos-desk-brief-card">
-                  <span className="cos-desk-brief-card-label">
-                    Tonight’s 1-Night Check
-                  </span>
-                  <p className="cos-desk-brief-card-text">
-                    {pattern.briefTonightCheck}
-                  </p>
-                </div>
-
-                <div className="cos-desk-brief-card cos-desk-brief-card-warm">
-                  <span className="cos-desk-brief-card-label">
-                    Question for Your Advisor
-                  </span>
-                  <p className="cos-desk-brief-quote">
-                    “{pattern.briefAdvisorQuestion}”
-                  </p>
-                </div>
-              </div>
-
-              <div className="cos-desk-footbar">
-                <p className="cos-desk-footbar-copy">
-                  <strong>7 quick answers.</strong> Instant brief + personal
-                  credit toward the $25 kit.
-                </p>
-                <button
-                  type="button"
-                  className="cos-desk-cta-btn"
-                  onClick={onStartQuiz}
-                  disabled={starting}
-                >
-                  {starting ? 'Starting…' : 'Generate yours in 45s →'}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* VIEW 3: ADVISOR CALL */}
-          {activeView === 'advisor' && (
-            <div className="cos-desk-call">
-              <div className="cos-desk-call-intro">
-                <div>
-                  <h3 className="cos-desk-call-intro-title">
-                    30-minute 1:1 Sleep Advisor review
-                  </h3>
-                  <p className="cos-desk-call-intro-sub">
-                    Walk through your overnight curve 1:1 and leave with one
-                    straight answer.
-                  </p>
-                </div>
-                <span className="cos-desk-call-pill">Included in $25 kit</span>
-              </div>
-
-              <div className="cos-desk-call-steps">
-                {ADVISOR_STEPS.map((step) => (
-                  <article key={step.num} className="cos-desk-call-step">
-                    <div className="cos-desk-call-step-head">
-                      <span className="cos-desk-call-time">{step.time}</span>
-                      <span className="cos-desk-call-num">{step.num}</span>
-                    </div>
-                    <h4 className="cos-desk-call-title">{step.title}</h4>
-                    <p className="cos-desk-call-desc">{step.description}</p>
-                  </article>
-                ))}
-              </div>
-
-              <div className="cos-desk-footbar">
-                <p className="cos-desk-footbar-copy">
-                  <strong>One patch, one night, one 30-min call.</strong> $25
-                  once, nothing to mail back.
-                </p>
-                <button
-                  type="button"
-                  className="cos-desk-cta-btn"
-                  onClick={onStartQuiz}
-                  disabled={starting}
-                >
-                  {starting ? 'Starting…' : 'Take 45s Quiz →'}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* VIEW 4: VS. WEARABLES */}
-          {activeView === 'wearables' && (
-            <div className="cos-desk-compare">
-              <p className="cos-desk-compare-lead">
-                Rings and watches average exposed hand skin. Orient tracks
-                underarm bed heat minute-by-minute.
-              </p>
-
-              <div className="cos-desk-table-scroll">
-                <table className="cos-desk-table">
-                  <thead>
-                    <tr>
-                      <th>Measure</th>
-                      <th className="cos-desk-th-orient">Orient $25 Patch</th>
-                      <th>Oura / Whoop / Apple Watch</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {WEARABLE_ROWS.map((row) => (
-                      <tr key={row.measure}>
-                        <td className="cos-desk-td-measure">{row.measure}</td>
-                        <td className="cos-desk-td-orient">
-                          <span className="cos-desk-td-orient-inner">
-                            <span
-                              className="cos-desk-check-dot"
-                              aria-hidden="true"
-                            />
-                            <span>{row.orient}</span>
-                          </span>
-                        </td>
-                        <td className="cos-desk-td-other">{row.wearable}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              <div className="cos-desk-footbar">
-                <p className="cos-desk-footbar-copy">
-                  <strong>Nothing to charge or wear nightly.</strong> One $25
-                  patch maps tonight’s heat.
-                </p>
-                <button
-                  type="button"
-                  className="cos-desk-cta-btn"
-                  onClick={onStartQuiz}
-                  disabled={starting}
-                >
-                  {starting ? 'Starting…' : 'Take 45s Quiz →'}
-                </button>
-              </div>
-            </div>
-          )}
+      <div className="or-report-foot">
+        <div className="or-foot-item">
+          <span className="or-foot-label">FINDING</span>
+          <p className="or-foot-text">{pattern.finding}</p>
         </div>
+        <div className="or-foot-item">
+          <span className="or-foot-label">NEXT STEP</span>
+          <p className="or-foot-text">{pattern.nextStep}</p>
+        </div>
+        <button
+          type="button"
+          className="or-foot-cta"
+          onClick={onStartQuiz}
+          disabled={starting}
+        >
+          {starting ? 'Starting…' : 'Take 45s Quiz →'}
+        </button>
       </div>
     </div>
   );
 }
+
+export default OrientDesktopPreview;

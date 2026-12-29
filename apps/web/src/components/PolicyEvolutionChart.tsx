@@ -42,12 +42,12 @@ export function PolicyEvolutionChart({ rep }: { rep: TeamReport }) {
       <div className="ci-chart-legend">
         <div className="ci-legend-group">
           {discounts.map((discount, i) => (
-            <span key={discount}><i className="ci-swatch" style={{ background: colors[i] }} />${discount} off</span>
+            <span key={discount}><i className="ci-swatch" style={{ background: colors[i] }} />${discount}</span>
           ))}
         </div>
         <div className="ci-legend-group">
-          <span><i className="ci-line-swatch solid" />Bandit net / offer</span>
-          <span><i className="ci-line-swatch dashed" />Random holdout</span>
+          <span><i className="ci-line-swatch solid" />Bandit net</span>
+          <span><i className="ci-line-swatch dashed" />Random net</span>
         </div>
       </div>
       <div className="ci-chart-readout mono">
@@ -69,8 +69,8 @@ export function PolicyEvolutionChart({ rep }: { rep: TeamReport }) {
           <div className="ci-legend-group">
             {canCompare(active) ? (
               <>
-                <strong>Bandit {fmtUsd(active.bandit_net_contribution_cents)}</strong>
-                <span>Random {fmtUsd(active.random_net_contribution_cents)}</span>
+                <strong>Bandit net {fmtUsd(active.bandit_net_contribution_cents)}</strong>
+                <span>Random net {fmtUsd(active.random_net_contribution_cents)}</span>
               </>
             ) : 'Collecting'}
           </div>

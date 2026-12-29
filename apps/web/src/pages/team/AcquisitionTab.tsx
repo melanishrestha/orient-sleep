@@ -1,20 +1,27 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { AdAttributionRow, TeamReport } from '../../api/types';
-import { adReadable, BRANCH_LABELS, fmtInt, fmtLatency, fmtRate, fmtUsd, hasSample } from './shared';
+import {
+  adIsZeroCac,
+  adReadable,
+  adVerdict,
+  BRANCH_LABELS,
+  displayTag,
+  fmtInt,
+  fmtLatency,
+  fmtPct,
+  fmtRate,
+  fmtSeconds,
+  fmtUsd,
+  hasSample,
+  onboardingFindings,
+  stepHoldoutN,
+} from './shared';
 
 interface Props {
   rep: TeamReport;
   adSort: keyof AdAttributionRow;
   setAdSort: (sort: keyof AdAttributionRow) => void;
 }
-
-const displayTag = (value: string) => /@|%40/.test(value) ? 'redacted' : value;
-
-const adIsZeroCac = (a: AdAttributionRow): boolean => {
-  if (typeof a.is_zero_cac === 'boolean') return a.is_zero_cac;
-  const src = a.source.trim().toLowerCase();
-  return src === 'referral' || src === 'direct' || src === 'organic';
-};
 
 const adLink = (a: AdAttributionRow): string | null => {
   const tags = [['utm_source', a.source], ['utm_campaign', a.campaign], ['ad_id', a.ad_id]] as const;
@@ -51,6 +58,20 @@ function CopyLink({ href }: { href: string }) {
   );
 }
 
+const frictionSlug = (label: string) => {
+  const lower = label.toLowerCase();
+  if (lower.includes('drop')) return 'drop';
+  if (lower.includes('slow') || lower.includes('hesit')) return 'slow';
+  if (lower.includes('high')) return 'high';
+  if (lower.includes('low')) return 'low';
+  return 'healthy';
+};
+
+const infoGainMeta = (bits: number) =>
+  bits >= 0.015 ? { label: 'Strong', cls: 'ci-pill-green' }
+    : bits >= 0.004 ? { label: 'Moderate', cls: 'ci-pill-blue' }
+      : { label: 'Weak', cls: 'ci-pill-neutral' };
+
 const ACTIONS = {
   scale: { label: 'Scale', cls: 'ci-pill-blue' },
   hold: { label: 'Hold', cls: 'ci-pill-neutral' },
@@ -68,6 +89,10 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
       return Number(bv ?? 0) - Number(av ?? 0);
     });
   }, [rep, adSort]);
+
+  const { stages, steps, onboarding_summary: ob } = rep.funnel_dropoff;
+  const found = onboardingFindings(rep);
+  const claimLift = ob?.heatmap_claim_lift_pp ?? 0;
 
   const ads = rep.ad_attribution;
   const totalAdVisits = ads.reduce((sum, a) => sum + a.visits, 0);
@@ -89,34 +114,92 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
   return (
     <>
       <section className="ci-card">
-        <div className="ci-card-head">
-          <div>
-            <h3 className="ci-card-title">Conversion Waterfall</h3>
-            <p className="ci-card-sub">End-to-end progression from landing visit to redeemed order.</p>
+        {ob && (
+          <div className="ci-pulse-wrap" role="group" aria-label="Onboarding Pulse">
+            <div className="ci-pulse-strip">
+              <div className="ci-pulse-item">
+                <span className="ci-pulse-label">Median Quiz Time</span>
+                <strong className="ci-pulse-val mono">{fmtSeconds(ob.median_quiz_seconds)}</strong>
+                {(ob.preview_taps_count ?? 0) > 0 && (
+                  <span className="ci-pulse-sub mono">{fmtInt(ob.preview_taps_count ?? 0)} preview taps</span>
+                )}
+              </div>
+              <div className="ci-pulse-item">
+                <span className="ci-pulse-label">Top Drop-off</span>
+                <strong className="ci-pulse-val">
+                  {found.dropName ?? (hasSample(rep.kpis.quiz_completed) && steps.every((s) => s.dropped === 0) ? 'None' : 'Collecting')}
+                </strong>
+                {found.drop && (
+                  <span className="ci-pulse-sub mono">{fmtPct(found.drop.dropoff_rate)} drop</span>
+                )}
+              </div>
+              <div className="ci-pulse-item">
+                <span className="ci-pulse-label">Top Signal Question</span>
+                <strong className="ci-pulse-val">{found.highName ?? 'Waiting for 7d maturity'}</strong>
+                {found.high && (
+                  <span className="ci-pulse-sub mono">{(found.high.info_gain_bits ?? 0).toFixed(3)} bits</span>
+                )}
+              </div>
+              <div className="ci-pulse-item">
+                <span className="ci-pulse-label">Partner Shares</span>
+                <strong className="ci-pulse-val mono">{fmtInt(ob.partner_shares_count)}</strong>
+              </div>
+              <div className="ci-pulse-item">
+                <span className="ci-pulse-label">Heatmap Taps</span>
+                <strong className="ci-pulse-val mono">{fmtInt(ob.heatmap_interactions_count)}</strong>
+                {hasSample(ob.heatmap_interactions_count, rep.kpis.quiz_completed - ob.heatmap_interactions_count)
+                  && Math.abs(claimLift) >= 0.05 && (
+                  <span
+                    className={`ci-pulse-sub mono ${claimLift > 0 ? 'ci-val-good' : 'ci-val-bad'}`}
+                    title="Offer-claim rate lift for heatmap tappers vs non-tappers"
+                  >
+                    {claimLift > 0 ? '+' : ''}{claimLift.toFixed(1)} pp claim
+                  </span>
+                )}
+              </div>
+            </div>
+            {found.headline && <p className="ci-pulse-headline">{found.headline}</p>}
           </div>
+        )}
+        <div className={`ci-card-head ${ob ? 'ci-card-head-mid' : ''}`}>
+          <h3 className="ci-card-title">Conversion Waterfall</h3>
         </div>
         <div className="ci-waterfall">
-          {rep.funnel_dropoff.stages.map((st) => (
-            <div key={st.stage_key} className="ci-wf-row">
-              <span className="ci-wf-label">{st.label}</span>
-              <div className="ci-wf-track">
-                <div
-                  className="ci-wf-fill"
-                  style={{ width: `${st.count > 0 ? Math.min(100, st.pct_of_visits) : 0}%` }}
-                />
+          {stages.map((st, i) => {
+            const entered = i > 0 ? stages[i - 1]!.count : 0;
+            const passPct = entered > 0 ? Math.min(100, (st.count / entered) * 100) : 0;
+            const dropPct = 100 - passPct;
+            const leaking = hasSample(entered) && dropPct >= 40;
+            return (
+              <div key={st.stage_key} className="ci-wf-row">
+                <span className="ci-wf-label">{st.label}</span>
+                <div className="ci-wf-track">
+                  <div
+                    className="ci-wf-fill"
+                    style={{ width: `${st.count > 0 ? Math.min(100, st.pct_of_visits) : 0}%` }}
+                  />
+                </div>
+                <strong className="mono">{fmtInt(st.count)}</strong>
+                <div className="ci-muted mono">
+                  {fmtRate(st.pct_of_visits / 100, rep.kpis.total_visits)}
+                  {(i === 0 ? st.count > 0 : entered > 0) && (
+                    <div
+                      className={leaking ? 'ci-bad' : undefined}
+                      style={{ fontSize: 11 }}
+                      title={i === 0
+                        ? 'Entry stage (100%)'
+                        : `Stage-to-stage: ${passPct.toFixed(1)}% passed, ${dropPct.toFixed(1)}% dropped`}
+                    >
+                      {i === 0 ? '100% entry' : `${passPct.toFixed(0)}% pass · -${dropPct.toFixed(0)}%`}
+                    </div>
+                  )}
+                </div>
               </div>
-              <strong className="mono">{fmtInt(st.count)}</strong>
-              <span className="ci-muted mono">
-                {fmtRate(st.pct_of_visits / 100, rep.kpis.total_visits)}
-              </span>
-            </div>
-          ))}
+            );
+          })}
         </div>
         <div className="ci-card-head ci-card-head-mid">
-          <div>
-            <h3 className="ci-card-title">Step-by-Step Drop-Off</h3>
-            <p className="ci-card-sub">Branch-isolated exposure counts so skipped Q2 paths never inflate drop-off.</p>
-          </div>
+          <h3 className="ci-card-title">Step-by-Step Drop-Off</h3>
         </div>
         <div className="ci-table-wrap ci-acquisition-table">
           <table className="ci-table ci-steps">
@@ -126,12 +209,19 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
                 <th className="ci-num">Shown → Answered</th>
                 <th>Drop-Off</th>
                 <th className="ci-num">Median Time</th>
+                <th className="ci-num">Info Gain</th>
+                <th>Signal / Friction</th>
               </tr>
             </thead>
             <tbody>
-              {rep.funnel_dropoff.steps.map((s) => {
+              {steps.map((s) => {
                 const resolved = s.answered + s.dropped;
                 const highDrop = hasSample(resolved) && s.dropoff_rate > 0.15;
+                const bits = hasSample(stepHoldoutN(rep, s)) ? s.info_gain_bits ?? 0 : 0;
+                const gain = bits > 0 ? infoGainMeta(bits) : null;
+                const engineLabel = s === found.drop ? 'Top drop-off' : s.friction_label?.trim() || 'Healthy';
+                const slug = frictionSlug(engineLabel);
+                const labelReady = hasSample(slug === 'high' || slug === 'low' ? stepHoldoutN(rep, s) : resolved);
                 return (
                   <tr key={`${s.step_index}-${s.branch_key}`}>
                     <td>
@@ -156,6 +246,23 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
                       </div>
                     </td>
                     <td className="ci-num ci-muted" data-label="Median Time">{fmtLatency(s.median_latency_ms)}</td>
+                    <td
+                      className="ci-num"
+                      data-label="Info Gain"
+                      title={gain ? `Shannon information gain: ${bits.toFixed(3)} bits` : 'No mature holdout signal yet'}
+                    >
+                      {gain ? (
+                        <>
+                          <span className={`ci-pill ${gain.cls}`}>{gain.label}</span>
+                          <div className="ci-muted" style={{ fontSize: 11 }}>{bits.toFixed(3)} bits</div>
+                        </>
+                      ) : <span className="ci-muted">n/a</span>}
+                    </td>
+                    <td data-label="Signal / Friction">
+                      <span className={`ci-friction-pill ci-friction-${labelReady ? slug : 'low'}`}>
+                        {labelReady ? engineLabel : 'Collecting'}
+                      </span>
+                    </td>
                   </tr>
                 );
               })}
@@ -166,10 +273,7 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
 
       <section className="ci-card">
         <div className="ci-card-head">
-          <div>
-            <h3 className="ci-card-title">Ad Link Attribution</h3>
-            <p className="ci-card-sub">First-touch UTM source, campaign &amp; ad ID carried intact through checkout.</p>
-          </div>
+          <h3 className="ci-card-title">Ad Link Attribution</h3>
           <select className="ci-select ci-ad-sort" value={adSort} onChange={(e) => setAdSort(e.target.value as keyof AdAttributionRow)} aria-label="Sort ads">
             <option value="max_cac_cents">Sort: Max Cost / Visit</option>
             <option value="intent_index">Sort: Intent Index</option>
@@ -227,6 +331,8 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
               <tr>
                 <th>Source · Campaign · Ad</th>
                 <th className="ci-num">Visits</th>
+                <th className="ci-num" title="Share of visitors who started the quiz (landing pass rate)">Start %</th>
+                <th className="ci-num" title="Share of visitors who finished all 7 quiz questions">Quiz %</th>
                 <th className="ci-num">Offers</th>
                 <th className="ci-num">Orders</th>
                 <th className="ci-num">Net Rev</th>
@@ -238,13 +344,12 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
             </thead>
             <tbody>
               {sortedAds.length === 0 ? (
-                <tr><td colSpan={9}><div className="ci-empty-state">No attributed ad links recorded yet.</div></td></tr>
+                <tr><td colSpan={11}><div className="ci-empty-state">No attributed ad links recorded yet.</div></td></tr>
               ) : (
                 sortedAds.map((a) => {
                   const mature = adReadable(rep, a);
-                  const action = a.channel_action;
-                  const meta = mature && action && action !== 'organic' && (action !== 'pause' || a.visits >= 40)
-                    ? ACTIONS[action] : null;
+                  const verdict = adVerdict(rep, a);
+                  const meta = verdict && ACTIONS[verdict];
                   const href = adLink(a);
                   const intentTone = !mature ? 'neutral' : a.intent_index >= 105 ? 'green' : a.intent_index < 90 ? 'amber' : 'neutral';
                   return (
@@ -254,6 +359,22 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
                         <span className="ci-muted mono"> · <bdi>{displayTag(a.campaign)}</bdi> · <bdi>{displayTag(a.ad_id)}</bdi></span>
                       </td>
                       <td data-label="Visits" className="ci-num">{fmtInt(a.visits)}</td>
+                      <td
+                        data-label="Start %"
+                        className="ci-num ci-muted"
+                        title={a.quiz_started == null
+                          ? 'Quiz start count pending'
+                          : `${fmtInt(a.quiz_started)} of ${fmtInt(a.visits)} started quiz`}
+                      >
+                        {a.quiz_started == null ? 'n/a' : fmtRate(a.quiz_started / a.visits, a.visits)}
+                      </td>
+                      <td
+                        data-label="Quiz %"
+                        className="ci-num"
+                        title={`${fmtInt(a.quiz_completed)} of ${fmtInt(a.visits)} completed quiz`}
+                      >
+                        {fmtRate(a.quiz_completed / a.visits, a.visits)}
+                      </td>
                       <td data-label="Offers" className="ci-num">{fmtInt(a.offers)}</td>
                       <td data-label="Orders" className="ci-num"><strong>{fmtInt(a.orders)}</strong></td>
                       <td data-label="Net Rev" className="ci-num">{fmtUsd(a.net_revenue_cents)}</td>

@@ -39,8 +39,8 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
     <>
       <section className="ci-grid-2">
         {[
-          { title: '70% Thompson Sampling Bandit', m: bandit, accent: true },
-          { title: '30% Uniform Random Holdout', m: random_holdout, accent: false },
+          { title: '70% Smart Pricing (Bandit)', m: bandit, accent: true },
+          { title: '30% Fair Random Holdout', m: random_holdout, accent: false },
         ].map(({ title, m, accent }) => (
           <article key={title} className="ci-card ci-arm-card">
             <div className="ci-arm-head">
@@ -77,20 +77,14 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
       <section className="ci-grid-2">
         <article className="ci-card">
           <div className="ci-card-head">
-            <div>
-              <h3 className="ci-card-title">Price Elasticity Curve (Random Holdout)</h3>
-              <p className="ci-card-sub">7d conversion vs net contribution across $22, $19, and $15.</p>
-            </div>
+            <h3 className="ci-card-title">Price Elasticity Curve (Random Holdout)</h3>
           </div>
           <ElasticityCurve tiers={price_tiers} />
         </article>
 
         <article className="ci-card">
           <div className="ci-card-head">
-            <div>
-              <h3 className="ci-card-title">Policy Evolution</h3>
-              <p className="ci-card-sub">Learned share and net profit vs random baseline.</p>
-            </div>
+            <h3 className="ci-card-title">Policy Evolution</h3>
             <button
               type="button"
               className="ci-btn-ink"
@@ -108,18 +102,14 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
 
       {gate && srmGate(rep) === 'Frozen' && (
         <div className="ci-toast" data-tone="error">
-          <span><strong>SRM Promotion Gate Active:</strong> {gate.srm_reason}</span>
+          <span><strong>Fair Split Check Gate Active (SRM):</strong> {gate.srm_reason}</span>
         </div>
       )}
 
       <section className="ci-card">
         <div className="ci-card-head">
-          <div>
-            <h3 className="ci-card-title">Commercial Segment Allocation</h3>
-            <p className="ci-card-sub">
-              Derived from Q3, Q5, Q6, Q7 — clinical answers (Q1, Q2, Q4) never enter pricing logic.
-            </p>
-          </div>
+          <h3 className="ci-card-title">Commercial Segment Allocation</h3>
+          <span className="ci-pill ci-pill-green mono">Q3·Q5·Q6·Q7 only · 16,384-path exclusion</span>
         </div>
         {!hasSegments ? (
           <div className="ci-empty-state">{collecting(random_holdout.mature_offers)}</div>
@@ -170,14 +160,16 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
 
       <section className="ci-card">
         <div className="ci-card-head">
-          <div>
-            <h3 className="ci-card-title">Counterfactual Policy Value (Doubly Robust AIPW)</h3>
-            <p className="ci-card-sub">
-              {off_policy_eval.estimator_note ||
-                'Off-policy estimate of net contribution per claimant across static vs learned policies.'}
-            </p>
+          <h3 className="ci-card-title">What If We Changed Discounts?</h3>
+          <div className="ci-controls">
+            <span
+              className="ci-pill ci-pill-blue mono"
+              title="Doubly Robust (DR / AIPW) & Inverse Propensity Weighting (IPW) off-policy evaluation"
+            >
+              What-If Est.
+            </span>
+            <span className="ci-pill ci-pill-neutral mono">n={fmtInt(mature_observations)}</span>
           </div>
-          <span className="ci-pill ci-pill-neutral mono">n={fmtInt(mature_observations)}</span>
         </div>
         {!hasSample(mature_observations) || !policies.length ? (
           <div className="ci-empty-state">Collecting</div>
@@ -186,10 +178,10 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
             <thead>
               <tr>
                 <th>Policy</th>
-                <th className="ci-num">DR AIPW Est. (95% CI)</th>
-                <th className="ci-num">SNIPS</th>
-                <th className="ci-num">Kish ESS</th>
-                <th className="ci-num">vs Best Static</th>
+                <th className="ci-num" title="Doubly Robust (DR / AIPW) expected net contribution with 95% confidence interval">Expected Net (95% CI)</th>
+                <th className="ci-num" title="Self-Normalized Inverse Propensity Scoring (SNIPS) estimate">Weighted Est.</th>
+                <th className="ci-num" title="Kish Effective Sample Size (ESS)">Effective n</th>
+                <th className="ci-num" title="Lift vs best static fixed-discount policy">vs Fixed Discount</th>
               </tr>
             </thead>
             <tbody>
@@ -202,15 +194,15 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
                     </td>
                   ) : (
                     <>
-                      <td className="ci-num" data-label="DR AIPW Est. (95% CI)">
+                      <td className="ci-num" data-label="Expected Net (95% CI)">
                         <div>
                           <strong>{fmtUsd(p.dr_ev_cents)}</strong>{' '}
                           <span className="ci-muted">[{fmtUsd(p.dr_ci_low_cents)}, {fmtUsd(p.dr_ci_high_cents)}]</span>
                         </div>
                       </td>
-                      <td className="ci-num" data-label="SNIPS">{fmtUsd(p.snips_ev_cents)}</td>
-                      <td className="ci-num" data-label="Kish ESS">{fmtInt(p.effective_sample_size)}</td>
-                      <td className="ci-num" data-label="vs Best Static">
+                      <td className="ci-num" data-label="Weighted Est.">{fmtUsd(p.snips_ev_cents)}</td>
+                      <td className="ci-num" data-label="Effective n">{fmtInt(p.effective_sample_size)}</td>
+                      <td className="ci-num" data-label="vs Fixed Discount">
                         {canCompare ? fmtUsd(p.lift_vs_best_static_cents, true) : 'Collecting'}
                       </td>
                     </>

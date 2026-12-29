@@ -30,8 +30,8 @@ export function ElasticityCurve({ tiers }: Props) {
   return (
     <div className="ci-chart-wrap">
       <div className="ci-chart-legend">
-        <span><i className="ci-swatch" style={{ background: 'var(--color-hairline-soft)' }} />Net Contribution / Offer (bar)</span>
-        <span><i className="ci-line-swatch solid" />7d Conversion &amp; 95% CI (line)</span>
+        <span><i className="ci-swatch" style={{ background: 'var(--color-hairline-soft)' }} />Net / offer</span>
+        <span><i className="ci-line-swatch solid" />7d conv · 95% CI</span>
       </div>
       <div className="ci-chart-plot">
         <svg className="ci-chart-svg" role="img" aria-label={`Random holdout. ${summary}`}>
@@ -77,12 +77,13 @@ export function ElasticityCurve({ tiers }: Props) {
           ))}
         </svg>
         <div className="ci-tier-readout mono">
-          <div className="ci-muted"><span>Price</span><span>n</span><span>Conv</span><span>Net</span></div>
+          <div className="ci-muted"><span>Price</span><span>n</span><span>Conv</span><span>CI</span><span>Net</span></div>
           {ordered.map((t) => (
             <div key={t.discount_cents}>
               <strong>{fmtUsd(t.final_price_cents)}</strong>
               <span className="ci-muted">{fmtInt(t.random_mature_offers)}</span>
               <span>{fmtPct(t.deconfounded_conv_rate)}</span>
+              <span className="ci-muted">{(t.ci_low * 100).toFixed(1)}–{(t.ci_high * 100).toFixed(1)}%</span>
               <span className={t === best ? 'ci-val-good' : undefined}>{fmtUsd(t.expected_net_contribution_cents)}</span>
             </div>
           ))}

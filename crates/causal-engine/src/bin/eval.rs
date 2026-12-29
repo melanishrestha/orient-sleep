@@ -1,8 +1,9 @@
 //! Fast deterministic offline replay and autoresearch benchmark for causal-engine (Cosene METRIC format).
 
 use causal_engine::{
-    cross_validate_logistic, evaluate_policy_counterfactual, sigmoid, BanditArmSpec,
-    ContextualBanditEngine, EngineObservation, LoggedBanditEvent, SparseExample, SrmPromotionGate,
+    evaluate_policy_counterfactual, rank_probes_by_info_gain, sigmoid, ActionProbs, ActionWeights,
+    BanditArmSpec, ContextualBanditEngine, EngineObservation, HeavyRankerScorer, LoggedBanditEvent,
+    LogisticModel, ProbeCandidate, ProbeOptionDist, SparseExample, SrmPromotionGate,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -159,7 +160,8 @@ fn main() {
         });
     }
 
-    let cv = cross_validate_logistic(8, &ml_examples, 1.5, 5);
+    let calibrated = LogisticModel::train_auto_calibrated(8, &ml_examples, 80);
+    let cv = calibrated.calibration;
     let ope = evaluate_policy_counterfactual(&logged, |ctx, arm| {
         let best_arm = match ctx {
             "sure_thing" | "browser" => 300,
@@ -178,6 +180,8 @@ fn main() {
     let oracle_avg = oracle_sum / bandit_n.max(1.0);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let _sanity = sigmoid(0.0);
+    let heavy_ranker_ndcg = bench_heavy_ranker_ndcg();
+    let top_probe_info_gain_bits = bench_top_probe_info_gain();
 
     println!("---");
     println!("METRIC primary_ms={elapsed_ms:.3}");
@@ -198,4 +202,138 @@ fn main() {
         "METRIC srm_gate_skew_blocked={}",
         usize::from(!gate_skew.allowed)
     );
+    println!("METRIC heavy_ranker_ndcg={heavy_ranker_ndcg:.4}");
+    println!("METRIC top_probe_info_gain_bits={top_probe_info_gain_bits:.4}");
+}
+
+fn jitter_prob(rng: &mut StdRng, val: f64, span: f64) -> f64 {
+    (val + rng.gen_range(-span..span)).clamp(0.0, 1.0)
+}
+
+fn dcg_at_k(gains: &[f64], k: usize) -> f64 {
+    let mut sum = 0.0_f64;
+    for (rank, &gain) in gains.iter().take(k).enumerate() {
+        let denom = ((rank + 2) as f64).log2();
+        sum += gain.max(0.0) / denom;
+    }
+    sum
+}
+
+fn bench_heavy_ranker_ndcg() -> f64 {
+    let weights = ActionWeights {
+        w_purchase: 1_100.0,
+        w_advisor_book: 1_500.0,
+        w_partner_share: 350.0,
+        w_email_engage: 60.0,
+        w_unsubscribe: 250.0,
+        w_fatigue_drop: 180.0,
+        diversity_floor: 0.45,
+        diversity_decay: 0.78,
+    };
+    let scorer = HeavyRankerScorer::new(weights);
+    let mut rng = StdRng::seed_from_u64(2026_1230);
+
+    let mut scored: Vec<(f64, f64)> = Vec::with_capacity(40);
+    let mut ideal_gains: Vec<f64> = Vec::with_capacity(40);
+
+    for idx in 0..40_u32 {
+        let p_purchase = rng.gen_range(0.03_f64..0.48_f64);
+        let adv_ratio = rng.gen_range(0.45_f64..0.85_f64);
+        let p_advisor_book = (p_purchase * adv_ratio).clamp(0.0, 1.0);
+        let p_partner_share = rng.gen_range(0.02_f64..0.28_f64);
+        let p_email_engage = rng.gen_range(0.10_f64..0.65_f64);
+        let p_unsubscribe = rng.gen_range(0.01_f64..0.32_f64);
+        let p_fatigue_drop = rng.gen_range(0.02_f64..0.38_f64);
+        let repeat_exposures = idx % 5;
+
+        let true_probs = ActionProbs {
+            p_purchase,
+            p_advisor_book,
+            p_partner_share,
+            p_email_engage,
+            p_unsubscribe,
+            p_fatigue_drop,
+        };
+        let pred_probs = ActionProbs {
+            p_purchase: jitter_prob(&mut rng, p_purchase, 0.035),
+            p_advisor_book: jitter_prob(&mut rng, p_advisor_book, 0.035),
+            p_partner_share: jitter_prob(&mut rng, p_partner_share, 0.030),
+            p_email_engage: jitter_prob(&mut rng, p_email_engage, 0.040),
+            p_unsubscribe: jitter_prob(&mut rng, p_unsubscribe, 0.025),
+            p_fatigue_drop: jitter_prob(&mut rng, p_fatigue_drop, 0.025),
+        };
+
+        let true_score = scorer.score(&true_probs, repeat_exposures);
+        let pred_score = scorer.score(&pred_probs, repeat_exposures);
+        let true_gain = true_score.final_score.max(0.0);
+        scored.push((pred_score.final_score, true_gain));
+        ideal_gains.push(true_gain);
+    }
+
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    ideal_gains.sort_by(|a, b| b.total_cmp(a));
+
+    let mut ranked_gains = Vec::with_capacity(scored.len());
+    for &(_, gain) in &scored {
+        ranked_gains.push(gain);
+    }
+
+    let dcg = dcg_at_k(&ranked_gains, 10);
+    let idcg = dcg_at_k(&ideal_gains, 10);
+    if idcg > 0.0 {
+        (dcg / idcg).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn probe_opt(option_prob: f64, positive_rate: f64) -> ProbeOptionDist {
+    ProbeOptionDist {
+        option_prob,
+        positive_rate,
+    }
+}
+
+fn bench_top_probe_info_gain() -> f64 {
+    let candidates = [
+        ProbeCandidate {
+            key: "q7_timeline".to_string(),
+            options: vec![
+                probe_opt(0.25, 0.52),
+                probe_opt(0.30, 0.24),
+                probe_opt(0.25, 0.11),
+                probe_opt(0.20, 0.03),
+            ],
+        },
+        ProbeCandidate {
+            key: "q6_barrier".to_string(),
+            options: vec![
+                probe_opt(0.30, 0.14),
+                probe_opt(0.25, 0.09),
+                probe_opt(0.20, 0.26),
+                probe_opt(0.25, 0.44),
+            ],
+        },
+        ProbeCandidate {
+            key: "q3_bed_partner".to_string(),
+            options: vec![
+                probe_opt(0.35, 0.19),
+                probe_opt(0.35, 0.32),
+                probe_opt(0.20, 0.22),
+                probe_opt(0.10, 0.14),
+            ],
+        },
+        ProbeCandidate {
+            key: "q1_wake_pattern".to_string(),
+            options: vec![
+                probe_opt(0.30, 0.26),
+                probe_opt(0.30, 0.24),
+                probe_opt(0.20, 0.22),
+                probe_opt(0.20, 0.19),
+            ],
+        },
+    ];
+
+    let ranked = rank_probes_by_info_gain(&candidates);
+    ranked.first().map_or(0.0, |top| top.info_gain_bits)
 }

@@ -6,16 +6,17 @@
   color: var(--ink-primary);
   display: flex;
   flex-direction: column;
+  overflow-x: clip;
 }
 
 .os-container-brief {
   width: 100%;
   max-width: 680px;
   margin: 0 auto;
-  padding: 28px 20px 64px;
+  padding: 20px 20px 44px;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 14px;
 }
 
 /* ── Header / Microbar ─────────────────────────────────────────────────────── */
@@ -225,10 +226,10 @@
   background: var(--color-canvas);
   border: 1px solid var(--border-stone);
   border-radius: var(--radius-lg);
-  padding: 26px;
+  padding: 20px 22px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 12px;
 }
 
 /* ── Forms, Inputs & Banners ───────────────────────────────────────────────── */
@@ -391,7 +392,8 @@
   }
 
   .os-container-brief {
-    padding: 24px 16px 56px;
+    padding: 16px 14px 36px;
+    gap: 12px;
   }
 
   .os-brand-sep,
@@ -400,7 +402,7 @@
   }
 
   .os-surface-card {
-    padding: 20px;
+    padding: 16px;
   }
 }
 

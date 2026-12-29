@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { trackOnboardingEvent } from '../api/track';
 import type { OfferSummary } from '../api/types';
+import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
 
 type AppliedOffer = Pick<
@@ -12,6 +14,7 @@ type AppliedOffer = Pick<
 interface ApplyResponse extends AppliedOffer {
   valid: boolean;
   redeemed: boolean;
+  attempt_id?: string | null;
   message?: string;
   error?: string;
 }
@@ -96,6 +99,14 @@ export function CheckoutPage() {
 
       const data: ApplyResponse = await res.json();
       if (controller.signal.aborted) return;
+      const resolvedAttemptId = data.attempt_id?.trim();
+      if (resolvedAttemptId) {
+        try {
+          sessionStorage.setItem(STORAGE_KEYS.attemptId, resolvedAttemptId);
+        } catch {
+          // ignore storage errors
+        }
+      }
       if (!res.ok || !data.valid || data.redeemed) {
         setOffer(null);
         setCodeFeedback({
@@ -137,13 +148,36 @@ export function CheckoutPage() {
     }
   }
 
+  const checkoutViewedRef = useRef(false);
+
   useEffect(() => {
-    if (codeInput) void applyCode();
+    const queryAttempt = searchParams.get('attempt')?.trim();
+    if (queryAttempt) {
+      try {
+        sessionStorage.setItem(STORAGE_KEYS.attemptId, queryAttempt);
+      } catch {
+        // ignore storage errors
+      }
+    }
+
+    const markCheckoutViewed = () => {
+      if (checkoutViewedRef.current) return;
+      checkoutViewedRef.current = true;
+      trackOnboardingEvent('checkout_page_viewed');
+    };
+
+    if (codeInput) {
+      void applyCode().finally(markCheckoutViewed);
+    } else {
+      markCheckoutViewed();
+    }
+
     if (searchParams.get('canceled') === '1') {
       setPaymentError(
         'Checkout canceled. No charge — your code is still valid.'
       );
     }
+    // Run once on mount for prefilled code & view tracking
     return () => pendingRequest.current?.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -214,10 +248,7 @@ export function CheckoutPage() {
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
           <Link to="/" className="os-brand-mark" style={{ minHeight: 44 }} aria-label="Orient Sleep home">
-            <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
-              <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
-              <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
-            </svg>
+            <OrientMark size={18} />
             <span className="cos-wordmark">orient</span>
             <span className="os-brand-sep" aria-hidden="true">·</span>
             <span className="os-brand-sub">Checkout</span>
@@ -234,22 +265,12 @@ export function CheckoutPage() {
       </header>
 
       <main className="os-container-brief">
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div>
-            <p className="os-eyebrow">ORIENT $25 SLEEP TEST</p>
-            <h1 className="os-serif-lg" style={{ marginTop: 8 }}>
-              Test checkout.
+            <p className="os-eyebrow">$25 SLEEP TEST</p>
+            <h1 className="os-serif-lg" style={{ marginTop: 6 }}>
+              Test checkout
             </h1>
-            <p
-              style={{
-                margin: '8px 0 0',
-                fontSize: 14,
-                lineHeight: 1.5,
-                color: 'var(--ink-secondary)',
-              }}
-            >
-              Single-use code redeems only on payment.
-            </p>
           </div>
 
           {/* Order Summary */}
@@ -259,7 +280,7 @@ export function CheckoutPage() {
                 Orient $25 Sleep Test Kit
               </strong>
               <span style={{ fontSize: 13.5, color: 'var(--ink-secondary)' }}>
-                1-night patch · Thermal curve · 30-min advisor call
+                1-night patch + curve + 30m call
               </span>
             </div>
 
@@ -267,7 +288,7 @@ export function CheckoutPage() {
 
             <div className="os-price-rows">
               <div className="os-price-row">
-                <span>Test kit (one-time)</span>
+                <span>$25 kit (one-time)</span>
                 <span className="mono">{formatDollars(listPriceCents)}</span>
               </div>
               {discountCents > 0 && appliedCode && (
@@ -278,14 +299,14 @@ export function CheckoutPage() {
                   }`.trim()}
                 >
                   <span>
-                    Discount <span className="mono">({appliedCode})</span>
+                    Code <span className="mono">({appliedCode})</span>
                   </span>
                   <span className="mono">-{formatDollars(discountCents)}</span>
                 </div>
               )}
               <div className="os-price-divider" />
               <div className="os-price-row os-price-row-total">
-                <span>Total (test mode)</span>
+                <span>Total (test)</span>
                 <span className="mono">{formatDollars(finalPriceCents)}</span>
               </div>
             </div>
@@ -393,7 +414,7 @@ export function CheckoutPage() {
                 flexWrap: 'wrap',
               }}
             >
-              <p className="os-eyebrow">STRIPE TEST CHECKOUT</p>
+              <p className="os-eyebrow">STRIPE TEST</p>
               <span className="os-pill-neutral">No real charge</span>
             </div>
 
@@ -401,10 +422,9 @@ export function CheckoutPage() {
               onSubmit={handleCompleteCheckout}
               style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
             >
-              <p style={{ margin: 0, fontSize: 14, lineHeight: 1.55, color: 'var(--ink-secondary)' }}>
-                Use test card <strong className="mono">4242 4242 4242 4242</strong>{' '}
-                (any future expiry &amp; CVC). No real card charged. Nothing ships.
-                Canceling keeps your code unused.
+              <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.5, color: 'var(--ink-secondary)' }}>
+                Test card <strong className="mono">4242 4242 4242 4242</strong> (any
+                future exp &amp; CVC) · No real charge · Nothing ships.
               </p>
 
               {paymentError && (
@@ -420,7 +440,7 @@ export function CheckoutPage() {
               >
                 {paying
                   ? 'Opening Stripe…'
-                  : `Continue to Stripe Test (${formatDollars(finalPriceCents)}) →`}
+                  : `Pay ${formatDollars(finalPriceCents)} (Test) →`}
               </button>
             </form>
           </section>

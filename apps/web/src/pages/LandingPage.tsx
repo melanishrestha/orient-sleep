@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
+import { flushPendingOnboardingEvents } from '../api/track';
 import { OrientDesktopPreview } from '../components/OrientDesktopPreview';
+import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
 
 interface AttributionPayload {
@@ -23,8 +25,12 @@ const STORAGE_KEYS = {
   attemptId: 'orient_sleep_attempt_id',
   attribution: 'orient_sleep_attribution',
   answers: 'orient_sleep_answers',
+  pendingAnswers: 'orient_sleep_pending_answers',
+  branchKey: 'orient_sleep_branch_key',
   step: 'orient_sleep_step',
   brief: 'orient_sleep_brief',
+  offer: 'orient_sleep_offer',
+  receipt: 'orient_sleep_receipt',
   schemaCache: 'orient_sleep_schema_cache',
 };
 
@@ -32,62 +38,55 @@ const KIT_STEPS = [
   {
     num: '01',
     title: 'Stick on the patch',
-    description:
-      'Thin, wire-free underarm patch at bedtime. No hub, no charger, nothing to return.',
+    description: 'Wire-free underarm patch at bedtime. Nothing to charge or return.',
   },
   {
     num: '02',
-    title: 'Read your curve',
-    description:
-      'Wake up to a minute-by-minute graph pinpointing every overnight heat spike.',
+    title: 'See your curve',
+    description: 'Minute-by-minute overnight graph pinpointing exact heat spikes.',
   },
   {
     num: '03',
     title: '30-min Advisor call',
-    description:
-      'Review your curve 1:1 with a Sleep Advisor and leave with one clear fix.',
+    description: '1:1 review with one clear fix.',
   },
 ] as const;
 
 const PATCH_VS_WEARABLES = [
   {
     metric: 'Placement',
-    orient: 'Underarm patch, inside the covers',
-    wearable: 'Finger or wrist, exposed to room air',
+    orient: 'Underarm, inside covers',
+    wearable: 'Wrist/finger, exposed to air',
   },
   {
     metric: 'Hand movement',
     orient: 'Unaffected all night',
-    wearable: 'Drops when a hand slips outside',
+    wearable: 'Drops outside blanket',
   },
   {
-    metric: 'Nightly data',
-    orient: 'Minute-by-minute temperature graph',
-    wearable: 'One overnight average',
+    metric: 'Resolution',
+    orient: '1-minute curve',
+    wearable: 'Single nightly average',
   },
   {
-    metric: 'Cost & review',
-    orient: '$25 once (less with quiz code) + 30-min Advisor call',
-    wearable: '$300–$450 + monthly fees · app only',
+    metric: 'Price & review',
+    orient: '$25 once + 30-min Advisor',
+    wearable: '$300–$450 + app only',
   },
 ] as const;
 
 const FAQS = [
   {
-    q: 'What comes in the $25 kit?',
-    a: 'One stick-on patch, next-morning minute-by-minute graph, and a 30-min 1:1 Sleep Advisor call. Nothing to charge or return.',
+    q: 'What is in the $25 kit?',
+    a: 'One underarm patch, next-morning temperature graph, and a 30-min Sleep Advisor call.',
   },
   {
-    q: 'Why not use my Oura Ring, Whoop, or Apple Watch?',
-    a: 'Hands leave the blanket and skew wrist or ring data into one rough average. Our underarm patch stays covered and logs every minute.',
-  },
-  {
-    q: 'How does the 45-second quiz code work?',
-    a: 'Answer 7 questions and enter your email for an instant Sleep Brief plus a single-use code pre-applied to your $25 kit.',
+    q: 'Why not Oura, Whoop, or Apple Watch?',
+    a: 'Hands leave covers and distort wrist/ring averages. Underarm stays inside the bed microclimate.',
   },
   {
     q: 'Is this a medical test?',
-    a: 'No. It shows whether overnight heat lines up with wake-ups—not a medical diagnosis. Share your graph with a doctor if needed.',
+    a: 'No. Non-diagnostic thermal data—share your graph with a doctor if needed.',
   },
 ] as const;
 
@@ -226,8 +225,12 @@ export function LandingPage() {
         sessionStorage.removeItem(STORAGE_KEYS.visitorId);
         sessionStorage.removeItem(STORAGE_KEYS.attemptId);
         sessionStorage.removeItem(STORAGE_KEYS.answers);
+        sessionStorage.removeItem(STORAGE_KEYS.pendingAnswers);
+        sessionStorage.removeItem(STORAGE_KEYS.branchKey);
         sessionStorage.removeItem(STORAGE_KEYS.step);
         sessionStorage.removeItem(STORAGE_KEYS.brief);
+        sessionStorage.removeItem(STORAGE_KEYS.offer);
+        sessionStorage.removeItem(STORAGE_KEYS.receipt);
         sessionStorage.setItem(
           STORAGE_KEYS.attribution,
           JSON.stringify(incoming)
@@ -282,8 +285,13 @@ export function LandingPage() {
       sessionStorage.setItem(STORAGE_KEYS.visitorId, data.visitor_id);
       sessionStorage.setItem(STORAGE_KEYS.attemptId, data.attempt_id);
       sessionStorage.removeItem(STORAGE_KEYS.answers);
+      sessionStorage.removeItem(STORAGE_KEYS.pendingAnswers);
+      sessionStorage.removeItem(STORAGE_KEYS.branchKey);
       sessionStorage.setItem(STORAGE_KEYS.step, '0');
       sessionStorage.removeItem(STORAGE_KEYS.brief);
+      sessionStorage.removeItem(STORAGE_KEYS.offer);
+      sessionStorage.removeItem(STORAGE_KEYS.receipt);
+      flushPendingOnboardingEvents(data.visitor_id, data.attempt_id);
 
       navigate('/quiz');
     } catch (err) {
@@ -302,10 +310,7 @@ export function LandingPage() {
       <header className="cos-header">
         <div className="cos-header-inner">
           <Link to="/" className="cos-brand" aria-label="Orient Sleep home">
-            <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
-              <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
-              <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
-            </svg>
+            <OrientMark size={19} />
             <span className="cos-wordmark">orient</span>
           </Link>
 
@@ -332,7 +337,6 @@ export function LandingPage() {
       </header>
 
       <main className="cos-main">
-        {/* Exact cosene.ai White Architectural Hero */}
         <section className="cos-hero">
           {intentPill && (
             <div className="cos-intent-pill">
@@ -342,12 +346,11 @@ export function LandingPage() {
               <span>{intentPill}</span>
             </div>
           )}
-          <h1 className="cos-hero-h1" style={{ maxWidth: 780 }}>
-            Orient is the $25 overnight sleep test that shows if heat is waking you up.
+          <h1 className="cos-hero-h1" style={{ maxWidth: 760 }}>
+            The $25 overnight sleep test that shows if heat wakes you up.
           </h1>
           <p className="cos-hero-sub">
-            Stick on one patch tonight. Get your minute-by-minute temperature graph
-            and a 30-min Advisor call tomorrow.
+            One wire-free underarm patch. Next-morning temperature graph + 30-min Advisor call.
           </p>
 
           <div className="cos-hero-actions">
@@ -357,18 +360,11 @@ export function LandingPage() {
               onClick={handleStartAudit}
               disabled={starting}
             >
-              <svg width="14" height="10" viewBox="0 0 22 15" fill="none" aria-hidden="true">
-                <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="currentColor" strokeWidth="2.3" />
-                <circle cx="11" cy="7.5" r="2" fill="currentColor" />
-              </svg>
+              <OrientMark size={14} />
               <span>{starting ? 'Starting Quiz…' : 'Take the 45-Second Quiz'}</span>
             </button>
             <a href="#how-it-works" className="cos-btn-silver-lg">
               What's Inside ($25)
-            </a>
-            <a href="#compare" className="cos-action-link">
-              <span>vs. Wearables</span>
-              <span aria-hidden="true">→</span>
             </a>
           </div>
 
@@ -379,8 +375,7 @@ export function LandingPage() {
           )}
         </section>
 
-        {/* Exact cosene.ai Metallic Gradient Stage + Interactive Desktop Preview */}
-        <section className="cos-stage-section" aria-label="Orient Sleep preview">
+        <section className="cos-stage-section" aria-label="Sample Orient overnight report">
           <div className="cos-stage-backdrop">
             <OrientDesktopPreview
               onStartQuiz={handleStartAudit}
@@ -389,18 +384,6 @@ export function LandingPage() {
           </div>
         </section>
 
-        {/* Exact cosene.ai Two-Tone Statement Band */}
-        <section className="cos-section cos-statement-wrap">
-          <h2 className="cos-statement">
-            <span className="cos-ink-lead">Stop guessing why you wake up at 3 AM.</span>{' '}
-            <span className="cos-ink-dim">
-              Rings and watches misread the second a hand leaves the covers. Orient sticks
-              under your arm for one night—real curve, $25 once.
-            </span>
-          </h2>
-        </section>
-
-        {/* Exact cosene.ai Asymmetric 2-Column Numbered Workflow (01 / 02 / 03) */}
         <section id="how-it-works" className="cos-section">
           <div className="cos-workflow-grid">
             <div>
@@ -409,11 +392,8 @@ export function LandingPage() {
                 How It Works
               </p>
               <h2 className="cos-heading-grad">
-                One $25 kit. One night to know.
+                $25 once. One night.
               </h2>
-              <p className="cos-lead">
-                Take the 45-second quiz for a kit code, test one night, get your answer tomorrow.
-              </p>
             </div>
 
             <div className="cos-step-list">
@@ -430,14 +410,13 @@ export function LandingPage() {
           </div>
         </section>
 
-        {/* Exact cosene.ai Minimal Hairline Spec Matrix */}
         <section id="compare" className="cos-section">
           <p className="cos-eyebrow">
             <span className="cos-eyebrow-sq" aria-hidden="true" />
             vs. Wearables
           </p>
-          <h2 className="cos-heading-grad" style={{ maxWidth: 680 }}>
-            Why rings and watches miss 3 AM heat spikes.
+          <h2 className="cos-heading-grad" style={{ maxWidth: 640 }}>
+            Why rings and watches miss 3 AM spikes.
           </h2>
 
           <div className="cos-table-wrap">
@@ -462,7 +441,6 @@ export function LandingPage() {
           </div>
         </section>
 
-        {/* Exact cosene.ai 2-Column Hairline FAQ */}
         <section id="faq" className="cos-section">
           <div className="cos-workflow-grid">
             <div>
@@ -487,25 +465,18 @@ export function LandingPage() {
           </div>
         </section>
 
-        {/* Exact cosene.ai Closing Editorial CTA Band */}
         <section className="cos-closing">
-          <p className="cos-eyebrow">
-            <span className="cos-eyebrow-sq" aria-hidden="true" />
-            45-Second Quiz
-          </p>
           <h2 className="cos-heading-grad">
-            Take the quiz. Get your $25 kit code.
+            45-second quiz. Instant kit code.
           </h2>
-          <p className="cos-hero-sub" style={{ marginTop: 10 }}>
-            7 quick questions. Instant Sleep Brief plus a single-use code applied at checkout.
-          </p>
-          <div className="cos-hero-actions" style={{ marginTop: 22 }}>
+          <div className="cos-hero-actions" style={{ marginTop: 18 }}>
             <button
               type="button"
               className="cos-btn-dark"
               onClick={handleStartAudit}
               disabled={starting}
             >
+              <OrientMark size={14} />
               <span>{starting ? 'Starting Quiz…' : 'Take the 45-Second Quiz'}</span>
             </button>
           </div>
@@ -515,8 +486,9 @@ export function LandingPage() {
       <footer className="cos-footer">
         <div className="cos-footer-inner">
           <div className="cos-footer-brand">
-            <span className="cos-wordmark" style={{ fontSize: 17 }}>orient</span>
-            <span className="cos-footer-copy">© 2026 Orient Sleep · Not a medical device</span>
+            <OrientMark size={16} />
+            <span className="cos-wordmark" style={{ fontSize: 16 }}>orient</span>
+            <span className="cos-footer-copy">· Non-diagnostic · $25 Sleep Test</span>
           </div>
           <div className="cos-footer-links">
             <a href="#how-it-works">How It Works</a>

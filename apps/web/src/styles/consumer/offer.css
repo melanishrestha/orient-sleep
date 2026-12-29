@@ -157,6 +157,10 @@
 }
 
 @media (max-width: 520px) {
+  .os-code-vault {
+    padding: 16px;
+  }
+
   .os-copy-btn {
     min-height: 44px;
   }

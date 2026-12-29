@@ -29,8 +29,6 @@ pub use causal_engine::{
     SparseExample, SrmCheck, SrmPromotionGate, WilsonInterval, PROMOTION_MIN_N, SRM_MIN_N,
 };
 
-pub(crate) const SEED_PROPENSITY_SALT: u64 = 0x51A7_C0DE_2026_1229;
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -81,7 +81,7 @@ def main(persist):
     # 2. Prepare clean isolated local D1
     schema = os.path.join(persist, "schema.sql")
     with open(schema, "w", encoding="utf-8") as out:
-        for migration in ("0003_orient_v2.sql", "0004_hardening_indexes.sql"):
+        for migration in ("0003_orient_v2.sql", "0004_hardening_indexes.sql", "0005_onboarding_and_offer_indexes.sql"):
             with open(os.path.join(worker_dir, "migrations", migration), encoding="utf-8") as src:
                 print(src.read(), file=out)
     subprocess.run(
@@ -234,7 +234,7 @@ def main(persist):
         print("[PASS 8/11] Unsubscribe GET is prefetch-safe read-only; POST unsubscribes idempotently")
 
         # 9. Manual policy refit + AI executive memo endpoints protected by TEAM_KEY + SRM gate + bot/honeypot guards + calibration
-        assert syn1["model_calibration"]["roc_auc"] > 0.55 and syn1["model_calibration"]["method"] == "l2_logistic_cv5"
+        assert syn1["model_calibration"]["roc_auc"] > 0.55 and syn1["model_calibration"]["method"] == "l2_logistic_cv5_temp"
         assert req("POST", "/api/team/refit")[0] == 401
         st, refit = req("POST", "/api/team/refit", {}, headers=hdr)
         assert st == 200 and refit["ok"] is True and refit["promoted"] is True and refit["srm_blocked"] is False

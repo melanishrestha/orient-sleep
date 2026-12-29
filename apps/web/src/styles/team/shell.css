@@ -28,8 +28,8 @@
   height: 100dvh;
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  padding: 16px 12px 14px;
+  gap: 14px;
+  padding: 12px 10px;
   overflow-y: auto;
 }
 
@@ -64,6 +64,13 @@
   align-items: center;
   justify-content: center;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  flex-shrink: 0;
+  line-height: 0;
+}
+
+.ci-brand-mark svg {
+  display: block;
+  flex-shrink: 0;
 }
 
 .ci-rail-back {
@@ -111,7 +118,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  height: 34px;
+  height: 32px;
   white-space: nowrap;
   padding: 0 10px;
   border: 1px solid transparent;
@@ -150,14 +157,14 @@
 
 .ci-rail-status {
   margin-top: auto;
-  padding: 12px;
+  padding: 10px 11px;
   border-radius: 10px;
   background: var(--color-canvas);
   border: 1px solid rgba(15, 23, 42, 0.07);
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.025);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   font-size: 11px;
   color: var(--color-muted);
 }
@@ -192,12 +199,12 @@
   position: sticky;
   top: 0;
   z-index: 30;
-  height: 58px;
-  padding: 0 28px;
+  height: 50px;
+  padding: 0 22px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 12px;
   background: rgba(245, 245, 247, 0.82);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
@@ -261,10 +268,10 @@
   max-width: 1220px;
   width: 100%;
   margin: 0 auto;
-  padding: 24px 28px 56px;
+  padding: 16px 22px 36px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 12px;
 }
 
 /* ── Claude 3-Bullet Executive Memo (Insights) ────────────────────────────── */
@@ -309,7 +316,7 @@
   border-left: 3px solid var(--report-blue);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
   max-width: 100%;
 }
@@ -435,7 +442,7 @@
   flex-wrap: wrap;
   min-width: 0;
   max-width: 100%;
-  padding: 10px 14px;
+  padding: 9px 12px;
   border-radius: 10px;
   font-size: 12.5px;
   background: var(--color-canvas);
@@ -472,11 +479,11 @@
   border: 1px solid rgba(15, 23, 42, 0.1);
   border-radius: 12px;
   box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14);
-  padding: 14px 16px;
+  padding: 12px 14px;
   z-index: 60;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .ci-pop-row {
@@ -508,7 +515,7 @@
   box-shadow: 0 12px 40px -12px rgba(15, 23, 42, 0.12);
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
 }
 
 .ci-auth-top {
@@ -549,7 +556,7 @@
     gap: 4px;
   }
   .ci-rail-brand {
-    padding: 0 16px;
+    padding: 0 14px;
   }
   .ci-nav {
     flex-direction: row;
@@ -570,10 +577,13 @@
     display: none;
   }
   .ci-topbar {
-    padding: 0 16px;
+    height: 58px;
+    padding: 0 14px;
+    gap: 8px;
   }
   .ci-main {
-    padding: 16px 16px 44px;
+    padding: 12px 14px 28px;
+    gap: 10px;
   }
 }
 

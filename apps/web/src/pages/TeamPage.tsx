@@ -11,6 +11,7 @@ import {
   type VisitorListMatch,
   type VisitorXRay,
 } from '../api/types';
+import { OrientMark } from '../components/OrientMark';
 import {
   IconArrowUpRight,
   IconDownload,
@@ -27,8 +28,10 @@ import { MethodTab } from './team/MethodTab';
 import { OverviewTab } from './team/OverviewTab';
 import { PeopleStudio } from './team/PeopleStudio';
 import { PricingTab } from './team/PricingTab';
-import { collecting, fmtInt, fmtP, srmSummary, useCompactHeader, type IntentSort } from './team/shared';
+import { collecting, fmtInt, fmtP, mediaQuery, srmSummary, useCompactHeader, type IntentSort } from './team/shared';
 import '../styles/team.css';
+
+const useShortSplitLabel = mediaQuery('(max-width: 1180px)');
 
 type LoadState =
   | { kind: 'auth' }
@@ -43,11 +46,11 @@ const NAV_ITEMS: Array<{
   group: 'Analyze' | 'Operate';
   icon: typeof IconSpark;
 }> = [
-  { id: 'overview', title: 'Insights', subtitle: 'Executive verdict, price-deconfounded buying signals & profit lift', group: 'Analyze', icon: IconSpark },
-  { id: 'pricing', title: 'Pricing & Bandit', subtitle: 'Thompson Sampling elasticity, segment mix & counterfactual AIPW', group: 'Analyze', icon: IconSliders },
-  { id: 'acquisition', title: 'Funnel & Ads', subtitle: 'Drop-off waterfall, adaptive Q2 branches & ad link ROI', group: 'Analyze', icon: IconFunnel },
-  { id: 'people', title: 'People & X-Ray', subtitle: 'Hot leads & end-to-end visitor timelines', group: 'Operate', icon: IconUsers },
-  { id: 'method', title: 'Method & Health', subtitle: 'SRM audit, 5-fold CV calibration & 30-day learning plan', group: 'Operate', icon: IconShield },
+  { id: 'overview', title: 'Insights', subtitle: 'Plain-English verdict, price-adjusted signals & profit lift', group: 'Analyze', icon: IconSpark },
+  { id: 'pricing', title: 'Pricing & Bandit', subtitle: 'Smart discounts & what-if net profit', group: 'Analyze', icon: IconSliders },
+  { id: 'acquisition', title: 'Funnel & Ads', subtitle: 'Onboarding pulse, CAC-to-Zero & UTM ROI', group: 'Analyze', icon: IconFunnel },
+  { id: 'people', title: 'People & X-Ray', subtitle: 'Ranked hot leads & visitor timelines', group: 'Operate', icon: IconUsers },
+  { id: 'method', title: 'Method & Health', subtitle: 'Fair Split Check (SRM), calibration & caveats', group: 'Operate', icon: IconShield },
 ];
 
 function PageSubtitle({ text }: { text: string }) {
@@ -80,6 +83,7 @@ async function responseError(res: Response) {
 
 export function TeamPage() {
   const compact = useCompactHeader();
+  const shortSplitLabel = useShortSplitLabel();
   const [searchParams, setSearchParams] = useSearchParams();
   const emailParam = (searchParams.get('email') || '').trim();
   const tabParam = searchParams.get('tab');
@@ -596,19 +600,14 @@ export function TeamPage() {
         <div className="ci-auth-card">
           <div className="ci-auth-top">
             <span className="ci-brand-link">
-              <span className="ci-brand-mark">O</span>
+              <span className="ci-brand-mark"><OrientMark size={13} /></span>
               <span>Orient Insights</span>
             </span>
             <Link to="/" className="ci-rail-back">
               Storefront <IconArrowUpRight width={12} height={12} />
             </Link>
           </div>
-          <div>
-            <h1 className="ci-auth-title">Workspace Access</h1>
-            <p className="ci-card-sub" style={{ marginTop: 6 }}>
-              Enter your team key to open causal funnel analytics, bandit controls, and Visitor X-Ray.
-            </p>
-          </div>
+          <h1 className="ci-auth-title">Workspace Access</h1>
           {authError && (
             <div id="team-key-error" className="ci-toast" data-tone="error" role="alert">
               <span>{authError}</span>
@@ -730,6 +729,11 @@ export function TeamPage() {
                   setOnlyMisleading={setOnlyMisleading}
                   intentSort={intentSort}
                   setIntentSort={setIntentSort}
+                  busyAction={busyAction}
+                  refreshing={refreshing}
+                  handleSimulateStep={handleSimulateStep}
+                  handleManualRefit={handleManualRefit}
+                  onRefresh={() => void loadReport()}
                 />
               </>
             );
@@ -818,7 +822,7 @@ export function TeamPage() {
         <div className="ci-rail-inner">
           <div className="ci-rail-brand">
             <Link to="/" className="ci-brand-link">
-              <span className="ci-brand-mark">O</span>
+              <span className="ci-brand-mark"><OrientMark size={13} /></span>
               <span>Orient Insights</span>
             </Link>
             <Link to="/" className="ci-rail-back" title="Open consumer storefront">
@@ -925,8 +929,10 @@ export function TeamPage() {
                   }`}
                 />
                 {srmStatus.state === 'pending' ? (
-                  <span>SRM n={srmStatus.n}{compact ? <br /> : ' · '}Collecting</span>
-                ) : `SRM ${srmStatus.state === 'pass' ? 'OK' : 'ALERT'}`}
+                  shortSplitLabel
+                    ? <span>SRM n={srmStatus.n}{compact ? <br /> : ' · '}Collecting</span>
+                    : `Fair Split Check · n=${srmStatus.n} · Collecting`
+                ) : `${shortSplitLabel ? 'SRM' : 'Fair Split Check ·'} ${srmStatus.state === 'pass' ? 'OK' : 'ALERT'}`}
               </button>
             )}
 
@@ -948,9 +954,12 @@ export function TeamPage() {
             </button>
 
             {tab !== 'method' && srmOpen && srmStatus && (
-              <div className="ci-popover" ref={popRef} role="dialog" aria-label="SRM audit">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <strong style={{ fontSize: 12.5 }}>Randomization Integrity (SRM)</strong>
+              <div className="ci-popover" ref={popRef} role="dialog" aria-label="Fair Split Check (SRM)">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <strong style={{ fontSize: 12.5 }}>Fair Split Check</strong>
+                    <span className="ci-pill ci-pill-neutral mono">SRM</span>
+                  </div>
                   <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => {
                     setSrmOpen(false);
                     srmButton.current?.focus();
@@ -958,16 +967,16 @@ export function TeamPage() {
                     Close
                   </button>
                 </div>
-                {srmStatus.splits.map(({ name, check: s, status, n, ran }) => (
-                    <div key={name}>
+                {srmStatus.splits.map(({ shortName, check: s, status, n, ran }) => (
+                    <div key={shortName}>
                       <div className="ci-pop-row">
-                        <span>{name}</span>
+                        <span>{shortName}</span>
                         <span className={`ci-pill mono ${status === 'Collecting' ? 'ci-pill-neutral' : status === 'ALERT' ? 'ci-pill-red' : 'ci-pill-green'}`}>
                           {status === 'Collecting' ? collecting(n) : fmtP(s.p_value)}
                         </span>
                       </div>
                       <div className="ci-muted mono" style={{ fontSize: 11 }}>
-                        obs [{s.observed.join(' / ')}]{ran && ` · χ²=${s.chi_square.toFixed(2)}`}
+                        SRM{ran && ` · χ²=${s.chi_square.toFixed(2)}`} · obs [{s.observed.join(' / ')}]
                       </div>
                     </div>
                 ))}

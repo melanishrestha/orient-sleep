@@ -1,8 +1,8 @@
 .ci-chart-wrap {
-  padding: 16px 20px 18px;
+  padding: 12px 16px 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
 }
 
 .ci-chart-legend,
