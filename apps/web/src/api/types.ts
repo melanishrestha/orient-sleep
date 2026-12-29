@@ -339,10 +339,23 @@ export interface LiveTelemetry {
   stripe_webhooks: Array<{ outcome: string; count: number; observed_at: number }>;
 }
 
+/** Observed activity on one UTC calendar day; quiet days are zeros. */
+export interface DailyPoint {
+  /** ISO date, YYYY-MM-DD (UTC). */
+  day: string;
+  visits: number;
+  quiz_completed: number;
+  offers: number;
+  orders: number;
+  net_revenue_cents: number;
+}
+
 export interface TeamReport {
   scope: Scope;
   generated_at: number;
   kpis: TeamKpis;
+  /** First observed day through the report date, oldest first; empty when nothing has happened. */
+  daily: DailyPoint[];
   srm: {
     arm_split: SrmCheck;
     random_price_split: SrmCheck;

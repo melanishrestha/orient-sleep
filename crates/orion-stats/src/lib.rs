@@ -4,11 +4,11 @@ pub mod hot_leads;
 pub mod simulator;
 
 pub use analysis::{
-    compute_team_report, AdAttributionRow, ArmMetrics, BanditComparison, ElasticitySegment,
-    FunnelDropoff, HotLeadRow, IntentSignalRow, LeadReasonChip, OffPolicyEstimate, OffPolicyEval,
-    PolicyPoint, PriceTierMetrics, RecordEvent, RecordExposure, RecordOffer, RecordOrder,
-    RecordVisit, SrmReport, StageCount, StepDropoffRow, TeamKpis, TeamReport, DROP_IDLE_MS,
-    ONE_DAY_MS, SEVEN_DAYS_MS,
+    compute_team_report, AdAttributionRow, ArmMetrics, BanditComparison, DailyPoint,
+    ElasticitySegment, FunnelDropoff, HotLeadRow, IntentSignalRow, LeadReasonChip,
+    OffPolicyEstimate, OffPolicyEval, PolicyPoint, PriceTierMetrics, RecordEvent, RecordExposure,
+    RecordOffer, RecordOrder, RecordVisit, SrmReport, StageCount, StepDropoffRow, TeamKpis,
+    TeamReport, DROP_IDLE_MS, ONE_DAY_MS, SEVEN_DAYS_MS,
 };
 pub use bandit::{
     assign_discount, assign_discount_for_context, policy_allocation_summary, prior_for_discount,
@@ -1852,5 +1852,66 @@ mod tests {
             .ad_attribution
             .iter()
             .all(|a| a.mature_offers < a.offers));
+    }
+
+    #[test]
+    fn daily_series_counts_observed_records_per_utc_day() {
+        let build = |now: i64, ds: &SyntheticDataset| {
+            compute_team_report(
+                "synthetic",
+                now,
+                &ds.visits,
+                &ds.exposures,
+                &ds.offers,
+                &ds.orders,
+                &ds.events,
+                &ds.policy_history,
+            )
+        };
+        let ds = generate_synthetic_dataset(TEST_NOW_MS, 3600, 2026);
+        let report = build(TEST_NOW_MS, &ds);
+        let sum = |f: fn(&DailyPoint) -> usize| report.daily.iter().map(f).sum::<usize>();
+        assert_eq!(sum(|p| p.visits), report.kpis.total_visits);
+        assert_eq!(sum(|p| p.quiz_completed), report.kpis.quiz_completed);
+        assert_eq!(sum(|p| p.offers), report.kpis.total_offers);
+        assert_eq!(sum(|p| p.orders), report.kpis.total_orders);
+        assert_eq!(
+            report
+                .daily
+                .iter()
+                .map(|p| p.net_revenue_cents)
+                .sum::<i64>(),
+            report.kpis.total_net_revenue_cents
+        );
+        // TEST_NOW_MS is 2025-12-29 UTC and the cohort spans the 30 days before it.
+        assert_eq!(report.daily.len(), 31);
+        assert_eq!(report.daily[0].day, "2025-11-29");
+        assert_eq!(report.daily[30].day, "2025-12-29");
+        assert_eq!(report.daily, build(TEST_NOW_MS, &ds).daily);
+
+        // One visit either side of UTC midnight on a leap day, then quiet days.
+        let leap_midnight = 1_709_164_800_000_i64; // 2024-02-29T00:00:00Z
+        let mut sparse = generate_synthetic_dataset(TEST_NOW_MS, 2, 2026);
+        sparse.visits.truncate(2);
+        sparse.visits[0].started_at = leap_midnight - 1;
+        sparse.visits[1].started_at = leap_midnight;
+        sparse.exposures.clear();
+        sparse.offers.clear();
+        sparse.orders.clear();
+        sparse.events.clear();
+        let quiet = build(leap_midnight + 2 * ONE_DAY_MS, &sparse).daily;
+        let got: Vec<(&str, usize)> = quiet.iter().map(|p| (p.day.as_str(), p.visits)).collect();
+        assert_eq!(
+            got,
+            [
+                ("2024-02-28", 1),
+                ("2024-02-29", 1),
+                ("2024-03-01", 0),
+                ("2024-03-02", 0)
+            ]
+        );
+
+        sparse.visits.clear();
+        assert!(build(TEST_NOW_MS, &sparse).daily.is_empty());
     }
 }

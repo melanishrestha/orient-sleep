@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date, datetime, timezone
 
 
 def free_port() -> int:
@@ -57,6 +58,22 @@ def req(method: str, path: str, body=None, headers=None):
             return e.code, json.loads(raw)
         except Exception:
             return e.code, raw
+
+
+DAILY_TOTALS = {
+    "visits": "total_visits", "quiz_completed": "quiz_completed", "offers": "total_offers",
+    "orders": "total_orders", "net_revenue_cents": "total_net_revenue_cents",
+}
+
+
+def check_daily(rep):
+    """Daily series is gapless in UTC, ends on the report date, and adds up to the headline KPIs."""
+    days = [date.fromisoformat(p["day"]) for p in rep["daily"]]
+    assert days[-1] == datetime.fromtimestamp(rep["generated_at"] / 1000, timezone.utc).date(), f"Daily must end on the report date: {days[-1]}"
+    assert all((b - a).days == 1 for a, b in zip(days, days[1:])), "Daily must have one entry per calendar day"
+    for field, kpi in DAILY_TOTALS.items():
+        total = sum(p[field] for p in rep["daily"])
+        assert total == rep["kpis"][kpi], f"Daily {field}={total} must equal {kpi}={rep['kpis'][kpi]}"
 
 
 def sign_stripe(secret: str, payload: str) -> str:
@@ -128,6 +145,9 @@ def main(persist):
         assert st == 200 and syn1["scope"] == "synthetic" and len(syn1["intent_leaderboard"]) == 40
         assert any(r.get("is_zero_cac") is True and r.get("channel_action") == "organic" for r in syn1["ad_attribution"]), "Expected zero-CAC organic/referral row in synthetic ad_attribution"
         assert all("max_cac_cents" in r and r.get("channel_action") in ("organic", "scale", "hold", "pause") for r in syn1["ad_attribution"]), "Expected max_cac_cents and valid channel_action on all synthetic ad_attribution rows"
+        check_daily(syn1)
+        assert 30 <= len(syn1["daily"]) <= 32, f"Expected about 30 simulated days, got {len(syn1['daily'])}"
+        assert req("GET", "/api/team/report?scope=real", headers=hdr)[1]["daily"] == [], "Live daily must be empty before any live traffic"
         t1 = time.monotonic()
         st, syn2 = req("GET", "/api/team/report?scope=synthetic", headers=hdr)
         warm_ms = (time.monotonic() - t1) * 1000
@@ -214,6 +234,8 @@ def main(persist):
         # 7. Real-time KPIs show Day-1 order + Q2 wake_3am branch visible + Visitor X-Ray complete
         st, real_rep = req("GET", "/api/team/report?scope=real", headers=hdr)
         assert st == 200 and real_rep["kpis"]["total_orders"] == 1 and real_rep["kpis"]["total_net_revenue_cents"] == c1["final_price_cents"]
+        check_daily(real_rep)
+        assert len(real_rep["daily"]) <= 2 and sum(p["orders"] for p in real_rep["daily"]) == 1, f"Unexpected live daily: {real_rep['daily']}"
         assert any(s["branch_key"] == "wake_3am" and s["answered"] == 1 for s in real_rep["funnel_dropoff"]["steps"])
         assert "telemetry" in real_rep
         st, xray = req("POST", "/api/team/visitor", {"email": email.lower(), "scope": "real"}, headers=hdr)
@@ -259,6 +281,8 @@ def main(persist):
              {seed} INSERT INTO v2_quiz_attempts (id, visitor_id, started_at, last_active_at) SELECT 'bulk_a' || i, 'bulk_v' || i, 1, 1 FROM n;
              {seed} INSERT INTO v2_offers (id, person_id, email_normalized, first_attempt_id, first_visitor_id, code, discount_cents, arm, policy_version, propensity_score, unsubscribe_token, issued_at)
                SELECT 'bulk_o' || i, 'bulk_p' || i, 'bulk' || i || '@example.invalid', 'bulk_a' || i, 'bulk_v' || i, 'BULK-' || i, 600, 'bandit', 'v1', 0.5, 'bulk_t' || i, i / 700 FROM n;
+             INSERT INTO v2_visitors (id, first_seen_at, is_synthetic) VALUES ('fake_v', 1, 1);
+             INSERT INTO v2_quiz_attempts (id, visitor_id, started_at, last_active_at, is_synthetic) VALUES ('fake_a', 'fake_v', 1, 1, 1);
              SELECT v.id, {columns}, e.detail_json FROM v2_visitors v JOIN v2_events e ON e.visitor_id = v.id AND e.event_type = 'landing_viewed'
                WHERE v.id IN ('{leaked['visitor_id']}', '{long_visit['visitor_id']}')"""],
             cwd=worker_dir, check=True, capture_output=True, text=True,
@@ -267,6 +291,12 @@ def main(persist):
         clean = stored[leaked["visitor_id"]]
         assert all(clean[k] == "redacted" for k in keys) and "b.co" not in clean["detail_json"], f"Email leaked into attribution: {clean}"
         assert all(0 < len(stored[long_visit["visitor_id"]][k]) <= 240 for k in keys)
+        # Seeded rows sit on 1970-01-01: every day since is present, and the is_synthetic row is not counted
+        st, seeded = req("GET", "/api/team/report?scope=real", headers=hdr)
+        assert st == 200
+        check_daily(seeded)
+        assert seeded["daily"][0] == {"day": "1970-01-01", "visits": 2100, "quiz_completed": 0, "offers": 2100, "orders": 0, "net_revenue_cents": 0}, f"Unexpected first live day: {seeded['daily'][0]}"
+        assert not any(seeded["daily"][1][f] for f in DAILY_TOTALS), "Quiet days must be zeros"
         st, live = req("GET", "/api/team/visitors?scope=real&q=", headers=hdr)
         assert st == 200 and live["total"] == 2101 and len(live["matches"]) == 50
         st, live_csv = req("GET", "/api/team/export?scope=real&dataset=visitors&format=csv", headers=hdr)
