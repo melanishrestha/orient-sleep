@@ -1,0 +1,11 @@
+.os-actions-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.os-attr-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
