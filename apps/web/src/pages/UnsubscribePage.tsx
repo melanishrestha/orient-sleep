@@ -62,7 +62,7 @@ export function UnsubscribePage() {
           // ignore empty body
         }
 
-        if (!res.ok || data.ok === false) {
+        if (!res.ok || !data.ok) {
           throw new Error(
             data.error ||
               data.message ||
@@ -83,7 +83,7 @@ export function UnsubscribePage() {
       .catch((err) => {
         if (!cancelled) {
           setErrorMessage(
-            err instanceof Error
+            err instanceof Error && !(err instanceof TypeError)
               ? err.message
               : 'Unable to check your email preferences right now.'
           );
@@ -119,7 +119,7 @@ export function UnsubscribePage() {
         // ignore empty body
       }
 
-      if (!res.ok || data.ok === false) {
+      if (!res.ok || !data.ok) {
         throw new Error(
           data.error ||
             data.message ||
@@ -137,7 +137,7 @@ export function UnsubscribePage() {
     } catch (err) {
       if (mountedRef.current && activeTokenRef.current === targetToken) {
         setSubmitError(
-          err instanceof Error
+          err instanceof Error && !(err instanceof TypeError)
             ? err.message
             : 'Unable to update your email preferences right now.'
         );
@@ -153,7 +153,7 @@ export function UnsubscribePage() {
     <div className="os-page">
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
-          <Link to="/" className="os-brand-mark">
+          <Link to="/" className="os-brand-mark" style={{ minHeight: 44 }}>
             <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
               <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
               <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
@@ -166,7 +166,7 @@ export function UnsubscribePage() {
       </header>
 
       <main className="os-container-brief">
-        <section className="os-surface-card" style={{ marginTop: 24, gap: 18 }}>
+        <section className="os-surface-card" style={{ gap: 18 }}>
           {status === 'loading' && (
             <>
               <p className="os-eyebrow">EMAIL PREFERENCES</p>
@@ -180,8 +180,8 @@ export function UnsubscribePage() {
             <>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <p className="os-eyebrow">EMAIL PREFERENCES</p>
-                <h1 className="os-serif-lg">
-                  Unsubscribe from 48-hour reminders?
+                <h1 className="os-serif-lg" style={{ textWrap: 'balance' }}>
+                  Unsubscribe from <span style={{ whiteSpace: 'nowrap' }}>48-hour</span> reminders?
                 </h1>
                 <p
                   style={{
@@ -216,19 +216,19 @@ export function UnsubscribePage() {
                 style={{
                   display: 'flex',
                   flexWrap: 'wrap',
-                  alignItems: 'center',
                   gap: 12,
                 }}
               >
                 <button
                   type="button"
                   className="os-btn-primary"
+                  style={{ flex: '1 1 auto' }}
                   onClick={handleConfirmUnsubscribe}
                   disabled={submitting}
                 >
                   {submitting ? 'Unsubscribing…' : 'Confirm Unsubscribe'}
                 </button>
-                <Link to="/" className="os-btn-secondary">
+                <Link to="/" className="os-btn-secondary" style={{ flex: '1 1 auto' }}>
                   Back to Orient
                 </Link>
               </div>
@@ -256,7 +256,7 @@ export function UnsubscribePage() {
                 <p className="os-eyebrow">
                   {alreadyUnsubscribed ? 'ALREADY UNSUBSCRIBED' : 'UNSUBSCRIBED'}
                 </p>
-                <h1 className="os-serif-lg">
+                <h1 className="os-serif-lg" style={{ textWrap: 'balance' }}>
                   {alreadyUnsubscribed
                     ? 'You’re already unsubscribed.'
                     : 'You’re unsubscribed from reminders.'}

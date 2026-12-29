@@ -25,33 +25,18 @@ interface StripeStatusResponse {
   ok?: boolean;
   status?: string;
   receipt?: StoredReceipt | null;
-  error?: string;
-  message?: string;
 }
 
 type StripeFetchState =
   | { kind: 'idle' }
-  | {
-      kind: 'loading';
-      sessionId: string;
-      attempt: number;
-      paymentStatus: string | null;
-    }
-  | {
-      kind: 'resolved';
-      sessionId: string;
-      receipt: StoredReceipt;
-    }
-  | {
-      kind: 'error';
-      sessionId: string;
-      message: string;
-      isPendingTimeout: boolean;
-      canRetry: boolean;
-    };
+  | { kind: 'loading'; attempt: number }
+  | { kind: 'resolved'; receipt: StoredReceipt }
+  | { kind: 'error'; message: string; isPendingTimeout?: boolean; canRetry: boolean };
 
 const MAX_STRIPE_POLL_ATTEMPTS = 5;
 const STRIPE_POLL_DELAY_MS = 1200;
+const STRIPE_TIMEOUT_MS = 15000;
+const NETWORK_ERROR = 'Unable to reach Orient Sleep to verify your Stripe test payment. Please retry.';
 
 const STORAGE_KEYS = {
   email: 'orient_sleep_email',
@@ -99,13 +84,36 @@ function safeRemoveSessionItem(key: string): void {
   }
 }
 
-function loadStoredReceipt(): StoredReceipt | null {
+function isReceipt(receipt: StoredReceipt | null | undefined): receipt is StoredReceipt {
+  return Boolean(
+    receipt &&
+    typeof receipt.order_id === 'string' && receipt.order_id.trim() &&
+    typeof receipt.code === 'string' &&
+    typeof receipt.email === 'string' &&
+    typeof receipt.payment_ref === 'string' &&
+    Number.isSafeInteger(receipt.gross_cents) &&
+    Number.isSafeInteger(receipt.discount_cents) &&
+    Number.isSafeInteger(receipt.net_cents) &&
+    receipt.net_cents === receipt.gross_cents - receipt.discount_cents &&
+    [receipt.attribution?.utm_source, receipt.attribution?.utm_campaign, receipt.attribution?.ad_id]
+      .every((value) => value == null || typeof value === 'string')
+  );
+}
+
+function initialReceiptState(sessionId: string): StripeFetchState {
+  if (sessionId && !/^cs_test_[A-Za-z0-9_]{8,128}$/.test(sessionId)) {
+    return { kind: 'error', message: 'Invalid Stripe test session ID.', canRetry: false };
+  }
   try {
     const raw = sessionStorage.getItem(STORAGE_KEYS.receipt);
-    return raw ? (JSON.parse(raw) as StoredReceipt) : null;
+    const receipt = raw ? JSON.parse(raw) : null;
+    if (isReceipt(receipt) && (!sessionId || receipt.payment_ref === sessionId)) {
+      return { kind: 'resolved', receipt };
+    }
   } catch {
-    return null;
+    safeRemoveSessionItem(STORAGE_KEYS.receipt);
   }
+  return sessionId ? { kind: 'loading', attempt: 1 } : { kind: 'idle' };
 }
 
 function markStoredOfferRedeemed(redeemedCode: string): void {
@@ -120,7 +128,7 @@ function markStoredOfferRedeemed(redeemedCode: string): void {
         ? record['code'].trim().toUpperCase()
         : '';
     const targetCode = redeemedCode.trim().toUpperCase();
-    if (!storedCode || !targetCode || storedCode === targetCode) {
+    if (storedCode && storedCode === targetCode) {
       sessionStorage.setItem(
         STORAGE_KEYS.offer,
         JSON.stringify({ ...record, redeemed: true })
@@ -131,203 +139,93 @@ function markStoredOfferRedeemed(redeemedCode: string): void {
   }
 }
 
-function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve(false);
-      return;
-    }
-    let timer = 0;
-    const onAbort = () => {
-      window.clearTimeout(timer);
-      resolve(false);
-    };
-    timer = window.setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve(true);
-    }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 export function ReceiptPage() {
-  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const sessionId = searchParams.get('session_id')?.trim() || '';
-  const hasSessionId = sessionId.length > 0;
+  return <Receipt key={sessionId} sessionId={sessionId} />;
+}
 
-  const [storedReceipt, setStoredReceipt] = useState<StoredReceipt | null>(() =>
-    hasSessionId ? null : loadStoredReceipt()
-  );
-  const [retryNonce, setRetryNonce] = useState<number>(0);
-  const [stripeState, setStripeState] = useState<StripeFetchState>(() => {
-    if (!hasSessionId) {
-      return { kind: 'idle' };
-    }
-    if (!sessionId.startsWith('cs_test_')) {
-      return {
-        kind: 'error',
-        sessionId,
-        message:
-          'Invalid Stripe test session ID. Expected a cs_test_... checkout session.',
-        isPendingTimeout: false,
-        canRetry: false,
-      };
-    }
-    return {
-      kind: 'loading',
-      sessionId,
-      attempt: 1,
-      paymentStatus: null,
-    };
-  });
+function Receipt({ sessionId }: { sessionId: string }) {
+  const navigate = useNavigate();
+  const [stripeState, setStripeState] = useState(() => initialReceiptState(sessionId));
+  const stripeLoading = stripeState.kind === 'loading';
+  const activeReceipt = stripeState.kind === 'resolved' ? stripeState.receipt : null;
+  const stripeError = stripeState.kind === 'error' ? stripeState : null;
 
   useEffect(() => {
-    if (!sessionId) {
-      setStripeState((prev) =>
-        prev.kind === 'idle' ? prev : { kind: 'idle' }
-      );
-      const latest = loadStoredReceipt();
-      setStoredReceipt((prev) =>
-        prev?.order_id === latest?.order_id &&
-        prev?.payment_ref === latest?.payment_ref
-          ? prev
-          : latest
-      );
-      return;
-    }
-
-    if (!sessionId.startsWith('cs_test_')) {
-      setStripeState({
-        kind: 'error',
-        sessionId,
-        message:
-          'Invalid Stripe test session ID. Expected a cs_test_... checkout session.',
-        isPendingTimeout: false,
-        canRetry: false,
-      });
-      return;
-    }
-
-    const existingStored = loadStoredReceipt();
-    if (existingStored && existingStored.payment_ref !== sessionId) {
-      safeRemoveSessionItem(STORAGE_KEYS.receipt);
-      setStoredReceipt(null);
-    }
+    if (!stripeLoading) return;
 
     const controller = new AbortController();
+    const { signal } = controller;
+    let nextCheck: number | undefined;
+    const deadline = window.setTimeout(() => {
+      controller.abort();
+      setStripeState({ kind: 'error', message: NETWORK_ERROR, canRetry: true });
+    }, STRIPE_TIMEOUT_MS);
 
-    async function pollStripeStatus(): Promise<void> {
-      setStripeState({
-        kind: 'loading',
-        sessionId,
-        attempt: 1,
-        paymentStatus: null,
-      });
+    async function pollStripeStatus(attempt: number): Promise<void> {
+      if (signal.aborted) return;
+      try {
+        const res = await fetch(
+          `/api/checkout/stripe-status?session_id=${encodeURIComponent(sessionId)}`,
+          { cache: 'no-store', signal }
+        );
+        const data: StripeStatusResponse | null = await res.json().catch(() => null);
+        if (signal.aborted) return;
 
-      for (let attempt = 1; attempt <= MAX_STRIPE_POLL_ATTEMPTS; attempt += 1) {
-        let res: Response;
-        try {
-          res = await fetch(
-            `/api/checkout/stripe-status?session_id=${encodeURIComponent(sessionId)}`,
-            {
-              cache: 'no-store',
-              signal: controller.signal,
-            }
-          );
-        } catch (err: unknown) {
-          if (controller.signal.aborted) return;
-          const detail =
-            err instanceof Error && err.message.trim()
-              ? ` (${err.message.trim()})`
-              : '';
-          setStripeState({
-            kind: 'error',
-            sessionId,
-            message: `Unable to reach Orient Sleep to verify your Stripe test payment${detail}. Please retry.`,
-            isPendingTimeout: false,
-            canRetry: true,
-          });
-          return;
-        }
-
-        if (controller.signal.aborted) return;
-
-        let data: StripeStatusResponse | null = null;
-        try {
-          data = (await res.json()) as StripeStatusResponse;
-        } catch {
-          data = null;
-        }
-
-        if (controller.signal.aborted) return;
-
-        if (res.status === 202) {
-          const paymentStatus = data?.status?.trim() || 'processing';
+        if (res.status === 202 && (data?.status === 'unpaid' || data?.status === 'processing')) {
           if (attempt < MAX_STRIPE_POLL_ATTEMPTS) {
-            setStripeState({
-              kind: 'loading',
-              sessionId,
-              attempt: attempt + 1,
-              paymentStatus,
-            });
-            const shouldContinue = await sleep(
-              STRIPE_POLL_DELAY_MS,
-              controller.signal
-            );
-            if (!shouldContinue || controller.signal.aborted) return;
-            continue;
+            nextCheck = window.setTimeout(() => {
+              setStripeState({ kind: 'loading', attempt: attempt + 1 });
+              void pollStripeStatus(attempt + 1);
+            }, STRIPE_POLL_DELAY_MS);
+            return;
           }
-
           setStripeState({
             kind: 'error',
-            sessionId,
-            message:
-              paymentStatus === 'unpaid'
-                ? `Stripe still reports this test checkout as unpaid after ${MAX_STRIPE_POLL_ATTEMPTS} checks. If you just completed payment, retry in a moment — otherwise return to checkout.`
-                : `Stripe is still finalizing this test payment (${paymentStatus}) after ${MAX_STRIPE_POLL_ATTEMPTS} checks. Click Retry to check again.`,
+            message: data.status === 'unpaid'
+              ? 'Stripe still reports this test checkout as unpaid. If you just completed payment, retry in a moment — otherwise return to checkout.'
+              : 'Stripe is still finalizing this test payment. Click Retry to check again.',
             isPendingTimeout: true,
             canRetry: true,
           });
           return;
         }
 
-        if (res.ok && data?.ok && data.receipt) {
-          const confirmed = data.receipt;
-          safeSetSessionItem(STORAGE_KEYS.receipt, JSON.stringify(confirmed));
-          if (confirmed.email) {
-            safeSetSessionItem(STORAGE_KEYS.email, confirmed.email);
-          }
-          markStoredOfferRedeemed(confirmed.code);
-          setStoredReceipt(confirmed);
-          setStripeState({
-            kind: 'resolved',
-            sessionId,
-            receipt: confirmed,
-          });
+        const receipt = data?.receipt;
+        if (
+          res.ok &&
+          data?.ok &&
+          data.status === 'paid' &&
+          isReceipt(receipt) &&
+          receipt.payment_ref === sessionId
+        ) {
+          safeSetSessionItem(STORAGE_KEYS.receipt, JSON.stringify(receipt));
+          if (receipt.email) safeSetSessionItem(STORAGE_KEYS.email, receipt.email);
+          markStoredOfferRedeemed(receipt.code);
+          setStripeState({ kind: 'resolved', receipt });
           return;
         }
 
-        const serverMessage = (data?.error || data?.message || '').trim();
         setStripeState({
           kind: 'error',
-          sessionId,
-          message:
-            serverMessage ||
-            `Could not confirm your Stripe test order (HTTP ${res.status}). Please retry.`,
-          isPendingTimeout: false,
+          message: 'Please retry.',
           canRetry: true,
         });
-        return;
+      } catch {
+        if (!signal.aborted) {
+          setStripeState({ kind: 'error', message: NETWORK_ERROR, canRetry: true });
+        }
       }
     }
 
-    void pollStripeStatus();
-
+    void pollStripeStatus(1);
     return () => {
       controller.abort();
+      window.clearTimeout(nextCheck);
+      window.clearTimeout(deadline);
     };
-  }, [sessionId, retryNonce]);
+  }, [sessionId, stripeLoading]);
 
   function handleStartNewVisit() {
     for (const key of SESSION_KEYS) {
@@ -335,41 +233,6 @@ export function ReceiptPage() {
     }
     navigate('/');
   }
-
-  function handleRetryStripeStatus() {
-    if (!sessionId || !sessionId.startsWith('cs_test_')) return;
-    setStripeState({
-      kind: 'loading',
-      sessionId,
-      attempt: 1,
-      paymentStatus: null,
-    });
-    setRetryNonce((n) => n + 1);
-  }
-
-  const matchedStripeState =
-    hasSessionId &&
-    stripeState.kind !== 'idle' &&
-    stripeState.sessionId === sessionId
-      ? stripeState
-      : null;
-
-  const activeReceipt: StoredReceipt | null = hasSessionId
-    ? matchedStripeState?.kind === 'resolved'
-      ? matchedStripeState.receipt
-      : null
-    : storedReceipt;
-
-  const stripeError =
-    matchedStripeState?.kind === 'error' ? matchedStripeState : null;
-
-  const stripeLoading = hasSessionId && !activeReceipt && !stripeError;
-  const loadingAttempt =
-    matchedStripeState?.kind === 'loading' ? matchedStripeState.attempt : 1;
-  const loadingPaymentStatus =
-    matchedStripeState?.kind === 'loading'
-      ? matchedStripeState.paymentStatus
-      : null;
 
   const teamHref = activeReceipt?.email
     ? `/team?email=${encodeURIComponent(activeReceipt.email)}`
@@ -432,10 +295,10 @@ export function ReceiptPage() {
   }
 
   return (
-    <div className="os-page">
+    <div className="os-page os-receipt">
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
-          <Link to="/" className="os-brand-mark">
+          <Link to="/" className="os-brand-mark" style={{ minHeight: 44 }}>
             <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
               <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
               <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
@@ -444,7 +307,7 @@ export function ReceiptPage() {
             <span className="os-brand-sep"> · </span>
             <span className="os-brand-sub">Receipt</span>
           </Link>
-          <Link to={teamHref} className="os-team-link">
+          <Link to={teamHref} className="os-team-link" style={{ minHeight: 44, display: 'inline-flex', alignItems: 'center' }}>
             Team Insights →
           </Link>
         </div>
@@ -485,8 +348,8 @@ export function ReceiptPage() {
                     background: 'var(--report-blue)',
                   }}
                 />
-                {loadingAttempt > 1 || loadingPaymentStatus
-                  ? `Finalizing payment · Check ${loadingAttempt} of ${MAX_STRIPE_POLL_ATTEMPTS}`
+                {stripeState.attempt > 1
+                  ? `Finalizing payment · Check ${stripeState.attempt} of ${MAX_STRIPE_POLL_ATTEMPTS}`
                   : 'Verifying Stripe test session'}
               </span>
             </div>
@@ -494,7 +357,7 @@ export function ReceiptPage() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <p className="os-eyebrow">CONFIRMING TEST ORDER</p>
               <h1 className="os-serif-md">
-                {loadingPaymentStatus
+                {stripeState.attempt > 1
                   ? 'Finalizing your Stripe test payment…'
                   : 'Confirming your Stripe test order…'}
               </h1>
@@ -506,9 +369,7 @@ export function ReceiptPage() {
                   lineHeight: 1.58,
                 }}
               >
-                {loadingPaymentStatus
-                  ? `Stripe reports "${loadingPaymentStatus}" — checking again automatically.`
-                  : 'Checking your Stripe test payment and recording your single-use code.'}
+                Checking your Stripe test payment and recording your single-use code.
               </p>
             </div>
           </section>
@@ -551,7 +412,7 @@ export function ReceiptPage() {
                 <button
                   type="button"
                   className="os-btn-primary"
-                  onClick={handleRetryStripeStatus}
+                  onClick={() => setStripeState({ kind: 'loading', attempt: 1 })}
                 >
                   Retry Verification →
                 </button>
@@ -562,7 +423,6 @@ export function ReceiptPage() {
               <button
                 type="button"
                 className="os-btn-ghost"
-                style={{ justifyContent: 'center' }}
                 onClick={handleStartNewVisit}
               >
                 Start a New Visit
@@ -576,6 +436,9 @@ export function ReceiptPage() {
             <p style={{ margin: 0, color: 'var(--ink-secondary)', fontSize: 14 }}>
               Finish the 45-second quiz to unlock a $25 kit test checkout.
             </p>
+            <Link to="/checkout" className="os-btn-secondary">
+              Return to Checkout
+            </Link>
             <button
               type="button"
               className="os-btn-primary"
@@ -815,7 +678,6 @@ export function ReceiptPage() {
               <button
                 type="button"
                 className="os-btn-ghost"
-                style={{ justifyContent: 'center' }}
                 onClick={handleStartNewVisit}
               >
                 Start a New Visit
