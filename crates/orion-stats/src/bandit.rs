@@ -227,6 +227,8 @@ pub struct BanditPolicy {
     pub prior_alpha: f64,
     pub prior_beta: f64,
     pub arms: BTreeMap<SegmentKey, Vec<BetaArm>>,
+    #[serde(skip)]
+    win_probs_cache: BTreeMap<SegmentKey, BTreeMap<i64, f64>>,
 }
 
 impl BanditPolicy {
@@ -239,12 +241,27 @@ impl BanditPolicy {
                 .collect();
             arms.insert(seg, tier_arms);
         }
-        Self {
+        let mut policy = Self {
             policy_version: policy_version.to_string(),
             prior_alpha: PRIOR_ALPHA,
             prior_beta: PRIOR_BETA,
             arms,
+            win_probs_cache: BTreeMap::new(),
+        };
+        policy.rebuild_win_probs_cache();
+        policy
+    }
+
+    pub fn rebuild_win_probs_cache(&mut self) {
+        let mut cache = BTreeMap::new();
+        for (&seg, seg_arms) in &self.arms {
+            cache.insert(seg, thompson_win_probabilities(seg_arms));
         }
+        self.win_probs_cache = cache;
+    }
+
+    pub fn cached_win_probs(&self, segment: SegmentKey) -> Option<&BTreeMap<i64, f64>> {
+        self.win_probs_cache.get(&segment)
     }
 
     pub fn arms_for(&self, segment: SegmentKey) -> &[BetaArm] {
@@ -335,7 +352,13 @@ pub fn assign_discount_for_context<R: Rng>(
 ) -> AssignmentDecision {
     let segment = SegmentKey::from_answers(answers);
     let segment_posteriors = policy.arms_for(segment);
-    assign_discount_with_segment(rng, segment_posteriors, &policy.policy_version, segment)
+    assign_discount_with_segment(
+        rng,
+        segment_posteriors,
+        policy.cached_win_probs(segment),
+        &policy.policy_version,
+        segment,
+    )
 }
 
 /// Lower-level stochastic policy given explicit segment posteriors (preserves Phase 1 API).
@@ -347,6 +370,7 @@ pub fn assign_discount<R: Rng>(
     assign_discount_with_segment(
         rng,
         segment_posteriors,
+        None,
         policy_version,
         SegmentKey::SkepticalComparing,
     )
@@ -355,6 +379,7 @@ pub fn assign_discount<R: Rng>(
 fn assign_discount_with_segment<R: Rng>(
     rng: &mut R,
     segment_posteriors: &[BetaArm],
+    cached_win_probs: Option<&BTreeMap<i64, f64>>,
     policy_version: &str,
     segment: SegmentKey,
 ) -> AssignmentDecision {
@@ -380,7 +405,14 @@ fn assign_discount_with_segment<R: Rng>(
         };
     }
 
-    let win_probs = thompson_win_probabilities(segment_posteriors);
+    let computed_probs;
+    let win_probs: &BTreeMap<i64, f64> = match cached_win_probs {
+        Some(c) => c,
+        None => {
+            computed_probs = thompson_win_probabilities(segment_posteriors);
+            &computed_probs
+        }
+    };
 
     // 10% internal uniform exploration floor (pity timer) inside the bandit arm so no tier starves
     if rng.gen::<f64>() < BANDIT_EXPLORE_FLOOR || eligible.is_empty() {
@@ -449,6 +481,7 @@ pub fn refit_from_observations(obs: &[OfferObservation], next_version: &str) -> 
             }
         }
     }
+    policy.rebuild_win_probs_cache();
     policy
 }
 

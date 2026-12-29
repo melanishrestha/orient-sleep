@@ -607,6 +607,22 @@ fn op_synthetic_xray(payload: Value) -> String {
         .collect();
     events.sort_by_key(|e| e["occurred_at"].as_i64().unwrap_or(0));
 
+    let mut exposures: Vec<Value> = ds
+        .exposures
+        .iter()
+        .filter(|e| e.attempt_id == offer.attempt_id)
+        .map(|e| {
+            json!({
+                "step_index": e.step_index,
+                "question_key": e.question_key,
+                "branch_key": e.branch_key,
+                "answer_index": e.answer_index,
+                "latency_ms": e.latency_ms,
+            })
+        })
+        .collect();
+    exposures.sort_by_key(|e| e["step_index"].as_u64().unwrap_or(0));
+
     let brief = deterministic_sleep_brief(&offer.answers);
     let branch_key = offer
         .answers
@@ -657,6 +673,7 @@ fn op_synthetic_xray(payload: Value) -> String {
         },
         "branch_key": branch_key,
         "answers": offer.answers,
+        "exposures": exposures,
         "ai_result": brief,
         "offer": {
             "offer_id": offer.offer_id,

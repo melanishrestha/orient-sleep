@@ -122,7 +122,12 @@ def main():
         assert st == 200 and warm_ms < 250, f"Expected cached synthetic report <250ms, got {warm_ms:.1f}ms"
         st, csv_out = req("GET", "/api/team/export?scope=synthetic&dataset=intent&format=csv", headers=hdr)
         assert st == 200 and "deconfounded_rate" in str(csv_out)
-        print(f"[PASS 3/10] TEAM_KEY enforced (401/200), synthetic cache {cold_ms:.0f}ms -> {warm_ms:.1f}ms, CSV export OK")
+        st, sv = req("GET", "/api/team/visitors?scope=synthetic&q=", headers=hdr)
+        assert st == 200 and sv["total"] >= 1000 and len(sv["matches"]) >= 10
+        lead_email = syn1["hot_leads"][0]["email"]
+        st, sx = req("GET", f"/api/team/visitor/{urllib.parse.quote(lead_email, safe='')}?scope=synthetic", headers=hdr)
+        assert st == 200 and sx["email"] == lead_email and len(sx["exposures"]) >= 7 and sx["ai_result"]["headline"]
+        print(f"[PASS 3/10] TEAM_KEY enforced (401/200), synthetic cache {cold_ms:.0f}ms -> {warm_ms:.1f}ms, X-Ray & CSV export OK")
 
         # 4. Zero-answer lockout & Q1 branch-switch regression
         st, v = req("POST", "/api/visit/start", {"attribution": {"utm_source": "google", "utm_campaign": "sleep-test", "ad_id": "ad-1"}})

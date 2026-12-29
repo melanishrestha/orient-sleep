@@ -25,11 +25,11 @@ export function PolicyEvolutionChart({ points }: PolicyEvolutionChartProps) {
   }
 
   const W = 720;
-  const H = 220;
+  const H = 252;
   const padL = 42;
-  const padR = 46;
-  const padT = 14;
-  const padB = 28;
+  const padR = 48;
+  const padT = 16;
+  const padB = 30;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 

@@ -359,6 +359,8 @@ pub struct ContextualBanditEngine {
     pub explore_floor: f64,
     pub min_reward_cents: f64,
     pub contexts: BTreeMap<String, Vec<BanditArmSpec>>,
+    #[serde(skip)]
+    win_probs_cache: BTreeMap<String, BTreeMap<i64, f64>>,
 }
 
 impl ContextualBanditEngine {
@@ -369,20 +371,20 @@ impl ContextualBanditEngine {
         min_reward_cents: f64,
         contexts: BTreeMap<String, Vec<BanditArmSpec>>,
     ) -> Self {
-        Self {
+        let mut engine = Self {
             policy_version: policy_version.into(),
             holdout_prob: holdout_prob.clamp(0.0, 1.0),
             explore_floor: explore_floor.clamp(0.0, 1.0),
             min_reward_cents,
             contexts,
-        }
+            win_probs_cache: BTreeMap::new(),
+        };
+        engine.rebuild_win_probs_cache();
+        engine
     }
 
-    pub fn win_probabilities(&self, context_id: &str) -> BTreeMap<i64, f64> {
+    fn compute_win_probs_for_arms(&self, arms: &[BanditArmSpec]) -> BTreeMap<i64, f64> {
         let mut out = BTreeMap::new();
-        let Some(arms) = self.contexts.get(context_id) else {
-            return out;
-        };
         let eligible: Vec<&BanditArmSpec> = arms
             .iter()
             .filter(|a| {
@@ -422,6 +424,24 @@ impl ContextualBanditEngine {
         out
     }
 
+    pub fn rebuild_win_probs_cache(&mut self) {
+        let mut cache = BTreeMap::new();
+        for (ctx, arms) in &self.contexts {
+            cache.insert(ctx.clone(), self.compute_win_probs_for_arms(arms));
+        }
+        self.win_probs_cache = cache;
+    }
+
+    pub fn win_probabilities(&self, context_id: &str) -> BTreeMap<i64, f64> {
+        if let Some(cached) = self.win_probs_cache.get(context_id) {
+            return cached.clone();
+        }
+        let Some(arms) = self.contexts.get(context_id) else {
+            return BTreeMap::new();
+        };
+        self.compute_win_probs_for_arms(arms)
+    }
+
     pub fn decide<R: Rng>(&self, rng: &mut R, context_id: &str) -> Option<EngineDecision> {
         let arms = self.contexts.get(context_id)?;
         let eligible: Vec<&BanditArmSpec> = arms
@@ -449,7 +469,6 @@ impl ContextualBanditEngine {
             });
         }
 
-        let win_probs = self.win_probabilities(context_id);
         let (chosen, is_explore) = if rng.gen_range(0.0_f64..1.0_f64) < self.explore_floor {
             let idx = rng.gen_range(0..k);
             (*eligible.get(idx)?, true)
@@ -465,7 +484,14 @@ impl ContextualBanditEngine {
             }
             (best, false)
         };
-        let p_ts = win_probs.get(&chosen.arm_id).copied().unwrap_or(unif_p);
+        let p_ts = if let Some(cached) = self.win_probs_cache.get(context_id) {
+            cached.get(&chosen.arm_id).copied().unwrap_or(unif_p)
+        } else {
+            self.compute_win_probs_for_arms(arms)
+                .get(&chosen.arm_id)
+                .copied()
+                .unwrap_or(unif_p)
+        };
         let propensity =
             (self.explore_floor * unif_p + (1.0 - self.explore_floor) * p_ts).clamp(0.01, 1.0);
         Some(EngineDecision {
@@ -499,6 +525,7 @@ impl ContextualBanditEngine {
                 }
             }
         }
+        next.rebuild_win_probs_cache();
         next
     }
 }
