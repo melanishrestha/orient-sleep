@@ -60,14 +60,6 @@ function formatDollars(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
 }
 
-function formatShortOrder(orderId: string): string {
-  const cleaned = orderId
-    .trim()
-    .replace(/^ord[-_]/i, '')
-    .replace(/[^a-zA-Z0-9]/g, '');
-  return (cleaned.slice(0, 8) || 'anon').toLowerCase();
-}
-
 function safeSetSessionItem(key: string, value: string): void {
   try {
     sessionStorage.setItem(key, value);
@@ -262,8 +254,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
 
   async function handleSharePartnerLink(): Promise<void> {
     if (!activeReceipt) return;
-    const shortOrder = formatShortOrder(activeReceipt.order_id);
-    const shareUrl = `${window.location.origin}/?utm_source=referral&utm_medium=buyer_share&utm_campaign=post_order&ad_id=buyer_${shortOrder}`;
+    const shareUrl = `${window.location.origin}/?utm_source=referral&utm_medium=buyer_share&utm_campaign=post_order&ad_id=buyer_share`;
     try {
       if (!navigator.clipboard?.writeText) {
         throw new Error('Clipboard API unavailable');
