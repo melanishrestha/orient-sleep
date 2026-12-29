@@ -818,6 +818,25 @@ struct EmailInput {
     email: String,
 }
 
+fn is_mailable_domain(domain: &str) -> bool {
+    let Some((_, tld)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    !tld.chars().all(|c| c.is_ascii_digit())
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| {
+                    if c.is_ascii() {
+                        c.is_ascii_alphanumeric() || c == '-'
+                    } else {
+                        !matches!(c, '\u{ad}' | '\u{200b}' | '\u{2060}' | '\u{feff}')
+                    }
+                })
+        })
+}
+
 fn op_canonical_email(payload: Value) -> String {
     let input: EmailInput = match serde_json::from_value(payload) {
         Ok(v) => v,
@@ -838,10 +857,7 @@ fn op_canonical_email(payload: Value) -> String {
                     && !local.ends_with('.')
                     && !local.contains("..")
                     && !local.contains(['<', '>', '"', '\'', ',', '\\'])
-                    && domain.contains('.')
-                    && !domain.starts_with('.')
-                    && !domain.ends_with('.')
-                    && !domain.contains("..")
+                    && is_mailable_domain(domain)
             })
             .unwrap_or(false);
     if !valid {
@@ -853,6 +869,93 @@ fn op_canonical_email(payload: Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn canonical_email(email: &str) -> Value {
+        serde_json::from_str(&dispatch_json(
+            &json!({ "op": "canonical_email", "payload": { "email": email } }).to_string(),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn canonical_email_rejects_undeliverable_domains() {
+        for bad in [
+            "z@ex.com,",
+            "z@ex.com;",
+            "z@ex.com.",
+            "z@.ex.com",
+            "z@ex..com",
+            "z@ex",
+            "z@excom",
+            "z@ex.123",
+            "z@127.0.0.1",
+            "z@-ex.com",
+            "z@ex-.com",
+            "z@mail.-ex.com",
+            "z@ex.-com",
+            "z@ex.com-",
+            "z@ex com.com",
+            "z@ex\u{a0}x.com",
+            "z@ex.com\u{200b}",
+            "z@",
+        ] {
+            let r = canonical_email(bad);
+            assert_eq!(r["ok"], false, "must reject {bad:?}");
+            assert_eq!(r["status"], 400, "{bad:?}");
+        }
+        for c in "<>\"',\\; \t\n()[]:/!#$%&*+=?^`{|}~_".chars() {
+            for bad in [
+                format!("z@{c}ex.com"),
+                format!("z@e{c}x.com"),
+                format!("z@ex{c}.com"),
+                format!("z@ex.{c}com"),
+                format!("z@ex.c{c}om"),
+            ] {
+                assert_eq!(canonical_email(&bad)["ok"], false, "must reject {bad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_email_keeps_valid_addresses_byte_for_byte() {
+        let locals = [
+            "z",
+            "first.last",
+            "first.last+tag",
+            "a+b+c",
+            "under_score",
+            "dash-ed",
+            "123",
+            "j\u{f6}rg",
+        ];
+        let domains = [
+            "ex.com",
+            "gmail.com",
+            "mail.ex.co.uk",
+            "a-b.example",
+            "x--y.org",
+            "123.com",
+            "1.2.example",
+            "ex.c0m",
+            "xn--bcher-kva.example",
+            "b\u{fc}cher.example",
+            "ex.xn--p1ai",
+        ];
+        for local in locals {
+            for domain in domains {
+                let email = format!("{local}@{domain}");
+                for input in [
+                    email.clone(),
+                    email.to_uppercase(),
+                    format!(" \t{email}\r\n"),
+                ] {
+                    let r = canonical_email(&input);
+                    assert_eq!(r["ok"], true, "must accept {input:?}");
+                    assert_eq!(r["data"]["email_normalized"], email, "{input:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn wasm_dispatch_runs_quiz_bandit_and_synthetic_report() {
