@@ -1,6 +1,6 @@
 export type Scope = 'synthetic' | 'real';
 export type ArmType = 'bandit' | 'random_holdout';
-export type TeamTab = 'overview' | 'pricing' | 'acquisition' | 'people' | 'method';
+export type TeamTab = 'overview' | 'pricing' | 'acquisition' | 'onboarding' | 'people' | 'method';
 
 export function assertNever(value: never): never {
   throw new Error(`Unhandled variant: ${String(value)}`);

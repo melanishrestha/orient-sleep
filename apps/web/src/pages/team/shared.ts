@@ -86,15 +86,11 @@ export const topPaidAd = (rep: TeamReport) =>
     (a) => a.max_cac_cents ?? 0,
   );
 
-/** The question that lost the most people, counting every branch. Every "biggest" drop on the dashboard is this one. */
-export function worstQuestion(rep: TeamReport) {
-  const { steps } = rep.funnel_dropoff;
-  const lost = new Map<number, number>();
-  for (const s of steps) lost.set(s.step_index, (lost.get(s.step_index) ?? 0) + s.dropped);
-  const [index, dropped] = [...lost].reduce((best, row) => (row[1] > best[1] ? row : best), [-1, 0]);
-  const reached = steps.reduce((n, s) => (s.step_index === index ? n + s.answered + s.dropped : n), 0);
-  const label = stepLabel(index, null);
-  return hasSample(reached) ? { index, dropped, reached, name: `Q${index + 1}${label && ` · ${label}`}` } : null;
+/** Where the most people leave the quiz: the engine's `quiz_leak` finding. Every "biggest" drop on the dashboard is this one. */
+export function worstQuestion({ onboarding: { findings, question_value } }: TeamReport) {
+  const leak = findings.find((f) => f.kind === 'quiz_leak');
+  const row = leak?.detected && question_value.find((q) => q.question.question_key === leak.subject_key);
+  return row ? { ...row.question, dropped: row.left_here.count, reached: row.left_here.n, name: questionName(row.question) } : null;
 }
 
 const near = (a: number | undefined, b: number | undefined) =>
@@ -178,6 +174,9 @@ const STEP_LABELS = ['Sleep Pattern', '', 'Partner Bed', 'Frequency', 'Prior Sol
 /** Short question name shown next to its Q tag; the full wording goes in a title attribute. */
 export const stepLabel = (stepIndex: number, branchKey: string | null) =>
   (stepIndex === 1 ? BRANCH_LABELS[branchKey ?? ''] ?? branchKey : STEP_LABELS[stepIndex]) || '';
+
+export const questionName = (step: { step_index: number; branch_key: string; title: string }) =>
+  `Q${step.step_index + 1} · ${stepLabel(step.step_index, step.branch_key) || step.title}`;
 
 /* ── Plain wording, shared by every tab. Exact statistics live in each card's Details. ── */
 

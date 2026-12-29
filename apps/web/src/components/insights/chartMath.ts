@@ -88,6 +88,13 @@ export function buildAxis(values: readonly number[], unit: AxisUnit, cap?: numbe
   };
 }
 
+/** Percent axis between two multiples of 25, for lines that all sit far above zero. Both ends get a gridline. */
+export function buildWindow(lo: number, hi: number) {
+  const step = [5, 10, 25].find((s) => (hi - lo) / s <= 5) ?? 25;
+  const ticks = Array.from({ length: (hi - lo) / step + 1 }, (_, i) => lo + i * step);
+  return { ticks, step, yAt: (v: number, y: number, height: number) => y + (1 - (v - lo) / (hi - lo)) * height };
+}
+
 const SCALES = [[1e12, 'T'], [1e9, 'B'], [1e6, 'M'], [1e3, 'K']] as const;
 
 /** Exact tick text: a tick never rounds to a number its gridline is not on. */

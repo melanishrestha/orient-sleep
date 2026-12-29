@@ -15,6 +15,7 @@ import {
   missingPeople,
   needMore,
   onboardingFindings,
+  questionName,
   stepLabel,
   TOO_EARLY,
   topPaidAd,
@@ -122,9 +123,6 @@ export function asRows(chart: ChartSpec, channels: AdAttributionRow[]): ChartSpe
   };
 }
 
-const questionName = (step: { step_index: number; branch_key: string; title: string }) =>
-  `Q${step.step_index + 1} · ${stepLabel(step.step_index, step.branch_key) || step.title}`;
-
 function quizTimeChart(rep: TeamReport): ChartSpec | null {
   const timed = rep.funnel_dropoff.steps.filter((s) => s.median_latency_ms > 0);
   const { slow } = onboardingFindings(rep);
@@ -152,7 +150,7 @@ export function dropoffRows(rep: TeamReport): RankedRow[] {
       value: ready ? s.dropped : 0,
       text: ready ? undefined : '',
       note: ready ? fmtPct(s.dropoff_rate) : `${missingPeople([resolved])}+ more needed`,
-      hot: ready && s.step_index === worst?.index,
+      hot: ready && s.step_index === worst?.step_index && s.branch_key === worst.branch_key,
     };
   });
 }
@@ -185,7 +183,7 @@ export function quizCurve(rep: TeamReport): ChartSpec | null {
     kind: 'line', title: 'Quiz Retention', unit: '%', max: 100, tickGap: 32,
     format: (value) => fmtPct(value / 100),
     points: [{ label: 'Start', n: starters }, ...questions.map((q) => q.point)],
-    mark: worst ? { index: questions.findIndex((q) => q.index === worst.index) + 1, text: `Biggest drop: ${fmtInt(worst.dropped)} lost` } : undefined,
+    mark: worst ? { index: questions.findIndex((q) => q.index === worst.step_index) + 1, text: `Biggest drop: ${worst.step_index === 1 ? `${stepLabel(1, worst.branch_key)}, ` : ''}${fmtInt(worst.dropped)} lost` } : undefined,
     series: [{
       id: 'kept', label: 'Still in', color: '#3b82f6',
       values: [100, ...questions.map((q) => Math.min(100, (100 * q.answered) / starters))],
