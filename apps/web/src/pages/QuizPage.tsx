@@ -33,6 +33,7 @@ const STORAGE_KEYS = {
   attemptId: 'orient_sleep_attempt_id',
   attribution: 'orient_sleep_attribution',
   answers: 'orient_sleep_answers',
+  pendingSteps: 'orient_sleep_pending_steps',
   branchKey: 'orient_sleep_branch_key',
   step: 'orient_sleep_step',
   brief: 'orient_sleep_brief',
@@ -42,6 +43,8 @@ const STORAGE_KEYS = {
 const DEFAULT_TOTAL_STEPS = 7;
 const HIT_CONFIRM_MS = 160;
 const RETARGET_CONFIRM_MS = 120;
+const DOUBLE_TAP_MS = 350;
+const ANSWER_TIMEOUT_MS = 8000;
 
 const TRANSITION_LINES = [
   'Reading your 7 answers…',
@@ -105,6 +108,14 @@ function loadStoredAnswers(): Record<number, number> {
     return normalizeAnswersMap(JSON.parse(raw)) ?? {};
   } catch {
     return {};
+  }
+}
+
+function savePendingSteps(steps: Set<number>) {
+  if (steps.size) {
+    sessionStorage.setItem(STORAGE_KEYS.pendingSteps, [...steps].join(','));
+  } else {
+    sessionStorage.removeItem(STORAGE_KEYS.pendingSteps);
   }
 }
 
@@ -262,6 +273,8 @@ export function QuizPage() {
   const answerQueueRef = useRef<Promise<void>>(Promise.resolve());
   const unsyncedStepsRef = useRef<Set<number>>(new Set());
   const answerLatenciesRef = useRef<Record<number, number>>({});
+  const lastTapRef = useRef<{ step: number; option: number; time: number } | null>(null);
+  const answerTimedOutRef = useRef(false);
   const resultInFlightRef = useRef<boolean>(false);
   const confirmTimerRef = useRef<number | null>(null);
   const confirmingStepRef = useRef<number | null>(null);
@@ -332,6 +345,12 @@ export function QuizPage() {
       if (Object.keys(answersRef.current).length === 0) {
         sessionStorage.removeItem(STORAGE_KEYS.answers);
         sessionStorage.removeItem(STORAGE_KEYS.branchKey);
+        sessionStorage.removeItem(STORAGE_KEYS.pendingSteps);
+      } else {
+        const pending = sessionStorage.getItem(STORAGE_KEYS.pendingSteps);
+        for (const step of pending?.split(',').map(Number) ?? []) {
+          if (answersRef.current[step] !== undefined) unsyncedStepsRef.current.add(step);
+        }
       }
       try {
         if (hasCachedSchema) {
@@ -395,6 +414,13 @@ export function QuizPage() {
     );
   }, [schema, stepIndex, answers]);
 
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (navDirection === 'back' || stepIndex > 0) {
+      titleRef.current?.focus({ preventScroll: true });
+    }
+  }, [stepIndex, navDirection]);
+
   const postAnswer = useCallback(
     async (
       activeAttempt: string,
@@ -403,6 +429,7 @@ export function QuizPage() {
       latencyMs: number
     ): Promise<PostAnswerOutcome> => {
       const res = await fetch('/api/quiz/answer', {
+        signal: AbortSignal.timeout(ANSWER_TIMEOUT_MS),
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -413,14 +440,13 @@ export function QuizPage() {
         }),
       });
 
-      if (res.status === 409) {
-        // Attempt is already locked after an offer claim; stop retrying answer mutations
-        unsyncedStepsRef.current.clear();
-        return 'locked';
-      }
-
       if (!res.ok) {
         const errBody = await readErrorPayload(res);
+        if (res.status === 409 && errBody.message.includes('locked')) {
+          unsyncedStepsRef.current.clear();
+          savePendingSteps(unsyncedStepsRef.current);
+          return 'locked';
+        }
         throw new Error(
           errBody.message ||
             `Answer save failed for step ${committedStep + 1} (${res.status})`
@@ -430,6 +456,7 @@ export function QuizPage() {
       // Only mark synced if the user has not superseded this step with a newer choice
       if (answersRef.current[committedStep] === committedOption) {
         unsyncedStepsRef.current.delete(committedStep);
+        savePendingSteps(unsyncedStepsRef.current);
       }
       return 'synced';
     },
@@ -470,6 +497,7 @@ export function QuizPage() {
             }
           }
 
+          savePendingSteps(unsyncedStepsRef.current);
           for (let step = 0; step < totalSteps; step += 1) {
             if (!stepsToFlush.has(step)) continue;
             const optionIndex = answersRef.current[step];
@@ -609,7 +637,7 @@ export function QuizPage() {
       answerQueueRef.current = answerQueueRef.current
         .catch(() => undefined)
         .then(async () => {
-          if (answersRef.current[committedStep] !== committedOption) {
+          if (answerTimedOutRef.current || answersRef.current[committedStep] !== committedOption) {
             return;
           }
 
@@ -646,7 +674,10 @@ export function QuizPage() {
               committedOption,
               latencyMs
             );
-          } catch {
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'TimeoutError') {
+              answerTimedOutRef.current = true;
+            }
             // Keep step tracked in unsyncedStepsRef; flushed in ascending order
             // before POST /api/quiz/result (and on Retry).
             unsyncedStepsRef.current.add(committedStep);
@@ -679,8 +710,16 @@ export function QuizPage() {
   }, [analyzing, navigate, stepIndex]);
 
   const handleSelectOption = useCallback(
-    (optionIndex: number) => {
+    (optionIndex: number, pointer = false) => {
       if (analyzing || resultInFlightRef.current || !schema || !currentQuestion) return;
+
+      const lastTap = lastTapRef.current;
+      const now = performance.now();
+      if (
+        pointer && lastTap && lastTap.step + 1 === stepIndex &&
+        lastTap.option === optionIndex && now - lastTap.time < DOUBLE_TAP_MS
+      ) return;
+      lastTapRef.current = pointer ? { step: stepIndex, option: optionIndex, time: now } : null;
 
       // Guard 1: absorb rapid accidental double-taps on the exact same option during the 160ms beat
       if (
@@ -716,6 +755,10 @@ export function QuizPage() {
         [stepIndex]: optionIndex,
       };
 
+      if (prevAnswers[stepIndex] !== optionIndex) {
+        sessionStorage.removeItem(STORAGE_KEYS.brief);
+      }
+
       // If Q1 changed, reset Q2 since its adaptive branch changed
       if (stepIndex === 0 && prevAnswers[0] !== optionIndex) {
         delete nextAnswers[1];
@@ -725,6 +768,7 @@ export function QuizPage() {
 
       answersRef.current = nextAnswers;
       unsyncedStepsRef.current.add(stepIndex);
+      savePendingSteps(unsyncedStepsRef.current);
       setAnswers(nextAnswers);
       sessionStorage.setItem(STORAGE_KEYS.answers, JSON.stringify(nextAnswers));
       if (stepIndex === 0) {
@@ -892,9 +936,8 @@ export function QuizPage() {
   }
 
   const totalSteps = schema?.total_steps ?? DEFAULT_TOTAL_STEPS;
-  const progressPct = Math.max(
-    14,
-    Math.min(100, Math.round(((stepIndex + (isConfirming ? 1 : 0.45)) / totalSteps) * 100))
+  const progressPct = Math.round(
+    ((stepIndex + (isConfirming ? 1 : 0.45)) / totalSteps) * 100
   );
   const stepCounter = `${String(stepIndex + 1).padStart(2, '0')} / ${String(
     totalSteps
@@ -1003,7 +1046,7 @@ export function QuizPage() {
               <p className="os-eyebrow">{currentQuestion.eyebrow}</p>
             )}
 
-            <h1 className="os-question-title">{currentQuestion.title}</h1>
+            <h1 ref={titleRef} tabIndex={-1} className="os-question-title">{currentQuestion.title}</h1>
             {currentQuestion.subtitle && (
               <p className="os-question-subtitle">{currentQuestion.subtitle}</p>
             )}
@@ -1023,7 +1066,7 @@ export function QuizPage() {
                     className={`os-option-card ${isSelected ? 'is-selected' : ''} ${
                       isActiveConfirm ? 'is-confirming' : ''
                     }`.trim()}
-                    onClick={() => handleSelectOption(option.index)}
+                    onClick={(event) => handleSelectOption(option.index, event.detail > 0)}
                   >
                     <span className="os-option-key" aria-hidden="true">
                       {isActiveConfirm ? '✓' : String(idx + 1)}
