@@ -1,14 +1,161 @@
+/* Receipt and unsubscribe */
+
+/* Short messages sit in the middle of the screen, a little above centre */
+.os-calm {
+  flex: 1;
+  justify-content: center;
+  max-width: 480px;
+  padding-bottom: 14vh;
+}
+
+.os-calm .os-surface-card,
+.os-receipt .os-surface-card {
+  gap: 20px;
+  padding: 24px;
+}
+
+.os-surface-card h1[tabindex='-1'] {
+  text-wrap: balance;
+  outline: none;
+}
+
+.os-message {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.os-message p {
+  margin: 0;
+  font-size: 14.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.os-message p.mono {
+  font-size: 13px;
+}
+
 .os-actions-stack {
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
-.os-receipt .os-btn-ghost {
+.os-actions-stack .os-btn-ghost {
   min-height: 44px;
   justify-content: center;
 }
 
-.os-receipt .os-receipt-check {
+.os-surface-card:has(> .os-actions-stack > .os-btn-ghost:last-child) {
+  padding-bottom: 12px;
+}
+
+/* One segment per payment check */
+.os-wait {
+  display: flex;
+  gap: 6px;
+}
+
+.os-wait span {
+  flex: 1;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--glass-line);
+  transition: background 0.4s ease;
+}
+
+.os-wait .is-on {
+  background: var(--report-blue);
+}
+
+/* ── Paid receipt ──────────────────────────────────────────────────────────── */
+
+.os-receipt .os-container-brief {
+  max-width: 480px;
+}
+
+
+.os-receipt-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.os-receipt-check {
   flex-shrink: 0;
+}
+
+.os-receipt-total {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.os-receipt-net {
+  font-size: 40px;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.04em;
+}
+
+.os-receipt-total s {
+  font-size: 14px;
+  color: var(--ink-muted);
+}
+
+.os-receipt-note {
+  flex-basis: 100%;
+  font-size: 13.5px;
+  color: var(--ink-secondary);
+}
+
+.os-receipt-facts {
+  margin: 0;
+  border-top: 1px solid var(--glass-line);
+}
+
+.os-receipt-facts > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--glass-line);
+  font-size: 14px;
+}
+
+.os-receipt-facts dt {
+  flex-shrink: 0;
+  color: var(--ink-secondary);
+}
+
+.os-receipt-facts dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.os-receipt-facts dd.mono {
+  font-size: 13px;
+}
+
+.os-receipt-facts dd.os-receipt-id {
+  font-size: 11px;
+}
+
+.os-receipt .is-shared {
+  border-color: transparent;
+  background: var(--status-green-bg);
+  color: var(--status-green-ink);
+  box-shadow: none;
+}
+
+@media (max-width: 520px) {
+  .os-calm .os-surface-card,
+  .os-receipt .os-surface-card {
+    padding: 20px;
+  }
 }
