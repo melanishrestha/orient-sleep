@@ -9,7 +9,7 @@ use crate::analysis::{
     RecordExposure, RecordOffer, RecordOrder, RecordVisit, DROP_IDLE_MS, SEVEN_DAYS_MS,
 };
 use crate::{benjamini_hochberg, erfc_approx, wilson_95};
-use causal_engine::binary_entropy_bits;
+use causal_engine::{binary_entropy_bits, stable_order, stable_sort};
 use orion_core::{
     all_branch_keys, branch_key_for_q1, q1_question, q2_for_branch, question_for_step,
     QuizQuestion, TOTAL_QUIZ_STEPS,
@@ -455,9 +455,7 @@ fn share((count, n): Tally) -> Share {
 /// Positions `0..n` in the given order, ties by position. The one sort every ranking here uses,
 /// which keeps the WASM binary small.
 fn order(n: usize, cmp: &dyn Fn(usize, usize) -> Ordering) -> Vec<usize> {
-    let mut out: Vec<usize> = (0..n).collect();
-    out.sort_unstable_by(|&a, &b| cmp(a, b).then(a.cmp(&b)));
-    out
+    stable_order(n, cmp)
 }
 
 /// Linear-interpolated percentile of sorted values.
@@ -470,7 +468,7 @@ fn percentile(sorted: &[i64], p: f64) -> Option<i64> {
 }
 
 fn spread(mut values: Vec<i64>) -> Spread {
-    values.sort_unstable();
+    stable_sort(&mut values, &|a, b| a.cmp(b));
     let n = values.len();
     let status = Status::from_n(n, MIN_GROUP);
     let pick = |p: f64| percentile(&values, p).filter(|_| status.is_ready());
@@ -1105,7 +1103,7 @@ fn compute_pace(journeys: &[Journey<'_>]) -> Pace {
         .filter_map(|j| Some((j.quiz_ms()?, j)))
         .collect();
     let mut sorted: Vec<i64> = timed.iter().map(|t| t.0).collect();
-    sorted.sort_unstable();
+    stable_sort(&mut sorted, &|a, b| a.cmp(b));
     let n = sorted.len();
     let min_n = 3 * MIN_GROUP;
     let status = Status::from_n(n, min_n);
@@ -1285,7 +1283,7 @@ fn compute_question_value(
     }
 
     let mut times: Vec<i64> = rows.iter().filter_map(|r| r.median_ms).collect();
-    times.sort_unstable();
+    stable_sort(&mut times, &|a, b| a.cmp(b));
     let typical_ms = percentile(&times, 0.5).unwrap_or(0) as f64;
     let leaves: Vec<f64> = rows.iter().filter_map(|r| r.left_here.rate).collect();
     let typical_leave = order(leaves.len(), &|a, b| leaves[a].total_cmp(&leaves[b]))
