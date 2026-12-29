@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { FormEvent } from 'react';
+import type { FormEvent, MouseEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { trackOnboardingEvent } from '../api/track';
 import type { OfferSummary, QuizResultResponse, SleepBrief } from '../api/types';
@@ -67,6 +67,7 @@ const STORAGE_KEYS = {
   branchKey: 'orient_sleep_branch_key',
   email: 'orient_sleep_email',
   offer: 'orient_sleep_offer',
+  step: 'orient_sleep_step',
 };
 
 function loadStoredBrief(
@@ -117,17 +118,31 @@ function loadStoredBranchKey(): string | null {
   }
 }
 
-function hasStoredOffer(): boolean {
+// 'unsent' keeps the form open: claiming again with the same email retries the send.
+function loadOfferState(): 'none' | 'ready' | 'unsent' {
   try {
     const raw = sessionStorage.getItem(STORAGE_KEYS.offer);
-    if (!raw) return false;
-    const parsed = JSON.parse(raw) as { code?: unknown } | null;
-    return Boolean(
-      parsed && typeof parsed.code === 'string' && parsed.code.trim().length > 0
-    );
+    const parsed = raw ? (JSON.parse(raw) as Partial<StoredOffer> | null) : null;
+    if (typeof parsed?.code !== 'string' || !parsed.code.trim()) return 'none';
+    return parsed.email_status === 'failed' ? 'unsent' : 'ready';
   } catch {
-    return false;
+    return 'none';
   }
+}
+
+// Same rules as the server's canonical_email, so the tick never vouches for a rejected address.
+function isMailable(email: string): boolean {
+  const [local = '', domain = '', ...rest] = email.split('@');
+  const labels = domain.split('.');
+  return (
+    rest.length === 0 &&
+    email.length <= 254 &&
+    /^[^\s<>"',\\]+$/.test(local) &&
+    !/^\.|\.\.|\.$/.test(local) &&
+    labels.length > 1 &&
+    labels.every((label) => /^[a-z0-9\u0080-\uffff-]+$/i.test(label) && !/^-|-$/.test(label)) &&
+    !/^\d+$/.test(labels[labels.length - 1] ?? '')
+  );
 }
 
 function extractOfferFromResponse(
@@ -298,10 +313,12 @@ export function ResultPage() {
   const [answers, setAnswers] = useState(loadStoredAnswers);
   const [brief, setBrief] = useState(() => loadStoredBrief(attemptId, answers));
   const [branchKey, setBranchKey] = useState<string | null>(loadStoredBranchKey);
-  const [hasClaimedOffer, setHasClaimedOffer] = useState<boolean>(hasStoredOffer);
+  const [offerState] = useState(loadOfferState);
   const [recovery, setRecovery] = useState<'loading' | 'required' | 'error'>(
     attemptId ? 'loading' : 'required'
   );
+
+  const quizStarted = Boolean(attemptId) && Number(sessionStorage.getItem(STORAGE_KEYS.step)) > 0;
 
   const [email, setEmail] = useState<string>(
     () => sessionStorage.getItem(STORAGE_KEYS.email) ?? ''
@@ -311,9 +328,10 @@ export function ResultPage() {
     () => sessionStorage.getItem(reminderKey) !== 'false'
   );
   const [website, setWebsite] = useState<string>('');
-  const verification = useTurnstile(Boolean(brief));
+  const verification = useTurnstile(Boolean(brief) && offerState !== 'ready');
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [claimError, setClaimError] = useState<string | null>(null);
+  const emailRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (brief || !attemptId || recovery !== 'loading') return;
@@ -323,6 +341,7 @@ export function ResultPage() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ attempt_id: attemptId }),
+      signal: AbortSignal.timeout(30_000),
     })
       .then(async (res) => {
         if (res.status === 400 || res.status === 404) {
@@ -385,7 +404,16 @@ export function ResultPage() {
   }, [answers, attemptId, brief, recovery]);
 
   const trimmedEmail = email.trim();
-  const isEmailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail);
+  const isEmailValid = isMailable(trimmedEmail);
+
+  function jumpToClaim(e: MouseEvent<HTMLAnchorElement>) {
+    e.preventDefault();
+    const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    emailRef.current?.focus({ preventScroll: true });
+    document
+      .getElementById('claim-gate')
+      ?.scrollIntoView({ behavior: calm ? 'auto' : 'smooth' });
+  }
 
   async function handleClaimOffer(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -393,18 +421,19 @@ export function ResultPage() {
 
     if (trimmedEmail !== email) setEmail(trimmedEmail);
     if (!isEmailValid) {
-      setClaimError('Please enter a valid email address to receive your code.');
+      setClaimError('Enter a valid email.');
+      emailRef.current?.focus();
       return;
     }
 
     if (!attemptId) {
-      setClaimError('Your sleep quiz session expired. Please complete the sleep quiz again.');
+      setClaimError('Your session expired. Take the quiz again.');
       return;
     }
 
     setSubmitting(true);
     setClaimError(null);
-    let failureMessage = 'Could not unlock your discount right now.';
+    let failureMessage = 'Could not send your code. Try again.';
 
     try {
       const res = await fetch('/api/offer/claim', {
@@ -417,6 +446,7 @@ export function ResultPage() {
           website,
           ...(verification.siteKey ? { 'cf-turnstile-response': verification.token } : {}),
         }),
+        signal: AbortSignal.timeout(30_000),
       });
 
       const data = await res.json().catch(() => null);
@@ -435,7 +465,6 @@ export function ResultPage() {
 
       sessionStorage.setItem(STORAGE_KEYS.email, trimmedEmail);
       sessionStorage.setItem(STORAGE_KEYS.offer, JSON.stringify(storedOffer));
-      setHasClaimedOffer(true);
 
       window.scrollTo(0, 0);
       navigate('/offer');
@@ -447,8 +476,13 @@ export function ResultPage() {
     }
   }
 
+  // The label above the headline already says "non-diagnostic"
+  const verdict = (brief?.pattern_summary ?? '')
+    .replace(/^non-diagnostic:\s*/i, '')
+    .replace(/^./, (first) => first.toUpperCase());
+
   return (
-    <div className="os-page">
+    <div className="os-page os-result-page">
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
           <Link to="/" className="os-brand-mark">
@@ -457,11 +491,11 @@ export function ResultPage() {
             <span className="os-brand-sep" aria-hidden="true"> · </span>
             <span className="os-brand-sub">Sleep Summary</span>
           </Link>
-          {hasClaimedOffer ? (
+          {offerState !== 'none' ? (
             <Link to="/offer" className="os-team-link">
               View Code →
             </Link>
-          ) : (
+          ) : brief && (
             <Link to="/quiz?review=1" className="os-team-link">
               Review Quiz
             </Link>
@@ -471,16 +505,14 @@ export function ResultPage() {
 
       <main className="os-container-brief">
         {!brief && recovery === 'loading' && (
-          <div className="os-surface-card" style={{ textAlign: 'center' }}>
-            <p className="os-eyebrow">LOADING SUMMARY…</p>
+          <div className="os-surface-card os-result-loading" role="status" aria-label="Loading your summary">
+            <span /><span /><span /><span />
           </div>
         )}
 
         {!brief && recovery === 'error' && (
           <div className="os-surface-card">
-            <div className="os-banner os-banner-error" role="alert">
-              Unable to recover your sleep profile.
-            </div>
+            <h1 className="os-serif-md" role="alert">Could not load your summary.</h1>
             <button type="button" className="os-btn-primary" onClick={() => setRecovery('loading')}>
               Try Again
             </button>
@@ -489,12 +521,11 @@ export function ResultPage() {
 
         {!brief && recovery === 'required' && (
           <div className="os-surface-card">
-            <p className="os-eyebrow">QUIZ REQUIRED</p>
             <h1 className="os-serif-md">
-              Take the 45-second quiz first.
+              {quizStarted ? 'Finish the quiz first.' : 'Take the 45-second quiz first.'}
             </h1>
             <Link to="/quiz" className="os-btn-primary">
-              Start Quiz →
+              {quizStarted ? 'Continue Quiz →' : 'Start Quiz →'}
             </Link>
           </div>
         )}
@@ -504,7 +535,7 @@ export function ResultPage() {
             <article className="rp-sheet">
               <div className="rp-top-bar">
                 <span className="rp-eyebrow">
-                  SLEEP PROFILE · NON-DIAGNOSTIC
+                  NON-DIAGNOSTIC
                 </span>
                 <span
                   className={`rp-ai-pill ${
@@ -520,14 +551,16 @@ export function ResultPage() {
 
               <div className="rp-head">
                 <h1 className="rp-title">{brief.headline}</h1>
-                <p className="rp-verdict">{brief.pattern_summary}</p>
-                <a
-                  href="#claim-gate"
-                  className="rp-jump-cta"
-                  style={{ marginTop: 4 }}
-                >
-                  Get $25 kit code ↓
-                </a>
+                <p className="rp-verdict">{verdict}</p>
+                {offerState === 'ready' ? (
+                  <Link to="/offer" className="os-btn-primary os-result-cta">
+                    View My Code →
+                  </Link>
+                ) : (
+                  <a href="#claim-gate" className="os-btn-primary os-result-cta" onClick={jumpToClaim}>
+                    Get $25 kit code ↓
+                  </a>
+                )}
               </div>
 
               <PersonalSleepProfileChart
@@ -573,17 +606,14 @@ export function ResultPage() {
               </details>
             </article>
 
-            <section
+            {offerState !== 'ready' && <section
               id="claim-gate"
               className="os-surface-card"
               aria-labelledby="unlock-heading"
             >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <p className="os-eyebrow">SINGLE-USE CODE · $25 KIT</p>
-                <h2 id="unlock-heading" className="os-serif-md">
-                  Get your $25 kit code
-                </h2>
-              </div>
+              <h2 id="unlock-heading" className="os-serif-md">
+                Get your $25 kit code
+              </h2>
 
               <form
                 onSubmit={handleClaimOffer}
@@ -596,6 +626,7 @@ export function ResultPage() {
                   </label>
                   <div className="os-input-wrap">
                     <input
+                      ref={emailRef}
                       id="os-claim-email"
                       type="email"
                       inputMode="email"
@@ -612,16 +643,20 @@ export function ResultPage() {
                       }}
                       onBlur={() => setEmail((v) => v.trim())}
                       required
+                      aria-invalid={Boolean(claimError) && !isEmailValid}
+                      aria-describedby={claimError ? 'os-claim-error' : undefined}
                     />
-                    {isEmailValid && (
-                      <span
-                        className="os-input-valid-badge"
-                        aria-label="Valid email address"
-                      >
+                    {isEmailValid && !claimError && (
+                      <span className="os-input-valid-badge" aria-hidden="true">
                         ✓
                       </span>
                     )}
                   </div>
+                  {claimError && (
+                    <div id="os-claim-error" className="os-banner os-banner-error" role="alert">
+                      {claimError}
+                    </div>
+                  )}
                 </div>
 
                 <label className="os-checkbox-row">
@@ -634,15 +669,9 @@ export function ResultPage() {
                     }}
                   />
                   <span>
-                    1 reminder in 48h if unused · 1-click opt-out
+                    Remind me once if unused after 48 hours
                   </span>
                 </label>
-
-                {claimError && (
-                  <div className="os-banner os-banner-error" role="alert">
-                    {claimError}
-                  </div>
-                )}
 
                 <input
                   type="text"
@@ -677,12 +706,13 @@ export function ResultPage() {
                 <button
                   type="submit"
                   className="os-btn-primary"
-                  disabled={submitting || !verification.ready}
+                  disabled={!verification.ready}
+                  aria-disabled={submitting}
                 >
                   {submitting ? 'Sending your code…' : 'Email My Code →'}
                 </button>
               </form>
-            </section>
+            </section>}
 
             <PartnerShareBar profileKey={brief.curve_profile} />
           </>
