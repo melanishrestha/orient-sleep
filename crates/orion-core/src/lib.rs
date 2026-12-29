@@ -1,0 +1,1168 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+
+pub const QUIZ_VERSION: &str = "v2-orion-7q";
+pub const TEST_PRICE_CENTS: i64 = 2500;
+pub const ESTIMATED_COGS_CENTS: i64 = 1100;
+pub const DISCOUNT_TIERS_CENTS: [i64; 3] = [300, 600, 1000];
+pub const MIN_FINAL_PRICE_CENTS: i64 = 1500;
+pub const MIN_NET_MARGIN_CENTS: i64 = 400;
+pub const VALID_CURVE_PROFILES: [&str; 4] =
+    ["heat_spike", "rem_3am", "delayed_onset", "flat_recovery"];
+pub const RANDOM_HOLDOUT_PROB: f64 = 0.30;
+pub const BANDIT_EXPLORE_FLOOR: f64 = 0.10;
+pub const TOTAL_QUIZ_STEPS: usize = 7;
+
+/// Margin-floor predicate (`0 <= discount`, `final_price >= 1500`, `net_margin >= 400`).
+/// Distinct from the discrete checkout tier allowlist `DISCOUNT_TIERS_CENTS = [300, 600, 1000]`.
+pub fn is_valid_discount_tier(discount_cents: i64) -> bool {
+    if discount_cents < 0 {
+        return false;
+    }
+    let final_price_cents = TEST_PRICE_CENTS.saturating_sub(discount_cents);
+    let net_margin_cents = final_price_cents.saturating_sub(ESTIMATED_COGS_CENTS);
+    final_price_cents >= MIN_FINAL_PRICE_CENTS && net_margin_cents >= MIN_NET_MARGIN_CENTS
+}
+
+/// Returns `true` iff `profile` is one of the canonical thermal curve profiles.
+pub fn is_valid_curve_profile(profile: &str) -> bool {
+    VALID_CURVE_PROFILES.contains(&profile)
+}
+
+// ---------------------------------------------------------------------------
+// Explicit Finite State Machines & Checked Transitions
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateTransitionError {
+    pub machine: &'static str,
+    pub from: &'static str,
+    pub event: &'static str,
+}
+
+impl fmt::Display for StateTransitionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "illegal {} transition from '{}' on event '{}'",
+            self.machine, self.from, self.event
+        )
+    }
+}
+
+impl std::error::Error for StateTransitionError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptState {
+    Started,
+    InProgress,
+    Completed,
+    ResultGenerated,
+    OfferClaimed,
+    Abandoned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttemptEvent {
+    AnswerRecorded { completed: bool },
+    BriefGenerated,
+    OfferClaimed,
+    IdleTimedOut,
+}
+
+impl AttemptEvent {
+    pub const ALL: [AttemptEvent; 5] = [
+        AttemptEvent::AnswerRecorded { completed: false },
+        AttemptEvent::AnswerRecorded { completed: true },
+        AttemptEvent::BriefGenerated,
+        AttemptEvent::OfferClaimed,
+        AttemptEvent::IdleTimedOut,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AttemptEvent::AnswerRecorded { completed: false } => "answer_recorded_partial",
+            AttemptEvent::AnswerRecorded { completed: true } => "answer_recorded_complete",
+            AttemptEvent::BriefGenerated => "brief_generated",
+            AttemptEvent::OfferClaimed => "offer_claimed",
+            AttemptEvent::IdleTimedOut => "idle_timed_out",
+        }
+    }
+}
+
+impl AttemptState {
+    pub const ALL: [AttemptState; 6] = [
+        AttemptState::Started,
+        AttemptState::InProgress,
+        AttemptState::Completed,
+        AttemptState::ResultGenerated,
+        AttemptState::OfferClaimed,
+        AttemptState::Abandoned,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AttemptState::Started => "started",
+            AttemptState::InProgress => "in_progress",
+            AttemptState::Completed => "completed",
+            AttemptState::ResultGenerated => "result_generated",
+            AttemptState::OfferClaimed => "offer_claimed",
+            AttemptState::Abandoned => "abandoned",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, AttemptState::OfferClaimed)
+    }
+
+    /// Total checked transition function for quiz attempts.
+    /// Rejects regressions from `OfferClaimed`, skipping steps to claim, and idling completed attempts.
+    pub fn transition(self, event: AttemptEvent) -> Result<AttemptState, StateTransitionError> {
+        let next = match (self, event) {
+            (AttemptState::Started, AttemptEvent::AnswerRecorded { completed: false })
+            | (AttemptState::InProgress, AttemptEvent::AnswerRecorded { completed: false })
+            | (AttemptState::Abandoned, AttemptEvent::AnswerRecorded { completed: false }) => {
+                Some(AttemptState::InProgress)
+            }
+            (AttemptState::Started, AttemptEvent::AnswerRecorded { completed: true })
+            | (AttemptState::InProgress, AttemptEvent::AnswerRecorded { completed: true })
+            | (AttemptState::Abandoned, AttemptEvent::AnswerRecorded { completed: true })
+            | (AttemptState::Completed, AttemptEvent::AnswerRecorded { completed: true }) => {
+                Some(AttemptState::Completed)
+            }
+            (AttemptState::Started, AttemptEvent::IdleTimedOut)
+            | (AttemptState::InProgress, AttemptEvent::IdleTimedOut) => {
+                Some(AttemptState::Abandoned)
+            }
+            (AttemptState::Completed, AttemptEvent::BriefGenerated)
+            | (AttemptState::ResultGenerated, AttemptEvent::BriefGenerated) => {
+                Some(AttemptState::ResultGenerated)
+            }
+            (AttemptState::Completed, AttemptEvent::OfferClaimed)
+            | (AttemptState::ResultGenerated, AttemptEvent::OfferClaimed)
+            | (AttemptState::OfferClaimed, AttemptEvent::OfferClaimed) => {
+                Some(AttemptState::OfferClaimed)
+            }
+            // Cached Sleep Brief remains readable after offer claim without leaving terminal state.
+            (AttemptState::OfferClaimed, AttemptEvent::BriefGenerated) => {
+                Some(AttemptState::OfferClaimed)
+            }
+            _ => None,
+        };
+        next.ok_or(StateTransitionError {
+            machine: "AttemptState",
+            from: self.as_str(),
+            event: event.as_str(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OfferState {
+    Active,
+    CodeApplied,
+    PaymentDeclined,
+    Redeemed,
+    Expired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OfferEvent {
+    ApplyCode,
+    PaymentDeclined,
+    Redeem,
+    Expire,
+}
+
+impl OfferEvent {
+    pub const ALL: [OfferEvent; 4] = [
+        OfferEvent::ApplyCode,
+        OfferEvent::PaymentDeclined,
+        OfferEvent::Redeem,
+        OfferEvent::Expire,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OfferEvent::ApplyCode => "apply_code",
+            OfferEvent::PaymentDeclined => "payment_declined",
+            OfferEvent::Redeem => "redeem",
+            OfferEvent::Expire => "expire",
+        }
+    }
+}
+
+impl OfferState {
+    pub const ALL: [OfferState; 5] = [
+        OfferState::Active,
+        OfferState::CodeApplied,
+        OfferState::PaymentDeclined,
+        OfferState::Redeemed,
+        OfferState::Expired,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OfferState::Active => "active",
+            OfferState::CodeApplied => "code_applied",
+            OfferState::PaymentDeclined => "payment_declined",
+            OfferState::Redeemed => "redeemed",
+            OfferState::Expired => "expired",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, OfferState::Redeemed | OfferState::Expired)
+    }
+
+    pub fn can_redeem(self) -> bool {
+        matches!(
+            self,
+            OfferState::Active | OfferState::CodeApplied | OfferState::PaymentDeclined
+        )
+    }
+
+    /// Total checked transition function for single-use offer codes.
+    /// Declined payments preserve redeemability; `Redeemed` and `Expired` are strictly terminal.
+    pub fn transition(self, event: OfferEvent) -> Result<OfferState, StateTransitionError> {
+        let next = match (self, event) {
+            (OfferState::Active, OfferEvent::ApplyCode)
+            | (OfferState::CodeApplied, OfferEvent::ApplyCode)
+            | (OfferState::PaymentDeclined, OfferEvent::ApplyCode) => Some(OfferState::CodeApplied),
+            (OfferState::Active, OfferEvent::PaymentDeclined)
+            | (OfferState::CodeApplied, OfferEvent::PaymentDeclined)
+            | (OfferState::PaymentDeclined, OfferEvent::PaymentDeclined) => {
+                Some(OfferState::PaymentDeclined)
+            }
+            (OfferState::Active, OfferEvent::Redeem)
+            | (OfferState::CodeApplied, OfferEvent::Redeem)
+            | (OfferState::PaymentDeclined, OfferEvent::Redeem) => Some(OfferState::Redeemed),
+            (OfferState::Active, OfferEvent::Expire)
+            | (OfferState::CodeApplied, OfferEvent::Expire)
+            | (OfferState::PaymentDeclined, OfferEvent::Expire) => Some(OfferState::Expired),
+            (OfferState::Redeemed, _) | (OfferState::Expired, _) => None,
+        };
+        next.ok_or(StateTransitionError {
+            machine: "OfferState",
+            from: self.as_str(),
+            event: event.as_str(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmailJobState {
+    Queued,
+    Sent,
+    Preview,
+    Delivered,
+    Opened,
+    Clicked,
+    Reminded,
+    Failed,
+    Suppressed,
+    Unsubscribed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EmailJobEvent {
+    SendSucceeded,
+    SendPreview,
+    SendFailed,
+    Retry,
+    Deliver,
+    Open,
+    Click,
+    SendReminder,
+    Bounce,
+    Complain,
+    Unsubscribe,
+}
+
+impl EmailJobEvent {
+    pub const ALL: [EmailJobEvent; 11] = [
+        EmailJobEvent::SendSucceeded,
+        EmailJobEvent::SendPreview,
+        EmailJobEvent::SendFailed,
+        EmailJobEvent::Retry,
+        EmailJobEvent::Deliver,
+        EmailJobEvent::Open,
+        EmailJobEvent::Click,
+        EmailJobEvent::SendReminder,
+        EmailJobEvent::Bounce,
+        EmailJobEvent::Complain,
+        EmailJobEvent::Unsubscribe,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EmailJobEvent::SendSucceeded => "send_succeeded",
+            EmailJobEvent::SendPreview => "send_preview",
+            EmailJobEvent::SendFailed => "send_failed",
+            EmailJobEvent::Retry => "retry",
+            EmailJobEvent::Deliver => "deliver",
+            EmailJobEvent::Open => "open",
+            EmailJobEvent::Click => "click",
+            EmailJobEvent::SendReminder => "send_reminder",
+            EmailJobEvent::Bounce => "bounce",
+            EmailJobEvent::Complain => "complain",
+            EmailJobEvent::Unsubscribe => "unsubscribe",
+        }
+    }
+}
+
+impl EmailJobState {
+    pub const ALL: [EmailJobState; 10] = [
+        EmailJobState::Queued,
+        EmailJobState::Sent,
+        EmailJobState::Preview,
+        EmailJobState::Delivered,
+        EmailJobState::Opened,
+        EmailJobState::Clicked,
+        EmailJobState::Reminded,
+        EmailJobState::Failed,
+        EmailJobState::Suppressed,
+        EmailJobState::Unsubscribed,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EmailJobState::Queued => "queued",
+            EmailJobState::Sent => "sent",
+            EmailJobState::Preview => "preview",
+            EmailJobState::Delivered => "delivered",
+            EmailJobState::Opened => "opened",
+            EmailJobState::Clicked => "clicked",
+            EmailJobState::Reminded => "reminded",
+            EmailJobState::Failed => "failed",
+            EmailJobState::Suppressed => "suppressed",
+            EmailJobState::Unsubscribed => "unsubscribed",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            EmailJobState::Suppressed | EmailJobState::Unsubscribed
+        )
+    }
+
+    pub fn can_send_reminder(self) -> bool {
+        matches!(
+            self,
+            EmailJobState::Sent
+                | EmailJobState::Preview
+                | EmailJobState::Delivered
+                | EmailJobState::Opened
+                | EmailJobState::Clicked
+        )
+    }
+
+    /// Total checked transition function for transactional email & reminder jobs.
+    /// `Suppressed` and `Unsubscribed` are strictly terminal (never reminded or retried),
+    /// and `Reminded` rejects duplicate reminders.
+    pub fn transition(self, event: EmailJobEvent) -> Result<EmailJobState, StateTransitionError> {
+        let next = match (self, event) {
+            (EmailJobState::Queued, EmailJobEvent::SendSucceeded) => Some(EmailJobState::Sent),
+            (EmailJobState::Queued, EmailJobEvent::SendPreview) => Some(EmailJobState::Preview),
+            (EmailJobState::Queued, EmailJobEvent::SendFailed) => Some(EmailJobState::Failed),
+            (EmailJobState::Failed, EmailJobEvent::Retry) => Some(EmailJobState::Queued),
+
+            (EmailJobState::Sent, EmailJobEvent::Deliver) => Some(EmailJobState::Delivered),
+            (EmailJobState::Sent, EmailJobEvent::Open)
+            | (EmailJobState::Delivered, EmailJobEvent::Open)
+            | (EmailJobState::Opened, EmailJobEvent::Open) => Some(EmailJobState::Opened),
+            (EmailJobState::Clicked, EmailJobEvent::Open) => Some(EmailJobState::Clicked),
+
+            (EmailJobState::Sent, EmailJobEvent::Click)
+            | (EmailJobState::Delivered, EmailJobEvent::Click)
+            | (EmailJobState::Opened, EmailJobEvent::Click)
+            | (EmailJobState::Clicked, EmailJobEvent::Click) => Some(EmailJobState::Clicked),
+
+            (EmailJobState::Sent, EmailJobEvent::SendReminder)
+            | (EmailJobState::Preview, EmailJobEvent::SendReminder)
+            | (EmailJobState::Delivered, EmailJobEvent::SendReminder)
+            | (EmailJobState::Opened, EmailJobEvent::SendReminder)
+            | (EmailJobState::Clicked, EmailJobEvent::SendReminder) => {
+                Some(EmailJobState::Reminded)
+            }
+
+            // Late open/click webhooks after reminder stay in Reminded to preserve no-re-remind guard.
+            (EmailJobState::Reminded, EmailJobEvent::Open)
+            | (EmailJobState::Reminded, EmailJobEvent::Click) => Some(EmailJobState::Reminded),
+
+            (EmailJobState::Sent, EmailJobEvent::Bounce)
+            | (EmailJobState::Delivered, EmailJobEvent::Bounce)
+            | (EmailJobState::Reminded, EmailJobEvent::Bounce) => Some(EmailJobState::Failed),
+
+            (EmailJobState::Queued, EmailJobEvent::Complain)
+            | (EmailJobState::Sent, EmailJobEvent::Complain)
+            | (EmailJobState::Preview, EmailJobEvent::Complain)
+            | (EmailJobState::Delivered, EmailJobEvent::Complain)
+            | (EmailJobState::Opened, EmailJobEvent::Complain)
+            | (EmailJobState::Clicked, EmailJobEvent::Complain)
+            | (EmailJobState::Reminded, EmailJobEvent::Complain)
+            | (EmailJobState::Failed, EmailJobEvent::Complain) => Some(EmailJobState::Suppressed),
+
+            (EmailJobState::Queued, EmailJobEvent::Unsubscribe)
+            | (EmailJobState::Sent, EmailJobEvent::Unsubscribe)
+            | (EmailJobState::Preview, EmailJobEvent::Unsubscribe)
+            | (EmailJobState::Delivered, EmailJobEvent::Unsubscribe)
+            | (EmailJobState::Opened, EmailJobEvent::Unsubscribe)
+            | (EmailJobState::Clicked, EmailJobEvent::Unsubscribe)
+            | (EmailJobState::Reminded, EmailJobEvent::Unsubscribe)
+            | (EmailJobState::Failed, EmailJobEvent::Unsubscribe) => {
+                Some(EmailJobState::Unsubscribed)
+            }
+
+            (EmailJobState::Suppressed, _) | (EmailJobState::Unsubscribed, _) => None,
+            _ => None,
+        };
+        next.ok_or(StateTransitionError {
+            machine: "EmailJobState",
+            from: self.as_str(),
+            event: event.as_str(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuizOption {
+    pub index: usize,
+    pub label: String,
+    pub short_tag: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuizQuestion {
+    pub step_index: usize,
+    pub key: String,
+    pub branch_key: String,
+    pub eyebrow: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub options: Vec<QuizOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuizSchemaResponse {
+    pub quiz_version: String,
+    pub total_steps: usize,
+    pub list_price_cents: i64,
+    pub discount_tiers_cents: Vec<i64>,
+    pub q1: QuizQuestion,
+    pub q2_branches: BTreeMap<String, QuizQuestion>,
+    pub shared_questions: Vec<QuizQuestion>,
+}
+
+pub fn branch_key_for_q1(q1_answer: usize) -> &'static str {
+    match q1_answer {
+        0 => "heat_trap",
+        1 => "wake_3am",
+        2 => "sleep_onset",
+        _ => "morning_fog",
+    }
+}
+
+pub fn all_branch_keys() -> [&'static str; 4] {
+    ["heat_trap", "wake_3am", "sleep_onset", "morning_fog"]
+}
+
+pub fn question_for_step(step_index: usize, q1_answer: Option<usize>) -> Option<QuizQuestion> {
+    match step_index {
+        0 => Some(QuizQuestion {
+            step_index: 0,
+            key: "q1_disruption".into(),
+            branch_key: "core".into(),
+            eyebrow: "SLEEP PATTERN".into(),
+            title: "What is disrupting your sleep most right now?".into(),
+            subtitle: Some("Your answer selects the next follow-up question.".into()),
+            options: vec![
+                opt(0, "Waking up hot or sweating", "Waking hot"),
+                opt(1, "Waking up during the night", "Night wake-ups"),
+                opt(2, "Taking too long to fall asleep", "Slow onset"),
+                opt(
+                    3,
+                    "Waking up tired after a full night",
+                    "Unrefreshed mornings",
+                ),
+            ],
+        }),
+        1 => {
+            let b = branch_key_for_q1(q1_answer.unwrap_or(0));
+            Some(q2_for_branch(b))
+        }
+        2 => Some(QuizQuestion {
+            step_index: 2,
+            key: "q3_partner".into(),
+            branch_key: "core".into(),
+            eyebrow: "SLEEP ENVIRONMENT".into(),
+            title: "Do you share your bed with a partner?".into(),
+            subtitle: None,
+            options: vec![
+                opt(0, "No, I sleep alone", "Solo sleeper"),
+                opt(
+                    1,
+                    "Yes — we prefer different bed temperatures",
+                    "Opposite-temp couple",
+                ),
+                opt(
+                    2,
+                    "Yes — restless sleep affects my partner",
+                    "Partner impacted",
+                ),
+                opt(3, "Yes — we prefer the same temperature", "Aligned couple"),
+            ],
+        }),
+        3 => Some(QuizQuestion {
+            step_index: 3,
+            key: "q4_frequency".into(),
+            branch_key: "core".into(),
+            eyebrow: "FREQUENCY".into(),
+            title: "How many nights a week does this happen?".into(),
+            subtitle: None,
+            options: vec![
+                opt(0, "Less than 1 night", "<1 night/wk"),
+                opt(1, "2–3 nights", "2–3 nights/wk"),
+                opt(2, "4–5 nights", "4–5 nights/wk"),
+                opt(3, "6–7 nights", "6–7 nights/wk"),
+            ],
+        }),
+        4 => Some(QuizQuestion {
+            step_index: 4,
+            key: "q5_tried".into(),
+            branch_key: "core".into(),
+            eyebrow: "PRIOR SOLUTIONS".into(),
+            title: "What have you already tried?".into(),
+            subtitle: None,
+            options: vec![
+                opt(0, "Cooling sheets, fan, or lower AC", "Bedding / AC"),
+                opt(
+                    1,
+                    "Sleep tracker (Oura, Whoop, Apple Watch)",
+                    "Wearable owner",
+                ),
+                opt(
+                    2,
+                    "Mattress topper, cooling pad, or new mattress",
+                    "Mattress / topper",
+                ),
+                opt(3, "Nothing yet", "Nothing yet"),
+            ],
+        }),
+        5 => Some(QuizQuestion {
+            step_index: 5,
+            key: "q6_barrier".into(),
+            branch_key: "core".into(),
+            eyebrow: "TEST HESITATION".into(),
+            title: "What might hold you back from a $25 one-night sleep test?".into(),
+            subtitle: None,
+            options: vec![
+                opt(0, "Paying $25 up front", "Price / ROI"),
+                opt(1, "Unsure what one night will show", "Proof skepticism"),
+                opt(2, "Wearing an adhesive patch overnight", "Patch comfort"),
+                opt(3, "Nothing", "No barrier"),
+            ],
+        }),
+        6 => Some(QuizQuestion {
+            step_index: 6,
+            key: "q7_readiness".into(),
+            branch_key: "core".into(),
+            eyebrow: "TIMELINE".into(),
+            title: "When are you looking to test your sleep?".into(),
+            subtitle: None,
+            options: vec![
+                opt(0, "This week", "This week"),
+                opt(1, "This month", "This month"),
+                opt(2, "Comparing options first", "Comparing"),
+                opt(3, "Just researching", "Researching"),
+            ],
+        }),
+        _ => None,
+    }
+}
+
+pub fn q2_for_branch(branch: &str) -> QuizQuestion {
+    match branch {
+        "heat_trap" => QuizQuestion {
+            step_index: 1,
+            key: "q2_heat_trap".into(),
+            branch_key: "heat_trap".into(),
+            eyebrow: "FOLLOW-UP · WAKING HOT".into(),
+            title: "When do you usually get too warm?".into(),
+            subtitle: None,
+            options: vec![
+                opt(0, "First 2 hours after bedtime", "Early night heat"),
+                opt(1, "Middle of the night", "Mid-night heat"),
+                opt(2, "Last hour before waking", "Pre-wake heat"),
+                opt(
+                    3,
+                    "Sudden hot flashes or night sweats",
+                    "Hot flashes / sweats",
+                ),
+            ],
+        },
+        "wake_3am" => QuizQuestion {
+            step_index: 1,
+            key: "q2_wake_3am".into(),
+            branch_key: "wake_3am".into(),
+            eyebrow: "FOLLOW-UP · NIGHT WAKE-UPS".into(),
+            title: "What do you notice first when you wake up?".into(),
+            subtitle: None,
+            options: vec![
+                opt(0, "The bed feels warm or stuffy", "Warm bed"),
+                opt(1, "My mind starts racing", "Racing mind"),
+                opt(2, "My partner moves or feels warm", "Partner warmth"),
+                opt(3, "No clear trigger", "No clear trigger"),
+            ],
+        },
+        "sleep_onset" => QuizQuestion {
+            step_index: 1,
+            key: "q2_sleep_onset".into(),
+            branch_key: "sleep_onset".into(),
+            eyebrow: "FOLLOW-UP · SLOW ONSET".into(),
+            title: "What keeps you awake at bedtime?".into(),
+            subtitle: None,
+            options: vec![
+                opt(0, "The bed feels too warm", "Warm bed"),
+                opt(1, "Cold feet or heavy blankets", "Cold extremities"),
+                opt(2, "An active mind", "Active mind"),
+                opt(3, "It varies night to night", "Varies"),
+            ],
+        },
+        _ => QuizQuestion {
+            step_index: 1,
+            key: "q2_morning_fog".into(),
+            branch_key: "morning_fog".into(),
+            eyebrow: "FOLLOW-UP · UNREFRESHED MORNINGS".into(),
+            title: "When does the fatigue affect you most?".into(),
+            subtitle: None,
+            options: vec![
+                opt(0, "The first hour after waking", "Morning inertia"),
+                opt(1, "Late morning", "Late morning"),
+                opt(2, "Mid-afternoon", "Mid-afternoon"),
+                opt(3, "Most of the day", "Most of the day"),
+            ],
+        },
+    }
+}
+
+pub fn quiz_schema() -> QuizSchemaResponse {
+    let mut q2_branches = BTreeMap::new();
+    for b in all_branch_keys() {
+        q2_branches.insert(b.to_string(), q2_for_branch(b));
+    }
+    let shared_questions = (2..TOTAL_QUIZ_STEPS)
+        .filter_map(|i| question_for_step(i, None))
+        .collect();
+    QuizSchemaResponse {
+        quiz_version: QUIZ_VERSION.to_string(),
+        total_steps: TOTAL_QUIZ_STEPS,
+        list_price_cents: TEST_PRICE_CENTS,
+        discount_tiers_cents: DISCOUNT_TIERS_CENTS.to_vec(),
+        q1: question_for_step(0, None).unwrap(),
+        q2_branches,
+        shared_questions,
+    }
+}
+
+fn opt(index: usize, label: &str, short_tag: &str) -> QuizOption {
+    QuizOption {
+        index,
+        label: label.to_string(),
+        short_tag: short_tag.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SleepBrief {
+    pub headline: String,
+    pub pattern_summary: String,
+    pub physiology_insight: String,
+    pub patch_value: String,
+    pub tonight_experiment: String,
+    pub advisor_question: String,
+    pub curve_profile: String,
+    pub result_source: String,
+    pub model_id: String,
+}
+
+pub const FORBIDDEN_MEDICAL_PHRASES: [&str; 13] = [
+    "you have sleep apnea",
+    "you have insomnia",
+    "diagnosed with",
+    "diagnosis:",
+    "we diagnose",
+    "prescribe",
+    "medical advice",
+    "cure your",
+    "treats sleep apnea",
+    "hipaa",
+    "fda-cleared",
+    "fda approved",
+    "medical-grade",
+];
+
+/// Runtime non-diagnostic & safety filter shared by deterministic and LLM Sleep Briefs.
+pub fn is_safe_brief(brief: &SleepBrief) -> bool {
+    let required = [
+        brief.headline.as_str(),
+        brief.pattern_summary.as_str(),
+        brief.physiology_insight.as_str(),
+        brief.patch_value.as_str(),
+        brief.tonight_experiment.as_str(),
+        brief.advisor_question.as_str(),
+        brief.curve_profile.as_str(),
+        brief.result_source.as_str(),
+        brief.model_id.as_str(),
+    ];
+    if required.iter().any(|f| f.trim().is_empty()) {
+        return false;
+    }
+    if !is_valid_curve_profile(&brief.curve_profile) {
+        return false;
+    }
+    let combined = format!(
+        "{} {} {} {} {} {}",
+        brief.headline,
+        brief.pattern_summary,
+        brief.physiology_insight,
+        brief.patch_value,
+        brief.tonight_experiment,
+        brief.advisor_question
+    )
+    .to_lowercase();
+    !FORBIDDEN_MEDICAL_PHRASES
+        .iter()
+        .any(|phrase| combined.contains(phrase))
+}
+
+/// Deterministic thermoregulation-grounded Sleep Brief used as instant fallback
+/// if the LLM times out or no ANTHROPIC_API_KEY is configured.
+pub fn deterministic_sleep_brief(answers: &BTreeMap<usize, usize>) -> SleepBrief {
+    let q1 = *answers.get(&0).unwrap_or(&0);
+    let q2 = *answers.get(&1).unwrap_or(&0);
+    let q3 = *answers.get(&2).unwrap_or(&0);
+    let q5 = *answers.get(&4).unwrap_or(&3);
+
+    let (headline, curve_profile, physiology, tonight, advisor) = match q1 {
+        0 => (
+            "Overnight heat buildup is breaking your thermal window".to_string(),
+            "heat_spike".to_string(),
+            if q2 == 3 {
+                "Deep sleep requires a narrow 87–95°F skin microclimate inside a cooler bedroom. Sudden heat waves or night sweats can break that thermal window—especially during longer second-half REM cycles when active cooling relaxes. If sudden or persistent night sweats continue, sharing them with a clinician is always wise.".to_string()
+            } else {
+                "Deep sleep requires a narrow 87–95°F skin microclimate inside a cooler bedroom. When mattress layers trap body heat—especially during longer second-half REM cycles when your hypothalamus temporarily relaxes active cooling—your brain triggers a wake-up to shed heat.".to_string()
+            },
+            "Tonight, note the rough hour you first push covers back and lower your bedroom thermostat by 2°F an hour before lights out.".to_string(),
+            "Does my core-proxy temperature climb right before the hour I usually kick off the covers?".to_string(),
+        ),
+        1 => (
+            "3 AM wake-ups often align with REM thermal drift".to_string(),
+            "rem_3am".to_string(),
+            "Core body temperature hits its circadian low 2–3 hours before natural wake time, right as REM episodes grow longest. Because your brain temporarily pauses sweating and shivering during REM, even a slight warm microclimate under the duvet can snap you wide awake.".to_string(),
+            "Keep a lighter breathable top layer within arm's reach tonight and log whether the bed felt warm during the first 10 seconds you woke.".to_string(),
+            "Do my 2–4 AM wake-ups line up with subtle temperature rebounds during late-night sleep cycles?".to_string(),
+        ),
+        2 => (
+            "Delayed core cooling may be stretching your sleep onset".to_string(),
+            "delayed_onset".to_string(),
+            "Falling asleep depends on a pre-sleep cooling cascade—heat release through warm hands and feet peaking ~40 minutes before sleep onset on the way to a ~1°C overnight core drop. Either a stuffy mattress or cold extremities that limit vasodilation can keep your body stuck in wake mode.".to_string(),
+            if q2 == 1 {
+                "Try warming your feet for 10 minutes before bed (warm shower or light socks) while keeping your room cool so your core can release heat faster.".to_string()
+            } else {
+                "Pull back your duvet 20 minutes before bed to let trapped daytime warmth dissipate before lights out.".to_string()
+            },
+            "How steep—or flat—was my core temperature drop during the first hour after lights out?".to_string(),
+        ),
+        _ => (
+            "Unrefreshed mornings can stem from silent thermal micro-arousals".to_string(),
+            "flat_recovery".to_string(),
+            "Even without vivid memories of waking up, slight thermal mismatches fragment slow-wave deep sleep and flatten the natural pre-wake warming curve that cues morning alertness. If persistent all-day fatigue continues, sharing sleep data with a clinician is always wise.".to_string(),
+            "Compare two mornings this week by rating energy at wake-up and at 2 PM alongside how warm your bed felt overnight.".to_string(),
+            "Were there quiet temperature swings fragmenting my deep sleep even when I don't remember waking?".to_string(),
+        ),
+    };
+
+    let partner_note = if q3 == 1 {
+        " Sharing a bed with opposite temperature preferences often compounds the issue—one person's ideal duvet traps heat for the other."
+    } else if q3 == 2 {
+        " Restless thermal wake-ups also ripple across a shared mattress."
+    } else {
+        ""
+    };
+
+    let patch_value = match q5 {
+        1 => "Unlike wrist or ring wearables that measure noisy hand temperature affected by blanket position, Orient's one-night underarm patch tracks your continuous core-proxy temperature curve minute by minute—lining up every thermal shift directly against your wake-ups, followed by a 30-minute 1:1 Sleep Advisor review.".to_string(),
+        _ => "Orient's wire-free one-night adhesive patch tracks your continuous core-proxy temperature trajectory overnight and overlays it against sleep interruptions—then a human Orient Sleep Advisor walks through your report line by line so you know whether temperature is actually the culprit.".to_string(),
+    };
+
+    SleepBrief {
+        headline,
+        pattern_summary: format!(
+            "Non-diagnostic thermal pattern summary based on your 7-step Night Audit.{}",
+            partner_note
+        ),
+        physiology_insight: physiology,
+        patch_value,
+        tonight_experiment: tonight,
+        advisor_question: advisor,
+        curve_profile,
+        result_source: "rules_fallback".to_string(),
+        model_id: "deterministic-v1".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttributionInput {
+    pub utm_source: Option<String>,
+    pub utm_medium: Option<String>,
+    pub utm_campaign: Option<String>,
+    pub utm_content: Option<String>,
+    pub ad_id: Option<String>,
+    pub referrer: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartVisitRequest {
+    pub visitor_id: Option<String>,
+    pub attribution: Option<AttributionInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnswerRequest {
+    pub attempt_id: String,
+    pub step_index: usize,
+    pub answer_index: usize,
+    pub latency_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimOfferRequest {
+    pub attempt_id: String,
+    pub email: String,
+    pub reminder_opt_in: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckoutRequest {
+    pub attempt_id: String,
+    pub code: String,
+    pub test_card_last4: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfferSummary {
+    pub offer_id: String,
+    pub code: String,
+    pub list_price_cents: i64,
+    pub discount_cents: i64,
+    pub final_price_cents: i64,
+    pub arm: String,
+    pub policy_version: String,
+    pub propensity_score: f64,
+    pub is_retake_return: bool,
+    pub redeemed: bool,
+    pub email_status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigResponse {
+    pub quiz_version: String,
+    pub list_price_cents: i64,
+    pub discount_tiers_cents: Vec<i64>,
+    pub email_live: bool,
+    pub ai_live: bool,
+    pub checkout_mode: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn assert_safe_brief(brief: &SleepBrief, context: &str) {
+        assert!(
+            is_safe_brief(brief),
+            "{context}: SleepBrief failed runtime safety check: {brief:?}"
+        );
+        assert_eq!(brief.result_source, "rules_fallback", "{context}");
+        assert!(
+            brief
+                .pattern_summary
+                .to_lowercase()
+                .contains("non-diagnostic"),
+            "{context}: pattern_summary must state non-diagnostic scope"
+        );
+    }
+
+    #[test]
+    fn is_safe_brief_rejects_diagnostic_and_regulatory_claims() {
+        let mut answers = BTreeMap::new();
+        answers.insert(0, 0);
+        answers.insert(1, 3);
+        let base = deterministic_sleep_brief(&answers);
+        assert!(is_safe_brief(&base));
+        assert!(
+            base.physiology_insight.contains("clinician"),
+            "sudden night-sweats branch should include calm clinician-sharing note"
+        );
+        for bad_phrase in [
+            "You have sleep apnea.",
+            "HIPAA compliant",
+            "FDA-cleared device",
+            "medical-grade patch",
+        ] {
+            let mut bad = base.clone();
+            bad.physiology_insight = bad_phrase.to_string();
+            assert!(
+                !is_safe_brief(&bad),
+                "is_safe_brief must reject '{bad_phrase}'"
+            );
+        }
+    }
+
+    #[test]
+    fn exhaustive_all_4096_paths_per_q2_branch_produce_safe_briefs() {
+        // Sweep ALL 4 adaptive Q2 branches x 4^6 = 16,384 complete 7-step quiz paths.
+        let mut checked = 0_usize;
+        for q1 in 0..4 {
+            for code in 0..4096_usize {
+                let mut answers = BTreeMap::new();
+                answers.insert(0, q1);
+                let mut rem = code;
+                for step in 1..TOTAL_QUIZ_STEPS {
+                    answers.insert(step, rem % 4);
+                    rem /= 4;
+                }
+                let brief = deterministic_sleep_brief(&answers);
+                assert_safe_brief(&brief, &format!("q1={q1},code={code}"));
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 4 * 4096);
+    }
+
+    #[test]
+    fn deterministic_fuzz_partial_and_out_of_range_answers_never_panic() {
+        let mut state: u64 = 0xD00D_CAFE_BABE_2026;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for iter in 0..4096_usize {
+            let mut answers = BTreeMap::new();
+            for step in 0..10_usize {
+                let r = next_u64();
+                if r % 3 != 0 {
+                    let ans = match r % 7 {
+                        0 => 999,
+                        1 => usize::MAX,
+                        _ => (r as usize) % 6,
+                    };
+                    answers.insert(step, ans);
+                }
+            }
+            let brief = deterministic_sleep_brief(&answers);
+            assert_safe_brief(&brief, &format!("fuzz_iter={iter}"));
+            let q1_opt = answers.get(&0).copied();
+            let _ = branch_key_for_q1(q1_opt.unwrap_or(usize::MAX));
+            let _ = question_for_step(iter % 12, q1_opt);
+        }
+    }
+
+    #[test]
+    fn pricing_floor_and_oneshot_protection_hold_for_all_tiers() {
+        for &discount in &DISCOUNT_TIERS_CENTS {
+            let final_price_cents = TEST_PRICE_CENTS - discount;
+            let net_margin_cents = final_price_cents - ESTIMATED_COGS_CENTS;
+            assert!(
+                final_price_cents >= MIN_FINAL_PRICE_CENTS,
+                "discount {discount} breaks final price floor: {final_price_cents}"
+            );
+            assert!(
+                net_margin_cents >= MIN_NET_MARGIN_CENTS,
+                "discount {discount} breaks net margin floor: {net_margin_cents}"
+            );
+            assert!(is_valid_discount_tier(discount));
+        }
+
+        // Underwater / negative discounts must always be rejected.
+        for bad in [-500, -1, 1001, 1100, 1400, 2000, 2500, 3000, i64::MAX] {
+            assert!(
+                !is_valid_discount_tier(bad),
+                "bad discount {bad} must fail oneshot protection"
+            );
+        }
+        assert!(is_valid_discount_tier(0));
+        assert!(is_valid_discount_tier(1000));
+    }
+
+    #[test]
+    fn quiz_schema_structural_invariants_hold() {
+        let schema = quiz_schema();
+        assert_eq!(schema.quiz_version, QUIZ_VERSION);
+        assert_eq!(schema.total_steps, TOTAL_QUIZ_STEPS);
+        assert_eq!(schema.q2_branches.len(), 4);
+        assert_eq!(schema.shared_questions.len(), TOTAL_QUIZ_STEPS - 2);
+
+        let mut seen_keys = BTreeSet::new();
+        let mut check_q = |q: &QuizQuestion| {
+            assert!(!q.eyebrow.trim().is_empty());
+            assert!(!q.title.trim().is_empty());
+            assert!(seen_keys.insert(q.key.clone()), "duplicate key {}", q.key);
+            assert_eq!(q.options.len(), 4, "question {} must have 4 options", q.key);
+            for (i, o) in q.options.iter().enumerate() {
+                assert_eq!(o.index, i);
+                assert!(!o.label.trim().is_empty());
+                assert!(!o.short_tag.trim().is_empty());
+            }
+        };
+
+        check_q(&schema.q1);
+        for b in all_branch_keys() {
+            let q2 = schema.q2_branches.get(b).expect("missing Q2 branch");
+            assert_eq!(q2.step_index, 1);
+            assert_eq!(q2.branch_key, b);
+            check_q(q2);
+        }
+        for q in &schema.shared_questions {
+            check_q(q);
+        }
+        assert_eq!(seen_keys.len(), 10);
+    }
+
+    #[test]
+    fn attempt_state_fsm_rejects_illegal_transitions() {
+        for state in AttemptState::ALL {
+            for event in AttemptEvent::ALL {
+                let expected_ok = matches!(
+                    (state, event),
+                    (AttemptState::Started, AttemptEvent::AnswerRecorded { .. })
+                        | (
+                            AttemptState::InProgress,
+                            AttemptEvent::AnswerRecorded { .. }
+                        )
+                        | (AttemptState::Abandoned, AttemptEvent::AnswerRecorded { .. })
+                        | (
+                            AttemptState::Completed,
+                            AttemptEvent::AnswerRecorded { completed: true }
+                        )
+                        | (AttemptState::Started, AttemptEvent::IdleTimedOut)
+                        | (AttemptState::InProgress, AttemptEvent::IdleTimedOut)
+                        | (AttemptState::Completed, AttemptEvent::BriefGenerated)
+                        | (AttemptState::ResultGenerated, AttemptEvent::BriefGenerated)
+                        | (AttemptState::Completed, AttemptEvent::OfferClaimed)
+                        | (AttemptState::ResultGenerated, AttemptEvent::OfferClaimed)
+                        | (AttemptState::OfferClaimed, AttemptEvent::OfferClaimed)
+                        | (AttemptState::OfferClaimed, AttemptEvent::BriefGenerated)
+                );
+                let res = state.transition(event);
+                assert_eq!(
+                    res.is_ok(),
+                    expected_ok,
+                    "AttemptState::{state:?} + {event:?} => {res:?}"
+                );
+            }
+        }
+        assert!(AttemptState::OfferClaimed.is_terminal());
+        assert!(AttemptState::Started
+            .transition(AttemptEvent::OfferClaimed)
+            .is_err());
+        assert!(AttemptState::Abandoned
+            .transition(AttemptEvent::OfferClaimed)
+            .is_err());
+        assert!(AttemptState::OfferClaimed
+            .transition(AttemptEvent::IdleTimedOut)
+            .is_err());
+    }
+
+    #[test]
+    fn offer_state_fsm_enforces_single_use_and_decline_safety() {
+        for state in OfferState::ALL {
+            for event in OfferEvent::ALL {
+                let res = state.transition(event);
+                if state.is_terminal() {
+                    assert!(
+                        res.is_err(),
+                        "terminal OfferState::{state:?} must reject {event:?}"
+                    );
+                } else {
+                    assert!(
+                        res.is_ok(),
+                        "active OfferState::{state:?} must accept {event:?}"
+                    );
+                }
+            }
+        }
+        // Declining a test card preserves redeemability until an approved payment redeems atomically.
+        let s = OfferState::Active
+            .transition(OfferEvent::ApplyCode)
+            .unwrap()
+            .transition(OfferEvent::PaymentDeclined)
+            .unwrap();
+        assert_eq!(s, OfferState::PaymentDeclined);
+        assert!(s.can_redeem());
+        let redeemed = s.transition(OfferEvent::Redeem).unwrap();
+        assert_eq!(redeemed, OfferState::Redeemed);
+        assert!(!redeemed.can_redeem());
+        assert!(redeemed.transition(OfferEvent::ApplyCode).is_err());
+        assert!(redeemed.transition(OfferEvent::PaymentDeclined).is_err());
+        assert!(redeemed.transition(OfferEvent::Redeem).is_err());
+        assert!(redeemed.transition(OfferEvent::Expire).is_err());
+    }
+
+    #[test]
+    fn email_job_state_fsm_blocks_unsubscribed_and_suppressed_reminders() {
+        for state in EmailJobState::ALL {
+            for event in EmailJobEvent::ALL {
+                let res = state.transition(event);
+                if state.is_terminal() {
+                    assert!(
+                        res.is_err(),
+                        "terminal EmailJobState::{state:?} must reject {event:?}"
+                    );
+                }
+                if event == EmailJobEvent::SendReminder {
+                    assert_eq!(
+                        res.is_ok(),
+                        state.can_send_reminder(),
+                        "SendReminder mismatch on {state:?}"
+                    );
+                }
+            }
+        }
+        // Explicit illegal transitions: Unsubscribed -> Reminded, Suppressed -> Queued, Reminded -> Reminded.
+        assert!(EmailJobState::Unsubscribed
+            .transition(EmailJobEvent::SendReminder)
+            .is_err());
+        assert!(EmailJobState::Suppressed
+            .transition(EmailJobEvent::Retry)
+            .is_err());
+        assert!(EmailJobState::Suppressed
+            .transition(EmailJobEvent::SendReminder)
+            .is_err());
+        let reminded = EmailJobState::Queued
+            .transition(EmailJobEvent::SendSucceeded)
+            .unwrap()
+            .transition(EmailJobEvent::Deliver)
+            .unwrap()
+            .transition(EmailJobEvent::Open)
+            .unwrap()
+            .transition(EmailJobEvent::SendReminder)
+            .unwrap();
+        assert_eq!(reminded, EmailJobState::Reminded);
+        assert!(reminded.transition(EmailJobEvent::SendReminder).is_err());
+        assert_eq!(
+            reminded.transition(EmailJobEvent::Unsubscribe).unwrap(),
+            EmailJobState::Unsubscribed
+        );
+    }
+}
