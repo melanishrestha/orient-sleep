@@ -114,6 +114,7 @@ pub struct TeamReport {
     pub scope: String,
     pub generated_at: i64,
     pub kpis: TeamKpis,
+    pub daily: Vec<DailyPoint>,
     pub srm: SrmReport,
     pub model_calibration: crate::CalibrationMetrics,
     pub intent_leaderboard: Vec<IntentSignalRow>,
@@ -123,6 +124,17 @@ pub struct TeamReport {
     pub ad_attribution: Vec<AdAttributionRow>,
     pub hot_leads: Vec<HotLeadRow>,
     pub proof: crate::proof::ProofReport,
+}
+
+/// Observed activity on one UTC calendar day. Each record counts on the day it happened.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DailyPoint {
+    pub day: String,
+    pub visits: usize,
+    pub quiz_completed: usize,
+    pub offers: usize,
+    pub orders: usize,
+    pub net_revenue_cents: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -581,6 +593,7 @@ pub fn compute_team_report(
         scope: scope.to_string(),
         generated_at: now_ms,
         kpis,
+        daily: compute_daily(now_ms, visits, exposures, offers, orders),
         srm,
         model_calibration: hot_lead_model.calibration,
         intent_leaderboard,
@@ -1673,14 +1686,82 @@ fn compute_intent_leaderboard<'a>(
     rows
 }
 
-fn count_completed_attempts(exposures: &[RecordExposure]) -> usize {
-    let mut completed: HashSet<&str> = HashSet::new();
+/// First time each attempt answered the final question.
+fn completed_attempts(exposures: &[RecordExposure]) -> HashMap<&str, i64> {
+    let mut completed: HashMap<&str, i64> = HashMap::new();
     for e in exposures {
-        if e.step_index == TOTAL_QUIZ_STEPS - 1 && e.answered_at.is_some() {
-            completed.insert(e.attempt_id.as_str());
+        if e.step_index != TOTAL_QUIZ_STEPS - 1 {
+            continue;
+        }
+        if let Some(at) = e.answered_at {
+            completed
+                .entry(e.attempt_id.as_str())
+                .and_modify(|first| *first = at.min(*first))
+                .or_insert(at);
         }
     }
-    completed.len()
+    completed
+}
+
+fn count_completed_attempts(exposures: &[RecordExposure]) -> usize {
+    completed_attempts(exposures).len()
+}
+
+/// ISO date (proleptic Gregorian) for a count of days since 1970-01-01.
+fn iso_date(epoch_day: i64) -> String {
+    let z = epoch_day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// One point per UTC day from the first observed record through the report date.
+/// Quiet days are real zeros; no records at all gives an empty series.
+fn compute_daily(
+    now_ms: i64,
+    visits: &[RecordVisit],
+    exposures: &[RecordExposure],
+    offers: &[RecordOffer],
+    orders: &[RecordOrder],
+) -> Vec<DailyPoint> {
+    let last_day = now_ms.div_euclid(ONE_DAY_MS);
+    let mut active: BTreeMap<i64, DailyPoint> = BTreeMap::new();
+    let mut record = |at_ms: i64, add: &dyn Fn(&mut DailyPoint)| {
+        let day = at_ms.div_euclid(ONE_DAY_MS);
+        if (0..=last_day).contains(&day) {
+            add(active.entry(day).or_default());
+        }
+    };
+    for v in visits {
+        record(v.started_at, &|p| p.visits += 1);
+    }
+    for at in completed_attempts(exposures).into_values() {
+        record(at, &|p| p.quiz_completed += 1);
+    }
+    for o in offers {
+        record(o.offered_at, &|p| p.offers += 1);
+    }
+    for o in orders {
+        record(o.ordered_at, &|p| {
+            p.orders += 1;
+            p.net_revenue_cents = p.net_revenue_cents.saturating_add(o.net_paid_cents);
+        });
+    }
+    let Some(&first_day) = active.keys().next() else {
+        return Vec::new();
+    };
+    (first_day..=last_day)
+        .map(|day| DailyPoint {
+            day: iso_date(day),
+            ..active.remove(&day).unwrap_or_default()
+        })
+        .collect()
 }
 
 struct AttemptTiming {

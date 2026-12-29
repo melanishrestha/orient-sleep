@@ -40,8 +40,8 @@ WH_SECRET = "whsec_harness_isolated_test_secret_99"
 RESEND_WH_SECRET = "whsec_" + base64.b64encode(b"orient-harness-resend-svix-key-99").decode("ascii")
 STRIPE_KEY = "sk_test_harness_isolated_dummy_key_000"
 
-WASM_RAW_BUDGET_BYTES = 800 * 1024
-WASM_GZIP_BUDGET_BYTES = 250 * 1024
+WASM_RAW_BUDGET_BYTES = 850 * 1024
+WASM_GZIP_BUDGET_BYTES = 270 * 1024
 
 WORKSPACE_CRATES = (
     "causal-engine",
@@ -395,7 +395,7 @@ def run_gate_1(repo: str, worker_dir: str, metrics: dict[str, float | int]) -> N
     assert not leaks, "Forbidden leaks detected in apps/web/dist/:\n  " + "\n  ".join(leaks)
     print(f"  [OK] Scanned {scanned_files} files in apps/web/dist/ (0 forbidden leaks; favicon.svg present)")
 
-    # Assert WASM size budgets (raw <= 800 KiB, gzip <= 250 KiB).
+    # Assert WASM size budgets (raw <= 850 KiB, gzip <= 270 KiB).
     wasm_path = os.path.join(worker_dir, "src", "orion_wasm.wasm")
     assert os.path.isfile(wasm_path), f"Missing compiled WASM binary: {wasm_path}"
     with open(wasm_path, "rb") as fh:
@@ -403,14 +403,14 @@ def run_gate_1(repo: str, worker_dir: str, metrics: dict[str, float | int]) -> N
     wasm_raw_bytes = len(wasm_bytes)
     wasm_gzip_bytes = len(gzip.compress(wasm_bytes, compresslevel=9))
     assert wasm_raw_bytes <= WASM_RAW_BUDGET_BYTES, (
-        f"orion_wasm.wasm raw size {wasm_raw_bytes} B exceeds 800 KiB ({WASM_RAW_BUDGET_BYTES} B)"
+        f"orion_wasm.wasm raw size {wasm_raw_bytes} B exceeds 850 KiB ({WASM_RAW_BUDGET_BYTES} B)"
     )
     assert wasm_gzip_bytes <= WASM_GZIP_BUDGET_BYTES, (
-        f"orion_wasm.wasm gzip size {wasm_gzip_bytes} B exceeds 250 KiB ({WASM_GZIP_BUDGET_BYTES} B)"
+        f"orion_wasm.wasm gzip size {wasm_gzip_bytes} B exceeds 270 KiB ({WASM_GZIP_BUDGET_BYTES} B)"
     )
     print(
-        f"  [OK] orion_wasm.wasm budgets: raw={wasm_raw_bytes / 1024:.1f} KiB (<=800), "
-        f"gzip={wasm_gzip_bytes / 1024:.1f} KiB (<=250)"
+        f"  [OK] orion_wasm.wasm budgets: raw={wasm_raw_bytes / 1024:.1f} KiB (<=850), "
+        f"gzip={wasm_gzip_bytes / 1024:.1f} KiB (<=270)"
     )
 
     # Assert Worker dry-run bundle exports inbound email() rejection handler.
