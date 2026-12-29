@@ -155,10 +155,13 @@
 
 .os-progress-track {
   position: sticky;
-  top: 0;
+  top: 58px;
   z-index: 30;
   display: grid;
   gap: 4px;
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
   padding: 10px 20px 8px;
 }
 
@@ -187,7 +190,7 @@
 
 .os-quiz-nav {
   width: 100%;
-  max-width: 640px;
+  max-width: 680px;
   margin: 0 auto;
   padding: 14px 20px 8px;
   display: flex;
@@ -195,19 +198,9 @@
   justify-content: space-between;
 }
 
-.os-step-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 12px;
+.os-step-counter {
   font-family: var(--font-mono);
   font-size: 12px;
-}
-
-.os-step-eta {
-  color: var(--ink-muted);
-}
-
-.os-step-counter {
   color: var(--ink-primary);
   font-weight: 600;
 }
@@ -215,7 +208,7 @@
 .os-quiz-main {
   flex: 1;
   width: 100%;
-  max-width: 640px;
+  max-width: 680px;
   margin: 0 auto;
   padding: 28px 20px 64px;
   display: flex;
@@ -224,7 +217,7 @@
 }
 
 .os-question-stage {
-  min-height: 30rem;
+  min-height: 27rem;
   justify-content: flex-end;
   display: flex;
   flex-direction: column;
@@ -314,15 +307,23 @@
   transition: border-color 0.14s ease, background 0.14s ease, transform 0.12s var(--ease-serene);
 }
 
-.os-option-card:hover {
-  border-color: var(--field-line);
-  background: var(--glass-raised);
+/* Touch screens keep :hover after a tap, which looked like a preselected answer */
+@media (hover: hover) {
+  .os-option-card:hover:not([aria-disabled]) {
+    border-color: var(--field-line);
+    background: var(--glass-raised);
+  }
+}
+
+.os-option-card[aria-disabled] {
+  cursor: default;
 }
 
 .os-option-card.is-selected,
 .os-option-card.is-confirming {
   border-color: var(--ink-primary);
   background: var(--ink-primary);
+  box-shadow: none;
   color: #ffffff;
   transform: scale(0.995);
 }
@@ -379,6 +380,24 @@
   color: var(--ink-secondary);
 }
 
+.os-quiz-locked {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  padding-block: 0;
+}
+
+.os-quiz-locked a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 46px;
+  color: inherit;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 /* ── Transition / Analysis Screen ──────────────────────────────────────────── */
 
 .os-transition-screen {
@@ -405,14 +424,20 @@
   margin: 0;
   padding: 0;
   display: flex;
-  flex-direction: column;
+  justify-content: space-between;
   gap: 10px;
+}
+
+.os-transition-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .os-status-item {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   font-size: 13.5px;
   color: var(--ink-muted);
   transition: color 0.2s ease;
@@ -433,6 +458,7 @@
 
 .os-status-item.is-active .os-status-dot {
   background: #e08659;
+  animation: osPulseRing 1.2s ease-in-out infinite;
 }
 
 .os-status-item.is-done .os-status-dot {
@@ -445,6 +471,20 @@
     min-height: 44px;
   }
 
+  .os-quiz-main {
+    padding-bottom: 120px;
+  }
+
+  .os-question-stage {
+    min-height: 24rem;
+  }
+
+  .os-kbd-hint {
+    display: none;
+  }
+}
+
+@media (hover: none) {
   .os-kbd-hint {
     display: none;
   }
@@ -453,7 +493,11 @@
 @media (max-width: 640px) {
   .os-quiz-main {
     justify-content: flex-start;
-    padding-top: 16px;
+    padding-block: 16px 64px;
+  }
+
+  .os-question-stage {
+    min-height: 28.5rem;
   }
 
   .os-curve-svg text {
@@ -462,6 +506,12 @@
 }
 
 @media (max-width: 520px) {
+  .os-progress-track,
+  .os-quiz-nav,
+  .os-quiz-main {
+    padding-inline: 16px;
+  }
+
   .os-option-card {
     min-height: 68px;
     padding-block: 12px;
@@ -506,8 +556,8 @@
   }
 }
 
-.os-question-title:focus-visible,
-.os-option-card:focus-visible {
-  outline: 2px solid var(--color-ink);
-  outline-offset: 2px;
+/* These headings take focus only so screen readers announce the new screen */
+.os-quiz-page .os-question-title:focus-visible,
+.os-transition-screen h1:focus-visible {
+  outline: none;
 }

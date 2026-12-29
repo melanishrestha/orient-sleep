@@ -29,6 +29,12 @@ interface ApiErrorPayload {
 
 type PostAnswerOutcome = 'synced' | 'locked';
 
+/** A failure whose message is already written for the visitor. */
+class QuizError extends Error {}
+
+/** The server no longer knows this attempt, so its answers need a new one. */
+class AttemptGoneError extends Error {}
+
 const STORAGE_KEYS = {
   visitorId: 'orient_sleep_visitor_id',
   attemptId: 'orient_sleep_attempt_id',
@@ -38,6 +44,7 @@ const STORAGE_KEYS = {
   branchKey: 'orient_sleep_branch_key',
   step: 'orient_sleep_step',
   brief: 'orient_sleep_brief',
+  offer: 'orient_sleep_offer',
   schemaCache: 'orient_sleep_schema_cache',
 };
 
@@ -46,12 +53,13 @@ const HIT_CONFIRM_MS = 160;
 const RETARGET_CONFIRM_MS = 120;
 const DOUBLE_TAP_MS = 350;
 const ANSWER_TIMEOUT_MS = 8000;
+// Longer than the worker's own 12s limit on writing the brief
+const RESULT_TIMEOUT_MS = 20000;
 
-const TRANSITION_LINES = [
-  'Reading your 7 answers…',
-  'Mapping your overnight heat window…',
-  'Preparing your sleep profile…',
-];
+const TRANSITION_LINES = ['Answers', 'Heat window', 'Sleep profile'];
+
+const CONNECTION_MESSAGE = 'Connection lost. Your answers are safe.';
+const BUSY_MESSAGE = 'Busy right now. Try again in a minute.';
 
 function branchKeyForQ1(q1Answer: number | undefined): string {
   switch (q1Answer) {
@@ -248,6 +256,29 @@ async function readErrorPayload(res: Response): Promise<ApiErrorPayload> {
   }
 }
 
+// The server locks the attempt that earned the code; a retake that got the old code back stays open
+function hasLockingOffer(): boolean {
+  try {
+    const offer = JSON.parse(sessionStorage.getItem(STORAGE_KEYS.offer) ?? 'null') as {
+      is_retake_return?: boolean;
+    } | null;
+    return Boolean(offer) && !offer?.is_retake_return;
+  } catch {
+    return false;
+  }
+}
+
+function errorForStatus(status: number): Error {
+  if (status === 404) return new AttemptGoneError();
+  return new QuizError(
+    status === 429 ? BUSY_MESSAGE : 'Something went wrong. Your answers are safe.'
+  );
+}
+
+function visitorMessage(err: unknown): string {
+  return err instanceof QuizError ? err.message : CONNECTION_MESSAGE;
+}
+
 export function QuizPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -281,7 +312,8 @@ export function QuizPage() {
   const [hasStoredBrief, setHasStoredBrief] = useState<boolean>(() =>
     Boolean(sessionStorage.getItem(STORAGE_KEYS.brief))
   );
-  const [attemptLocked, setAttemptLocked] = useState<boolean>(false);
+  // Claiming a code locks the answers, so say so before a tap instead of after it
+  const [attemptLocked, setAttemptLocked] = useState<boolean>(hasLockingOffer);
   const [focusedSlot, setFocusedSlot] = useState<number>(0);
 
   const [loading, setLoading] = useState<boolean>(initialSchema === null);
@@ -298,14 +330,14 @@ export function QuizPage() {
   const answerQueueRef = useRef<Promise<void>>(Promise.resolve());
   const unsyncedStepsRef = useRef<Set<number>>(new Set());
   const answerLatenciesRef = useRef<Record<number, number>>({});
-  const lastTapRef = useRef<{ step: number; option: number; time: number } | null>(null);
+  const lastTapRef = useRef<{ step: number; time: number } | null>(null);
   const answerTimedOutRef = useRef(false);
   const resultInFlightRef = useRef<boolean>(false);
   const confirmTimerRef = useRef<number | null>(null);
   const confirmingStepRef = useRef<number | null>(null);
   const confirmingOptionRef = useRef<number | null>(null);
   const answersRef = useRef<Record<number, number>>(answers);
-  const attemptLockedRef = useRef<boolean>(false);
+  const attemptLockedRef = useRef<boolean>(attemptLocked);
   const lastConfirmedRef = useRef<{
     answers: Record<number, number>;
     briefRaw: string | null;
@@ -344,6 +376,7 @@ export function QuizPage() {
       inFlightVisitRef.current = (async () => {
         const existingVisitor = sessionStorage.getItem(STORAGE_KEYS.visitorId);
         const res = await fetch('/api/visit/start', {
+          signal: AbortSignal.timeout(ANSWER_TIMEOUT_MS),
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -352,7 +385,7 @@ export function QuizPage() {
           }),
         });
         if (!res.ok) {
-          throw new Error(`Could not start your quiz session (${res.status})`);
+          throw errorForStatus(res.status);
         }
         const data = (await res.json()) as StartVisitResponse;
         sessionStorage.setItem(STORAGE_KEYS.visitorId, data.visitor_id);
@@ -398,7 +431,12 @@ export function QuizPage() {
           await ensureAttempt();
         } else {
           const [loadedSchema] = await Promise.all([
-            api.getQuizSchema(),
+            Promise.race([
+              api.getQuizSchema(),
+              new Promise<never>((_, reject) => {
+                window.setTimeout(() => reject(new Error('timeout')), ANSWER_TIMEOUT_MS);
+              }),
+            ]),
             ensureAttempt(),
           ]);
 
@@ -411,13 +449,9 @@ export function QuizPage() {
             );
           }
         }
-      } catch (err) {
+      } catch {
         if (!cancelled) {
-          setError(
-            err instanceof Error
-              ? err.message
-              : 'Could not load the quiz right now.'
-          );
+          setError('Could not load the quiz.');
         }
       } finally {
         if (!cancelled) {
@@ -461,6 +495,10 @@ export function QuizPage() {
       titleRef.current?.focus({ preventScroll: true });
     }
   }, [stepIndex, navDirection]);
+
+  useEffect(() => {
+    if (analyzing) titleRef.current?.focus({ preventScroll: true });
+  }, [analyzing, resultError]);
 
   useEffect(() => {
     if (!currentQuestion) return;
@@ -521,10 +559,7 @@ export function QuizPage() {
           handleAttemptLocked();
           return 'locked';
         }
-        throw new Error(
-          errBody.message ||
-            `Answer save failed for step ${committedStep + 1} (${res.status})`
-        );
+        throw errorForStatus(res.status);
       }
 
       // Persist confirmed answer to sessionStorage only once accepted by the server
@@ -634,24 +669,28 @@ export function QuizPage() {
       });
 
       try {
-        const activeAttemptId =
+        let activeAttemptId =
           providedAttemptId ||
           sessionStorage.getItem(STORAGE_KEYS.attemptId) ||
           attemptId ||
           (await ensureAttempt());
 
-        const fetchBrief = async (): Promise<Response | null> => {
-          // Await the serialized answer queue and replay any unsynced steps in ascending order (0..6)
-          await flushUnsyncedAnswers(activeAttemptId);
-          if (attemptLockedRef.current) {
-            return null;
-          }
-
-          let res = await fetch('/api/quiz/result', {
+        const requestResult = () =>
+          fetch('/api/quiz/result', {
+            signal: AbortSignal.timeout(RESULT_TIMEOUT_MS),
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ attempt_id: activeAttemptId }),
           });
+
+        const fetchBrief = async (replayAll = false): Promise<Response | null> => {
+          // Await the serialized answer queue and replay any unsynced steps in ascending order (0..6)
+          await flushUnsyncedAnswers(activeAttemptId, replayAll);
+          if (attemptLockedRef.current) {
+            return null;
+          }
+
+          let res = await requestResult();
 
           if (res.status === 400) {
             const errBody = await readErrorPayload(res);
@@ -661,34 +700,29 @@ export function QuizPage() {
               if (attemptLockedRef.current) {
                 return null;
               }
-              res = await fetch('/api/quiz/result', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ attempt_id: activeAttemptId }),
-              });
-            } else {
-              throw new Error(
-                errBody.message || `Unable to build your sleep profile (${res.status})`
-              );
+              res = await requestResult();
             }
           }
 
+          if (!res.ok) throw errorForStatus(res.status);
           return res;
         };
 
-        const [res] = await Promise.all([fetchBrief(), minDuration]);
+        const [res] = await Promise.all([
+          fetchBrief().catch(async (err: unknown) => {
+            if (!(err instanceof AttemptGoneError)) throw err;
+            // Replay the same answers into a fresh attempt instead of failing every retry
+            sessionStorage.removeItem(STORAGE_KEYS.attemptId);
+            activeAttemptId = await ensureAttempt();
+            return fetchBrief(true);
+          }),
+          minDuration,
+        ]);
         if (!res) {
           window.clearTimeout(t1);
           window.clearTimeout(t2);
           setAnalyzing(false);
           return;
-        }
-
-        if (!res.ok) {
-          const errBody = await readErrorPayload(res);
-          throw new Error(
-            errBody.message || `Unable to build your sleep profile (${res.status})`
-          );
         }
 
         const raw = (await res.json()) as ResultApiResponse;
@@ -729,11 +763,7 @@ export function QuizPage() {
       } catch (err) {
         window.clearTimeout(t1);
         window.clearTimeout(t2);
-        setResultError(
-          err instanceof Error
-            ? err.message
-            : 'Could not build your sleep profile.'
-        );
+        setResultError(visitorMessage(err));
       } finally {
         resultInFlightRef.current = false;
       }
@@ -819,7 +849,7 @@ export function QuizPage() {
     return true;
   }, [answers, schema]);
 
-  const canReturnToProfile = hasStoredBrief || hasAllAnswers;
+  const canReturnToProfile = hasStoredBrief || hasAllAnswers || attemptLocked;
 
   const handleReturnToProfile = useCallback(() => {
     if (analyzing || resultInFlightRef.current) return;
@@ -880,9 +910,9 @@ export function QuizPage() {
       const now = performance.now();
       if (
         pointer && lastTap && lastTap.step + 1 === stepIndex &&
-        lastTap.option === optionIndex && now - lastTap.time < DOUBLE_TAP_MS
+        now - lastTap.time < DOUBLE_TAP_MS
       ) return;
-      lastTapRef.current = pointer ? { step: stepIndex, option: optionIndex, time: now } : null;
+      lastTapRef.current = pointer ? { step: stepIndex, time: now } : null;
 
       // Guard 1: absorb rapid accidental double-taps on the exact same option during the 160ms beat
       if (
@@ -1034,74 +1064,62 @@ export function QuizPage() {
     return (
       <div className="os-transition-screen">
         <div className="os-transition-inner">
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 12,
-              flexWrap: 'wrap',
-            }}
-          >
-            <span className="cos-brand" style={{ color: 'var(--ink-on-dark)' }}>
-              <OrientMark size={18} />
-              <span className="cos-wordmark" style={{ color: 'var(--ink-on-dark)' }}>
-                orient
-              </span>
-            </span>
-            <span className="os-eyebrow os-eyebrow-dark">
-              $25 SLEEP TEST · 7 ANSWERS
-            </span>
-          </div>
+          <span className="cos-brand">
+            <OrientMark size={18} />
+            <span className="cos-wordmark">orient</span>
+          </span>
 
-          <div>
-            <h1
-              className="os-serif-lg"
-              style={{ color: 'var(--ink-on-dark)' }}
-            >
-              Building your sleep profile.
-            </h1>
-          </div>
+          <h1 ref={titleRef} tabIndex={-1} className="os-serif-lg">
+            {resultError ? 'Not ready yet.' : 'Building your sleep profile.'}
+          </h1>
 
-          <ThermalCurveSvg profile={inferredProfile} theme="light" animated />
+          {!resultError && (
+            <ThermalCurveSvg profile={inferredProfile} theme="light" animated />
+          )}
 
-          <ul className="os-status-list" aria-live="polite">
-            {TRANSITION_LINES.map((line, idx) => {
-              const isDone = idx < statusLineIdx;
-              const isActive = idx === statusLineIdx;
-              return (
-                <li
-                  key={line}
-                  className={`os-status-item ${isDone ? 'is-done' : ''} ${
-                    isActive ? 'is-active' : ''
-                  }`.trim()}
-                >
-                  <span className="os-status-dot" aria-hidden="true" />
-                  <span>{line}</span>
-                </li>
-              );
-            })}
-          </ul>
-
-          {resultError && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {resultError ? (
+            <>
               <div className="os-banner os-banner-error" role="alert">
                 {resultError}
               </div>
-              <button
-                type="button"
-                className="os-btn-primary os-btn-primary-on-dark"
-                onClick={() => {
-                  const id =
-                    sessionStorage.getItem(STORAGE_KEYS.attemptId) ??
-                    attemptId ??
-                    undefined;
-                  void runResultTransition(id);
-                }}
-              >
-                Try Again →
-              </button>
-            </div>
+              <div className="os-transition-actions">
+                <button
+                  type="button"
+                  className="os-btn-ghost"
+                  onClick={() => {
+                    setResultError(null);
+                    setAnalyzing(false);
+                  }}
+                >
+                  ← Back
+                </button>
+                <button
+                  type="button"
+                  className="os-btn-primary"
+                  onClick={() => void runResultTransition()}
+                >
+                  Try Again →
+                </button>
+              </div>
+            </>
+          ) : (
+            <ul className="os-status-list">
+              {TRANSITION_LINES.map((line, idx) => {
+                const isDone = idx < statusLineIdx;
+                const isActive = idx === statusLineIdx;
+                return (
+                  <li
+                    key={line}
+                    className={`os-status-item ${isDone ? 'is-done' : ''} ${
+                      isActive ? 'is-active' : ''
+                    }`.trim()}
+                  >
+                    <span className="os-status-dot" aria-hidden="true" />
+                    <span>{line}</span>
+                  </li>
+                );
+              })}
+            </ul>
           )}
         </div>
       </div>
@@ -1115,7 +1133,6 @@ export function QuizPage() {
   const stepCounter = `${String(stepIndex + 1).padStart(2, '0')} / ${String(
     totalSteps
   ).padStart(2, '0')}`;
-  const remainingSec = Math.max(5, (totalSteps - stepIndex) * 5);
 
   return (
     <div className="os-quiz-page">
@@ -1127,10 +1144,7 @@ export function QuizPage() {
             <span className="os-brand-sep" aria-hidden="true"> · </span>
             <span className="os-brand-sub">45s Quiz</span>
           </Link>
-          <div className="os-step-meta">
-            <span className="os-step-eta tabular">~{remainingSec}s</span>
-            <span className="os-step-counter tabular">{stepCounter}</span>
-          </div>
+          <span className="os-step-counter tabular">{stepCounter}</span>
         </div>
       </header>
 
@@ -1138,7 +1152,6 @@ export function QuizPage() {
         className="os-progress-track"
         style={{
           gridTemplateColumns: `repeat(${totalSteps}, 1fr)`,
-          top: 58,
         }}
         role="progressbar"
         aria-valuenow={progressPct}
@@ -1173,7 +1186,7 @@ export function QuizPage() {
         >
           ← Back
         </button>
-        {canReturnToProfile ? (
+        {canReturnToProfile && (
           <button
             type="button"
             className="os-btn-ghost"
@@ -1182,8 +1195,6 @@ export function QuizPage() {
           >
             Profile →
           </button>
-        ) : (
-          <span className="os-eyebrow">$25 KIT CODE</span>
         )}
       </div>
 
@@ -1210,30 +1221,9 @@ export function QuizPage() {
         )}
 
         {!loading && !error && attemptLocked && (
-          <div
-            className="os-banner os-banner-info"
-            role="status"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: '8px 12px',
-              marginBottom: 14,
-            }}
-          >
-            <span>Your $25 kit code is already unlocked for these answers.</span>
-            <Link
-              to="/offer"
-              style={{
-                fontWeight: 600,
-                color: 'inherit',
-                textDecoration: 'underline',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              View Code →
-            </Link>
+          <div className="os-banner os-banner-info os-quiz-locked" role="status">
+            <span>Answers locked.</span>
+            <Link to="/offer">View Code →</Link>
           </div>
         )}
 
@@ -1297,12 +1287,12 @@ export function QuizPage() {
             </div>
 
             <div className="os-kbd-hint" aria-hidden="true">
-              <span>Keys</span>
               <kbd className="os-kbd">1</kbd>–<kbd className="os-kbd">{currentQuestion.options.length}</kbd>
               <span>or</span>
               <kbd className="os-kbd">↑↓</kbd>
+              <kbd className="os-kbd">↵</kbd>
               <span>·</span>
-              <kbd className="os-kbd">←</kbd>/<kbd className="os-kbd">⌫</kbd>
+              <kbd className="os-kbd">←</kbd>
               <span>back</span>
             </div>
           </section>
