@@ -18,7 +18,7 @@ export const ESTIMATED_COGS_CENTS = 1100;
 export const QUIZ_VERSION = "v2-orion-7q";
 export const SEVEN_DAYS_MS = 7 * 24 * 3_600_000;
 export const FORTY_EIGHT_HOURS_MS = 48 * 3_600_000;
-const SNAPSHOT_THROTTLE_MS = 6 * 3_600_000;
+const DAY_MS = 24 * 3_600_000;
 const MAX_SYNTHETIC_EXTRA_BATCHES = 22;
 const TOTAL_QUIZ_STEPS = 7;
 const EXPORT_PAGE_SIZE = 1000;
@@ -252,18 +252,9 @@ export async function recordOnboardingEvent(
   if (cleanAttemptId) {
     const attempt = await db
       .prepare(
-        `SELECT a.id,
-                a.visitor_id,
-                COALESCE(
-                  a.person_id,
-                  (SELECT p.id
-                   FROM v2_people p
-                   WHERE p.first_visitor_id = a.visitor_id AND p.is_synthetic = 0
-                   ORDER BY p.created_at DESC
-                   LIMIT 1)
-                ) AS person_id
-         FROM v2_quiz_attempts a
-         WHERE a.id = ?1 AND a.is_synthetic = 0`
+        `SELECT id, visitor_id, person_id
+         FROM v2_quiz_attempts
+         WHERE id = ?1 AND is_synthetic = 0`
       )
       .bind(cleanAttemptId)
       .first<{ id: string; visitor_id: string; person_id: string | null }>();
@@ -323,6 +314,9 @@ export async function recordOnboardingEvent(
 
   return { ok: true, recorded: (insertRes.meta?.changes ?? 0) === 1 };
 }
+
+/** Raises "malformed JSON" when the update before it matched no row, which rolls back the whole batch. */
+const STALE_ANSWERS_GUARD = "SELECT json(CASE WHEN changes() = 1 THEN '1' ELSE 'stale' END)";
 
 export async function recordAnswer(
   db: D1Database,
@@ -395,7 +389,8 @@ export async function recordAnswer(
     const expBranch = req.step_index === 1 ? validated.branch_key : "core";
 
     const answersJson = JSON.stringify(validated.answers);
-    const casStmts: D1PreparedStatement[] = [
+    // One transaction: if another write got in first, STALE_ANSWERS_GUARD fails it and nothing is saved.
+    const stmts: D1PreparedStatement[] = [
       db
         .prepare(
           `UPDATE v2_quiz_attempts
@@ -405,28 +400,11 @@ export async function recordAnswer(
              AND NOT EXISTS (SELECT 1 FROM v2_offers WHERE first_attempt_id = ?5 AND is_synthetic = 0)`
         )
         .bind(answersJson, validated.branch_key, completedAt, ts, attempt.id, attempt.answers_json),
+      db.prepare(STALE_ANSWERS_GUARD),
     ];
-    if (attempt.completed_at !== null) {
-      casStmts.push(
-        db
-          .prepare("DELETE FROM v2_ai_results WHERE attempt_id = ?1 AND changes() = 1 AND ?2 <> ?3")
-          .bind(attempt.id, attempt.answers_json, answersJson)
-      );
+    if (attempt.completed_at !== null && attempt.answers_json !== answersJson) {
+      stmts.push(db.prepare("DELETE FROM v2_ai_results WHERE attempt_id = ?1").bind(attempt.id));
     }
-    const [updateRes] = await db.batch(casStmts);
-
-    if ((updateRes?.meta?.changes ?? 0) !== 1) {
-      const lockedNow = await db
-        .prepare("SELECT id FROM v2_offers WHERE first_attempt_id = ?1 AND is_synthetic = 0")
-        .bind(attempt.id)
-        .first<{ id: string }>();
-      if (lockedNow) {
-        throw new HttpError(409, "Quiz answers are locked after an offer has been claimed.", "conflict");
-      }
-      continue;
-    }
-
-    const stmts: D1PreparedStatement[] = [];
 
     if (validated.branch_changed && validated.pruned_q2_key) {
       stmts.push(
@@ -527,7 +505,12 @@ export async function recordAnswer(
       );
     }
 
-    await db.batch(stmts);
+    try {
+      await db.batch(stmts);
+    } catch (err) {
+      if (!String(err).includes("malformed JSON")) throw err;
+      continue; // The next read reports a claimed attempt as locked.
+    }
     return {
       attempt_id: attempt.id,
       step_index: validated.step_index,
@@ -829,13 +812,13 @@ export async function claimOffer(
       redeemed: Boolean(redeemedRow),
       email_status: emailStatus,
       email: emailNorm,
-      retake_count: person.retake_count,
-      reminder_opt_in: Boolean(person.reminder_opt_in && person.unsubscribed_at === null),
       checkout_url: `${origin}/checkout?code=${encodeURIComponent(existing.code)}`,
       email_preview_subject: emailSubject(outbound),
       ...(redactRetakeSecrets
         ? {}
         : {
+            retake_count: person.retake_count,
+            reminder_opt_in: Boolean(person.reminder_opt_in && person.unsubscribed_at === null),
             unsubscribe_token: existing.unsubscribe_token,
             email_preview_html: renderEmailPreviewHtml(outbound, origin),
             email_preview_text: renderEmailPlainText(outbound, origin),
@@ -1018,7 +1001,8 @@ export async function claimOffer(
   };
 }
 
-export async function applyCode(db: D1Database, attemptId: string, rawCode: string) {
+/** `resume` only reads the offer back (a resume link); it is not a code applied at checkout, so nothing is logged. */
+export async function applyCode(db: D1Database, attemptId: string, rawCode: string, resume = false) {
   const code = rawCode.trim().toUpperCase();
   if (!code) {
     return {
@@ -1081,16 +1065,18 @@ export async function applyCode(db: D1Database, attemptId: string, rawCode: stri
   }
 
   const finalPrice = Math.max(0, offer.list_price_cents - offer.discount_cents);
-  const validAttempt = await resolveValidAttemptId(db, attemptId, offer.first_attempt_id);
-  await eventStmt(
-    db,
-    offer.first_visitor_id,
-    offer.person_id,
-    validAttempt,
-    "code_applied",
-    { offer_id: offer.id, code: offer.code, discount_cents: offer.discount_cents, final_price_cents: finalPrice },
-    nowMs()
-  ).run();
+  if (!resume) {
+    const validAttempt = await resolveValidAttemptId(db, attemptId, offer.first_attempt_id);
+    await eventStmt(
+      db,
+      offer.first_visitor_id,
+      offer.person_id,
+      validAttempt,
+      "code_applied",
+      { offer_id: offer.id, code: offer.code, discount_cents: offer.discount_cents, final_price_cents: finalPrice },
+      nowMs()
+    ).run();
+  }
 
   return {
     valid: true,
@@ -1101,7 +1087,7 @@ export async function applyCode(db: D1Database, attemptId: string, rawCode: stri
     list_price_cents: offer.list_price_cents,
     discount_cents: offer.discount_cents,
     final_price_cents: finalPrice,
-    message: "Discount applied — valid for one checkout.",
+    message: "Discount applied. Valid for one checkout.",
   };
 }
 
@@ -1599,7 +1585,7 @@ export async function unsubscribeByToken(db: D1Database, token: string, mode: "c
   throw new HttpError(404, "Invalid unsubscribe link.", "not_found");
 }
 
-export async function handleResendWebhook(db: D1Database, eventType: string, providerMessageId: string) {
+export async function handleResendWebhook(db: D1Database, eventType: string, providerMessageId: string, svixId: string) {
   const ts = nowMs();
   if (!providerMessageId) return { matched: false, job_id: null, event_type: eventType, recorded_event: null };
 
@@ -1642,14 +1628,39 @@ export async function handleResendWebhook(db: D1Database, eventType: string, pro
       break;
   }
 
-  if (recorded) {
-    stmts.push(
-      eventStmt(db, job.first_visitor_id, job.person_id, job.first_attempt_id, recorded, { offer_id: job.offer_id, provider_message_id: providerMessageId }, ts)
-    );
-  }
-  if (stmts.length > 0) await db.batch(stmts);
-  return { matched: true, job_id: job.id, event_type: eventType, recorded_event: recorded };
+  if (!recorded) return { matched: true, job_id: job.id, event_type: eventType, recorded_event: null };
+
+  // Resend redelivers with the same svix-id, so each one is logged once.
+  stmts.push(
+    db
+      .prepare(
+        `INSERT INTO v2_events (visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at, is_synthetic)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, 0
+         WHERE NOT EXISTS (
+           SELECT 1 FROM v2_events WHERE person_id = ?2 AND json_extract(detail_json, '$.svix_id') = ?7
+         )`
+      )
+      .bind(
+        job.first_visitor_id,
+        job.person_id,
+        job.first_attempt_id,
+        recorded,
+        JSON.stringify({ offer_id: job.offer_id, provider_message_id: providerMessageId, svix_id: svixId }),
+        ts,
+        svixId
+      )
+  );
+  const inserted = (await db.batch(stmts)).at(-1)?.meta.changes === 1;
+  return { matched: true, job_id: job.id, event_type: eventType, recorded_event: inserted ? recorded : null };
 }
+
+/** Why a one-person reminder was not sent again, by the state of the reminder already on file. */
+const SKIP_REASONS: Readonly<Record<string, string>> = {
+  sent: "already_sent",
+  preview: "already_previewed",
+  failed: "too_many_failures",
+  suppressed: "not_eligible",
+};
 
 export async function sendDueReminders(
   db: D1Database,
@@ -1719,7 +1730,11 @@ export async function sendDueReminders(
   let preview = 0;
   let failed = 0;
   let skipped = 0;
-  const results: Array<Record<string, unknown>> = [];
+  const results: Array<{ status: string; reason?: string } & Record<string, unknown>> = [];
+  const skip = (row: (typeof eligible)[number], reason: string) => {
+    skipped++;
+    results.push({ offer_id: row.offer_id, email: row.email_normalized, code: row.code, status: "skipped", reason });
+  };
 
   for (const row of eligible) {
     const existing = await db
@@ -1735,7 +1750,7 @@ export async function sendDueReminders(
       (existing.status === "failed" ||
         (existing.status === "queued" && existing.created_at <= staleCutoff));
     if (existing && !isReclaimable) {
-      skipped++;
+      skip(row, SKIP_REASONS[existing.status] ?? "in_progress");
       continue;
     }
 
@@ -1751,7 +1766,7 @@ export async function sendDueReminders(
         .bind(jobId, idemKey, row.offer_id, row.person_id, ts)
         .run();
       if (insertRes.meta.changes !== 1) {
-        skipped++;
+        skip(row, "in_progress");
         continue;
       }
     } else {
@@ -1766,7 +1781,7 @@ export async function sendDueReminders(
         .bind(existing.id, staleCutoff, ts)
         .run();
       if (claimRes.meta.changes !== 1) {
-        skipped++;
+        skip(row, "in_progress");
         continue;
       }
     }
@@ -1781,7 +1796,7 @@ export async function sendDueReminders(
       .first<{ ok: number }>();
     if (!stillEligible) {
       await db.prepare("UPDATE v2_email_jobs SET status = 'suppressed' WHERE id = ?1 AND status = 'queued'").bind(jobId).run();
-      skipped++;
+      skip(row, "not_eligible");
       continue;
     }
 
@@ -1820,7 +1835,7 @@ export async function sendDueReminders(
       .run();
 
     if ((updateRes.meta?.changes ?? 0) !== 1) {
-      skipped++;
+      skip(row, "in_progress");
       continue;
     }
 
@@ -1848,7 +1863,10 @@ export async function sendDueReminders(
     });
   }
 
-  return { checked_eligible: eligible.length, sent, preview, failed, skipped_already_queued: skipped, results };
+  const counts = { checked_eligible: eligible.length, sent, preview, failed, skipped_already_queued: skipped, results };
+  if (!targetEmail) return counts;
+  const { status, reason = null } = results[0] ?? { status: "skipped", reason: "not_eligible" };
+  return { ...counts, status, reason };
 }
 
 async function getLiveTelemetry(db: D1Database) {
@@ -1894,6 +1912,13 @@ async function getLiveTelemetry(db: D1Database) {
   return { email_counts: emailCounts, policy_version: policyVersion, policy_updated_at: policyUpdatedAt, refit_gate: refitGate, stripe_webhooks: webhookHealth };
 }
 
+/**
+ * Reports count people. Once an email ties attempts `a` to one person, only the attempt behind their offer counts,
+ * so retakes and restarts add no visits or completions. An attempt nobody has claimed still counts on its own.
+ */
+const ONE_ATTEMPT_PER_PERSON = `(a.person_id IS NULL OR EXISTS (
+           SELECT 1 FROM v2_offers fo WHERE fo.first_attempt_id = a.id AND fo.is_synthetic = 0))`;
+
 export async function buildRealReport(db: D1Database) {
   const ts = nowMs();
   const [[visitRes, expRes, offerRes, orderRes, eventRes, snapRes], telemetry] = await Promise.all([
@@ -1903,13 +1928,14 @@ export async function buildRealReport(db: D1Database) {
                 v.utm_source, v.utm_medium, v.utm_campaign, v.utm_content, v.ad_id, v.referrer
          FROM v2_quiz_attempts a
          JOIN v2_visitors v ON v.id = a.visitor_id
-         WHERE a.is_synthetic = 0 AND v.is_synthetic = 0
+         WHERE a.is_synthetic = 0 AND v.is_synthetic = 0 AND ${ONE_ATTEMPT_PER_PERSON}
          ORDER BY a.started_at ASC`
       ),
       db.prepare(
-        `SELECT attempt_id, step_index, question_key, branch_key, answer_index, shown_at, answered_at, latency_ms
-         FROM v2_question_exposures
-         WHERE is_synthetic = 0 AND state IN ('shown', 'answered')`
+        `SELECT e.attempt_id, e.step_index, e.question_key, e.branch_key, e.answer_index, e.shown_at, e.answered_at, e.latency_ms
+         FROM v2_question_exposures e
+         JOIN v2_quiz_attempts a ON a.id = e.attempt_id
+         WHERE e.is_synthetic = 0 AND e.state IN ('shown', 'answered') AND ${ONE_ATTEMPT_PER_PERSON}`
       ),
       db.prepare(
         `SELECT o.id AS offer_id, o.first_attempt_id, o.person_id, o.email_normalized,
@@ -1938,7 +1964,13 @@ export async function buildRealReport(db: D1Database) {
          ORDER BY occurred_at DESC, id DESC
          LIMIT 25000`
       ),
-      db.prepare("SELECT weights_json FROM v2_policy_snapshots WHERE is_synthetic = 0 ORDER BY created_at ASC"),
+      // The last update of each day since the first one (SQLite takes the other columns from the MAX row).
+      db.prepare(
+        `SELECT weights_json, MAX(created_at) AS created_at,
+                (created_at - (SELECT MIN(created_at) FROM v2_policy_snapshots WHERE is_synthetic = 0)) / ${DAY_MS} + 1 AS day_index
+         FROM v2_policy_snapshots WHERE is_synthetic = 0
+         GROUP BY day_index ORDER BY day_index ASC`
+      ),
     ]),
     getLiveTelemetry(db),
   ]);
@@ -2074,6 +2106,7 @@ export async function buildRealReport(db: D1Database) {
     is_synthetic: false,
   }));
 
+  const attemptByPerson = new Map(offers.map((o) => [o.person_id, o.attempt_id]));
   const events = (
     (eventRes?.results ?? []) as Array<{
       id: number;
@@ -2095,7 +2128,7 @@ export async function buildRealReport(db: D1Database) {
     return {
       event_id: String(r.id),
       person_id: r.person_id,
-      visit_id: r.attempt_id,
+      visit_id: attemptByPerson.get(r.person_id ?? "") ?? r.attempt_id,
       offer_id: offerId,
       event_type: r.event_type,
       occurred_at: r.occurred_at,
@@ -2104,9 +2137,9 @@ export async function buildRealReport(db: D1Database) {
   }).reverse();
 
   const policyHistory: unknown[] = [];
-  for (const s of (snapRes?.results ?? []) as Array<{ weights_json: string }>) {
+  for (const s of (snapRes?.results ?? []) as Array<{ weights_json: string; day_index: number }>) {
     try {
-      policyHistory.push(JSON.parse(s.weights_json));
+      policyHistory.push({ ...(JSON.parse(s.weights_json) as object), day_index: s.day_index });
     } catch {
       // Ignore malformed historical snapshot rows.
     }
@@ -2228,8 +2261,7 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
               o.list_price_cents AS offer_list_price_cents, o.discount_cents AS offer_discount_cents,
               o.arm AS offer_arm, o.policy_version AS offer_policy_version,
               o.propensity_score AS offer_propensity_score, o.is_exploration AS offer_is_exploration,
-              o.retake_count AS offer_retake_count, o.unsubscribe_token AS offer_unsubscribe_token,
-              o.issued_at AS offer_issued_at
+              o.retake_count AS offer_retake_count, o.issued_at AS offer_issued_at
        FROM v2_people p
        JOIN v2_visitors v ON v.id = p.first_visitor_id
        LEFT JOIN v2_offers o ON o.person_id = p.id AND o.is_synthetic = 0
@@ -2259,7 +2291,6 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
       offer_propensity_score: number | null;
       offer_is_exploration: number | null;
       offer_retake_count: number | null;
-      offer_unsubscribe_token: string | null;
       offer_issued_at: number | null;
     }>();
   if (!person) throw new HttpError(404, "Visitor not found.", "not_found");
@@ -2277,7 +2308,6 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
           propensity_score: person.offer_propensity_score ?? 0,
           is_exploration: person.offer_is_exploration ?? 0,
           retake_count: person.offer_retake_count ?? 0,
-          unsubscribe_token: person.offer_unsubscribe_token ?? "",
           issued_at: person.offer_issued_at ?? 0,
         }
       : undefined;
@@ -2300,7 +2330,7 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
       .prepare(
         `SELECT id, event_type, detail_json, occurred_at
          FROM v2_events
-         WHERE is_synthetic = 0 AND (person_id = ?1 OR (person_id IS NULL AND visitor_id = ?2))
+         WHERE is_synthetic = 0 AND (person_id = ?1 OR (person_id IS NULL AND attempt_id IS NULL AND visitor_id = ?2))
          ORDER BY occurred_at ASC, id ASC`
       )
       .bind(person.id, person.first_visitor_id),
@@ -2369,7 +2399,6 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
           propensity_score: offer.propensity_score,
           is_exploration: offer.is_exploration === 1,
           retake_count: offer.retake_count,
-          unsubscribe_token: offer.unsubscribe_token,
           issued_at: offer.issued_at,
         }
       : null,
@@ -2410,21 +2439,20 @@ export async function getSyntheticExtraBatches(db: D1Database): Promise<number> 
   }
 }
 
+/** Adds one batch, or restarts at batch 1 once the sandbox is full. One statement, so clicks at the same moment all count. */
 export async function incrementSyntheticExtraBatches(db: D1Database): Promise<number> {
-  const current = await getSyntheticExtraBatches(db);
-  if (current >= MAX_SYNTHETIC_EXTRA_BATCHES) {
-    throw new HttpError(400, "Synthetic simulation cap (15,000 visitors) reached.", "bad_request");
-  }
-  const next = current + 1;
-  await db
+  const row = await db
     .prepare(
       `INSERT INTO v2_runtime_state (key, value_json, updated_at)
-       VALUES ('synthetic_extra_batches', ?1, ?2)
-       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+       VALUES ('synthetic_extra_batches', json_object('batches', 1), ?1)
+       ON CONFLICT(key) DO UPDATE SET
+         value_json = json_object('batches', COALESCE(json_extract(value_json, '$.batches'), 0) % ${MAX_SYNTHETIC_EXTRA_BATCHES} + 1),
+         updated_at = excluded.updated_at
+       RETURNING json_extract(value_json, '$.batches') AS batches`
     )
-    .bind(JSON.stringify({ batches: next }), nowMs())
-    .run();
-  return next;
+    .bind(nowMs())
+    .first<{ batches: number }>();
+  return row?.batches ?? 1;
 }
 
 export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
@@ -2444,7 +2472,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
          WHERE o.is_synthetic = 0 AND o.issued_at <= ?2`
       )
       .bind(SEVEN_DAYS_MS, ts - SEVEN_DAYS_MS),
-    db.prepare("SELECT COUNT(*) AS cnt, MAX(created_at) AS last_at FROM v2_policy_snapshots WHERE is_synthetic = 0"),
+    db.prepare("SELECT MIN(created_at) AS first_at FROM v2_policy_snapshots WHERE is_synthetic = 0"),
     db.prepare("SELECT arm, discount_cents FROM v2_offers WHERE is_synthetic = 0"),
     db.prepare("SELECT value_json FROM v2_runtime_state WHERE key = 'real_policy'"),
   ]);
@@ -2456,13 +2484,8 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     answers_json: string;
     converted: number;
   }>;
-  const meta = snapMetaRes?.results?.[0] as { cnt?: number; last_at?: number | null } | undefined;
-  const existingCount = Number(meta?.cnt ?? 0);
-  const lastAt = meta?.last_at ?? null;
-
-  if (!force && obsRows.length === 0) {
-    return { ok: true, promoted: false, srm_blocked: false, srm_reason: "No mature observations yet.", policy_version: "v1-prior", mature_observations: 0, snapshot_saved: false };
-  }
+  const meta = snapMetaRes?.results?.[0] as { first_at: number | null } | undefined;
+  const daysSinceFirst = Math.floor((ts - (meta?.first_at ?? ts)) / DAY_MS);
 
   let randomCount = 0;
   let banditCount = 0;
@@ -2478,15 +2501,26 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     }
   }
 
-  let currentPolicy: unknown = null;
+  let currentPolicy: { policy_version?: string } | null = null;
   const curRow = curPolRes?.results?.[0] as { value_json?: string } | undefined;
   if (curRow?.value_json) {
     try {
-      currentPolicy = JSON.parse(curRow.value_json);
+      currentPolicy = JSON.parse(curRow.value_json) as { policy_version?: string };
     } catch {
       currentPolicy = null;
     }
   }
+
+  const noResultsYet = {
+    ok: true,
+    promoted: false,
+    srm_blocked: false,
+    srm_reason: "Not enough data yet. Offers count once they are 7 days old.",
+    policy_version: currentPolicy?.policy_version ?? "v1-prior",
+    mature_observations: 0,
+    snapshot_saved: false,
+  };
+  if (!force && obsRows.length === 0) return noResultsYet;
 
   let bN = 0;
   let bContrib = 0;
@@ -2503,7 +2537,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     }
   }
 
-  const version = `v1-cf-${Math.floor(ts / 3_600_000)}`;
+  const version = `v1-cf-${ts}`;
   const refit = wrapWasm<{
     policy: { policy_version?: string };
     snapshot: { mature_observations: number };
@@ -2517,7 +2551,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
       converted_7d: r.converted === 1,
     })),
     policy_version: version,
-    existing_snapshot_count: existingCount,
+    existing_snapshot_count: daysSinceFirst, // The engine numbers this update as day N + 1.
     now_ms: ts,
     bandit_net_contribution_cents: bN > 0 ? bContrib / bN : 0,
     random_net_contribution_cents: rN > 0 ? rContrib / rN : 0,
@@ -2552,10 +2586,10 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     };
   }
 
-  const isDuplicateZeroObs = refit.snapshot.mature_observations === 0 && existingCount > 0;
-  const shouldSaveSnapshot =
-    !isDuplicateZeroObs && (force || lastAt === null || ts - lastAt >= SNAPSHOT_THROTTLE_MS);
-  const stmts: D1PreparedStatement[] = [
+  if (obsRows.length === 0) return noResultsYet;
+
+  // Every promoted version leaves a snapshot, so an offer's policy_version always traces back to one row.
+  await db.batch([
     db
       .prepare(
         `INSERT INTO v2_runtime_state (key, value_json, updated_at)
@@ -2570,18 +2604,13 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
       )
       .bind(gatePayload, ts),
-  ];
-  if (shouldSaveSnapshot) {
-    stmts.push(
-      db
-        .prepare(
-          `INSERT INTO v2_policy_snapshots (policy_version, weights_json, mature_observations, created_at, is_synthetic)
-           VALUES (?1, ?2, ?3, ?4, 0)`
-        )
-        .bind(version, JSON.stringify(refit.snapshot), refit.snapshot.mature_observations, ts)
-    );
-  }
-  await db.batch(stmts);
+    db
+      .prepare(
+        `INSERT INTO v2_policy_snapshots (policy_version, weights_json, mature_observations, created_at, is_synthetic)
+         VALUES (?1, ?2, ?3, ?4, 0)`
+      )
+      .bind(version, JSON.stringify(refit.snapshot), refit.snapshot.mature_observations, ts),
+  ]);
   return {
     ok: true,
     promoted: true,
@@ -2589,6 +2618,6 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     srm_reason: refit.srm_reason,
     policy_version: version,
     mature_observations: refit.snapshot.mature_observations,
-    snapshot_saved: shouldSaveSnapshot,
+    snapshot_saved: true,
   };
 }

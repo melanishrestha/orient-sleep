@@ -903,7 +903,9 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             st == 200
             and isinstance(refit, dict)
             and refit.get("ok") is True
-            and refit.get("promoted") is True
+            and refit.get("promoted") is False
+            and refit.get("policy_version") == "v1-prior"
+            and refit.get("mature_observations") == 0
             and refit.get("srm_blocked") is False
         ), f"Unexpected /api/team/refit response: {st} {refit}"
         print(
@@ -1249,7 +1251,8 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             c_retake.get("code") == c1["code"]
             and c_retake.get("discount_cents") == c1["discount_cents"]
             and c_retake.get("is_retake_return") is True
-            and c_retake.get("retake_count") == 1
+            and "retake_count" not in c_retake
+            and "reminder_opt_in" not in c_retake
         ), f"Incognito retake anti-gaming invariant failed: {c_retake}"
         assert (
             "unsubscribe_token" not in c_retake
@@ -1261,7 +1264,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         )
         print(
             f"  [OK 3.6] Referral E2E + branch switch + 7-answer brief + retake lock "
-            f"(code={c1['code']}, discount={c1['discount_cents']}c, retake_count=1, zero secret leak)"
+            f"(code={c1['code']}, discount={c1['discount_cents']}c, zero secret leak)"
         )
 
         # 3.7 Cryptographic Stripe Test webhook forgery & single-use burn.
