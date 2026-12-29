@@ -20,7 +20,8 @@ pub use hot_leads::{
     SYSTEM_MARGIN_RATE, UNSUB_PENALTY_CENTS,
 };
 pub use simulator::{
-    append_synthetic_batch, generate_synthetic_dataset, SyntheticDataset, SYSTEM_PRICE_CENTS,
+    append_synthetic_batch, generate_synthetic_dataset, visitor_timeline, SyntheticDataset,
+    SYSTEM_PRICE_CENTS,
 };
 
 pub use causal_engine::{

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, MouseEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { trackOnboardingEvent } from '../api/track';
+import { useNightProfile } from '../api/quizSchema';
 import type { OfferSummary, QuizResultResponse, SleepBrief } from '../api/types';
 import { OrientMark } from '../components/OrientMark';
 import { PartnerShareBar, PersonalSleepProfileChart } from '../components/PersonalSleepProfileChart';
@@ -103,16 +104,6 @@ function loadStoredAnswers(): Record<number, number> | null {
     const raw = sessionStorage.getItem(STORAGE_KEYS.answers);
     if (!raw) return null;
     return normalizeAnswersMap(JSON.parse(raw));
-  } catch {
-    return null;
-  }
-}
-
-function loadStoredBranchKey(): string | null {
-  try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.branchKey);
-    const trimmed = raw?.trim();
-    return trimmed ? trimmed : null;
   } catch {
     return null;
   }
@@ -312,7 +303,7 @@ export function ResultPage() {
   const attemptId = sessionStorage.getItem(STORAGE_KEYS.attemptId)?.trim();
   const [answers, setAnswers] = useState(loadStoredAnswers);
   const [brief, setBrief] = useState(() => loadStoredBrief(attemptId, answers));
-  const [branchKey, setBranchKey] = useState<string | null>(loadStoredBranchKey);
+  const night = useNightProfile(answers);
   const [offerState] = useState(loadOfferState);
   const [recovery, setRecovery] = useState<'loading' | 'required' | 'error'>(
     attemptId ? 'loading' : 'required'
@@ -388,9 +379,6 @@ export function ResultPage() {
           setBrief(resolvedBrief);
           if (resolvedAnswers) {
             setAnswers(resolvedAnswers);
-          }
-          if (resolvedBranchKey) {
-            setBranchKey(resolvedBranchKey);
           }
         }
       })
@@ -563,12 +551,7 @@ export function ResultPage() {
                 )}
               </div>
 
-              <PersonalSleepProfileChart
-                answers={answers}
-                branchKey={branchKey}
-                brief={brief}
-                hideShareBar
-              />
+              {night && answers && <PersonalSleepProfileChart night={night} answers={answers} />}
 
               <div className="rp-actions-grid">
                 <div className="rp-action-card">

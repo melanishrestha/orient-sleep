@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../api/client';
+import { loadCachedSchema, nightProfileFor, saveCachedSchema } from '../api/quizSchema';
 import type { QuizQuestion, QuizSchemaResponse, SleepBrief } from '../api/types';
 import { OrientMark } from '../components/OrientMark';
 import { ThermalCurveSvg } from '../components/ThermalCurveSvg';
-import type { ThermalCurveProfile } from '../components/ThermalCurveSvg';
 import '../styles/consumer.css';
 
 interface StartVisitResponse {
@@ -45,7 +45,6 @@ const STORAGE_KEYS = {
   step: 'orient_sleep_step',
   brief: 'orient_sleep_brief',
   offer: 'orient_sleep_offer',
-  schemaCache: 'orient_sleep_schema_cache',
 };
 
 const DEFAULT_TOTAL_STEPS = 7;
@@ -56,7 +55,7 @@ const ANSWER_TIMEOUT_MS = 8000;
 // Longer than the worker's own 12s limit on writing the brief
 const RESULT_TIMEOUT_MS = 20000;
 
-const TRANSITION_LINES = ['Answers', 'Heat window', 'Sleep profile'];
+const TRANSITION_LINES = ['Answers', 'Heat check', 'Sleep profile'];
 
 const CONNECTION_MESSAGE = 'Connection lost. Your answers are safe.';
 const BUSY_MESSAGE = 'Busy right now. Try again in a minute.';
@@ -71,19 +70,6 @@ function branchKeyForQ1(q1Answer: number | undefined): string {
       return 'sleep_onset';
     default:
       return 'morning_fog';
-  }
-}
-
-function curveProfileForQ1(q1Answer: number | undefined): ThermalCurveProfile {
-  switch (q1Answer) {
-    case 0:
-      return 'heat_spike';
-    case 1:
-      return 'rem_3am';
-    case 2:
-      return 'delayed_onset';
-    default:
-      return 'flat_recovery';
   }
 }
 
@@ -151,38 +137,6 @@ function loadStoredStep(): number {
   const raw = sessionStorage.getItem(STORAGE_KEYS.step);
   const parsed = raw ? Number(raw) : 0;
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
-}
-
-function loadCachedSchema(): QuizSchemaResponse | null {
-  try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.schemaCache);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<QuizSchemaResponse> | null;
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      typeof parsed.total_steps !== 'number' ||
-      parsed.total_steps <= 0 ||
-      !parsed.q1 ||
-      !Array.isArray(parsed.q1.options) ||
-      !parsed.q2_branches ||
-      typeof parsed.q2_branches !== 'object' ||
-      !Array.isArray(parsed.shared_questions)
-    ) {
-      return null;
-    }
-    return parsed as QuizSchemaResponse;
-  } catch {
-    return null;
-  }
-}
-
-function saveCachedSchema(schema: QuizSchemaResponse): void {
-  try {
-    sessionStorage.setItem(STORAGE_KEYS.schemaCache, JSON.stringify(schema));
-  } catch {
-    // Ignore storage quota or private-mode errors
-  }
 }
 
 function extractAttribution() {
@@ -1059,7 +1013,7 @@ export function QuizPage() {
   }, [loading, analyzing, error, currentQuestion, stepIndex, handleBack, handleSelectOption]);
 
   if (analyzing) {
-    const inferredProfile = curveProfileForQ1(answers[0]);
+    const night = nightProfileFor(schema, answers);
 
     return (
       <div className="os-transition-screen">
@@ -1073,9 +1027,7 @@ export function QuizPage() {
             {resultError ? 'Not ready yet.' : 'Building your sleep profile.'}
           </h1>
 
-          {!resultError && (
-            <ThermalCurveSvg profile={inferredProfile} theme="light" animated />
-          )}
+          {!resultError && night && <ThermalCurveSvg night={night} />}
 
           {resultError ? (
             <>

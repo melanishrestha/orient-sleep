@@ -218,13 +218,8 @@ const LAST_NAMES: [&str; 24] = [
     "collins", "cho", "wright", "diaz",
 ];
 
-const EMAIL_DOMAINS: [&str; 5] = [
-    "gmail.com",
-    "icloud.com",
-    "outlook.com",
-    "hey.com",
-    "fastmail.com",
-];
+/// Reserved by RFC 2606, so a simulated address can never reach a real inbox.
+const EMAIL_DOMAIN: &str = "example.com";
 
 fn sample_categorical<R: Rng>(rng: &mut R, probs: &[f64]) -> usize {
     let sum: f64 = probs.iter().sum();
@@ -259,7 +254,7 @@ fn pick_ad_profile<R: Rng>(rng: &mut R) -> &'static AdProfile {
 /// - `HighIntentLowFriction` ("Sure Things") is optimal at `$3` ($11 margin).
 /// - `ModerateIntentInvested` and `SkepticalComparing` are optimal at `$6` ($8 margin).
 /// - `PriceSensitiveReady` ("Price / ROI pause" + active timeline) has steep elasticity
-///   so `$10` ($4 margin) is strictly profit-optimal — creating realistic naive confounding!
+///   so `$10` ($4 margin) is strictly profit-optimal, creating realistic naive confounding!
 /// - `CuriousBrowser` ("Lost Causes") is optimal at `$3` (never waste $10 discounts).
 fn true_conversion_prob(
     answers: &BTreeMap<usize, usize>,
@@ -499,7 +494,17 @@ fn emit_result_engagement_events(ctx: &ResultEngagementCtx<'_>, events: &mut Vec
     };
     if splitmix64_unit_f64(&mut ev_state) < heatmap_prob.clamp(0.22, 0.78) {
         let tap_delay = splitmix64_range_i64(&mut ev_state, 2_500, 16_000);
-        let tap_ts = ctx.result_ts.saturating_add(tap_delay).min(ctx.now_ms);
+        // Claiming the code leaves the result page, so a claimer taps before that.
+        let tap_cap = if ctx.offer_id.is_some() {
+            ctx.share_anchor_ts.saturating_sub(1_000).max(ctx.result_ts)
+        } else {
+            ctx.now_ms
+        };
+        let tap_ts = ctx
+            .result_ts
+            .saturating_add(tap_delay)
+            .min(tap_cap)
+            .min(ctx.now_ms);
         events.push(RecordEvent {
             event_id: format!("syn-ev-hm-{}", ctx.seq),
             person_id: ctx.person_id.map(str::to_string),
@@ -688,8 +693,7 @@ fn simulate_visitor<R: Rng>(
 
     let first = FIRST_NAMES[seq % FIRST_NAMES.len()];
     let last = LAST_NAMES[(seq / FIRST_NAMES.len() + seq * 3) % LAST_NAMES.len()];
-    let domain = EMAIL_DOMAINS[seq % EMAIL_DOMAINS.len()];
-    let email = format!("{}.{}{}@{}", first, last, (seq % 89) + 10, domain);
+    let email = format!("{}.{}{}@{}", first, last, (seq % 89) + 10, EMAIL_DOMAIN);
 
     let reminder_opt_in = rng.gen::<f64>() < 0.84;
     let unsubscribed = !reminder_opt_in && rng.gen::<f64>() < 0.25 || rng.gen::<f64>() < 0.035;
@@ -788,8 +792,16 @@ fn simulate_visitor<R: Rng>(
         });
     };
 
-    if is_retake_return {
-        push_ev("retake_detected", offered_at + 10_000);
+    // A retake is a later visit, after the email has had time to be opened and before any order.
+    let retake_at =
+        offered_at + 45 * 60_000 + (seq as i64).wrapping_mul(7_919_333) % (5 * 3_600_000);
+    if is_retake_return
+        && retake_at <= now_ms
+        && !(realized_buy && retake_at >= offered_at + purchase_delay_ms)
+    {
+        push_ev("retake_detected", retake_at);
+    } else if let Some(offer) = offers.last_mut() {
+        offer.is_retake_return = false;
     }
 
     // Engaged non-buyers & buyers alike open emails and start checkout at realistic rates correlated with intent
@@ -809,7 +821,8 @@ fn simulate_visitor<R: Rng>(
             };
             if rng.gen::<f64>() < click_prob {
                 let click_ts = open_ts + rng.gen_range(30_000..600_000);
-                if click_ts <= now_ms {
+                let already_paid = realized_buy && click_ts >= offered_at + purchase_delay_ms;
+                if click_ts <= now_ms && !already_paid {
                     push_ev("email_clicked", click_ts);
                 }
             }
@@ -867,6 +880,62 @@ fn simulate_visitor<R: Rng>(
             }
         }
     }
+}
+
+/// One claimer's whole journey in order: the steps already held by the visit, exposure, offer
+/// and order records, merged with the recorded engagement events.
+pub fn visitor_timeline(
+    visit: Option<&RecordVisit>,
+    exposures: &[&RecordExposure],
+    offer: &RecordOffer,
+    order: Option<&RecordOrder>,
+    reminder_sent_at: Option<i64>,
+    recorded: &[&RecordEvent],
+) -> Vec<RecordEvent> {
+    let mut steps: Vec<(&str, i64)> = Vec::new();
+    if let Some(v) = visit {
+        steps.push(("landing_viewed", v.started_at));
+    }
+    if let Some(first) = exposures.iter().map(|e| e.shown_at).min() {
+        steps.push(("quiz_started", first));
+    }
+    steps.extend(
+        exposures
+            .iter()
+            .filter_map(|e| e.answered_at)
+            .map(|at| ("question_answered", at)),
+    );
+    if let Some(done) = exposures.iter().filter_map(|e| e.answered_at).max() {
+        steps.push(("quiz_completed", done));
+        steps.push(("result_viewed", (done + 400).min(offer.offered_at)));
+    }
+    steps.push(("email_submitted", offer.offered_at));
+    steps.push(("discount_assigned", offer.offered_at));
+    steps.push(("email_sent", offer.offered_at + 1_200));
+    steps.push(("email_delivered", offer.offered_at + 4_500));
+    if let Some(o) = order {
+        steps.push(("purchase_completed", o.ordered_at));
+    }
+    if let Some(at) = reminder_sent_at {
+        steps.push(("reminder_sent", at));
+    }
+
+    let mut timeline: Vec<RecordEvent> = steps
+        .into_iter()
+        .enumerate()
+        .map(|(i, (event_type, occurred_at))| RecordEvent {
+            event_id: format!("{}-step-{i}", offer.offer_id),
+            person_id: Some(offer.person_id.clone()),
+            visit_id: Some(offer.visit_id.clone()),
+            offer_id: Some(offer.offer_id.clone()),
+            event_type: event_type.to_string(),
+            occurred_at,
+            is_synthetic: true,
+        })
+        .collect();
+    timeline.extend(recorded.iter().map(|&e| e.clone()));
+    timeline.sort_by_key(|e| e.occurred_at);
+    timeline
 }
 
 #[inline]
@@ -1260,6 +1329,69 @@ pub fn append_synthetic_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simulated_emails_are_unique_and_use_the_reserved_domain() {
+        let ds = generate_synthetic_dataset(1_767_000_000_000, 15_000, 2026);
+        let emails: std::collections::HashSet<&str> =
+            ds.offers.iter().map(|o| o.email.as_str()).collect();
+        assert!(ds.offers.len() > 5_000);
+        assert_eq!(emails.len(), ds.offers.len());
+        assert!(emails.iter().all(|e| e.ends_with("@example.com")));
+    }
+
+    #[test]
+    fn simulated_timelines_run_in_a_believable_order() {
+        let now_ms = 1_767_000_000_000_i64;
+        let ds = generate_synthetic_dataset(now_ms, 3_600, 2026);
+        let mut retakes = 0_usize;
+        for offer in &ds.offers {
+            let visit = ds.visits.iter().find(|v| v.visit_id == offer.visit_id);
+            let exposures: Vec<&RecordExposure> = ds
+                .exposures
+                .iter()
+                .filter(|e| e.attempt_id == offer.attempt_id)
+                .collect();
+            let order = ds.orders.iter().find(|o| o.offer_id == offer.offer_id);
+            let recorded: Vec<&RecordEvent> = ds
+                .events
+                .iter()
+                .filter(|e| e.visit_id.as_deref() == Some(offer.visit_id.as_str()))
+                .collect();
+            let timeline = visitor_timeline(visit, &exposures, offer, order, None, &recorded);
+            let at = |kind: &str| timeline.iter().position(|e| e.event_type == kind);
+
+            // Every claimer landed, took the quiz, saw the result, then claimed.
+            let journey = [
+                "landing_viewed",
+                "quiz_started",
+                "question_answered",
+                "quiz_completed",
+                "result_viewed",
+                "email_submitted",
+                "discount_assigned",
+                "email_sent",
+            ]
+            .map(|kind| at(kind).unwrap_or_else(|| panic!("{} missing {kind}", offer.offer_id)));
+            assert!(journey.is_sorted(), "{}: {journey:?}", offer.offer_id);
+            if let Some(tap) = at("result_heatmap_tapped") {
+                assert!(journey[4] < tap && tap < journey[5], "{}", offer.offer_id);
+            }
+            if let Some(opened) = at("email_opened") {
+                assert!(at("email_delivered") < Some(opened), "{}", offer.offer_id);
+                assert!(at("email_clicked").is_none_or(|c| c > opened));
+                assert!(at("retake_detected").is_none_or(|r| r > opened));
+            }
+            if let Some(paid) = at("purchase_completed") {
+                assert!(at("checkout_started").is_some_and(|c| c < paid));
+                assert!(at("email_clicked").is_none_or(|c| c < paid));
+                assert!(at("retake_detected").is_none_or(|r| r < paid));
+            }
+            assert_eq!(at("retake_detected").is_some(), offer.is_retake_return);
+            retakes += usize::from(offer.is_retake_return);
+        }
+        assert!(retakes > 20);
+    }
 
     #[test]
     fn simulator_emits_correlated_heatmap_and_partner_share_events_deterministically() {

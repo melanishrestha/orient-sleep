@@ -3,6 +3,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::LazyLock;
 
+mod night;
+use night::night_copy;
+pub use night::{
+    all_night_profiles, night_profile, Driver, HeatRole, HeatSlot, HeatWindow, NightProfile, Stage,
+    StageKind, NIGHT_SLOTS,
+};
+
 pub const QUIZ_VERSION: &str = "v2-orion-7q";
 pub const TEST_PRICE_CENTS: i64 = 2500;
 pub const ESTIMATED_COGS_CENTS: i64 = 1100;
@@ -449,7 +456,7 @@ pub struct QuizQuestion {
     pub options: Vec<QuizOption>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct QuizSchemaResponse {
     pub quiz_version: String,
     pub total_steps: usize,
@@ -458,6 +465,8 @@ pub struct QuizSchemaResponse {
     pub q1: QuizQuestion,
     pub q2_branches: BTreeMap<String, QuizQuestion>,
     pub shared_questions: Vec<QuizQuestion>,
+    /// Indexed by the Q1 answer, then the Q2 answer.
+    pub night_profiles: Vec<Vec<NightProfile>>,
 }
 
 pub fn branch_key_for_q1(q1_answer: usize) -> &'static str {
@@ -512,15 +521,15 @@ pub fn question_for_step(step_index: usize, q1_answer: Option<usize>) -> Option<
                 opt(0, "No, I sleep alone", "Solo sleeper"),
                 opt(
                     1,
-                    "Yes — we prefer different bed temperatures",
+                    "Yes, we prefer different bed temperatures",
                     "Opposite-temp couple",
                 ),
                 opt(
                     2,
-                    "Yes — restless sleep affects my partner",
+                    "Yes, restless sleep affects my partner",
                     "Partner impacted",
                 ),
-                opt(3, "Yes — we prefer the same temperature", "Aligned couple"),
+                opt(3, "Yes, we prefer the same temperature", "Aligned couple"),
             ],
         }),
         3 => Some(QuizQuestion {
@@ -672,6 +681,7 @@ pub fn quiz_schema() -> QuizSchemaResponse {
         q1: q1_question(),
         q2_branches,
         shared_questions,
+        night_profiles: all_night_profiles(),
     }
 }
 
@@ -1022,103 +1032,42 @@ pub fn is_safe_brief(brief: &SleepBrief) -> bool {
     !contains_forbidden_claim(&combined)
 }
 
-/// Deterministic thermoregulation-grounded Sleep Brief used as instant fallback
-/// if the LLM times out or no ANTHROPIC_API_KEY is configured.
+/// Deterministic Sleep Brief used as instant fallback if the LLM times out or no
+/// ANTHROPIC_API_KEY is configured. Its claims come from the same night profile as the map.
 pub fn deterministic_sleep_brief(answers: &BTreeMap<usize, usize>) -> SleepBrief {
     let q1 = *answers.get(&0).unwrap_or(&0);
     let q2 = *answers.get(&1).unwrap_or(&0);
     let q3 = *answers.get(&2).unwrap_or(&0);
     let q5 = *answers.get(&4).unwrap_or(&3);
+    let copy = night_copy(q1, q2);
 
-    let (headline, curve_profile, physiology, tonight, advisor) = match q1 {
-        0 => (
-            "Trapped mattress heat breaks deep sleep",
-            "heat_spike",
-            if q2 == 3 {
-                "Deep sleep needs an 87–95°F skin zone; sudden heat waves break REM. If night sweats persist, share patterns with a clinician."
-            } else {
-                "Deep sleep needs an 87–95°F skin zone. Trapped mattress heat during late REM forces a wake-up to dump heat."
-            },
-            "Drop bedroom temp 2°F before bed and note when you kick covers off.",
-            "Does my core temperature climb right before I kick the covers off?",
-        ),
-        1 => (
-            "Bed heat wakes you around 3 AM",
-            "rem_3am",
-            "Core temperature bottoms 2–3 hours before waking during long REM. Sweating pauses in REM, so slight bed warmth snaps you awake.",
-            "Keep a light sheet nearby tonight and check if the bed feels warm.",
-            "Do my 2–4 AM wake-ups match a temperature rebound during REM?",
-        ),
-        2 => (
-            "Slow core cooling delays falling asleep",
-            "delayed_onset",
-            "Sleep onset needs a ~1°C core drop via warm hands and feet. A stuffy bed or cold feet stalls that cooling.",
-            if q2 == 1 {
-                "Warm your feet 10 minutes before bed while keeping your bedroom cool."
-            } else {
-                "Fold your duvet back 20 minutes before bed so trapped daytime heat escapes."
-            },
-            "How fast did my core drop during my first hour in bed?",
-        ),
-        _ => (
-            "Shallow cooling is draining your mornings",
-            "flat_recovery",
-            "Silent heat swings can fragment deep sleep without full wake-ups. If fatigue persists, share your sleep data with a clinician.",
-            "Rate morning and 2 PM energy tomorrow alongside how warm your bed felt.",
-            "Did silent overnight heat swings break my deep sleep without waking me?",
-        ),
+    let curve_profile = match q1 {
+        0 => "heat_spike",
+        1 => "rem_3am",
+        2 => "delayed_onset",
+        _ => "flat_recovery",
     };
-
-    let core_pattern = match (q1, q2) {
-        (0, 0) => "early-night overheating",
-        (0, 1) => "mid-night overheating",
-        (0, 2) => "pre-wake overheating",
-        (0, 3) => "sudden night sweats",
-        (0, _) => "overnight overheating",
-        (1, 0) => "warm-bed wake-ups",
-        (1, 1) => "wake-ups with a racing mind",
-        (1, 2) => "wake-ups from partner heat",
-        (1, 3) => "unexplained night wake-ups",
-        (1, _) => "night wake-ups",
-        (2, 0) => "slow onset in a warm bed",
-        (2, 1) => "slow onset with cold feet",
-        (2, 2) => "slow onset with an active mind",
-        (2, 3) => "inconsistent sleep onset",
-        (2, _) => "slow sleep onset",
-        (_, 0) => "first-hour morning fatigue",
-        (_, 1) => "late-morning fatigue",
-        (_, 2) => "mid-afternoon fatigue",
-        (_, 3) => "all-day fatigue",
-        _ => "unrefreshed mornings",
+    let context = match (q3, q5) {
+        (1, _) => "You and your partner like different bed temperatures.",
+        (2, _) => "It affects your partner too.",
+        (_, 0) => "Cooler sheets, a fan or AC have not solved it.",
+        (_, 1) => "Your tracker has not explained it.",
+        (_, 2) => "Changing the mattress or topper has not solved it.",
+        _ => "You are starting fresh, with no fixes tried.",
     };
-
-    let context_tail = match (q5, q3) {
-        (0, 1) => " despite cooling sheets, plus clashing temps",
-        (0, 2) => " despite cooling sheets, disrupting shared sleep",
-        (0, _) => " despite cooling sheets, fans, or AC",
-        (1, 1) => ", beyond wearables, plus clashing bed temps",
-        (1, 2) => ", beyond wearables, disrupting shared sleep",
-        (1, _) => ", beyond wrist or ring tracker data",
-        (2, 1) => " despite mattress upgrades, plus clashing temps",
-        (2, 2) => " despite mattress upgrades, disrupting shared sleep",
-        (2, _) => " despite mattress or topper changes",
-        (_, 1) => ", plus clashing bed temps",
-        (_, 2) => ", disrupting a shared bed",
-        _ => ", before trying any fixes",
-    };
-
-    let patch_value = match q5 {
-        1 => "Unlike wrist or ring guesses, Orient's $25 underarm patch logs core-proxy temperature plus a 30-minute advisor call.",
-        _ => "Wrist and ring trackers guess; Orient's $25 underarm patch logs core-proxy temperature plus a 30-minute advisor call.",
+    let patch_value = if q5 == 1 {
+        "Your tracker reads skin at the wrist or finger. Orient's $25 underarm patch tracks closer to core temperature, plus a 30-minute advisor call."
+    } else {
+        "One night with Orient's $25 underarm patch shows whether heat plays a part, plus a 30-minute advisor call."
     };
 
     SleepBrief {
-        headline: headline.to_string(),
-        pattern_summary: format!("Non-diagnostic: {core_pattern}{context_tail}."),
-        physiology_insight: physiology.to_string(),
+        headline: copy.headline.to_string(),
+        pattern_summary: format!("Non-diagnostic: {} {context}", copy.pattern),
+        physiology_insight: copy.why.to_string(),
         patch_value: patch_value.to_string(),
-        tonight_experiment: tonight.to_string(),
-        advisor_question: advisor.to_string(),
+        tonight_experiment: copy.tonight.to_string(),
+        advisor_question: copy.ask.to_string(),
         curve_profile: curve_profile.to_string(),
         result_source: "rules_fallback".to_string(),
         model_id: "deterministic-v1".to_string(),
@@ -1269,7 +1218,7 @@ mod tests {
             }
 
             let mut bad_headline = base.clone();
-            bad_headline.headline = format!("87–95°F summary — {upper}");
+            bad_headline.headline = format!("87–95°F summary \u{2014} {upper}");
             assert!(
                 !is_safe_brief(&bad_headline),
                 "headline must reject uppercase '{upper}'"
@@ -1461,6 +1410,139 @@ mod tests {
             }
         }
         assert_eq!(checked, 4 * 4096);
+    }
+
+    /// Walks all 16,384 answer paths and holds every visitor-facing surface to one story.
+    #[test]
+    fn every_answer_path_tells_one_consistent_story() {
+        const HEAT_WORDS: [&str; 6] = ["heat", "hot", "warm", "cool", "temperature", "3 am"];
+        let schema = quiz_schema();
+        let mut checked = 0_usize;
+        for code in 0..16_384_usize {
+            let answers: BTreeMap<usize, usize> = (0..TOTAL_QUIZ_STEPS)
+                .map(|step| (step, (code >> (2 * step)) & 3))
+                .collect();
+            let (q1, q2, q3, q4) = (answers[&0], answers[&1], answers[&2], answers[&3]);
+            let ctx = format!("answers={answers:?}");
+            let night = &schema.night_profiles[q1][q2];
+            let brief = deterministic_sleep_brief(&answers);
+            assert_safe_brief(&brief, &ctx);
+
+            // The score, its label and the cause agree.
+            let pct = night.match_pct[q3][q4];
+            let expected = match pct {
+                74..=95 => (HeatRole::Likely, "High"),
+                54..=73 => (HeatRole::Possible, "Moderate"),
+                _ => (HeatRole::Unlikely, "Low"),
+            };
+            assert_eq!((night.heat, night.match_label), expected, "{ctx} pct={pct}");
+
+            // The headline names heat only when heat is the likely cause.
+            let headline = brief.headline.to_lowercase();
+            let names_heat = HEAT_WORDS.iter().any(|w| headline.contains(w));
+            assert_eq!(
+                names_heat,
+                night.heat == HeatRole::Likely,
+                "{ctx} {headline}"
+            );
+            let says_unlikely = brief.pattern_summary.contains("heat looks unlikely");
+            assert_eq!(says_unlikely, night.heat == HeatRole::Unlikely, "{ctx}");
+
+            // The window follows the timing the visitor gave.
+            let window = night.window.map(|w| (w.start, w.end));
+            let expected_window = match (q1, q2) {
+                (1, 1) | (2, 2) => None,
+                (0, 0) => Some((0, 4)),
+                (0, 1) => Some((6, 10)),
+                (0, 2) => Some((14, 16)),
+                (2, _) => Some((0, 3)),
+                _ => Some((9, 12)),
+            };
+            assert_eq!(window, expected_window, "{ctx}");
+
+            // The insight mentions REM only when the window covers REM.
+            let covers_rem = night.window.is_some_and(|w| {
+                night.stages.iter().any(|s| {
+                    s.kind == StageKind::Rem && s.start < w.end && w.start < s.start + s.span
+                })
+            });
+            if brief.physiology_insight.contains("REM") {
+                assert!(covers_rem, "{ctx}");
+            }
+
+            let brief_text = format!("{brief:?}");
+            assert!(!brief_text.contains('\u{2014}'), "{ctx}");
+            assert!(
+                !brief_text.contains('\u{b0}'),
+                "{ctx}: invented degree figure"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 16_384);
+        assert!(!format!("{schema:?}").contains('\u{2014}'));
+    }
+
+    #[test]
+    fn every_night_map_matches_its_own_window_and_cause() {
+        let labels: Vec<String> = all_night_profiles()
+            .iter()
+            .flatten()
+            .map(|n| n.window_label.clone())
+            .collect();
+        assert_eq!(labels[0], "10:00 PM – 12:00 AM");
+        assert_eq!(labels[1], "1:00 – 3:00 AM");
+        assert_eq!(labels[2], "5:00 – 6:00 AM");
+        assert_eq!(labels[4], "2:30 – 4:00 AM");
+        assert_eq!(labels[5], "None");
+        assert_eq!(labels[8], "10:00 – 11:30 PM");
+
+        for (i, night) in all_night_profiles().iter().flatten().enumerate() {
+            let ctx = format!("q1={} q2={}", i / 4, i % 4);
+            let (peak_level, window_floor) = match night.heat {
+                HeatRole::Likely => (4, 3),
+                HeatRole::Possible => (2, 2),
+                HeatRole::Unlikely => (0, 0),
+            };
+            assert_eq!(night.slots.len(), NIGHT_SLOTS, "{ctx}");
+            let hottest = night.slots.iter().map(|s| s.level).max().unwrap();
+            assert_eq!(hottest, peak_level, "{ctx}");
+            assert_eq!(
+                night.window.is_none(),
+                night.heat == HeatRole::Unlikely,
+                "{ctx}"
+            );
+            if let Some(w) = night.window {
+                assert!(w.start <= w.peak && w.peak < w.end, "{ctx}");
+                assert!(w.end <= NIGHT_SLOTS, "{ctx}");
+                assert_eq!(night.slots[w.peak].level, peak_level, "{ctx}");
+                for (slot, s) in night.slots.iter().enumerate() {
+                    let inside = (w.start..w.end).contains(&slot);
+                    assert_eq!(s.level >= window_floor, inside, "{ctx} slot={slot}");
+                }
+            }
+            let top_driver = night.drivers.iter().map(|d| d.level).max().unwrap();
+            assert_eq!(top_driver, window_floor, "{ctx}");
+
+            // Stages tile the night, and no stage sits beside another of its own kind.
+            let mut next = 0;
+            for pair in night.stages.windows(2) {
+                assert_ne!(pair[0].kind, pair[1].kind, "{ctx}");
+            }
+            for s in night.stages {
+                assert_eq!(s.start, next, "{ctx}");
+                next += s.span;
+                for slot in &night.slots[s.start..next] {
+                    if slot.note.contains("REM") {
+                        assert_eq!(s.kind, StageKind::Rem, "{ctx} {}", slot.time);
+                    }
+                    if slot.note.contains("deep sleep") {
+                        assert_eq!(s.kind, StageKind::Deep, "{ctx} {}", slot.time);
+                    }
+                    assert!(is_safe_brief(&brief_with_insight(slot.note)), "{ctx}");
+                }
+            }
+            assert_eq!(next, NIGHT_SLOTS, "{ctx}");
+        }
     }
 
     #[test]
