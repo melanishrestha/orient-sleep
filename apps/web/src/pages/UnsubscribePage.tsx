@@ -248,5 +248,3 @@ export function UnsubscribePage() {
     </div>
   );
 }
-
-export default UnsubscribePage;

@@ -1122,5 +1122,3 @@ export function PersonalSleepProfileChart({
     </section>
   );
 }
-
-export default PersonalSleepProfileChart;

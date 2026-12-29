@@ -856,5 +856,3 @@ export function OrientDesktopPreview({
     </div>
   );
 }
-
-export default OrientDesktopPreview;

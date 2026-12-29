@@ -131,7 +131,7 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
               <>
                 <div className="ci-arm-metrics">
                   <div>
-                    <div className="ci-kv-label">Net profit / offer</div>
+                    <div className="ci-kv-label">Actual profit / offer</div>
                     <div className="ci-kpi-val">{fmtUsd(m.net_contribution_per_claimant_cents)}</div>
                     {maxNet != null && (
                       <Meter value={m.net_contribution_per_claimant_cents} max={maxNet} tone={accent ? '' : 'muted'} />
@@ -256,7 +256,7 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
             <thead>
               <tr>
                 <th>If everyone got</th>
-                <th>Net profit / offer, likely range</th>
+                <th>Estimated profit / offer, likely range</th>
                 <th className="px-vs">vs best fixed</th>
               </tr>
             </thead>

@@ -49,7 +49,15 @@
 
 .ix-tile:disabled {
   cursor: default;
+  color: var(--color-muted);
 }
+
+.ix-tile:disabled .ix-tile-name svg {
+  filter: grayscale(1);
+  opacity: 0.5;
+}
+
+.ix-tile:disabled .ix-tile-value { font-weight: 500; }
 
 .ix-tile[aria-pressed='true'] {
   background: linear-gradient(

@@ -364,5 +364,3 @@ export function ThermalCurveSvg({
     </div>
   );
 }
-
-export default ThermalCurveSvg;

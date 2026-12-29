@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { session } from '../api/session';
 import { trackOnboardingEvent } from '../api/track';
 import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
@@ -67,22 +68,6 @@ function formatDollars(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
 }
 
-function safeSetSessionItem(key: string, value: string): void {
-  try {
-    sessionStorage.setItem(key, value);
-  } catch {
-    // ignore storage errors
-  }
-}
-
-function safeRemoveSessionItem(key: string): void {
-  try {
-    sessionStorage.removeItem(key);
-  } catch {
-    // ignore storage errors
-  }
-}
-
 function isReceipt(receipt: StoredReceipt | null | undefined): receipt is StoredReceipt {
   return Boolean(
     receipt &&
@@ -102,20 +87,20 @@ function initialReceiptState(sessionId: string): StripeFetchState {
     return { kind: 'error', problem: 'invalid' };
   }
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.receipt);
+    const raw = session.getItem(STORAGE_KEYS.receipt);
     const receipt = raw ? JSON.parse(raw) : null;
     if (isReceipt(receipt) && (!sessionId || receipt.payment_ref === sessionId)) {
       return { kind: 'resolved', receipt };
     }
   } catch {
-    safeRemoveSessionItem(STORAGE_KEYS.receipt);
+    session.removeItem(STORAGE_KEYS.receipt);
   }
   return sessionId ? { kind: 'loading', attempt: 1 } : { kind: 'idle' };
 }
 
 function markStoredOfferRedeemed(redeemedCode: string): void {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.offer);
+    const raw = session.getItem(STORAGE_KEYS.offer);
     if (!raw) return;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
@@ -126,7 +111,7 @@ function markStoredOfferRedeemed(redeemedCode: string): void {
         : '';
     const targetCode = redeemedCode.trim().toUpperCase();
     if (storedCode && storedCode === targetCode) {
-      sessionStorage.setItem(
+      session.setItem(
         STORAGE_KEYS.offer,
         JSON.stringify({ ...record, redeemed: true })
       );
@@ -197,8 +182,8 @@ function Receipt({ sessionId }: { sessionId: string }) {
           isReceipt(receipt) &&
           receipt.payment_ref === sessionId
         ) {
-          safeSetSessionItem(STORAGE_KEYS.receipt, JSON.stringify(receipt));
-          if (receipt.email) safeSetSessionItem(STORAGE_KEYS.email, receipt.email);
+          session.setItem(STORAGE_KEYS.receipt, JSON.stringify(receipt));
+          if (receipt.email) session.setItem(STORAGE_KEYS.email, receipt.email);
           markStoredOfferRedeemed(receipt.code);
           setStripeState({ kind: 'resolved', receipt });
           return;
@@ -223,14 +208,10 @@ function Receipt({ sessionId }: { sessionId: string }) {
 
   function handleStartNewVisit() {
     for (const key of SESSION_KEYS) {
-      safeRemoveSessionItem(key);
+      session.removeItem(key);
     }
     navigate('/');
   }
-
-  const teamHref = activeReceipt?.email
-    ? `/team?email=${encodeURIComponent(activeReceipt.email)}`
-    : '/team';
 
   const [shareStatus, setShareStatus] = useState<'idle' | 'copied' | 'shared' | 'failed'>('idle');
   const shareTimerRef = useRef<number | null>(null);
@@ -338,7 +319,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
             <span className="os-brand-sep"> · </span>
             <span className="os-brand-sub">Receipt</span>
           </Link>
-          <Link to={teamHref} className="os-team-link" style={{ minHeight: 44, display: 'inline-flex', alignItems: 'center' }}>
+          <Link to="/team" state={{ email: activeReceipt?.email }} className="os-team-link" style={{ minHeight: 44, display: 'inline-flex', alignItems: 'center' }}>
             Team Insights →
           </Link>
         </div>
@@ -479,5 +460,3 @@ function EmailText({ email }: { email: string }) {
   const at = email.lastIndexOf('@');
   return at < 0 ? <>{email}</> : <>{email.slice(0, at)}<wbr />{email.slice(at)}</>;
 }
-
-export default ReceiptPage;

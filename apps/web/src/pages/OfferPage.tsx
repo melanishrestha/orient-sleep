@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { session } from '../api/session';
 import type { OfferSummary, SleepBrief } from '../api/types';
 import {
   flushPendingOnboardingEvents,
@@ -54,7 +55,7 @@ function formatWholeDollars(cents: number): string {
 
 function loadStoredOffer(): StoredOffer | null {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.offer);
+    const raw = session.getItem(STORAGE_KEYS.offer);
     const offer = raw ? (JSON.parse(raw) as StoredOffer | null) : null;
     return offer?.code &&
       Number.isSafeInteger(offer.list_price_cents) &&
@@ -69,7 +70,7 @@ function loadStoredOffer(): StoredOffer | null {
 
 function loadStoredBrief(): SleepBrief | null {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.brief);
+    const raw = session.getItem(STORAGE_KEYS.brief);
     return raw ? (JSON.parse(raw) as SleepBrief) : null;
   } catch {
     return null;
@@ -78,7 +79,7 @@ function loadStoredBrief(): SleepBrief | null {
 
 function hasStoredReceiptForCode(code: string): boolean {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.receipt);
+    const raw = session.getItem(STORAGE_KEYS.receipt);
     if (!raw) return false;
     const parsed = JSON.parse(raw) as { code?: string };
     return Boolean(
@@ -215,11 +216,7 @@ export function OfferPage() {
 
   useEffect(() => {
     if (queryAttempt) {
-      try {
-        sessionStorage.setItem(STORAGE_KEYS.attemptId, queryAttempt);
-      } catch {
-        // ignore storage errors
-      }
+      session.setItem(STORAGE_KEYS.attemptId, queryAttempt);
       flushPendingOnboardingEvents('', queryAttempt);
     }
 
@@ -230,7 +227,7 @@ export function OfferPage() {
     setShowPreview(false);
 
     const activeAttempt =
-      queryAttempt || sessionStorage.getItem(STORAGE_KEYS.attemptId) || '';
+      queryAttempt || session.getItem(STORAGE_KEYS.attemptId) || '';
 
     fetch('/api/checkout/apply', {
       method: 'POST',
@@ -283,18 +280,14 @@ export function OfferPage() {
           const hydratedAttemptId =
             typeof data.attempt_id === 'string' ? data.attempt_id.trim() : '';
           if (hydratedAttemptId) {
-            try {
-              sessionStorage.setItem(STORAGE_KEYS.attemptId, hydratedAttemptId);
-            } catch {
-              // ignore storage errors
-            }
+            session.setItem(STORAGE_KEYS.attemptId, hydratedAttemptId);
             flushPendingOnboardingEvents('', hydratedAttemptId);
           }
           setOffer(hydrated);
           if (data.email) {
-            sessionStorage.setItem(STORAGE_KEYS.email, data.email);
+            session.setItem(STORAGE_KEYS.email, data.email);
           }
-          sessionStorage.setItem(STORAGE_KEYS.offer, JSON.stringify(hydrated));
+          session.setItem(STORAGE_KEYS.offer, JSON.stringify(hydrated));
         }
       })
       .catch(() => {
@@ -312,7 +305,7 @@ export function OfferPage() {
   const emailPreviewHtml = isEmailSent ? '' : offer?.email_preview_html?.trim() || '';
 
   const activeAttemptId =
-    queryAttempt || sessionStorage.getItem(STORAGE_KEYS.attemptId) || '';
+    queryAttempt || session.getItem(STORAGE_KEYS.attemptId) || '';
   const partnerLink = `${window.location.origin}/?utm_source=referral&utm_medium=offer_share&utm_campaign=partner_invite&ad_id=offer_share`;
 
   function selectCode() {
@@ -478,7 +471,7 @@ export function OfferPage() {
                       />
                       <span>
                         {isEmailSent
-                          ? `Sent to ${email || 'your email'}`
+                          ? `${offer.is_retake_return ? 'Already emailed' : 'Sent'} to ${email || 'your email'}`
                           : isEmailFailed
                             ? 'Email failed. Your code still works.'
                             : 'Email preview'}
@@ -523,5 +516,3 @@ export function OfferPage() {
     </div>
   );
 }
-
-export default OfferPage;

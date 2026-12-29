@@ -9,14 +9,12 @@ import { RankedBars, type RankedRow } from '../../components/insights/RankedBars
 import { SignalBars, signalKey } from '../../components/insights/SignalBars';
 import { Details, NeedMore } from './Plain';
 import {
-  adReadable,
   adVerdict,
   BRANCH_LABELS,
+  channelName,
   displayTag,
   fmtInt,
-  fmtLatency,
   fmtP,
-  fmtPct,
   fmtPeople,
   fmtPoints,
   fmtRate,
@@ -26,6 +24,8 @@ import {
   onboardingFindings,
   RANDOM_GROUP,
   TOO_EARLY,
+  topPaidAd,
+  worstQuestion,
   type IntentSort,
 } from './shared';
 
@@ -45,7 +45,6 @@ interface Props {
   refreshing: boolean;
   handleSimulateStep: () => Promise<void>;
   handleManualRefit: () => Promise<void>;
-  onRefresh: () => void;
 }
 
 export function OverviewTab({
@@ -62,8 +61,9 @@ export function OverviewTab({
   refreshing,
   handleSimulateStep,
   handleManualRefit,
-  onRefresh,
 }: Props) {
+  // aria-disabled, not disabled: the button keeps focus, so it can be pressed again from the keyboard.
+  const blocked = busyAction || refreshing;
   const [expanded, setExpanded] = useState(false);
   const signalsPane = useRef<HTMLElement>(null);
   const [metricId, setMetricId] = useState('profit');
@@ -110,11 +110,9 @@ export function OverviewTab({
   const topSignals = rankedSignals.slice(0, PREVIEW_ROWS).sort((a, b) => b.lift_pp - a.lift_pp);
   const topSig = rankedSignals.find((row) => row.lift_pp > 0);
 
-  const { leak, drop, slow, dropName, slowName, highName, lowName } = onboardingFindings(rep);
-  const rankedAds = rep.ad_attribution
-    .filter((a) => a.visits > 0 && a.max_cac_cents != null && adReadable(rep, a))
-    .sort((a, b) => (b.max_cac_cents ?? 0) - (a.max_cac_cents ?? 0));
-  const topAd = rankedAds[0];
+  const { leak, highName, lowName } = onboardingFindings(rep);
+  const worst = worstQuestion(rep);
+  const topAd = topPaidAd(rep);
   const pauseAd = rep.ad_attribution.find((a) => adVerdict(rep, a) === 'pause');
   const perVisit = (a: AdAttributionRow) => `${fmtUsd(a.max_cac_cents ?? NaN)}/visit`;
 
@@ -124,14 +122,10 @@ export function OverviewTab({
       ? `${fmtInt(kpis.total_orders)} ${scope === 'real' ? 'live' : 'simulated'} ${kpis.total_orders === 1 ? 'order' : 'orders'} (${fmtUsd(kpis.total_net_revenue_cents)})`
       : TOO_EARLY;
 
-  const stepLeak = drop && `${dropName} (${fmtPct(drop.dropoff_rate)} drop)`;
-  const leakHeadline = leak
-    ? `${leak.label} (-${leak.dropPct.toFixed(0)}%)`
-    : stepLeak
-      ?? (slow
-        ? `${slowName} (${fmtLatency(slow.median_latency_ms)} wait)`
-        : hasSample(kpis.total_visits) ? 'No drop-off leak yet' : TOO_EARLY);
-  const pauseSource = pauseAd && displayTag(pauseAd.source);
+  const leakHeadline = worst
+    ? `${worst.name} (${fmtInt(worst.dropped)} lost)`
+    : hasSample(kpis.total_visits) ? 'No drop-off leak yet' : TOO_EARLY;
+  const pauseSource = pauseAd && channelName(pauseAd.source);
   const nextHeadline = pauseAd
     ? `Pause ${pauseSource} (${displayTag(pauseAd.campaign)})`
     : lowName
@@ -149,13 +143,15 @@ export function OverviewTab({
   const metrics = buildMetrics(rep, scope);
   const metric = metrics.find((m) => m.id === metricId && m.chart) ?? metrics.find((m) => m.chart);
 
-  const leakAt = leak ? stages.findIndex((stage, i) => i > 0 && `${stages[i - 1]!.label} → ${stage.label}` === leak.label) : -1;
-  const leakCue: RankedRow[] = leakAt > 0
-    ? stages.slice(leakAt - 1, leakAt + 1).map((stage, i) => ({ label: stage.label, value: stage.count, hot: i === 1 }))
+  const leakCue: RankedRow[] = worst
+    ? [
+        { label: 'Reached it', value: worst.reached },
+        { label: 'Answered', value: worst.reached - worst.dropped, hot: true },
+      ]
     : [];
   const nextCue: RankedRow[] = pauseAd && topAd && pauseAd !== topAd && pauseAd.max_cac_cents != null
     ? [topAd, pauseAd].map((ad) => ({
-        label: displayTag(ad.source), value: ad.max_cac_cents ?? 0, text: perVisit(ad), hot: ad === pauseAd,
+        label: channelName(ad.source), value: ad.max_cac_cents ?? 0, text: perVisit(ad), hot: ad === pauseAd,
       }))
     : [];
 
@@ -177,15 +173,13 @@ export function OverviewTab({
           <button
             type="button"
             className="ci-btn-silver"
-            disabled={busyAction || refreshing}
-            onClick={() => void (scope === 'synthetic' ? handleSimulateStep() : handleManualRefit())}
+            aria-disabled={blocked}
+            aria-busy={busyAction}
+            onClick={() => { if (!blocked) void (scope === 'synthetic' ? handleSimulateStep() : handleManualRefit()); }}
           >
             {scope === 'synthetic'
               ? busyAction ? 'Simulating…' : '+ Simulate 500'
               : busyAction ? 'Updating…' : 'Update Live Pricing'}
-          </button>
-          <button type="button" className="ci-btn-silver" disabled={busyAction || refreshing} onClick={onRefresh}>
-            Refresh
           </button>
         </div>
       </section>
@@ -364,7 +358,7 @@ export function OverviewTab({
           Hot Leads ({fmtInt(rep.hot_leads.length)})
         </button>
         <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setTab('acquisition')}>
-          {topAd ? `Top Channel: ${displayTag(topAd.source)} (${perVisit(topAd)})` : 'Funnel & Ads →'}
+          {topAd ? `Top Paid Channel: ${channelName(topAd.source)} (${perVisit(topAd)})` : 'Funnel & Ads →'}
         </button>
       </div>
     </div>

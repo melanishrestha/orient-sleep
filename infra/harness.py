@@ -766,7 +766,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         # 3.3 Fail-closed TEAM_KEY matrix across ALL team routes (missing auth + wrong Bearer -> 401).
         team_routes: list[tuple[str, str, object]] = [
             ("GET", "/api/team/report?scope=synthetic", None),
-            ("GET", "/api/team/visitors?scope=synthetic", None),
+            ("POST", "/api/team/visitors", {"scope": "synthetic"}),
             ("POST", "/api/team/visitor", {"email": "test@example.invalid", "scope": "synthetic"}),
             ("GET", "/api/team/export?scope=synthetic&dataset=intent&format=csv", None),
             ("POST", "/api/team/refit", {}),
@@ -861,7 +861,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             f"Expected warm synthetic report < 150ms, got {warm_ms:.1f}ms (status={st})"
         )
 
-        st, syn_vis, vis_ms = client.request_timed("GET", "/api/team/visitors?scope=synthetic&q=", headers=hdr)
+        st, syn_vis, vis_ms = client.request_timed("POST", "/api/team/visitors", {"scope": "synthetic", "q": ""}, headers=hdr)
         assert (
             st == 200
             and isinstance(syn_vis, dict)

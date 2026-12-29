@@ -1046,10 +1046,11 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     return jsonResponse(getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB)));
   }
 
-  if (path === "/api/team/visitors" && method === "GET") {
+  if (path === "/api/team/visitors" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
-    const scope = url.searchParams.get("scope") === "real" ? "real" : "synthetic";
-    const q = url.searchParams.get("q") || "";
+    const body = await readJsonObject(request);
+    const scope = readOptionalString(body, "scope") === "real" ? "real" : "synthetic";
+    const q = readOptionalString(body, "q");
     if (scope === "real") return jsonResponse(await searchRealVisitors(env.DB, q));
     const extraBatches = await getSyntheticExtraBatches(env.DB);
     const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;

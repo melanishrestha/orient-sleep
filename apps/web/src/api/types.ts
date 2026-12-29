@@ -69,22 +69,6 @@ export interface OfferSummary {
 
 export type CheckStatus = 'pending' | 'passed' | 'failed';
 
-export interface CheckoutApplyResponse {
-  valid?: boolean;
-  ok?: boolean;
-  redeemed?: boolean;
-  code?: string;
-  offer_id?: string | null;
-  attempt_id?: string | null;
-  list_price_cents?: number;
-  discount_cents?: number;
-  final_price_cents?: number;
-  reason?: string;
-  error?: string;
-  message?: string;
-  offer?: Partial<OfferSummary>;
-}
-
 export interface SrmCheck {
   observed: number[];
   expected?: number[];
@@ -255,8 +239,6 @@ export interface StepDropoffRow {
   info_gain_bits?: number;
   friction_label?: string;
 }
-
-export type FunnelStepRow = StepDropoffRow;
 
 export interface OnboardingSummary {
   median_quiz_seconds: number;
