@@ -1,36 +1,55 @@
 import type { ReactNode } from 'react';
-import type { TeamReport } from '../../api/types';
-import { fmtP, mediaQuery, MIN_SAMPLE, srmGate, srmSummary, trainedModel } from './shared';
-
-const usePhone = mediaQuery('(max-width: 640px)');
+import type { SrmCheck, TeamReport } from '../../api/types';
+import { Meter } from './Meter';
+import { adIsZeroCac, adReadable, fmtInt, fmtP, hasSample, MIN_SAMPLE, srmGate, srmSummary, trainedModel } from './shared';
 
 type Status = 'Collecting' | 'Healthy' | 'ALERT' | 'Frozen' | 'Armed' | 'n/a';
 
-function StatusCard({ label, value, status, children }: {
+function StatusCard({ label, value, status, title, children }: {
   label: string;
   value: string;
   status: Status;
+  title?: string;
   children: ReactNode;
 }) {
-  const tone = status === 'Healthy' || status === 'Armed' ? 'green' : status === 'ALERT' || status === 'Frozen' ? 'red' : 'neutral';
+  const [tone, glyph] = status === 'Healthy' || status === 'Armed' ? ['green', '✓']
+    : status === 'ALERT' || status === 'Frozen' ? ['red', '✕'] : ['neutral', '○'];
   return (
-    <article className="ci-kpi">
+    <article className="ci-kpi" title={title}>
       <span className="ci-kpi-label">{label}</span>
       <div className="ci-kpi-row">
         <span className="ci-kpi-val">{value}</span>
-        <span className={`ci-pill ci-pill-${tone}`}>{status}</span>
+        <span className={`ci-pill ci-pill-${tone}`}><span aria-hidden="true">{glyph}</span>{status}</span>
       </div>
       {children}
     </article>
   );
 }
 
+/** Observed counts as segments, with a tick where each expected boundary falls. */
+function ObservedSplit({ observed, expected_ratios: ratios = [] }: SrmCheck) {
+  const sum = ratios.reduce((a, b) => a + b, 0);
+  let edge = 0;
+  const ticks = sum > 0 ? ratios.slice(0, -1).map((r) => (edge += r / sum * 100)) : [];
+  return (
+    <div className="ci-observed" aria-hidden="true">
+      <div>{observed.map((n, i) => <i key={i} style={{ flex: n }} />)}</div>
+      {ticks.map((left) => <b key={left} style={{ left: `${left}%` }} />)}
+    </div>
+  );
+}
+
 function SplitCard({ name, check, status, mature, total, minN, ran }: ReturnType<typeof srmSummary>['splits'][number]) {
   return (
-    <StatusCard label={name} value={ran ? fmtP(check.p_value) : `n=${total}`} status={status}>
-      <span className="ci-kpi-sub">≥{minN} offers{ran && ` · n=${total}`}</span>
+    <StatusCard
+      label={name}
+      value={ran ? fmtP(check.p_value) : `n=${total}`}
+      status={status}
+      title={`SRM · ≥${minN} offers`}
+    >
+      {ran ? <ObservedSplit {...check} /> : <Meter value={total} max={minN} tone="muted" />}
       <span className="ci-kpi-sub mono">
-        SRM · {ran && `χ²=${check.chi_square.toFixed(2)} · `}obs [{check.observed.join(' / ')}]
+        {check.observed.join(' / ')} · {ran ? `χ²=${check.chi_square.toFixed(2)}` : `≥${minN} offers`}
       </span>
       {ran && status === 'Collecting' && (
         <span className="ci-kpi-sub">Mature [{mature.join(' / ')}] · ≥{MIN_SAMPLE} each</span>
@@ -39,102 +58,145 @@ function SplitCard({ name, check, status, mature, total, minN, ran }: ReturnType
   );
 }
 
-function PlanSection({ title, phone, first, children }: {
+function PlanStep({ n, title, items, out, children }: {
+  n: number;
   title: string;
-  phone: boolean;
-  first?: boolean;
-  children: ReactNode;
+  items?: Array<[label: string, detail: string]>;
+  out?: boolean;
+  children?: ReactNode;
 }) {
-  return phone ? (
-    <details className="ci-card ci-plan-card" open={first}>
-      <summary className="ci-card-title">{title}</summary>
-      {children}
-    </details>
-  ) : (
-    <article className="ci-card ci-plan-card">
+  return (
+    <li>
+      <span className="ci-plan-num mono" aria-hidden="true">{n}</span>
       <h3 className="ci-card-title">{title}</h3>
       {children}
-    </article>
+      {items && (
+        <ul className={out ? 'out' : undefined}>
+          {items.map(([label, detail]) => <li key={label} title={detail}>{label}</li>)}
+        </ul>
+      )}
+    </li>
   );
 }
 
+function sampleReadiness(rep: TeamReport): Array<[label: string, ready: number, total: number]> {
+  const { intent_leaderboard: answers, funnel_dropoff, ad_attribution, bandit_comparison } = rep;
+  const { bandit, random_holdout, price_tiers } = bandit_comparison;
+  const groupN = new Map<string, number>();
+  const key = (a: (typeof answers)[number]) => `${a.question_key}|${a.branch_key}`;
+  for (const a of answers) groupN.set(key(a), (groupN.get(key(a)) ?? 0) + a.mature_random_n);
+  const paid = ad_attribution.filter((a) => !adIsZeroCac(a));
+  const count = <T,>(rows: T[], ready: (row: T) => boolean) => rows.filter(ready).length;
+  return [
+    ['Buying signals', count(answers, (a) => hasSample(a.mature_random_n, groupN.get(key(a))! - a.mature_random_n)), answers.length],
+    ['Elasticity', count(price_tiers, (t) => hasSample(t.random_mature_offers)), price_tiers.length],
+    ['Net profit lift', count([bandit, random_holdout], (arm) => hasSample(arm.mature_offers)), 2],
+    ['Drop-off', count(funnel_dropoff.steps, (s) => hasSample(s.answered + s.dropped)), funnel_dropoff.steps.length],
+    ['Ad channels', count(paid, (a) => adReadable(rep, a)), paid.length],
+  ];
+}
+
 export function MethodTab({ rep }: { rep: TeamReport }) {
-  const phone = usePhone();
   const summary = srmSummary(rep);
   const [arm, tiers] = summary.splits;
   const { random_holdout, policy_history } = rep.bandit_comparison;
   const cal = rep.model_calibration;
   const trained = trainedModel(cal);
+  const modelN = cal?.sample_n ?? random_holdout.mature_offers;
   const gate = rep.telemetry?.refit_gate;
+  const gateN = rep.srm.promotion_gate?.total_n ?? arm.total;
+  const gateMin = rep.srm.promotion_gate?.min_n ?? 30;
 
   return (
     <>
-      <section className="ci-kpi-grid">
+      <section className="ci-kpi-grid ci-health">
         <SplitCard {...arm} />
         <SplitCard {...tiers} />
         <StatusCard
           label="Buyer Score Accuracy"
-          value={trained ? cal.roc_auc.toFixed(3) : `n=${rep.model_calibration?.sample_n ?? random_holdout.mature_offers}`}
+          value={trained ? cal.roc_auc.toFixed(3) : `n=${modelN}`}
           status={!trained ? 'Collecting' : cal.brier_skill_score > 0 ? 'Healthy' : 'ALERT'}
+          title={trained ? 'ROC-AUC · 5-fold · tick at 0.5' : undefined}
         >
           {trained ? (
             <>
-              <span className="ci-kpi-sub">ROC-AUC · 5-fold · n={cal.sample_n}</span>
+              <div className="ci-observed" aria-hidden="true">
+                <Meter value={cal.roc_auc} />
+                <b style={{ left: '50%' }} />
+              </div>
+              <span className="ci-kpi-sub">ROC-AUC · n={cal.sample_n}</span>
               <span className="ci-kpi-sub mono">
-                Brier {cal.brier_score.toFixed(3)} · ECE {cal.ece.toFixed(3)} · Brier skill {cal.brier_skill_score.toFixed(3)}
+                Brier {cal.brier_score.toFixed(3)} · ECE {cal.ece.toFixed(3)} · Skill {cal.brier_skill_score.toFixed(3)}
               </span>
             </>
           ) : (
-            <span className="ci-kpi-sub">Needs ≥30 mature holdout, ≥3 orders, ≥3 non-orders</span>
+            <>
+              <Meter value={modelN} max={30} tone="muted" />
+              <span className="ci-kpi-sub">≥30 mature holdout, ≥3 orders, ≥3 non-orders</span>
+            </>
           )}
         </StatusCard>
         <StatusCard
           label="Auto-Safety Gate"
-          value={`n=${rep.srm.promotion_gate?.total_n ?? arm.total}`}
+          value={`n=${gateN}`}
           status={srmGate(rep, summary)}
+          title="Blocks pricing updates if SRM p < 0.01"
         >
-          <span className="ci-kpi-sub">≥{rep.srm.promotion_gate?.min_n ?? 30} offers · Blocks pricing updates if SRM p &lt; 0.01</span>
+          <Meter value={gateN} max={gateMin} tone={gateN < gateMin ? 'muted' : ''} />
+          <span className="ci-kpi-sub">≥{gateMin} offers · Blocks at p &lt; 0.01</span>
           {tiers.status === 'Collecting' && <span className="ci-kpi-sub">Holdout · n={tiers.n}/{MIN_SAMPLE}</span>}
           {gate?.srm_blocked && <span className="ci-kpi-sub">{gate.srm_reason}</span>}
           {rep.scope === 'synthetic' && <span className="ci-kpi-sub mono">{policy_history.at(-1)?.policy_version}</span>}
         </StatusCard>
       </section>
 
-      <section className="ci-plan-grid">
-        <PlanSection phone={phone} first title="1. Discount Assignment">
-          <ul>
-            <li><strong>30% Random Holdout:</strong> Uniform $3/$6/$10 off $25 (propensity 1/3); price-adjusted intent.</li>
-            <li><strong>70% Smart Pricing:</strong> Profit-optimal ($25 − $11 − credit), 10% exploration, SRM-gated.</li>
-            <li><strong>Direct Exclusion:</strong> Q3/Q5/Q6/Q7 only; clinical Q1/Q2/Q4 excluded across 16,384 paths.</li>
-            <li><strong>First-Claim Lock:</strong> One immutable code per normalized email across retakes.</li>
-          </ul>
-        </PlanSection>
-
-        <PlanSection phone={phone} title="2. Data Logged">
-          <ul>
-            <li>First-touch UTM (<code className="mono">utm_source</code>, <code className="mono">utm_campaign</code>, <code className="mono">ad_id</code>) through Stripe Test checkout.</li>
-            <li>Branch-isolated exposures &amp; tap latencies across 7 steps, 4 Q2 branches.</li>
-            <li>Zero-PII briefs, arm, policy version, propensity, email status, single-use orders.</li>
-            <li>Hard <code className="mono">is_synthetic</code> separation between seeded simulation and live traffic.</li>
-          </ul>
-        </PlanSection>
-
-        <PlanSection phone={phone} title="3. Valid After 30 Days">
-          <ul>
-            <li>Price-adjusted buying signals across 40 answers (holdout + BH-FDR).</li>
-            <li>Elasticity across $22/$19/$15 and what-if policy value (IPW / DR, SNIPS).</li>
-            <li>Smart pricing vs random net profit lift, verified by Fair Split Check (SRM).</li>
-            <li>Question drop-off bottlenecks, break-even Max CPA, and ad-channel verdicts.</li>
-          </ul>
-        </PlanSection>
-
-        <PlanSection phone={phone} title="4. Out of Scope (Month 1)">
-          <ul>
-            <li><strong>Predictive ≠ Causal Copy:</strong> Quiz copy lift requires randomized A/B tests.</li>
-            <li><strong>No $0 / No-Quiz Cell:</strong> Measures relative $3/$6/$10 discount lift only.</li>
-            <li><strong>Sparse Slices:</strong> Multi-way ad × branch × price needs Month 2 volume.</li>
-          </ul>
-        </PlanSection>
+      <section className="ci-card">
+        <ol className="ci-plan">
+          <PlanStep
+            n={1}
+            title="Discount Assignment"
+            items={[
+              ['30% Random Holdout', 'Uniform $3/$6/$10 off $25 (propensity 1/3)'],
+              ['70% Smart Pricing', 'Profit-optimal ($25 − $11 − credit), 10% exploration, SRM-gated'],
+              ['Q3·Q5·Q6·Q7 only', 'Clinical Q1/Q2/Q4 excluded across 16,384 paths'],
+              ['First-Claim Lock', 'One immutable code per normalized email across retakes'],
+            ]}
+          >
+            <div className="ci-observed" aria-hidden="true"><div><i style={{ flex: 30 }} /><i style={{ flex: 70 }} /></div></div>
+          </PlanStep>
+          <PlanStep
+            n={2}
+            title="Data Logged"
+            items={[
+              ['First-touch UTM', 'utm_source, utm_campaign, ad_id through Stripe Test checkout'],
+              ['Exposures & latency', '7 steps, 4 Q2 branches'],
+              ['Zero-PII briefs', 'Plus arm, policy version, propensity, email status, single-use orders'],
+              ['Simulated / Live split', 'Hard is_synthetic separation'],
+            ]}
+          />
+          <PlanStep n={3} title="Valid After 30 Days">
+            <div className="ci-ready" title="Sample size reached, not significance">
+              {sampleReadiness(rep).map(([label, ready, total]) => (
+                <div key={label}>
+                  <span>{label}</span>
+                  <Meter value={ready} max={total} tone={ready < total ? 'muted' : ''} />
+                  <span className="mono">{total > 0 ? `${fmtInt(ready)}/${fmtInt(total)}` : 'n/a'}</span>
+                </div>
+              ))}
+              <span className="ci-kpi-sub">Sample n≥{MIN_SAMPLE}</span>
+            </div>
+          </PlanStep>
+          <PlanStep
+            n={4}
+            title="Out of Scope (Month 1)"
+            out
+            items={[
+              ['Causal quiz copy', 'Predictive ≠ causal: quiz copy lift requires randomized A/B tests'],
+              ['$0 / No-Quiz cell', 'Measures relative $3/$6/$10 discount lift only'],
+              ['Ad × branch × price', 'Sparse slices need Month 2 volume'],
+            ]}
+          />
+        </ol>
       </section>
     </>
   );

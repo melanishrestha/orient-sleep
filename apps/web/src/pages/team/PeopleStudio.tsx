@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { fmtInt, fmtLatency, fmtPct, fmtUsd, trainedModel } from './shared';
+import { fmtInt, fmtLatency, fmtPct, fmtUsd, stepLabel, trainedModel } from './shared';
 import type {
   CalibrationMetrics,
   HotLeadRow,
@@ -37,7 +37,7 @@ const fmtUsdCompact = (cents: number) => {
   return abs % 100 === 0 ? `$${(abs / 100).toLocaleString('en-US')}` : fmtUsd(abs);
 };
 const fmtTime = (ms: number | null | undefined) =>
-  ms ? new Date(ms).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '—';
+  ms ? new Date(ms).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'n/a';
 type JourneyStatus = 'done' | 'stopped' | 'pending';
 
 interface JourneyStep {
@@ -90,29 +90,7 @@ function formatEventLabel(eventType: string): string {
   return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : eventType;
 }
 
-const JOURNEY_STEP_STYLES: Record<
-  JourneyStatus,
-  { background: string; color: string; border: string; glyph: string }
-> = {
-  done: {
-    background: 'var(--status-green-bg)',
-    color: 'var(--status-green-ink)',
-    border: '1px solid rgba(34, 100, 70, 0.18)',
-    glyph: '✓',
-  },
-  stopped: {
-    background: 'var(--status-amber-bg)',
-    color: 'var(--status-amber-ink)',
-    border: '1px solid rgba(129, 80, 22, 0.22)',
-    glyph: '●',
-  },
-  pending: {
-    background: '#f4f4f6',
-    color: 'var(--color-muted)',
-    border: '1px solid rgba(15, 23, 42, 0.06)',
-    glyph: '○',
-  },
-};
+const JOURNEY_GLYPHS: Record<JourneyStatus, string> = { done: '✓', stopped: '●', pending: '○' };
 
 function buildJourneySteps(xray: VisitorXRay): JourneyStep[] {
   const eventTypes = new Set(xray.events.map((e) => e.event_type));
@@ -188,7 +166,7 @@ function buildJourneySteps(xray: VisitorXRay): JourneyStep[] {
 }
 
 const ARM_LABELS: Record<string, string> = {
-  random_holdout: 'Fair Split (30% control)',
+  random_holdout: '30% Random Holdout',
   bandit_exploit: 'Smart Pricing',
   bandit: 'Smart Pricing',
   bandit_explore: 'Smart Pricing (Explore)',
@@ -239,21 +217,18 @@ interface VisitorDiagnosis {
   nextMove: string;
 }
 
-const DIAGNOSIS_STYLES: Record<
-  DiagnosisTone,
-  { accent: string; background: string; pillClass: string }
-> = {
-  good: { accent: 'var(--delta-good)', background: '#f6fcf8', pillClass: 'ci-pill ci-pill-green' },
-  warn: { accent: '#d97706', background: '#fffdf7', pillClass: 'ci-pill ci-pill-amber' },
-  info: { accent: '#1874ce', background: '#f8fbff', pillClass: 'ci-pill ci-pill-blue' },
-  muted: { accent: '#a1a1aa', background: '#fafafa', pillClass: 'ci-pill ci-pill-neutral' },
+const DIAGNOSIS_PILLS: Record<DiagnosisTone, string> = {
+  good: 'ci-pill ci-pill-green',
+  warn: 'ci-pill ci-pill-amber',
+  info: 'ci-pill ci-pill-blue',
+  muted: 'ci-pill ci-pill-neutral',
 };
 
 const BARRIER_INFO: Record<number, { label: string; short: string; action: string }> = {
-  0: { label: 'paying $25 up front', short: 'price sensitivity', action: 'highlight their single-use discount' },
-  1: { label: 'unsure what 1 night proves', short: 'proof skepticism', action: 'point to the overnight heat curve + 30m advisor call' },
-  2: { label: 'wearing an overnight patch', short: 'patch comfort', action: 'reassure 1-night skin-safe wear' },
-  3: { label: 'no stated barrier', short: 'checkout friction', action: 'send a direct 1-click checkout link' },
+  0: { label: 'paying $25 up front', short: 'price sensitivity', action: 'highlight discount' },
+  1: { label: 'unsure what 1 night proves', short: 'proof skepticism', action: 'heat curve + advisor call' },
+  2: { label: 'wearing an overnight patch', short: 'patch comfort', action: '1-night skin-safe wear' },
+  3: { label: 'no stated barrier', short: 'checkout friction', action: 'direct checkout link' },
 };
 
 const TIMELINE_INFO: Record<number, { label: string; urgent: boolean }> = {
@@ -269,7 +244,7 @@ function buildVisitorDiagnosis(xray: VisitorXRay, canSendReminder: boolean): Vis
   const q7 = xray.answers['6'];
   const barrier = q6 !== undefined ? BARRIER_INFO[q6] : undefined;
   const timeline = q7 !== undefined ? TIMELINE_INFO[q7] : undefined;
-  const barrierAction = barrier?.action ?? 'nudge with their personal sleep brief';
+  const barrierAction = barrier?.action ?? 'personal sleep brief';
 
   const clickedEmail = eventTypes.has('email_clicked') || xray.email_jobs.some((j) => Boolean(j.clicked_at));
   const openedEmail = clickedEmail || eventTypes.has('email_opened') || xray.email_jobs.some((j) => Boolean(j.opened_at));
@@ -300,8 +275,8 @@ function buildVisitorDiagnosis(xray: VisitorXRay, canSendReminder: boolean): Vis
       tag: 'Converted',
       summary: `Paid ${fmtUsdCompact(xray.order.net_cents)} via ${source}${discountPart}${timeline ? ` (${timeline.label})` : ''}.`,
       nextMove: sharedPartner
-        ? 'Already shared a $0-CAC partner link.'
-        : 'Prompt post-order partner referral ($0 CAC).',
+        ? 'Partner link shared'
+        : 'Prompt partner referral',
     };
   }
 
@@ -310,7 +285,7 @@ function buildVisitorDiagnosis(xray: VisitorXRay, canSendReminder: boolean): Vis
       tone: 'muted',
       tag: 'Unsubscribed',
       summary: `Opted out of reminders${qContext ? ` (${qContext})` : ''}.`,
-      nextMove: 'Do not email; code remains usable if they return directly.',
+      nextMove: 'Do not email; code still works',
     };
   }
 
@@ -320,30 +295,30 @@ function buildVisitorDiagnosis(xray: VisitorXRay, canSendReminder: boolean): Vis
       tag: 'Payment declined',
       summary: `Card declined at checkout${qContext ? ` · ${qContext}` : ''}.`,
       nextMove: canSendReminder
-        ? 'Send 48h reminder to retry — single-use code is still unburned.'
-        : 'Code stayed unburned so they can retry anytime.',
+        ? 'Send 48h reminder; code still works'
+        : 'Code still works',
     };
   }
 
   if (openedCheckout) {
     return {
       tone: 'warn',
-      tag: "Why they haven't bought",
+      tag: 'Opened checkout',
       summary: `Opened checkout without paying${qContext ? ` · ${qContext}` : ''}.`,
       nextMove: canSendReminder
-        ? `Send 48h reminder — ${barrierAction}.`
+        ? `Send 48h reminder: ${barrierAction}`
         : reminderSent
-          ? '48h reminder already sent; monitor for checkout completion.'
-          : `Remove ${barrier?.short ?? 'checkout friction'} to close.`,
+          ? '48h reminder sent'
+          : `Remove ${barrier?.short ?? 'checkout friction'}`,
     };
   }
 
   if (failedEmail && xray.offer) {
     return {
       tone: 'warn',
-      tag: "Why they haven't bought",
+      tag: 'Email failed',
       summary: `Unlocked ${xray.offer.code} but welcome email failed to deliver${qContext ? ` · ${qContext}` : ''}.`,
-      nextMove: 'Verify email deliverability; visitor still saw code on-screen.',
+      nextMove: 'Verify email deliverability',
     };
   }
 
@@ -355,29 +330,29 @@ function buildVisitorDiagnosis(xray: VisitorXRay, canSendReminder: boolean): Vis
         : 'Unlocked code, has not opened email yet';
     return {
       tone: timeline?.urgent || clickedEmail || openedEmail ? 'warn' : 'info',
-      tag: "Why they haven't bought",
+      tag: clickedEmail ? 'Clicked email' : openedEmail ? 'Opened email' : 'Code unlocked',
       summary: `${eng}${qContext ? ` · ${qContext}` : ''}.`,
       nextMove: canSendReminder
-        ? `Send 48h reminder — ${barrierAction}.`
+        ? `Send 48h reminder: ${barrierAction}`
         : reminderSent
-          ? '48h reminder sent; wait for return.'
+          ? '48h reminder sent'
           : !xray.reminder_opt_in
-            ? 'No reminder opt-in; wait for direct return.'
-            : `Follow up in 48h — ${barrierAction}.`,
+            ? 'No reminder opt-in'
+            : `Follow up in 48h: ${barrierAction}`,
     };
   }
 
   return {
     tone: 'info',
-    tag: "Why they haven't bought",
+    tag: answeredCount < 7 ? 'Stopped mid-quiz' : 'No code claimed',
     summary:
       answeredCount < 7
         ? `Stopped mid-quiz (${answeredCount}/7 answered).`
         : `Viewed sleep profile without claiming code${qContext ? ` · ${qContext}` : ''}.`,
     nextMove:
       answeredCount < 7
-        ? 'Tighten drop-off step friction.'
-        : `Sharpen email gate value — ${barrierAction}.`,
+        ? 'Tighten drop-off step'
+        : `Sharpen email gate: ${barrierAction}`,
   };
 }
 
@@ -587,7 +562,7 @@ export function PeopleStudio({
                     : `Prior scoring (n=${calibration.sample_n}, trains at ≥30 mature holdout)`
                 }
               >
-                <span>Buyer Score Model</span>
+                <span>Buyer Score</span>
                 <span className="mono">
                   {trained
                     ? `Accuracy ${Math.round(calibration.roc_auc * 100)}%`
@@ -631,14 +606,15 @@ export function PeopleStudio({
                         style={{ width: `${lead.buy_probability * 100}%` }}
                       />
                     </div>
-                    <div className="ci-person-meta mono">{lead.source} · -{fmtUsd(lead.discount_cents)}</div>
-                    <div className="ci-person-meta">
-                      <span>Est. margin after unsubscribe penalty</span>
-                      <span className="mono">{fmtUsd(lead.expected_test_margin_cents)}</span>
+                    <div className="ci-person-meta mono">
+                      <span>{lead.source} · -{fmtUsd(lead.discount_cents)}</span>
+                      <span title="Est. margin after unsubscribe penalty">
+                        Est. margin {fmtUsd(lead.expected_test_margin_cents)}
+                      </span>
                     </div>
                     {lead.reasons[0] && (
-                      <div className="ci-chips" style={{ marginTop: 4 }}>
-                        {lead.reasons.slice(0, 2).map((r) => (
+                      <div className="ci-chips">
+                        {lead.reasons.slice(0, 1).map((r) => (
                           <span key={r.label} className="ci-tag ci-tag-soft">
                             +{r.delta_pp.toFixed(0)}pp {r.label}
                           </span>
@@ -653,7 +629,7 @@ export function PeopleStudio({
             <div className="ci-empty-state" role="status">Loading…</div>
           ) : visitorState === 'error' ? (
             <div className="ci-empty-state" role="alert">
-              Unable to load visitors.
+              Unable to load visitors
               <button type="button" className="ci-btn-silver" onClick={onRetryVisitors}>Retry</button>
             </div>
           ) : visitors.length === 0 ? (
@@ -703,112 +679,22 @@ export function PeopleStudio({
             </button>
           </div>
         ) : !xray ? (
-          <div className="ci-card ci-empty-state">Select a visitor to inspect.</div>
+          <div className="ci-card ci-empty-state">Select a visitor</div>
         ) : (
           <>
-            <nav
-              className="ci-card"
-              aria-label="Onboarding journey"
-              style={{
-                padding: '10px 14px',
-                display: 'flex',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: 6,
-              }}
-            >
-              {journeySteps.map((step, idx) => {
-                const st = JOURNEY_STEP_STYLES[step.status];
-                return (
-                  <span
-                    key={step.key}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}
-                  >
-                    {idx > 0 && (
-                      <span
-                        aria-hidden="true"
-                        style={{ color: '#a1a1aa', fontSize: 11, userSelect: 'none' }}
-                      >
-                        →
-                      </span>
-                    )}
-                    <span
-                      title={step.title}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 5,
-                        padding: '3px 9px',
-                        borderRadius: 999,
-                        fontSize: 11.5,
-                        fontWeight: step.status === 'pending' ? 500 : 600,
-                        lineHeight: 1.35,
-                        whiteSpace: 'nowrap',
-                        fontVariantNumeric: 'tabular-nums',
-                        background: st.background,
-                        color: st.color,
-                        border: st.border,
-                      }}
-                    >
-                      <span aria-hidden="true" style={{ fontSize: 11 }}>
-                        {st.glyph}
-                      </span>
-                      <span>{step.label}</span>
-                    </span>
-                  </span>
-                );
-              })}
-            </nav>
-
-            {diagnosis && (() => {
-              const ds = DIAGNOSIS_STYLES[diagnosis.tone];
-              return (
-                <div
-                  className="ci-card"
-                  role="status"
-                  aria-label="Visitor diagnosis"
-                  style={{
-                    padding: '9px 14px',
-                    borderLeft: `3px solid ${ds.accent}`,
-                    background: ds.background,
-                    display: 'flex',
-                    alignItems: 'baseline',
-                    flexWrap: 'wrap',
-                    gap: '4px 10px',
-                    fontSize: 12.5,
-                    lineHeight: 1.45,
-                    minWidth: 0,
-                  }}
-                >
-                  <span className={ds.pillClass}>{diagnosis.tag}</span>
-                  <span style={{ color: 'var(--color-app-text)', minWidth: 0, overflowWrap: 'break-word' }}>
-                    {diagnosis.summary}
-                  </span>
-                  <span style={{ color: 'var(--color-ink)', minWidth: 0, overflowWrap: 'break-word' }}>
-                    <strong>Next move:</strong> {diagnosis.nextMove}
-                  </span>
-                </div>
-              );
-            })()}
-
             <article className="ci-card">
               <div className="ci-card-head">
                 <div style={{ minWidth: 0 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <h2 className="ci-card-title ci-xray-email">{xray.email}</h2>
+                    <h2 className="ci-card-title ci-xray-email" title={`${xray.visitor_id || 'n/a'} · ${xray.person_id}`}>{xray.email}</h2>
                     {simulated && <FakeBadge />}
-                    <span className={`ci-pill ${xray.order ? 'ci-pill-green' : xray.unsubscribed_at ? 'ci-pill-red' : 'ci-pill-neutral'}`}>
-                      {xray.order ? `Paid ${fmtUsd(xray.order.net_cents)}` : xray.unsubscribed_at ? 'Unsubscribed' : 'Unpurchased'}
-                    </span>
                     {selectedLead && (
                       <span className="ci-pill ci-pill-blue mono">
                         {trained ? 'Buy Prob' : 'Prior'} {fmtPct(selectedLead.buy_probability, trained ? 1 : 0)}
                       </span>
                     )}
                   </div>
-                  <p className="ci-card-sub mono" style={{ marginTop: 4 }}>
-                    {xray.visitor_id || '—'} · {xray.person_id} · {fmtTime(xray.created_at)}
-                  </p>
+                  <p className="ci-card-sub mono">{fmtTime(xray.created_at)}</p>
                   {selectedLead && selectedLead.reasons.length > 0 && (
                     <div className="ci-chips" style={{ marginTop: 8 }}>
                       {selectedLead.reasons.map((r, idx) => (
@@ -832,11 +718,29 @@ export function PeopleStudio({
                 )}
               </div>
 
+              <nav aria-label="Onboarding journey">
+                <ol className="ci-journey">
+                  {journeySteps.map((step) => (
+                    <li key={step.key} data-status={step.status} title={step.title}>
+                      <span role="img" aria-label={step.status}>{JOURNEY_GLYPHS[step.status]}</span>
+                      {step.label}
+                    </li>
+                  ))}
+                </ol>
+              </nav>
+
+              {diagnosis && (
+                <div className="ci-diagnosis" role="status" aria-label="Visitor diagnosis" title={diagnosis.summary}>
+                  <span className={DIAGNOSIS_PILLS[diagnosis.tone]}>{diagnosis.tag}</span>
+                  <span>→ {diagnosis.nextMove}</span>
+                </div>
+              )}
+
               <div className="ci-kv-strip">
                 <div className="ci-kv-cell">
                   <span className="ci-kv-label">Attribution</span>
                   <span className="ci-kv-val mono">
-                    {xray.attribution.utm_source || 'direct'} · {xray.attribution.utm_campaign || '—'} · {xray.attribution.ad_id || '—'}
+                    {xray.attribution.utm_source || 'direct'} · {xray.attribution.utm_campaign || 'n/a'} · {xray.attribution.ad_id || 'n/a'}
                   </span>
                 </div>
                 <div className="ci-kv-cell">
@@ -851,7 +755,7 @@ export function PeopleStudio({
                   >
                     {xray.offer
                       ? `${xray.offer.code} (-${fmtUsd(xray.offer.discount_cents)}) · ${formatArmLabel(xray.offer.arm)}`
-                      : '—'}
+                      : 'n/a'}
                   </span>
                 </div>
                 <div className="ci-kv-cell">
@@ -866,21 +770,20 @@ export function PeopleStudio({
             </article>
 
             {xray.ai_result && (
-              <article className="ci-card ci-card-head ci-brief-obsidian">
-                <div className="ci-brief-meta">
-                  <span className="ci-obs-eyebrow" title={xray.ai_result.result_source}>
+              <details className="ci-card ci-brief-obsidian">
+                <summary>
+                  <span className="ci-obs-eyebrow" title={`${xray.ai_result.result_source} · ${xray.ai_result.model_id}`}>
                     SLEEP BRIEF · {formatResultSource(xray.ai_result.result_source)}
                   </span>
-                  <span className="ci-obs-mono">{xray.ai_result.model_id}</span>
-                </div>
-                <h3 className="ci-card-title">{xray.ai_result.headline}</h3>
+                  <strong className="ci-card-title">{xray.ai_result.headline}</strong>
+                </summary>
                 <p className="ci-obs-body">{xray.ai_result.pattern_summary}</p>
-              </article>
+              </details>
             )}
 
             <article className="ci-card">
               <div className="ci-card-head">
-                <h3 className="ci-card-title">Quiz Answers &amp; Latency</h3>
+                <h3 className="ci-card-title">Quiz Answers</h3>
                 {xray.branch_key && (
                   <span className="ci-pill ci-pill-blue" title={`Q2 branch: ${xray.branch_key}`}>
                     Focus: {formatBranchLabel(xray.branch_key)}
@@ -906,8 +809,8 @@ export function PeopleStudio({
                         const lat = exp?.latency_ms ?? 0;
                         return (
                           <tr key={step}>
-                            <td>
-                              <span className="ci-step-tag mono">Q{step + 1}</span> {resolved.title}
+                            <td title={resolved.title}>
+                              <span className="ci-step-tag mono">Q{step + 1}</span> {stepLabel(step, xray.branch_key) || resolved.title}
                             </td>
                             <td style={{ fontWeight: 500, color: 'var(--color-ink)' }}>{resolved.answer}</td>
                             <td className="ci-num">
@@ -935,7 +838,7 @@ export function PeopleStudio({
                 <div className="ci-table-wrap">
                   <table className="ci-table ci-jobs-table">
                     <thead>
-                      <tr><th>Email</th><th>Status</th><th>Sent</th><th>Open / Click</th></tr>
+                      <tr><th>Email</th><th>Status</th><th>Sent</th><th>Engagement</th></tr>
                     </thead>
                     <tbody>
                       {xray.email_jobs.map((j) => (
@@ -950,8 +853,14 @@ export function PeopleStudio({
                             {j.last_error && <span className="ci-bad" style={{ marginLeft: 8, fontSize: 11 }}>{j.last_error}</span>}
                           </td>
                           <td className="mono ci-muted"><span>Sent </span>{fmtTime(j.sent_at)}</td>
-                          <td className="mono ci-muted">
-                            {[j.opened_at && 'Opened', j.clicked_at && 'Clicked'].filter(Boolean).join(' / ') || '—'}
+                          <td>
+                            <div className="ci-marks">
+                              {([['Opened', j.opened_at], ['Clicked', j.clicked_at]] as const).map(([label, at]) => (
+                                <span key={label} data-on={Boolean(at)}>
+                                  <span role="img" aria-label={at ? 'yes' : 'no'}>{at ? '✓' : '○'}</span> {label}
+                                </span>
+                              ))}
+                            </div>
                           </td>
                         </tr>
                       ))}
@@ -969,7 +878,7 @@ export function PeopleStudio({
                       <span className="ci-tl-type" title={ev.event_type}>
                         {formatEventLabel(ev.event_type)}
                       </span>
-                      {detailText && <span className="ci-muted ci-tl-detail">{detailText}</span>}
+                      {detailText && <span className="ci-muted ci-tl-detail" title={detailText}>{detailText}</span>}
                     </div>
                   );
                 })}

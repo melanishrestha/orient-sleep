@@ -1,45 +1,136 @@
-.ci-plan-card {
-  overflow-wrap: anywhere;
+.ci-health .ci-bar-track,
+.ci-observed .ci-bar-track {
+  width: 100%;
+  height: 8px;
+  margin-block: 4px;
 }
 
-.ci-plan-card ul {
-  margin: 8px 0 0;
-  padding-left: 18px;
+.ci-observed {
+  position: relative;
+}
+
+.ci-observed > div {
+  display: flex;
+  height: 8px;
+  margin-block: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--color-hairline-soft);
+  overflow: hidden;
+}
+
+.ci-observed i { background: var(--report-blue); }
+.ci-observed i:nth-child(2) { opacity: 0.55; }
+.ci-observed i:nth-child(3) { opacity: 0.28; }
+
+.ci-observed > b {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--color-ink);
+}
+
+.ci-plan {
+  margin: 0;
+  padding: 16px;
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 20px;
+}
+
+.ci-plan > li {
+  position: relative;
   display: flex;
   flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ci-plan > li:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  top: 12px;
+  left: 32px;
+  right: -12px;
+  height: 2px;
+  background: var(--color-hairline-soft);
+}
+
+.ci-plan-num {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--color-ink);
+  color: var(--color-canvas);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ci-plan ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
   gap: 5px;
+  font-size: 12.5px;
   color: var(--color-app-text);
 }
 
-.ci-plan-card summary {
-  min-height: 44px;
-  display: flex;
+.ci-plan ul li::before {
+  content: '•';
+  display: inline-block;
+  width: 14px;
+  color: var(--report-blue);
+}
+
+.ci-plan ul.out li::before {
+  content: '✕';
+  font-size: 11px;
+  color: var(--delta-bad);
+}
+
+.ci-ready {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.ci-ready > div {
+  display: grid;
+  grid-template-columns: 90px minmax(0, 1fr) 40px;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  cursor: pointer;
+  gap: 8px;
 }
 
-.ci-plan-card summary::-webkit-details-marker {
-  display: none;
+.ci-ready .ci-bar-track {
+  width: 100%;
 }
 
-.ci-plan-card summary::after {
-  content: '';
-  width: 8px;
-  height: 8px;
-  flex: none;
-  border: solid var(--color-nav);
-  border-width: 0 2px 2px 0;
-  transform: rotate(45deg);
+.ci-ready .mono {
+  text-align: right;
 }
 
-.ci-plan-card[open] summary::after {
-  transform: rotate(225deg);
+@media (max-width: 1080px) {
+  .ci-plan {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .ci-plan > li:nth-child(2)::before {
+    display: none;
+  }
 }
 
 @media (max-width: 640px) {
-  .ci-plan-card ul {
-    margin-block: 6px 10px;
+  .ci-plan {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px;
+  }
+
+  .ci-plan > li:not(:last-child)::before {
+    display: none;
   }
 }

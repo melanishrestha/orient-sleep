@@ -46,11 +46,11 @@ const NAV_ITEMS: Array<{
   group: 'Analyze' | 'Operate';
   icon: typeof IconSpark;
 }> = [
-  { id: 'overview', title: 'Insights', subtitle: 'Plain-English verdict, price-adjusted signals & profit lift', group: 'Analyze', icon: IconSpark },
-  { id: 'pricing', title: 'Pricing & Bandit', subtitle: 'Smart discounts & what-if net profit', group: 'Analyze', icon: IconSliders },
-  { id: 'acquisition', title: 'Funnel & Ads', subtitle: 'Onboarding pulse, CAC-to-Zero & UTM ROI', group: 'Analyze', icon: IconFunnel },
-  { id: 'people', title: 'People & X-Ray', subtitle: 'Ranked hot leads & visitor timelines', group: 'Operate', icon: IconUsers },
-  { id: 'method', title: 'Method & Health', subtitle: 'Fair Split Check (SRM), calibration & caveats', group: 'Operate', icon: IconShield },
+  { id: 'overview', title: 'Insights', subtitle: 'Signals & profit lift', group: 'Analyze', icon: IconSpark },
+  { id: 'pricing', title: 'Pricing & Bandit', subtitle: 'Smart discounts', group: 'Analyze', icon: IconSliders },
+  { id: 'acquisition', title: 'Funnel & Ads', subtitle: 'Onboarding & UTM ROI', group: 'Analyze', icon: IconFunnel },
+  { id: 'people', title: 'People & X-Ray', subtitle: 'Hot leads & timelines', group: 'Operate', icon: IconUsers },
+  { id: 'method', title: 'Method & Health', subtitle: 'SRM & calibration', group: 'Operate', icon: IconShield },
 ];
 
 function PageSubtitle({ text }: { text: string }) {
@@ -223,7 +223,7 @@ export function TeamPage() {
     resetScope();
     setTeamKey('');
     setKeyDraft('');
-    setAuthError(showError ? 'Invalid or expired TEAM_KEY (401 Unauthorized). Please re-enter your key.' : null);
+    setAuthError(showError ? 'Invalid or expired TEAM_KEY (401).' : null);
     setState({ kind: 'auth' });
   }, [resetScope]);
 
@@ -246,7 +246,7 @@ export function TeamPage() {
         });
         if (reqId !== reportReqRef.current) return;
         if (res.status === 401 || res.status === 403) {
-          if (unlockKey) setAuthError(`Invalid TEAM_KEY (${res.status}). Check the key and try again.`);
+          if (unlockKey) setAuthError(`Invalid TEAM_KEY (${res.status}).`);
           else handleUnauthorized(true);
           return;
         }
@@ -633,7 +633,7 @@ export function TeamPage() {
               required
             />
             <button type="submit" className="ci-btn-ink ci-btn-lg" disabled={authChecking}>
-              {authChecking ? 'Verifying…' : 'Unlock Insights →'}
+              {authChecking ? 'Verifying…' : 'Unlock →'}
             </button>
           </form>
         </div>
