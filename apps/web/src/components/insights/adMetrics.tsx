@@ -3,7 +3,6 @@ import {
   adIsZeroCac,
   adReadable,
   adVerdict,
-  collecting,
   displayTag,
   fmtInt,
   fmtLatency,
@@ -12,9 +11,11 @@ import {
   fmtSeconds,
   fmtUsd,
   hasSample,
+  missingPeople,
+  needMore,
   onboardingFindings,
-  stepHoldoutN,
   stepLabel,
+  TOO_EARLY,
 } from '../../pages/team/shared';
 import type { AxisUnit } from './chartMath';
 import { KPI_COLORS, type ChartPoint, type ChartSpec, type Metric } from './metrics';
@@ -33,30 +34,38 @@ const ACTIONS = {
   hold: { label: 'Hold', color: KPI_COLORS.blue },
   pause: { label: 'Pause', color: KPI_COLORS.coral },
   unpaid: { label: 'Unpaid', color: KPI_COLORS.violet },
-  collecting: { label: 'Collecting', color: '#a6a8b2' },
+  collecting: { label: TOO_EARLY, color: '#a6a8b2' },
 } as const;
+
+/** Visits `adVerdict` wants before it calls a pause. */
+const PAUSE_VISITS = 40;
 
 const actionOf = (rep: TeamReport, ad: AdAttributionRow) =>
   ACTIONS[adIsZeroCac(ad) ? 'unpaid' : adVerdict(rep, ad) ?? 'collecting'];
 
-/** Channel action for display. Unreadable channels show the sample they have instead of a verdict. */
+/** Channel action for display. Unreadable channels show how many more people they need instead of a verdict. */
 export function channelAction(rep: TeamReport, ad: AdAttributionRow) {
   const action = actionOf(rep, ad);
   return action === ACTIONS.collecting
-    ? { ...action, label: collecting(adReadable(rep, ad) ? ad.visits : ad.mature_offers) }
+    ? { ...action, label: adReadable(rep, ad) ? needMore([ad.visits], PAUSE_VISITS) : needMore([ad.mature_offers]) }
     : action;
 }
 
 export const channelKey = (ad: AdAttributionRow) => JSON.stringify([ad.source, ad.campaign, ad.ad_id]);
 
+const maxCost = (rep: TeamReport, ad: AdAttributionRow) => (adReadable(rep, ad) ? ad.max_cac_cents ?? null : null);
+const intent = (rep: TeamReport, ad: AdAttributionRow) => (adReadable(rep, ad) ? ad.intent_index : null);
+
 export function channelStats(rep: TeamReport, ad: AdAttributionRow): Array<readonly [string, string]> {
+  const cost = maxCost(rep, ad);
+  const index = intent(rep, ad);
   return [
     ['Visits', fmtInt(ad.visits)],
     ['Quiz done', fmtRate(ad.quiz_completed / ad.visits, ad.visits, 0)],
     ['Orders', fmtInt(ad.orders)],
     ['Revenue', fmtUsd(ad.net_revenue_cents)],
-    ['Max cost / visit', ad.visits > 0 && ad.max_cac_cents != null ? fmtUsd(ad.max_cac_cents) : 'n/a'],
-    ['Intent index', ad.offers > 0 ? ad.intent_index.toFixed(0) : 'n/a'],
+    ...(cost == null ? [] : [['Max cost / visit', fmtUsd(cost)] as const]),
+    ...(index == null ? [] : [['Buying intent', index.toFixed(0)] as const]),
     ['Action', channelAction(rep, ad).label],
   ];
 }
@@ -77,7 +86,7 @@ function channelChart(rep: TeamReport, channels: AdAttributionRow[], spec: {
     sub: displayTag(ad.campaign),
     n: ad.visits,
     color: actionOf(rep, ad).color,
-    text: spec.value(ad) == null ? 'n/a' : undefined,
+    text: spec.value(ad) == null ? 'Too early' : undefined,
     details: channelStats(rep, ad).filter(([label]) => label !== spec.stat),
   }));
   const used = new Set(points.map((p) => p.color));
@@ -128,19 +137,28 @@ function quizTimeChart(rep: TeamReport): ChartSpec | null {
   } : null;
 }
 
-/** Drop-off per question and branch, in quiz order. */
+/** The question that lost the most people, counting every branch. The curve and the list both mark this one. */
+function worstQuestion(rep: TeamReport) {
+  const lost = new Map<number, number>();
+  for (const s of rep.funnel_dropoff.steps) lost.set(s.step_index, (lost.get(s.step_index) ?? 0) + s.dropped);
+  const [index, dropped] = [...lost].reduce((best, row) => (row[1] > best[1] ? row : best), [-1, 0]);
+  const reached = rep.funnel_dropoff.steps.reduce((n, s) => (s.step_index === index ? n + s.answered + s.dropped : n), 0);
+  return hasSample(reached) ? { index, dropped } : null;
+}
+
+/** People lost per question and branch, in quiz order. */
 export function dropoffRows(rep: TeamReport): RankedRow[] {
-  const { drop } = onboardingFindings(rep);
+  const worst = worstQuestion(rep);
   return rep.funnel_dropoff.steps.map((s) => {
     const resolved = s.answered + s.dropped;
     const ready = hasSample(resolved);
     return {
       id: `${s.step_index}-${s.branch_key}`,
       label: questionName(s),
-      value: ready ? s.dropoff_rate : 0,
-      text: ready ? fmtPct(s.dropoff_rate) : 'Collecting',
-      note: `of ${fmtInt(resolved)}`,
-      hot: s === drop,
+      value: ready ? s.dropped : 0,
+      text: ready ? undefined : '',
+      note: ready ? fmtPct(s.dropoff_rate) : `${missingPeople([resolved])}+ more needed`,
+      hot: ready && s.step_index === worst?.index,
     };
   });
 }
@@ -156,27 +174,24 @@ export function quizCurve(rep: TeamReport): ChartSpec | null {
     const sum = (key: 'answered' | 'dropped' | 'pending') => rows.reduce((total, s) => total + s[key], 0);
     const [answered, dropped, pending] = [sum('answered'), sum('dropped'), sum('pending')];
     const only = rows.length === 1 ? rows[0]! : null;
-    const bits = only && hasSample(stepHoldoutN(rep, only)) ? only.info_gain_bits ?? 0 : 0;
-    const details: Array<readonly [string, string]> = [['Left', fmtInt(dropped)]];
+    const details: Array<readonly [string, string]> = [['Lost', fmtInt(dropped)]];
     if (pending > 0) details.push(['Pending', fmtInt(pending)]);
     if (only) details.push(['Time', fmtLatency(only.median_latency_ms)]);
-    else for (const s of rows) {
-      details.push([`${stepLabel(s.step_index, s.branch_key)} left`, fmtRate(s.dropoff_rate, s.answered + s.dropped)]);
+    else for (const s of rows.filter((row) => row.answered + row.dropped > 0)) {
+      details.push([`${stepLabel(s.step_index, s.branch_key)} lost`, fmtRate(s.dropoff_rate, s.answered + s.dropped)]);
     }
-    if (bits > 0) details.push(['Signal', `${bits.toFixed(3)} bits`]);
     return {
-      answered, dropped, resolved: answered + dropped,
+      index, answered,
       point: { label: only ? questionName(only) : `Q${index + 1}`, tick: `Q${index + 1}`, n: answered, details } satisfies ChartPoint,
     };
   });
-  const worst = questions.reduce((best, q, i) =>
-    hasSample(q.resolved) && q.dropped > (questions[best]?.dropped ?? 0) ? i : best, -1);
+  const worst = worstQuestion(rep);
 
   return {
     kind: 'line', title: 'Quiz Retention', unit: '%', max: 100, tickGap: 32,
     format: (value) => fmtPct(value / 100),
     points: [{ label: 'Start', n: starters }, ...questions.map((q) => q.point)],
-    mark: worst >= 0 ? { index: worst + 1, text: `Biggest drop -${fmtInt(questions[worst]!.dropped)}` } : undefined,
+    mark: worst ? { index: questions.findIndex((q) => q.index === worst.index) + 1, text: `Biggest drop: ${fmtInt(worst.dropped)} lost` } : undefined,
     series: [{
       id: 'kept', label: 'Still in', color: '#3b82f6',
       values: [100, ...questions.map((q) => Math.min(100, (100 * q.answered) / starters))],
@@ -194,16 +209,17 @@ export function buildAdMetrics(rep: TeamReport): AdMetric[] {
   const paid = seen.filter((a) => !adIsZeroCac(a));
   const visits = total(seen, 'visits');
   const orders = total(seen, 'orders');
-  const maxCost = (a: AdAttributionRow) => a.max_cac_cents ?? -1;
-  const top = by(maxCost).find((a) => !adIsZeroCac(a) && adReadable(rep, a) && a.max_cac_cents != null);
+  const byCost = by((a) => maxCost(rep, a) ?? -1).filter((a) => !adIsZeroCac(a));
+  const top = byCost.find((a) => maxCost(rep, a) != null);
   const paused = paid.filter((a) => adVerdict(rep, a) === 'pause');
-  const judged = paid.length > 0 && paid.every((a) => adVerdict(rep, a) && a.visits >= 40);
-  const paidSample = `n=${fmtInt(total(paid, 'visits'))}`;
+  const judged = paid.length > 0 && paid.every((a) => adVerdict(rep, a) && a.visits >= PAUSE_VISITS);
+  // The paid channel closest to a verdict sets how many more people it takes.
+  const missing = Math.min(...paid.map((a) => missingPeople([a.mature_offers]) || missingPeople([a.visits], PAUSE_VISITS)));
+  const paidNeeds = missing > 0 && Number.isFinite(missing) ? `${missing}+ more people needed` : undefined;
 
   const byVisits = by((a) => a.visits);
   const byOrders = by((a) => a.orders);
-  const byCost = by(maxCost);
-  const byIntent = by((a) => (adVerdict(rep, a) === 'pause' ? 1e9 : 0) - (a.offers > 0 ? a.intent_index : 1e6));
+  const byIntent = by((a) => (adVerdict(rep, a) === 'pause' ? 1e9 : 0) - (intent(rep, a) ?? 1e6));
   const quizTime = rep.funnel_dropoff.onboarding_summary?.median_quiz_seconds;
   const groups = [{ label: 'Paid', rows: paid }, { label: 'Unpaid', rows: unpaid }];
   const shares = (key: 'visits' | 'orders', all: number) => groups.map((g) => (100 * total(g.rows, key)) / all);
@@ -244,29 +260,29 @@ export function buildAdMetrics(rep: TeamReport): AdMetric[] {
       } : null,
     },
     {
-      id: 'max_cac_cents', label: 'Top Max Cost / Visit', color: KPI_COLORS.teal,
+      id: 'max_cac_cents', label: 'Max Cost / Visit', color: KPI_COLORS.teal,
       icon: <><circle cx="8" cy="8" r="6.2" /><path d="M10 5.9C9.6 5.2 8.9 4.9 8 4.9c-1.1 0-2 .5-2 1.5 0 2.1 4.1 1 4.1 3.2 0 1-1 1.5-2.1 1.5-1 0-1.8-.4-2.2-1.1M8 3.8v8.4" /></>,
-      value: top ? fmtUsd(maxCost(top)) : paid.length ? 'Collecting' : 'n/a',
-      note: top ? clip(displayTag(top.source), 14) : paid.length ? paidSample : undefined,
+      value: top ? fmtUsd(top.max_cac_cents!) : paid.length ? 'Too early' : 'n/a',
+      note: top ? clip(displayTag(top.source), 14) : paid.length ? paidNeeds : undefined,
       channels: byCost,
-      chart: seen.some((a) => a.max_cac_cents != null)
+      chart: top
         ? channelChart(rep, byCost, {
             title: 'Max Cost / Visit by Channel', stat: 'Max cost / visit', unit: '$',
-            format: (v) => fmtUsd(v * 100), value: (a) => (a.max_cac_cents == null ? null : a.max_cac_cents / 100),
+            format: (v) => fmtUsd(v * 100), value: (a) => { const cost = maxCost(rep, a); return cost == null ? null : cost / 100; },
           })
         : null,
     },
     {
       id: 'channel_action', label: 'Channels to Pause', color: KPI_COLORS.coral,
       icon: <><circle cx="8" cy="8" r="6.2" /><path d="M6.3 5.7v4.6M9.7 5.7v4.6" /></>,
-      value: paused.length || judged ? fmtInt(paused.length) : paid.length ? 'Collecting' : 'n/a',
+      value: paused.length || judged ? fmtInt(paused.length) : paid.length ? 'Too early' : 'n/a',
       tone: paused.length ? 'bad' : judged ? 'good' : undefined,
-      note: paused.length ? `${fmtInt(total(paused, 'visits'))} visits` : paid.length && !judged ? paidSample : undefined,
+      note: paused.length ? `${fmtInt(total(paused, 'visits'))} visits` : paid.length && !judged ? paidNeeds : undefined,
       channels: byIntent,
-      chart: seen.some((a) => a.offers > 0)
+      chart: seen.some((a) => adReadable(rep, a))
         ? channelChart(rep, byIntent, {
-            title: 'Intent Index by Channel', stat: 'Intent index', unit: 'count',
-            format: (v) => v.toFixed(0), value: (a) => (a.offers > 0 ? a.intent_index : null),
+            title: 'Buying Intent, 100 = Average', stat: 'Buying intent', unit: 'count',
+            format: (v) => v.toFixed(0), value: (a) => intent(rep, a),
           })
         : null,
     },

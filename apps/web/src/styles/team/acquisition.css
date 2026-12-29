@@ -25,6 +25,14 @@
 
 .aq .ix-section .ix-chart::before { content: none; }
 
+/* Panes share the edges and gaps of the cards on the other tabs */
+
+.ix.aq { gap: 12px; }
+
+.ix.aq > :is(section, div) { padding: 14px 16px; }
+.ix.aq > .ix-tiles { padding: 8px 6px; }
+.ix.aq > :is(section, div)::before { inset: 0; }
+
 /* Selected channel or funnel stage */
 
 .aq-picked {
@@ -50,19 +58,19 @@
   overflow-wrap: anywhere;
 }
 
-.aq-picked dl {
+.aq :is(.aq-picked, .ci-more) dl {
   display: flex;
   flex-wrap: wrap;
   gap: 4px 16px;
   margin: 0;
 }
 
-.aq-picked dl > div {
+.aq :is(.aq-picked, .ci-more) dl > div {
   display: flex;
   gap: 5px;
 }
 
-.aq-picked dd {
+.aq :is(.aq-picked, .ci-more) dd {
   margin: 0;
   color: #1b1c22;
   font-weight: 600;
@@ -85,7 +93,7 @@
 
 .aq-questions { margin-top: 20px; }
 
-/* Chart additions: second axis line and the marked drop */
+/* The marked drop */
 
 .aq .ix-mark circle {
   fill: #ed636e;
@@ -159,7 +167,8 @@
   transition: background var(--ease);
 }
 
-.ix-funnel button:focus-visible { outline-offset: -2px; }
+/* Above the silhouette, so the whole ring shows */
+.ix-funnel button:focus-visible { z-index: 1; outline-offset: -2px; }
 
 .ix-funnel button[aria-pressed='true'] {
   background: linear-gradient(180deg, rgb(79 70 229 / 6.5%) 0%, rgb(79 70 229 / 3.5%) 60%, rgb(79 70 229 / 1%) 100%);
@@ -176,7 +185,12 @@
   .aq :is(.ix-rank button, .aq-picked button, .ci-signals-footer button) { min-height: 44px; }
 }
 
+@media (max-width: 1080px) {
+  .ix.aq { gap: 10px; }
+}
+
 @media (max-width: 640px) {
+  .ix.aq > :is(section, div):not(.ix-tiles) { padding-inline: 12px; }
   .aq-picked .ci-btn-xs { padding-inline: 14px; }
 }
 
