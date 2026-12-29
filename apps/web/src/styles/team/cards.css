@@ -1,7 +1,7 @@
 .ci-seg {
   display: inline-flex;
   padding: 3px;
-  border-radius: 9px;
+  border-radius: var(--radius-control);
   background: rgba(15, 23, 42, 0.055);
   border: 1px solid rgba(15, 23, 42, 0.05);
   gap: 2px;
@@ -17,7 +17,7 @@
   height: 27px;
   padding: 0 11px;
   border: 1px solid transparent;
-  border-radius: 6.5px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-nav);
   font: 500 12px/1 var(--font-sans);
@@ -55,7 +55,7 @@
   height: 30px;
   padding: 0 12px;
   border-radius: var(--radius-control);
-  font: 500 12px/1 var(--font-ui);
+  font: 500 12px/1 var(--font-sans);
   letter-spacing: -0.015em;
   cursor: pointer;
   text-decoration: none;
@@ -137,7 +137,7 @@
 .ci-kpi,
 .ci-verdict,
 .ci-auth-card {
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
 }
 
 .ci-kpi,
@@ -293,13 +293,18 @@
 .ci-select {
   height: 32px;
   padding: 0 10px;
-  border-radius: var(--radius-lg);
-  border: 1px solid rgba(15, 23, 42, 0.12);
-  background: var(--glass-control);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--field-line);
+  background: var(--glass-raised);
   color: var(--color-ink);
   font: 400 12.5px/1 var(--font-sans);
   min-width: 0;
   max-width: 100%;
+}
+
+.ci-input::placeholder {
+  color: var(--color-muted);
+  opacity: 1;
 }
 
 .ci-input-lg {
@@ -374,7 +379,7 @@
   align-items: center;
   gap: 5px;
   padding: 2px 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   font-size: 11px;
   font-weight: 600;
   line-height: 1.45;
@@ -442,6 +447,11 @@
   :is(.ci-shell, .ci-auth-shell) :is(button, a, input, select) {
     min-height: 44px;
     min-width: 44px;
+  }
+  /* Under 16px, iOS zooms the page when a field takes focus */
+  .ci-input,
+  .ci-select {
+    font-size: 16px;
   }
   .ci-seg-full .ci-seg-btn {
     padding-inline: 4px;
