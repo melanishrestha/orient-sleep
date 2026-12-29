@@ -42,7 +42,9 @@ import {
   UpstreamHttpError,
   writeTeamExecutiveMemo,
 } from "./integrations";
+import { writeTeamVerdict } from "./verdict";
 import { callWasm, WasmDispatchError } from "./wasm";
+import type { TeamReport } from "../../web/src/api/types";
 
 interface SecretBindings {
   RESEND_API_KEY?: string;
@@ -1118,6 +1120,17 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     const summary = buildTeamMemoSummary(scope, report);
     const memo = await writeTeamExecutiveMemo(env, summary);
     return jsonResponse({ ok: true, scope, ...memo });
+  }
+
+  if (path === "/api/team/verdict" && method === "POST") {
+    await verifyTeamAccess(request, env, clientIp);
+    const body = await readJsonObject(request);
+    const scope = readOptionalString(body, "scope").trim().toLowerCase() === "real" ? "real" : "synthetic";
+    const report =
+      scope === "real"
+        ? await buildRealReport(env.DB)
+        : getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB));
+    return jsonResponse(await writeTeamVerdict(env, scope, report as unknown as TeamReport));
   }
 
   if (path === "/api/team/trigger-reminder" && method === "POST") {
