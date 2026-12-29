@@ -52,6 +52,16 @@
       }
     }
   ],
+  "routes": [
+    {
+      "pattern": "orientsleep.com",
+      "custom_domain": true
+    },
+    {
+      "pattern": "www.orientsleep.com",
+      "custom_domain": true
+    }
+  ],
   "triggers": {
     "crons": ["13 * * * *"]
   },
@@ -62,6 +72,7 @@
     "RESULT_WRITER": "claude",
     "SITE_ACCESS": "public",
     "CHECKOUT_MODE": "test_builtin",
-    "REQUIRE_TEAM_KEY": "false"
+    "REQUIRE_TEAM_KEY": "false",
+    "RELEASE_ID": "orient-v2-wasm"
   }
 }
