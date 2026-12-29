@@ -230,6 +230,8 @@
 }
 
 .os-question-stage {
+  min-height: 30rem;
+  justify-content: flex-end;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -442,11 +444,42 @@
 }
 
 @media (max-width: 860px) {
+  .os-quiz-page .os-brand-mark,
+  .os-quiz-nav .os-btn-ghost {
+    min-height: 44px;
+  }
+
   .os-kbd-hint {
     display: none;
   }
 }
 
+@media (max-width: 520px) {
+  .os-option-card {
+    min-height: 68px;
+    padding-block: 12px;
+  }
+}
+
+@media (max-height: 720px) {
+  .os-quiz-main {
+    padding-block: 6px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .os-question-stage,
+  .os-curve-path-animated,
+  .os-curve-pulse-ring {
+    animation: none;
+  }
+
+  .os-curve-path-animated {
+    stroke-dashoffset: 0;
+  }
+}
+
+.os-question-title:focus-visible,
 .os-option-card:focus-visible {
   outline: 2px solid var(--color-ink);
   outline-offset: 2px;
