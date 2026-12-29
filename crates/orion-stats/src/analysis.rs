@@ -293,6 +293,8 @@ pub struct OnboardingSummary {
     pub lowest_signal_bits: f64,
     pub partner_shares_count: usize,
     pub heatmap_interactions_count: usize,
+    pub biggest_macro_leak_label: String,
+    pub biggest_macro_leak_drop_pct: f64,
     pub plain_english_headline: String,
 }
 
@@ -2038,44 +2040,179 @@ fn compute_funnel_dropoff(
         None => ("None yet".to_string(), 0.0),
     };
     let (highest_signal_question, highest_signal_bits) = match highest_signal_idx {
-        Some(idx) => (step_display_label(&steps[idx]), steps[idx].info_gain_bits),
-        None => ("Pending 7d maturity".to_string(), 0.0),
+        Some(idx) => {
+            let bits = steps[idx].info_gain_bits;
+            if bits > 0.0 {
+                (step_display_label(&steps[idx]), bits)
+            } else {
+                (String::new(), 0.0)
+            }
+        }
+        None => (String::new(), 0.0),
     };
-    let (lowest_signal_question, lowest_signal_bits) = match lowest_signal_idx {
-        Some(idx) => (step_display_label(&steps[idx]), steps[idx].info_gain_bits),
-        None => ("Pending 7d maturity".to_string(), 0.0),
+    let (lowest_signal_question, lowest_signal_bits) = if highest_signal_bits > 0.0 {
+        match lowest_signal_idx {
+            Some(idx) => (step_display_label(&steps[idx]), steps[idx].info_gain_bits),
+            None => (String::new(), 0.0),
+        }
+    } else {
+        (String::new(), 0.0)
     };
-    let partner_shares_count = events
-        .iter()
-        .filter(|ev| ev.event_type == "partner_link_shared")
-        .count();
-    let heatmap_interactions_count = events
-        .iter()
-        .filter(|ev| ev.event_type == "result_heatmap_tapped")
-        .count();
+
+    // Deduplicate partner shares and heatmap taps by distinct visitor / attempt actor
+    let mut visitor_by_key: HashMap<&str, &str> =
+        HashMap::with_capacity(visits.len() + started_attempts.len());
+    for v in visits {
+        visitor_by_key.insert(v.visit_id.as_str(), v.visitor_id.as_str());
+    }
+    for e in exposures {
+        visitor_by_key
+            .entry(e.attempt_id.as_str())
+            .or_insert(e.visitor_id.as_str());
+        visitor_by_key
+            .entry(e.visit_id.as_str())
+            .or_insert(e.visitor_id.as_str());
+    }
+    let mut visitor_by_offer: HashMap<&str, &str> = HashMap::with_capacity(offers.len());
+    let mut visitor_by_person: HashMap<&str, &str> = HashMap::with_capacity(offers.len());
+    for o in offers {
+        let resolved_visitor = visitor_by_key
+            .get(o.attempt_id.as_str())
+            .or_else(|| visitor_by_key.get(o.visit_id.as_str()))
+            .copied();
+        if let Some(vid) = resolved_visitor {
+            visitor_by_offer.insert(o.offer_id.as_str(), vid);
+            visitor_by_person.entry(o.person_id.as_str()).or_insert(vid);
+        }
+    }
+    let mut partner_share_actors: HashSet<(u8, &str)> = HashSet::new();
+    let mut heatmap_tap_actors: HashSet<(u8, &str)> = HashSet::new();
+    for ev in events {
+        let target = if ev.event_type == "partner_link_shared" {
+            Some(&mut partner_share_actors)
+        } else if ev.event_type == "result_heatmap_tapped" {
+            Some(&mut heatmap_tap_actors)
+        } else {
+            None
+        };
+        if let Some(set) = target {
+            let actor = if let Some(vid) = ev.visit_id.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(&visitor) = visitor_by_key.get(vid) {
+                    (0_u8, visitor)
+                } else {
+                    (1_u8, vid)
+                }
+            } else if let Some(oid) = ev.offer_id.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(&visitor) = visitor_by_offer.get(oid) {
+                    (0_u8, visitor)
+                } else {
+                    (2_u8, oid)
+                }
+            } else if let Some(pid) = ev.person_id.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(&visitor) = visitor_by_person.get(pid) {
+                    (0_u8, visitor)
+                } else {
+                    (3_u8, pid)
+                }
+            } else {
+                (4_u8, ev.event_id.as_str())
+            };
+            set.insert(actor);
+        }
+    }
+    let partner_shares_count = partner_share_actors.len();
+    let heatmap_interactions_count = heatmap_tap_actors.len();
+
+    // Largest stage-to-stage macro funnel leak across the 5 consecutive stage transitions
+    let macro_transitions = [
+        (0_usize, 1_usize, "Landing -> Quiz Start"),
+        (1_usize, 2_usize, "Quiz Start -> Quiz Done"),
+        (2_usize, 3_usize, "Quiz Done -> Email Gate"),
+        (3_usize, 4_usize, "Email Gate -> Checkout"),
+        (4_usize, 5_usize, "Checkout -> Paid"),
+    ];
+    let mut best_macro_leak: Option<(&'static str, f64, usize)> = None;
+    for (from_idx, to_idx, label) in macro_transitions {
+        if let (Some(from_stage), Some(to_stage)) = (stages.get(from_idx), stages.get(to_idx)) {
+            if from_stage.count == 0 {
+                continue;
+            }
+            let dropped_count = from_stage.count.saturating_sub(to_stage.count);
+            if dropped_count == 0 {
+                continue;
+            }
+            let drop_pct =
+                ((dropped_count as f64 / from_stage.count as f64) * 100.0).clamp(0.0, 100.0);
+            let better = match best_macro_leak {
+                None => true,
+                Some((_, best_pct, best_dropped)) => drop_pct
+                    .total_cmp(&best_pct)
+                    .then_with(|| dropped_count.cmp(&best_dropped))
+                    .is_gt(),
+            };
+            if better {
+                best_macro_leak = Some((label, drop_pct, dropped_count));
+            }
+        }
+    }
+    let (biggest_macro_leak_label, biggest_macro_leak_drop_pct) = match best_macro_leak {
+        Some((label, pct, _)) => (label.to_string(), pct),
+        None => ("None yet".to_string(), 0.0),
+    };
+
     let drop_pct = biggest_drop_rate * 100.0;
-    let plain_english_headline = if biggest_drop_idx.is_some() && highest_signal_idx.is_some() {
-        if biggest_drop_idx == slowest_idx {
-            format!(
-                "Quiz takes {median_quiz_seconds:.0}s median; {biggest_drop_step} leads drop-off ({drop_pct:.1}%) and hesitation ({slowest_step_seconds:.1}s), while {highest_signal_question} predicts buyers best ({highest_signal_bits:.3} bits)."
-            )
+    let has_signal = highest_signal_bits > 0.0;
+    let macro_dominates = best_macro_leak.is_some() && biggest_macro_leak_drop_pct > drop_pct;
+    let visit_word = if total_visits == 1 { "visit" } else { "visits" };
+    let quiz_word = if quiz_started == 1 { "quiz" } else { "quizzes" };
+    let plain_english_headline = if has_signal {
+        if macro_dominates {
+            if biggest_drop_idx.is_some() {
+                format!(
+                    "Quiz takes {median_quiz_seconds:.0}s median; biggest leak is {biggest_macro_leak_label} ({biggest_macro_leak_drop_pct:.1}% drop), top quiz drop is {biggest_drop_step} ({drop_pct:.1}%), and {highest_signal_question} predicts buyers best ({highest_signal_bits:.3} bits)."
+                )
+            } else {
+                format!(
+                    "Quiz takes {median_quiz_seconds:.0}s median; biggest leak is {biggest_macro_leak_label} ({biggest_macro_leak_drop_pct:.1}% drop), and {highest_signal_question} predicts buyers best ({highest_signal_bits:.3} bits)."
+                )
+            }
+        } else if biggest_drop_idx.is_some() {
+            if biggest_drop_idx == slowest_idx {
+                format!(
+                    "Quiz takes {median_quiz_seconds:.0}s median; {biggest_drop_step} leads drop-off ({drop_pct:.1}%) and hesitation ({slowest_step_seconds:.1}s), while {highest_signal_question} predicts buyers best ({highest_signal_bits:.3} bits)."
+                )
+            } else {
+                format!(
+                    "Quiz takes {median_quiz_seconds:.0}s median; {biggest_drop_step} leads drop-off ({drop_pct:.1}%), {slowest_step} takes longest ({slowest_step_seconds:.1}s), and {highest_signal_question} predicts buyers best ({highest_signal_bits:.3} bits)."
+                )
+            }
         } else {
             format!(
-                "Quiz takes {median_quiz_seconds:.0}s median; {biggest_drop_step} leads drop-off ({drop_pct:.1}%), {slowest_step} takes longest ({slowest_step_seconds:.1}s), and {highest_signal_question} predicts buyers best ({highest_signal_bits:.3} bits)."
+                "Quiz takes {median_quiz_seconds:.0}s median with zero funnel drop-off; {highest_signal_question} predicts buyers best ({highest_signal_bits:.3} bits)."
             )
         }
+    } else if macro_dominates && quiz_started > 0 {
+        format!(
+            "Early live cohort ({total_visits} {visit_word}, {quiz_started} {quiz_word}, {median_quiz_seconds:.0}s median): biggest leak is {biggest_macro_leak_label} ({biggest_macro_leak_drop_pct:.1}% drop); question buyer signal unlocks after 7-day purchase maturity."
+        )
+    } else if macro_dominates {
+        format!(
+            "Early live cohort ({total_visits} {visit_word}): biggest leak is {biggest_macro_leak_label} ({biggest_macro_leak_drop_pct:.1}% drop); quiz timing and 7-day buyer signal populate once visitors start Q1."
+        )
     } else if biggest_drop_idx.is_some() {
         format!(
-            "Quiz takes {median_quiz_seconds:.0}s median across {quiz_started} attempts; {biggest_drop_step} leads drop-off ({drop_pct:.1}%) while 7-day buyer signal matures."
+            "Early live cohort ({quiz_started} {quiz_word}, {median_quiz_seconds:.0}s median): {biggest_drop_step} leads drop-off ({drop_pct:.1}%); question buyer signal unlocks after 7-day purchase maturity."
         )
     } else if slowest_idx.is_some() {
         format!(
-            "Quiz takes {median_quiz_seconds:.0}s median across {quiz_started} attempts with zero idle drop-offs; slowest step is {slowest_step} ({slowest_step_seconds:.1}s)."
+            "Early live cohort ({quiz_started} {quiz_word}, {median_quiz_seconds:.0}s median) with zero funnel drop-off; slowest step is {slowest_step} ({slowest_step_seconds:.1}s), and question buyer signal unlocks after 7-day purchase maturity."
         )
     } else if quiz_started > 0 {
-        format!("{quiz_started} attempts started; timing, drop-off, and signal populate soon.")
+        format!(
+            "Early live cohort ({quiz_started} {quiz_word} started); timing, drop-off, and 7-day buyer signal populate as visitors complete the quiz."
+        )
     } else {
-        "No quiz attempts yet; timing, drop-off, and signal populate after Q1.".to_string()
+        "No live visits yet; leaks, timing, and 7-day buyer signal populate soon.".to_string()
     };
 
     let onboarding_summary = OnboardingSummary {
@@ -2090,6 +2227,8 @@ fn compute_funnel_dropoff(
         lowest_signal_bits,
         partner_shares_count,
         heatmap_interactions_count,
+        biggest_macro_leak_label,
+        biggest_macro_leak_drop_pct,
         plain_english_headline,
     };
 
@@ -2497,5 +2636,145 @@ mod tests {
         assert_eq!(report.ad_attribution[0].visits, 1);
         assert_eq!(report.ad_attribution[0].offers, 1);
         assert_eq!(report.ad_attribution[0].orders, 1);
+    }
+
+    #[test]
+    fn onboarding_summary_pre_maturity_dedupe_and_macro_leak() {
+        let now = 1_750_000_000_000_i64;
+        let mk_visit = |i: usize| RecordVisit {
+            visit_id: format!("v{i}"),
+            visitor_id: format!("u{i}"),
+            started_at: now - 60_000,
+            utm_source: Some("meta".to_string()),
+            utm_medium: None,
+            utm_campaign: Some("c1".to_string()),
+            utm_content: None,
+            ad_id: Some("ad1".to_string()),
+            referrer: None,
+            is_synthetic: false,
+        };
+        let visits = [mk_visit(1), mk_visit(2), mk_visit(3), mk_visit(4)];
+
+        let mut exposures = Vec::new();
+        for step in 0..TOTAL_QUIZ_STEPS {
+            let shown = now - 50_000 + (step as i64) * 4_000;
+            let branch = if step == 1 { "heat_trap" } else { "core" };
+            exposures.push(RecordExposure {
+                attempt_id: "a1".to_string(),
+                visit_id: "v1".to_string(),
+                visitor_id: "u1".to_string(),
+                step_index: step,
+                question_key: format!("q{step}"),
+                branch_key: branch.to_string(),
+                shown_at: shown,
+                answered_at: Some(shown + 3_000),
+                answer_index: Some(0),
+                latency_ms: Some(3_000),
+                is_synthetic: false,
+            });
+            exposures.push(RecordExposure {
+                attempt_id: "a2".to_string(),
+                visit_id: "v2".to_string(),
+                visitor_id: "u2".to_string(),
+                step_index: step,
+                question_key: format!("q{step}"),
+                branch_key: branch.to_string(),
+                shown_at: shown + 5_000,
+                answered_at: Some(shown + 8_500),
+                answer_index: Some(0),
+                latency_ms: Some(3_500),
+                is_synthetic: false,
+            });
+        }
+
+        let offers = [RecordOffer {
+            offer_id: "o1".to_string(),
+            attempt_id: "a1".to_string(),
+            visit_id: "v1".to_string(),
+            person_id: "p1".to_string(),
+            email: "a@example.com".to_string(),
+            offer_code: "CODE300".to_string(),
+            arm: "random_holdout".to_string(),
+            discount_cents: 300,
+            list_price_cents: TEST_PRICE_CENTS,
+            final_price_cents: TEST_PRICE_CENTS - 300,
+            propensity_score: 1.0 / 3.0,
+            policy_version: "v1".to_string(),
+            segment_key: SegmentKey::HighIntentLowFriction,
+            answers: BTreeMap::new(),
+            offered_at: now - 10_000,
+            reminder_opt_in: false,
+            unsubscribed: false,
+            reminder_status: "none".to_string(),
+            is_retake_return: false,
+            is_synthetic: false,
+        }];
+
+        let mut events = Vec::new();
+        for tap in 0..16_usize {
+            let tap_key = if tap < 8 { "v1" } else { "a1" };
+            events.push(RecordEvent {
+                event_id: format!("ev-hm-1-{tap}"),
+                person_id: None,
+                visit_id: Some(tap_key.to_string()),
+                offer_id: None,
+                event_type: "result_heatmap_tapped".to_string(),
+                occurred_at: now - 9_000 + tap as i64,
+                is_synthetic: false,
+            });
+        }
+        events.push(RecordEvent {
+            event_id: "ev-hm-2-0".to_string(),
+            person_id: None,
+            visit_id: Some("a2".to_string()),
+            offer_id: None,
+            event_type: "result_heatmap_tapped".to_string(),
+            occurred_at: now - 8_000,
+            is_synthetic: false,
+        });
+        events.push(RecordEvent {
+            event_id: "ev-share-1a".to_string(),
+            person_id: None,
+            visit_id: Some("a1".to_string()),
+            offer_id: None,
+            event_type: "partner_link_shared".to_string(),
+            occurred_at: now - 7_000,
+            is_synthetic: false,
+        });
+        events.push(RecordEvent {
+            event_id: "ev-share-1b".to_string(),
+            person_id: Some("p1".to_string()),
+            visit_id: None,
+            offer_id: None,
+            event_type: "partner_link_shared".to_string(),
+            occurred_at: now - 6_000,
+            is_synthetic: false,
+        });
+        events.push(RecordEvent {
+            event_id: "ev-co-1".to_string(),
+            person_id: Some("p1".to_string()),
+            visit_id: Some("a1".to_string()),
+            offer_id: Some("o1".to_string()),
+            event_type: "checkout_started".to_string(),
+            occurred_at: now - 5_000,
+            is_synthetic: false,
+        });
+
+        let report =
+            compute_team_report("live", now, &visits, &exposures, &offers, &[], &events, &[]);
+        let summary = &report.funnel_dropoff.onboarding_summary;
+
+        assert_eq!(summary.highest_signal_question, "");
+        assert_eq!(summary.lowest_signal_question, "");
+        assert!(summary.highest_signal_bits.abs() < 1e-12);
+        assert!(summary.lowest_signal_bits.abs() < 1e-12);
+        assert!(!summary
+            .plain_english_headline
+            .contains("Pending 7d maturity"));
+        assert_eq!(summary.heatmap_interactions_count, 2);
+        assert_eq!(summary.partner_shares_count, 1);
+        assert_eq!(summary.biggest_macro_leak_label, "Checkout -> Paid");
+        assert!((summary.biggest_macro_leak_drop_pct - 100.0).abs() < 1e-9);
+        assert!(summary.plain_english_headline.contains("Checkout -> Paid"));
     }
 }

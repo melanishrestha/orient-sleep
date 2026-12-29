@@ -12,12 +12,10 @@ pub use logistic::{
     CalibrationMetrics, LogisticModel, SparseExample,
 };
 
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-const PROPENSITY_SALT: u64 = 0xC05E_4E20_26CA_05A1;
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WilsonInterval {
@@ -368,6 +366,562 @@ pub fn sample_beta<R: Rng>(rng: &mut R, alpha: f64, beta: f64) -> f64 {
     }
 }
 
+const GL32_N: usize = 32;
+
+const LANCZOS_G: f64 = 7.0;
+const LANCZOS_COEFFS: [f64; 9] = [
+    0.999_999_999_999_809_9,
+    676.520_368_121_885_1,
+    -1_259.139_216_722_402_8,
+    771.323_428_777_653_1,
+    -176.615_029_162_140_6,
+    12.507_343_278_686_905,
+    -0.138_571_095_265_720_12,
+    9.984_369_578_019_572e-6,
+    1.505_632_735_149_311_6e-7,
+];
+
+fn gauss_legendre_32() -> &'static [(f64, f64); GL32_N] {
+    static NODES: OnceLock<[(f64, f64); GL32_N]> = OnceLock::new();
+    NODES.get_or_init(|| {
+        let mut out = [(0.0_f64, 0.0_f64); GL32_N];
+        let half = GL32_N / 2;
+        let nf = GL32_N as f64;
+        for i in 0..half {
+            let mut z = (std::f64::consts::PI * ((i as f64) + 0.75) / (nf + 0.5)).cos();
+            let mut pp = 1.0_f64;
+            for _ in 0..16 {
+                let mut p1 = 1.0_f64;
+                let mut p2 = 0.0_f64;
+                for j in 1..=GL32_N {
+                    let jf = j as f64;
+                    let p3 = p2;
+                    p2 = p1;
+                    p1 = ((2.0 * jf - 1.0) * z * p2 - (jf - 1.0) * p3) / jf;
+                }
+                pp = nf * (z * p1 - p2) / (z * z - 1.0);
+                let dz = p1 / pp;
+                z -= dz;
+                if dz.abs() <= 1e-15 {
+                    break;
+                }
+            }
+            let w_unit = 1.0 / ((1.0 - z * z) * pp * pp);
+            let x_lo = 0.5 * (1.0 - z);
+            let x_hi = 0.5 * (1.0 + z);
+            if let Some(slot) = out.get_mut(i) {
+                *slot = (x_lo, w_unit);
+            }
+            if let Some(slot) = out.get_mut(GL32_N - 1 - i) {
+                *slot = (x_hi, w_unit);
+            }
+        }
+        out
+    })
+}
+
+fn ln_gamma(z: f64) -> f64 {
+    if !z.is_finite() || z <= 0.0 {
+        return f64::NAN;
+    }
+    if z < 0.5 {
+        let sin_val = (std::f64::consts::PI * z).sin().abs();
+        if sin_val <= 0.0 {
+            return f64::INFINITY;
+        }
+        return std::f64::consts::PI.ln() - sin_val.ln() - ln_gamma(1.0 - z);
+    }
+    let x = z - 1.0;
+    let mut acc = LANCZOS_COEFFS[0];
+    for (idx, &coeff) in LANCZOS_COEFFS.iter().enumerate().skip(1) {
+        acc += coeff / (x + idx as f64);
+    }
+    let t = x + LANCZOS_G + 0.5;
+    0.5 * std::f64::consts::TAU.ln() + (x + 0.5) * t.ln() - t + acc.ln()
+}
+
+fn betacf(a: f64, b: f64, x: f64) -> f64 {
+    const MAX_ITERS: u32 = 200;
+    const FPMIN: f64 = 1e-300;
+    const EPS: f64 = 3e-15;
+
+    let qab = a + b;
+    let qap = a + 1.0;
+    let qam = a - 1.0;
+    let mut c = 1.0_f64;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < FPMIN {
+        d = FPMIN;
+    }
+    d = 1.0 / d;
+    let mut h = d;
+
+    for m in 1..=MAX_ITERS {
+        let mf = f64::from(m);
+        let m2 = 2.0 * mf;
+
+        let aa_even = mf * (b - mf) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa_even * d;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        c = 1.0 + aa_even / c;
+        if c.abs() < FPMIN {
+            c = FPMIN;
+        }
+        d = 1.0 / d;
+        h *= d * c;
+
+        let aa_odd = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa_odd * d;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        c = 1.0 + aa_odd / c;
+        if c.abs() < FPMIN {
+            c = FPMIN;
+        }
+        d = 1.0 / d;
+        let del = d * c;
+        h *= del;
+
+        if !h.is_finite() || (del - 1.0).abs() <= EPS {
+            break;
+        }
+    }
+    h
+}
+
+/// Regularized incomplete beta function `I_x(a, b)` via Lentz continued fraction.
+pub fn regularized_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
+    if !x.is_finite() || !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
+        return 0.0;
+    }
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let ln_bt = ln_gamma(a + b) - ln_gamma(a) - ln_gamma(b) + a * x.ln() + b * (-x).ln_1p();
+    let bt = ln_bt.exp();
+    let split = (a + 1.0) / (a + b + 2.0);
+    if !bt.is_finite() || bt <= 0.0 {
+        return if x < split { 0.0 } else { 1.0 };
+    }
+    if x < split {
+        let val = bt * betacf(a, b, x) / a;
+        if val.is_finite() {
+            val.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        let val = 1.0 - bt * betacf(b, a, 1.0 - x) / b;
+        if val.is_finite() {
+            val.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ActiveArm {
+    orig_idx: usize,
+    alpha: f64,
+    beta: f64,
+    reward: f64,
+    ln_beta: f64,
+}
+
+impl ActiveArm {
+    fn mean(&self) -> f64 {
+        let sum = self.alpha + self.beta;
+        if sum.is_finite() && sum > 0.0 {
+            (self.alpha / sum).clamp(0.0, 1.0)
+        } else {
+            let ha = 0.5 * self.alpha;
+            let hb = 0.5 * self.beta;
+            let hs = ha + hb;
+            if hs.is_finite() && hs > 0.0 {
+                (ha / hs).clamp(0.0, 1.0)
+            } else {
+                0.5
+            }
+        }
+    }
+}
+
+fn needs_power_sub(param: f64) -> bool {
+    param < 1.0 || (param < 2.0 && (param - param.round()).abs() > 1e-12)
+}
+
+fn arm_cdf(arm: &ActiveArm, y: f64) -> f64 {
+    if y <= 0.0 {
+        return 0.0;
+    }
+    if y >= 1.0 {
+        return 1.0;
+    }
+    if !arm.ln_beta.is_finite() {
+        let m = arm.mean();
+        return if y > m {
+            1.0
+        } else if y < m {
+            0.0
+        } else {
+            0.5
+        };
+    }
+    regularized_incomplete_beta(y, arm.alpha, arm.beta)
+}
+
+fn cdf_product_others(active: &[ActiveArm], self_pos: usize, self_reward: f64, x: f64) -> f64 {
+    let mut prod = 1.0_f64;
+    for (j_pos, other) in active.iter().enumerate() {
+        if j_pos == self_pos {
+            continue;
+        }
+        let y = (self_reward / other.reward) * x;
+        if y >= 1.0 {
+            continue;
+        }
+        if y <= 0.0 {
+            return 0.0;
+        }
+        prod *= arm_cdf(other, y);
+        if prod <= 0.0 {
+            return 0.0;
+        }
+    }
+    prod
+}
+
+fn integrate_active_arm(
+    active: &[ActiveArm],
+    arm_index: usize,
+    nodes: &[(f64, f64); GL32_N],
+) -> f64 {
+    let Some(arm) = active.get(arm_index) else {
+        return 0.0;
+    };
+    let mu_i = arm.mean();
+    if !arm.ln_beta.is_finite() {
+        return cdf_product_others(active, arm_index, arm.reward, mu_i);
+    }
+
+    let ab = arm.alpha + arm.beta;
+    let sigma_i = if ab.is_finite() && ab > 0.0 {
+        ((mu_i * (1.0 - mu_i)) / (ab + 1.0)).max(0.0).sqrt()
+    } else {
+        0.0
+    };
+
+    let lo = if arm.alpha <= 1.0 {
+        0.0
+    } else {
+        let mut span = 12.0 * sigma_i;
+        let mut cur = (mu_i - span).max(0.0);
+        for _ in 0..10 {
+            if cur <= 0.0 || regularized_incomplete_beta(cur, arm.alpha, arm.beta) <= 1e-12 {
+                break;
+            }
+            span *= 2.0;
+            cur = (mu_i - span).max(0.0);
+        }
+        if cur > 0.0 && regularized_incomplete_beta(cur, arm.alpha, arm.beta) > 1e-12 {
+            0.0
+        } else {
+            cur
+        }
+    };
+
+    let hi = if arm.beta <= 1.0 {
+        1.0
+    } else {
+        let mut span = 12.0 * sigma_i;
+        let mut cur = (mu_i + span).min(1.0);
+        for _ in 0..10 {
+            let tail = 1.0 - regularized_incomplete_beta(cur, arm.alpha, arm.beta);
+            if cur >= 1.0 || tail <= 1e-12 {
+                break;
+            }
+            span *= 2.0;
+            cur = (mu_i + span).min(1.0);
+        }
+        let tail = 1.0 - regularized_incomplete_beta(cur, arm.alpha, arm.beta);
+        if cur < 1.0 && tail > 1e-12 {
+            1.0
+        } else {
+            cur
+        }
+    };
+
+    if hi - lo <= 1e-14 {
+        return cdf_product_others(active, arm_index, arm.reward, mu_i);
+    }
+
+    let mut breaks = Vec::with_capacity(active.len() + 4);
+    breaks.push(lo);
+    breaks.push(hi);
+    for (j_pos, other) in active.iter().enumerate() {
+        if j_pos == arm_index {
+            continue;
+        }
+        if other.reward < arm.reward {
+            let kink = other.reward / arm.reward;
+            if kink > lo + 1e-14 && kink < hi - 1e-14 {
+                breaks.push(kink);
+            }
+        }
+        if !other.ln_beta.is_finite() {
+            let jump = other.mean() * (other.reward / arm.reward);
+            if jump > lo + 1e-14 && jump < hi - 1e-14 {
+                breaks.push(jump);
+            }
+        }
+    }
+    let left_core = mu_i - 12.0 * sigma_i;
+    if left_core > lo + 1e-12 && left_core < hi - 1e-12 {
+        breaks.push(left_core);
+    }
+    let right_core = mu_i + 12.0 * sigma_i;
+    if right_core > lo + 1e-12 && right_core < hi - 1e-12 {
+        breaks.push(right_core);
+    }
+    if lo <= 0.0 && hi >= 1.0 && (needs_power_sub(arm.alpha) || needs_power_sub(arm.beta)) {
+        breaks.push(0.5);
+    }
+    breaks.sort_by(f64::total_cmp);
+
+    let mut unique_breaks: Vec<f64> = Vec::with_capacity(breaks.len());
+    for pt in breaks {
+        let keep = unique_breaks
+            .last()
+            .is_none_or(|&prev| (pt - prev).abs() > 1e-12);
+        if keep {
+            unique_breaks.push(pt);
+        }
+    }
+
+    let mut total = 0.0_f64;
+    for pair in unique_breaks.windows(2) {
+        let (Some(&seg_a), Some(&seg_b)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        if seg_b <= seg_a {
+            continue;
+        }
+        let sub_left = seg_a <= 0.0 && needs_power_sub(arm.alpha);
+        let sub_right = seg_b >= 1.0 && !sub_left && needs_power_sub(arm.beta);
+        let mut seg_sum = 0.0_f64;
+
+        if sub_left {
+            let p = (3.0 / arm.alpha).clamp(1.0, 16.0);
+            let t_max = seg_b.powf(1.0 / p);
+            let ln_p = p.ln();
+            let pow_t = p * arm.alpha - 1.0;
+            for &(u, w) in nodes {
+                let t = u * t_max;
+                let x = t.powf(p);
+                if x <= 0.0 || x >= 1.0 {
+                    continue;
+                }
+                let b_term = (arm.beta - 1.0) * (-x).ln_1p();
+                let ln_val = ln_p + pow_t * t.ln() + b_term - arm.ln_beta;
+                let val = ln_val.exp();
+                if val.is_finite() && val > 0.0 {
+                    let others = cdf_product_others(active, arm_index, arm.reward, x);
+                    seg_sum += w * t_max * val * others;
+                }
+            }
+        } else if sub_right {
+            let q = (3.0 / arm.beta).clamp(1.0, 16.0);
+            let s_max = (1.0 - seg_a).powf(1.0 / q);
+            let ln_q = q.ln();
+            let pow_s = q * arm.beta - 1.0;
+            for &(u, w) in nodes {
+                let s = u * s_max;
+                let x = 1.0 - s.powf(q);
+                if x <= 0.0 || x >= 1.0 {
+                    continue;
+                }
+                let a_term = (arm.alpha - 1.0) * x.ln();
+                let ln_val = ln_q + a_term + pow_s * s.ln() - arm.ln_beta;
+                let val = ln_val.exp();
+                if val.is_finite() && val > 0.0 {
+                    let others = cdf_product_others(active, arm_index, arm.reward, x);
+                    seg_sum += w * s_max * val * others;
+                }
+            }
+        } else {
+            let span = seg_b - seg_a;
+            for &(u, w) in nodes {
+                let x = seg_a + span * u;
+                if x <= 0.0 || x >= 1.0 {
+                    continue;
+                }
+                let a_term = (arm.alpha - 1.0) * x.ln();
+                let b_term = (arm.beta - 1.0) * (-x).ln_1p();
+                let ln_pdf = a_term + b_term - arm.ln_beta;
+                let val = ln_pdf.exp();
+                if val.is_finite() && val > 0.0 {
+                    let others = cdf_product_others(active, arm_index, arm.reward, x);
+                    seg_sum += w * span * val * others;
+                }
+            }
+        }
+
+        if seg_sum.is_finite() && seg_sum > 0.0 {
+            total += seg_sum;
+        }
+    }
+    total
+}
+
+fn resolve_degenerate_win_probs(arms: &[(f64, f64, f64)]) -> Vec<f64> {
+    let n = arms.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut best_reward = f64::NEG_INFINITY;
+    let mut any_finite = false;
+    for &(_, _, reward) in arms {
+        if reward.is_finite() {
+            any_finite = true;
+            if reward > best_reward {
+                best_reward = reward;
+            }
+        }
+    }
+    if !any_finite {
+        return vec![1.0 / (n as f64); n];
+    }
+    let tol = 1e-12 * best_reward.abs().max(1.0);
+    let mut winners = 0_usize;
+    for &(_, _, reward) in arms {
+        if reward.is_finite() && (best_reward - reward).abs() <= tol {
+            winners += 1;
+        }
+    }
+    let share = 1.0 / (winners.max(1) as f64);
+    arms.iter()
+        .map(|&(_, _, reward)| {
+            if reward.is_finite() && (best_reward - reward).abs() <= tol {
+                share
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+fn resolve_point_mass_win_probs(n: usize, active: &[ActiveArm]) -> Vec<f64> {
+    let mut out = vec![0.0_f64; n];
+    let mut best_ev = f64::NEG_INFINITY;
+    for arm in active {
+        let ev = arm.mean() * arm.reward;
+        if ev.is_finite() && ev > best_ev {
+            best_ev = ev;
+        }
+    }
+    let tol = 1e-12 * best_ev.abs().max(1.0);
+    let mut winners = 0_usize;
+    for arm in active {
+        let ev = arm.mean() * arm.reward;
+        if ev.is_finite() && (best_ev - ev).abs() <= tol {
+            winners += 1;
+        }
+    }
+    if winners == 0 {
+        let share = 1.0 / (active.len().max(1) as f64);
+        for arm in active {
+            if let Some(slot) = out.get_mut(arm.orig_idx) {
+                *slot = share;
+            }
+        }
+        return out;
+    }
+    let share = 1.0 / (winners as f64);
+    for arm in active {
+        let ev = arm.mean() * arm.reward;
+        if ev.is_finite() && (best_ev - ev).abs() <= tol {
+            if let Some(slot) = out.get_mut(arm.orig_idx) {
+                *slot = share;
+            }
+        }
+    }
+    out
+}
+
+/// Exact analytical Thompson-Sampling win probabilities `P(r_i * B_i = max_j r_j * B_j)`
+/// for `(alpha, beta, reward_scale)` arms via composite 32-node Gauss-Legendre quadrature
+/// and Lentz continued-fraction `regularized_incomplete_beta` (deterministic, zero RNG, sums to `1.0`).
+pub fn exact_beta_win_probs(arms: &[(f64, f64, f64)]) -> Vec<f64> {
+    let n = arms.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![1.0];
+    }
+
+    let mut active = Vec::with_capacity(n);
+    for (idx, &(alpha, beta, reward)) in arms.iter().enumerate() {
+        if alpha.is_finite()
+            && alpha > 0.0
+            && beta.is_finite()
+            && beta > 0.0
+            && reward.is_finite()
+            && reward > 0.0
+        {
+            let ln_beta = ln_gamma(alpha) + ln_gamma(beta) - ln_gamma(alpha + beta);
+            active.push(ActiveArm {
+                orig_idx: idx,
+                alpha,
+                beta,
+                reward,
+                ln_beta,
+            });
+        }
+    }
+
+    if active.is_empty() {
+        return resolve_degenerate_win_probs(arms);
+    }
+
+    let mut out = vec![0.0_f64; n];
+    if active.len() == 1 {
+        if let Some(only) = active.first() {
+            if let Some(slot) = out.get_mut(only.orig_idx) {
+                *slot = 1.0;
+            }
+        }
+        return out;
+    }
+
+    let nodes = gauss_legendre_32();
+    let mut sum = 0.0_f64;
+    for (i_pos, arm) in active.iter().enumerate() {
+        let prob = integrate_active_arm(&active, i_pos, nodes);
+        if prob.is_finite() && prob > 0.0 {
+            if let Some(slot) = out.get_mut(arm.orig_idx) {
+                *slot = prob;
+            }
+            sum += prob;
+        }
+    }
+
+    if !sum.is_finite() || sum <= 0.0 {
+        return resolve_point_mass_win_probs(n, &active);
+    }
+    for prob in &mut out {
+        *prob /= sum;
+    }
+    out
+}
+
 /// Domain-agnostic arm specification for Cosene's contextual profit/reward bandit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BanditArmSpec {
@@ -441,43 +995,26 @@ impl ContextualBanditEngine {
         engine
     }
 
+    fn is_arm_eligible(&self, arm: &BanditArmSpec) -> bool {
+        arm.unit_reward_cents >= self.min_reward_cents && arm.unit_reward_cents.is_finite()
+    }
+
     fn compute_win_probs_for_arms(&self, arms: &[BanditArmSpec]) -> BTreeMap<i64, f64> {
         let mut out = BTreeMap::new();
-        let eligible: Vec<&BanditArmSpec> = arms
-            .iter()
-            .filter(|a| {
-                a.unit_reward_cents >= self.min_reward_cents && a.unit_reward_cents.is_finite()
-            })
-            .collect();
-        if eligible.is_empty() {
+        let mut eligible_ids = Vec::with_capacity(arms.len());
+        let mut eligible_specs = Vec::with_capacity(arms.len());
+        for arm in arms {
+            if self.is_arm_eligible(arm) {
+                eligible_ids.push(arm.arm_id);
+                eligible_specs.push((arm.alpha, arm.beta, arm.unit_reward_cents));
+            }
+        }
+        if eligible_specs.is_empty() {
             return out;
         }
-        let mut seed = PROPENSITY_SALT;
-        for arm in &eligible {
-            seed ^= (arm.arm_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            seed ^= arm.alpha.to_bits().rotate_left(13);
-            seed ^= arm.beta.to_bits().rotate_right(7);
-        }
-        let mut mc = StdRng::seed_from_u64(seed);
-        let draws = 4000_usize;
-        let mut wins = vec![0_usize; eligible.len()];
-        for _ in 0..draws {
-            let mut best_i = 0;
-            let mut best_ev = f64::NEG_INFINITY;
-            for (i, arm) in eligible.iter().enumerate() {
-                let ev = sample_beta(&mut mc, arm.alpha, arm.beta) * arm.unit_reward_cents;
-                if ev > best_ev {
-                    best_ev = ev;
-                    best_i = i;
-                }
-            }
-            if let Some(w) = wins.get_mut(best_i) {
-                *w += 1;
-            }
-        }
-        for (i, arm) in eligible.iter().enumerate() {
-            let w = wins.get(i).copied().unwrap_or(0);
-            out.insert(arm.arm_id, w as f64 / draws as f64);
+        let probs = exact_beta_win_probs(&eligible_specs);
+        for (arm_id, prob) in eligible_ids.into_iter().zip(probs) {
+            *out.entry(arm_id).or_insert(0.0) += prob;
         }
         out
     }
@@ -502,23 +1039,17 @@ impl ContextualBanditEngine {
 
     pub fn decide<R: Rng>(&self, rng: &mut R, context_id: &str) -> Option<EngineDecision> {
         let arms = self.contexts.get(context_id)?;
-        let eligible: Vec<&BanditArmSpec> = arms
-            .iter()
-            .filter(|a| {
-                a.unit_reward_cents >= self.min_reward_cents && a.unit_reward_cents.is_finite()
-            })
-            .collect();
-        if eligible.is_empty() {
+        let k = arms.iter().filter(|a| self.is_arm_eligible(a)).count();
+        if k == 0 {
             return None;
         }
-        let k = eligible.len();
         let unif_p = 1.0 / (k as f64);
         let holdout_prob = sanitize_unit_prob(self.holdout_prob);
         let explore_floor = sanitize_unit_prob(self.explore_floor);
 
         if rng.gen_range(0.0_f64..1.0_f64) < holdout_prob {
             let idx = rng.gen_range(0..k);
-            let chosen = eligible.get(idx)?;
+            let chosen = arms.iter().filter(|a| self.is_arm_eligible(a)).nth(idx)?;
             return Some(EngineDecision {
                 channel: "random_holdout".to_string(),
                 context_id: context_id.to_string(),
@@ -531,18 +1062,19 @@ impl ContextualBanditEngine {
 
         let (chosen, is_explore) = if rng.gen_range(0.0_f64..1.0_f64) < explore_floor {
             let idx = rng.gen_range(0..k);
-            (*eligible.get(idx)?, true)
+            let arm = arms.iter().filter(|a| self.is_arm_eligible(a)).nth(idx)?;
+            (arm, true)
         } else {
-            let mut best = *eligible.first()?;
+            let mut best: Option<&BanditArmSpec> = None;
             let mut best_ev = f64::NEG_INFINITY;
-            for &arm in &eligible {
+            for arm in arms.iter().filter(|a| self.is_arm_eligible(a)) {
                 let ev = sample_beta(rng, arm.alpha, arm.beta) * arm.unit_reward_cents;
-                if ev > best_ev {
+                if best.is_none() || ev > best_ev {
                     best_ev = ev;
-                    best = arm;
+                    best = Some(arm);
                 }
             }
-            (best, false)
+            (best?, false)
         };
         let p_ts = if let Some(cached) = self.win_probs_cache.get(context_id) {
             cached.get(&chosen.arm_id).copied().unwrap_or(unif_p)
@@ -758,6 +1290,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
 
     #[test]
     fn logistic_trainer_separates_signal_and_passes_kkt_optimality() {
@@ -1297,5 +1831,128 @@ mod tests {
         assert!((ope_multi.ips_cents - 170.0).abs() < 1e-6);
         assert!((ope_multi.snips_cents - 170.0).abs() < 1e-6);
         assert!((ope_multi.dr_aipw_cents - 170.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn regularized_incomplete_beta_matches_analytical_values() {
+        assert!((regularized_incomplete_beta(0.5, 1.0, 1.0) - 0.5).abs() < 1e-12);
+        assert!((regularized_incomplete_beta(0.5, 2.0, 1.0) - 0.25).abs() < 1e-12);
+        assert!((regularized_incomplete_beta(0.5, 1.0, 2.0) - 0.75).abs() < 1e-12);
+        assert!((regularized_incomplete_beta(0.5, 2.0, 2.0) - 0.5).abs() < 1e-12);
+        assert!(regularized_incomplete_beta(0.0, 2.0, 3.0).abs() < 1e-15);
+        assert!((regularized_incomplete_beta(1.0, 2.0, 3.0) - 1.0).abs() < 1e-15);
+        assert!(regularized_incomplete_beta(f64::NAN, 2.0, 3.0).abs() < 1e-15);
+        assert!((regularized_incomplete_beta(0.9, 5_000.0, 5_000.0) - 1.0).abs() < 1e-12);
+        assert!(regularized_incomplete_beta(0.1, 5_000.0, 5_000.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn exact_beta_win_probs_matches_analytical_integrals_and_reward_scaling() {
+        for k in [2_usize, 3, 4] {
+            let arms = vec![(1.0, 1.0, 1.0); k];
+            let probs = exact_beta_win_probs(&arms);
+            assert_eq!(probs.len(), k);
+            let expected = 1.0 / (k as f64);
+            let sum: f64 = probs.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-12);
+            for &p in &probs {
+                assert!((p - expected).abs() < 1e-12);
+            }
+        }
+
+        // Exact Beta(2, 1) vs Beta(1, 1): integral_0^1 (2x) * x dx = 2/3.
+        let beta21 = exact_beta_win_probs(&[(2.0, 1.0, 1.0), (1.0, 1.0, 1.0)]);
+        assert_eq!(beta21.len(), 2);
+        if let (Some(&p0), Some(&p1)) = (beta21.first(), beta21.get(1)) {
+            assert!((p0 - 2.0 / 3.0).abs() < 1e-12);
+            assert!((p1 - 1.0 / 3.0).abs() < 1e-12);
+            assert!((p0 + p1 - 1.0).abs() < 1e-12);
+        }
+
+        // Exact reward scaling: P(2*U0 > U1) = 3/4, P(U1 > 2*U0) = 1/4.
+        let scaled = exact_beta_win_probs(&[(1.0, 1.0, 2.0), (1.0, 1.0, 1.0)]);
+        assert_eq!(scaled.len(), 2);
+        if let (Some(&p0), Some(&p1)) = (scaled.first(), scaled.get(1)) {
+            assert!((p0 - 0.75).abs() < 1e-12);
+            assert!((p1 - 0.25).abs() < 1e-12);
+            assert!((p0 + p1 - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn exact_beta_win_probs_handles_singular_sharp_and_degenerate_arms() {
+        assert!(exact_beta_win_probs(&[]).is_empty());
+
+        let single = exact_beta_win_probs(&[(0.8, 7.2, 1100.0)]);
+        assert_eq!(single.len(), 1);
+        if let Some(&p0) = single.first() {
+            assert!((p0 - 1.0).abs() < 1e-12);
+        }
+
+        // Orient prior with alpha < 1 singularity and unequal rewards; verify vs Monte Carlo.
+        let orient_arms = [(0.8, 7.2, 1100.0), (1.1, 6.9, 800.0), (2.2, 5.8, 400.0)];
+        let exact = exact_beta_win_probs(&orient_arms);
+        assert_eq!(exact.len(), 3);
+        let exact_sum: f64 = exact.iter().sum();
+        assert!((exact_sum - 1.0).abs() < 1e-12);
+
+        let mut rng = StdRng::seed_from_u64(2026);
+        let mut wins = [0_usize; 3];
+        let draws = 20_000_usize;
+        for _ in 0..draws {
+            let mut best_i = 0_usize;
+            let mut best_v = f64::NEG_INFINITY;
+            for (i, &(a, b, r)) in orient_arms.iter().enumerate() {
+                let v = sample_beta(&mut rng, a, b) * r;
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            if let Some(slot) = wins.get_mut(best_i) {
+                *slot += 1;
+            }
+        }
+        for (&p_exact, &w_cnt) in exact.iter().zip(wins.iter()) {
+            let p_mc = (w_cnt as f64) / (draws as f64);
+            assert!(p_exact.is_finite() && p_exact > 0.0);
+            assert!((p_exact - p_mc).abs() < 0.015);
+        }
+
+        // Sharp high-sample posteriors + Jeffreys (0.5, 0.5) symmetry.
+        let sharp = exact_beta_win_probs(&[(200.0, 800.0, 1.0), (260.0, 740.0, 1.0)]);
+        if let (Some(&p0), Some(&p1)) = (sharp.first(), sharp.get(1)) {
+            assert!((p0 + p1 - 1.0).abs() < 1e-12);
+            assert!(p1 > 0.99);
+        }
+        let jeffreys = exact_beta_win_probs(&[(0.5, 0.5, 1.0), (0.5, 0.5, 1.0)]);
+        if let (Some(&p0), Some(&p1)) = (jeffreys.first(), jeffreys.get(1)) {
+            assert!((p0 - 0.5).abs() < 1e-10);
+            assert!((p1 - 0.5).abs() < 1e-10);
+        }
+
+        // Degenerate reward_scale <= 0, invalid alpha/beta, and NaN cases.
+        let mixed = [
+            (2.0, 5.0, 1_000.0),
+            (50.0, 1.0, 0.0),
+            (50.0, 1.0, -200.0),
+            (0.0, 5.0, 900.0),
+            (f64::NAN, 1.0, 900.0),
+        ];
+        let mixed_p = exact_beta_win_probs(&mixed);
+        assert_eq!(mixed_p.len(), 5);
+        if let Some(&p0) = mixed_p.first() {
+            assert!((p0 - 1.0).abs() < 1e-12);
+        }
+        for &p in mixed_p.iter().skip(1) {
+            assert!(p.abs() < 1e-15);
+        }
+
+        let all_bad = exact_beta_win_probs(&[(0.0, 1.0, 0.0), (1.0, 0.0, 0.0)]);
+        assert_eq!(all_bad.len(), 2);
+        if let (Some(&p0), Some(&p1)) = (all_bad.first(), all_bad.get(1)) {
+            assert!((p0 - 0.5).abs() < 1e-12);
+            assert!((p1 - 0.5).abs() < 1e-12);
+        }
     }
 }

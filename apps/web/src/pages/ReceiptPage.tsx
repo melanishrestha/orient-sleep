@@ -66,6 +66,7 @@ const SESSION_KEYS = [
   'orient_sleep_attempt_id',
   'orient_sleep_attribution',
   'orient_sleep_answers',
+  'orient_sleep_branch_key',
   'orient_sleep_step',
   'orient_sleep_brief',
   STORAGE_KEYS.email,

@@ -193,11 +193,216 @@ function buildJourneySteps(xray: VisitorXRay): JourneyStep[] {
   ];
 }
 
+const ARM_LABELS: Record<string, string> = {
+  random_holdout: 'Fair Split (30% control)',
+  bandit_exploit: 'Smart Pricing',
+  bandit: 'Smart Pricing',
+  bandit_explore: 'Smart Pricing (Explore)',
+};
+
+const BRANCH_LABELS: Record<string, string> = {
+  heat_trap: 'Heat Trap',
+  wake_3am: '3 AM Wake-Up',
+  sleep_onset: 'Slow Fall-Asleep',
+  morning_fog: 'Morning Fog',
+};
+
+const JOB_LABELS: Record<string, string> = {
+  welcome_code: 'Welcome Code Email',
+  reminder_48h: '48h Reminder Email',
+};
+
+const PAYMENT_MODE_LABELS: Record<string, string> = {
+  stripe_test: 'Stripe Test',
+  'stripe-test': 'Stripe Test',
+  simulated: 'Simulated',
+};
+
+const RESULT_SOURCE_LABELS: Record<string, string> = {
+  claude: 'CLAUDE',
+  rules_fallback: 'PATTERN MATCH',
+};
+
+function humanizeToken(map: Record<string, string>, raw: string): string {
+  const mapped = map[raw];
+  if (mapped) return mapped;
+  const cleaned = raw.replace(/[_-]+/g, ' ').trim();
+  return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : raw;
+}
+
+const formatArmLabel = (arm: string) => humanizeToken(ARM_LABELS, arm);
+const formatBranchLabel = (branch: string) => humanizeToken(BRANCH_LABELS, branch);
+const formatJobLabel = (jobType: string) => humanizeToken(JOB_LABELS, jobType);
+const formatPaymentMode = (mode: string) => humanizeToken(PAYMENT_MODE_LABELS, mode);
+const formatResultSource = (src: string) => RESULT_SOURCE_LABELS[src] ?? src.toUpperCase();
+
+type DiagnosisTone = 'good' | 'warn' | 'info' | 'muted';
+
+interface VisitorDiagnosis {
+  tone: DiagnosisTone;
+  tag: string;
+  summary: string;
+  nextMove: string;
+}
+
+const DIAGNOSIS_STYLES: Record<
+  DiagnosisTone,
+  { accent: string; background: string; pillClass: string }
+> = {
+  good: { accent: 'var(--delta-good)', background: '#f6fcf8', pillClass: 'ci-pill ci-pill-green' },
+  warn: { accent: '#d97706', background: '#fffdf7', pillClass: 'ci-pill ci-pill-amber' },
+  info: { accent: '#1874ce', background: '#f8fbff', pillClass: 'ci-pill ci-pill-blue' },
+  muted: { accent: '#a1a1aa', background: '#fafafa', pillClass: 'ci-pill ci-pill-neutral' },
+};
+
+const BARRIER_INFO: Record<number, { label: string; short: string; action: string }> = {
+  0: { label: 'paying $25 up front', short: 'price sensitivity', action: 'highlight their single-use discount' },
+  1: { label: 'unsure what 1 night proves', short: 'proof skepticism', action: 'point to the overnight heat curve + 30m advisor call' },
+  2: { label: 'wearing an overnight patch', short: 'patch comfort', action: 'reassure 1-night skin-safe wear' },
+  3: { label: 'no stated barrier', short: 'checkout friction', action: 'send a direct 1-click checkout link' },
+};
+
+const TIMELINE_INFO: Record<number, { label: string; urgent: boolean }> = {
+  0: { label: 'testing this week', urgent: true },
+  1: { label: 'testing this month', urgent: true },
+  2: { label: 'comparing options', urgent: false },
+  3: { label: 'just researching', urgent: false },
+};
+
+function buildVisitorDiagnosis(xray: VisitorXRay, canSendReminder: boolean): VisitorDiagnosis {
+  const eventTypes = new Set(xray.events.map((e) => e.event_type));
+  const q6 = xray.answers['5'];
+  const q7 = xray.answers['6'];
+  const barrier = q6 !== undefined ? BARRIER_INFO[q6] : undefined;
+  const timeline = q7 !== undefined ? TIMELINE_INFO[q7] : undefined;
+  const barrierAction = barrier?.action ?? 'nudge with their personal sleep brief';
+
+  const clickedEmail = eventTypes.has('email_clicked') || xray.email_jobs.some((j) => Boolean(j.clicked_at));
+  const openedEmail = clickedEmail || eventTypes.has('email_opened') || xray.email_jobs.some((j) => Boolean(j.opened_at));
+  const openedCheckout =
+    eventTypes.has('checkout_started') ||
+    eventTypes.has('checkout_page_viewed') ||
+    eventTypes.has('code_applied');
+  const declined = eventTypes.has('checkout_declined');
+  const sharedPartner = eventTypes.has('partner_link_shared');
+  const failedEmail = xray.email_jobs.some((j) => j.status === 'failed');
+  const reminderSent = xray.email_jobs.some((j) => j.job_type === 'reminder_48h' && j.status !== 'failed');
+  const answeredCount = Object.keys(xray.answers).length;
+
+  const qContext = [
+    barrier ? `hesitation: ${barrier.label}` : null,
+    timeline ? `timeline: ${timeline.label}` : null,
+  ]
+    .filter((v): v is string => Boolean(v))
+    .join(' · ');
+
+  if (xray.order) {
+    const source = xray.attribution.utm_source || 'direct';
+    const discountPart = xray.offer
+      ? ` with ${xray.offer.code} (-${fmtUsdCompact(xray.offer.discount_cents)})`
+      : '';
+    return {
+      tone: 'good',
+      tag: 'Converted',
+      summary: `Paid ${fmtUsdCompact(xray.order.net_cents)} via ${source}${discountPart}${timeline ? ` (${timeline.label})` : ''}.`,
+      nextMove: sharedPartner
+        ? 'Already shared a $0-CAC partner link.'
+        : 'Prompt post-order partner referral ($0 CAC).',
+    };
+  }
+
+  if (xray.unsubscribed_at) {
+    return {
+      tone: 'muted',
+      tag: 'Unsubscribed',
+      summary: `Opted out of reminders${qContext ? ` (${qContext})` : ''}.`,
+      nextMove: 'Do not email; code remains usable if they return directly.',
+    };
+  }
+
+  if (declined) {
+    return {
+      tone: 'warn',
+      tag: 'Payment declined',
+      summary: `Card declined at checkout${qContext ? ` · ${qContext}` : ''}.`,
+      nextMove: canSendReminder
+        ? 'Send 48h reminder to retry — single-use code is still unburned.'
+        : 'Code stayed unburned so they can retry anytime.',
+    };
+  }
+
+  if (openedCheckout) {
+    return {
+      tone: 'warn',
+      tag: "Why they haven't bought",
+      summary: `Opened checkout without paying${qContext ? ` · ${qContext}` : ''}.`,
+      nextMove: canSendReminder
+        ? `Send 48h reminder — ${barrierAction}.`
+        : reminderSent
+          ? '48h reminder already sent; monitor for checkout completion.'
+          : `Remove ${barrier?.short ?? 'checkout friction'} to close.`,
+    };
+  }
+
+  if (failedEmail && xray.offer) {
+    return {
+      tone: 'warn',
+      tag: "Why they haven't bought",
+      summary: `Unlocked ${xray.offer.code} but welcome email failed to deliver${qContext ? ` · ${qContext}` : ''}.`,
+      nextMove: 'Verify email deliverability; visitor still saw code on-screen.',
+    };
+  }
+
+  if (xray.offer) {
+    const eng = clickedEmail
+      ? 'Clicked email link, has not opened checkout'
+      : openedEmail
+        ? 'Opened email, has not clicked through'
+        : 'Unlocked code, has not opened email yet';
+    return {
+      tone: timeline?.urgent || clickedEmail || openedEmail ? 'warn' : 'info',
+      tag: "Why they haven't bought",
+      summary: `${eng}${qContext ? ` · ${qContext}` : ''}.`,
+      nextMove: canSendReminder
+        ? `Send 48h reminder — ${barrierAction}.`
+        : reminderSent
+          ? '48h reminder sent; wait for return.'
+          : !xray.reminder_opt_in
+            ? 'No reminder opt-in; wait for direct return.'
+            : `Follow up in 48h — ${barrierAction}.`,
+    };
+  }
+
+  return {
+    tone: 'info',
+    tag: "Why they haven't bought",
+    summary:
+      answeredCount < 7
+        ? `Stopped mid-quiz (${answeredCount}/7 answered).`
+        : `Viewed sleep profile without claiming code${qContext ? ` · ${qContext}` : ''}.`,
+    nextMove:
+      answeredCount < 7
+        ? 'Tighten drop-off step friction.'
+        : `Sharpen email gate value — ${barrierAction}.`,
+  };
+}
+
 function formatEventDetail(detail: Record<string, unknown>): string {
   const parts: string[] = [];
   for (const [k, v] of Object.entries(detail)) {
     if (k === 'synthetic' || v === null || v === undefined || v === '') continue;
-    parts.push(`${k}: ${String(v)}`);
+    const raw = String(v);
+    const val =
+      k === 'arm'
+        ? formatArmLabel(raw)
+        : k === 'branch_key'
+          ? formatBranchLabel(raw)
+          : k === 'job_type'
+            ? formatJobLabel(raw)
+            : k === 'payment_mode'
+              ? formatPaymentMode(raw)
+              : raw;
+    parts.push(`${k}: ${val}`);
   }
   return parts.length > 0 ? parts.slice(0, 4).join(' · ') : '—';
 }
@@ -264,6 +469,7 @@ export function PeopleStudio({
     ...(xray?.exposures?.map((e) => e.latency_ms ?? 0) ?? [0])
   );
   const journeySteps = xray ? buildJourneySteps(xray) : [];
+  const diagnosis = xray ? buildVisitorDiagnosis(xray, canSendReminder) : null;
 
   return (
     <section className="ci-people-grid">
@@ -305,17 +511,19 @@ export function PeopleStudio({
           ) : (
             calibration && (
               <div
-                className="ci-cal-strip mono"
+                className="ci-cal-strip"
                 style={{ flexWrap: 'wrap', gap: '2px 8px' }}
-                title="Base L2 5-fold CV calibration"
+                title={
+                  calibration.method.startsWith('l2_logistic_cv')
+                    ? `L2 CV5 (base) · ROC-AUC ${calibration.roc_auc.toFixed(3)} · Brier ${calibration.brier_score.toFixed(3)} · ECE ${calibration.ece.toFixed(3)}`
+                    : `Prior scoring (n=${calibration.sample_n}, trains at ≥30 mature holdout)`
+                }
               >
-                <span>
-                  {calibration.method.startsWith('l2_logistic_cv') ? 'L2 CV5 (base)' : 'Prior'}
-                </span>
-                <span>
+                <span>Buyer Score Model</span>
+                <span className="mono">
                   {calibration.method.startsWith('l2_logistic_cv')
-                    ? `AUC ${calibration.roc_auc.toFixed(3)} · Brier ${calibration.brier_score.toFixed(3)} · ECE ${calibration.ece.toFixed(3)}`
-                    : `n=${calibration.sample_n}`}
+                    ? `Accuracy ${Math.round(calibration.roc_auc * 100)}%`
+                    : `Warming (n=${calibration.sample_n})`}
                 </span>
               </div>
             )
@@ -476,6 +684,37 @@ export function PeopleStudio({
               })}
             </nav>
 
+            {diagnosis && (() => {
+              const ds = DIAGNOSIS_STYLES[diagnosis.tone];
+              return (
+                <div
+                  className="ci-card"
+                  role="status"
+                  aria-label="Visitor diagnosis"
+                  style={{
+                    padding: '9px 14px',
+                    borderLeft: `3px solid ${ds.accent}`,
+                    background: ds.background,
+                    display: 'flex',
+                    alignItems: 'baseline',
+                    flexWrap: 'wrap',
+                    gap: '4px 10px',
+                    fontSize: 12.5,
+                    lineHeight: 1.45,
+                    minWidth: 0,
+                  }}
+                >
+                  <span className={ds.pillClass}>{diagnosis.tag}</span>
+                  <span style={{ color: 'var(--color-app-text)', minWidth: 0, overflowWrap: 'break-word' }}>
+                    {diagnosis.summary}
+                  </span>
+                  <span style={{ color: 'var(--color-ink)', minWidth: 0, overflowWrap: 'break-word' }}>
+                    <strong>Next move:</strong> {diagnosis.nextMove}
+                  </span>
+                </div>
+              );
+            })()}
+
             <article className="ci-card">
               <div className="ci-card-head">
                 <div style={{ minWidth: 0 }}>
@@ -529,17 +768,26 @@ export function PeopleStudio({
                   </span>
                 </div>
                 <div className="ci-kv-cell">
-                  <span className="ci-kv-label">Offer &amp; Arm</span>
-                  <span className="ci-kv-val mono">
+                  <span className="ci-kv-label">Offer &amp; Pricing</span>
+                  <span
+                    className="ci-kv-val"
+                    title={
+                      xray.offer
+                        ? `Arm: ${xray.offer.arm} · Propensity: ${xray.offer.propensity_score.toFixed(2)} · Policy: ${xray.offer.policy_version}`
+                        : undefined
+                    }
+                  >
                     {xray.offer
-                      ? `${xray.offer.code} (-${fmtUsd(xray.offer.discount_cents)}) · ${xray.offer.arm} · p=${xray.offer.propensity_score.toFixed(2)}`
+                      ? `${xray.offer.code} (-${fmtUsd(xray.offer.discount_cents)}) · ${formatArmLabel(xray.offer.arm)}`
                       : '—'}
                   </span>
                 </div>
                 <div className="ci-kv-cell">
                   <span className="ci-kv-label">Order</span>
                   <span className="ci-kv-val mono">
-                    {xray.order ? `${xray.order.payment_mode} · ${xray.order.payment_ref || xray.order.order_id}` : 'Not redeemed'}
+                    {xray.order
+                      ? `${formatPaymentMode(xray.order.payment_mode)} · ${xray.order.payment_ref || xray.order.order_id}`
+                      : 'Not redeemed'}
                   </span>
                 </div>
               </div>
@@ -548,7 +796,9 @@ export function PeopleStudio({
             {xray.ai_result && (
               <article className="ci-card ci-brief-obsidian">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                  <span className="ci-obs-eyebrow">SLEEP BRIEF · {xray.ai_result.result_source.toUpperCase()}</span>
+                  <span className="ci-obs-eyebrow" title={xray.ai_result.result_source}>
+                    SLEEP BRIEF · {formatResultSource(xray.ai_result.result_source)}
+                  </span>
                   <span className="ci-obs-mono">{xray.ai_result.model_id}</span>
                 </div>
                 <h3 className="ci-obs-title">{xray.ai_result.headline}</h3>
@@ -559,7 +809,11 @@ export function PeopleStudio({
             <article className="ci-card">
               <div className="ci-card-head">
                 <h3 className="ci-card-title">Quiz Answers &amp; Latency</h3>
-                {xray.branch_key && <span className="ci-pill ci-pill-blue mono">Q2: {xray.branch_key}</span>}
+                {xray.branch_key && (
+                  <span className="ci-pill ci-pill-blue" title={`Q2 branch: ${xray.branch_key}`}>
+                    Focus: {formatBranchLabel(xray.branch_key)}
+                  </span>
+                )}
               </div>
               <div className="ci-table-wrap">
                 <table className="ci-table">
@@ -609,12 +863,14 @@ export function PeopleStudio({
                 <div className="ci-table-wrap" style={{ borderBottom: '1px solid rgba(15,23,42,0.06)' }}>
                   <table className="ci-table">
                     <thead>
-                      <tr><th>Job</th><th>Status</th><th>Sent</th><th>Open / Click</th></tr>
+                      <tr><th>Email</th><th>Status</th><th>Sent</th><th>Open / Click</th></tr>
                     </thead>
                     <tbody>
                       {xray.email_jobs.map((j) => (
                         <tr key={j.id}>
-                          <td className="mono">{j.job_type}</td>
+                          <td style={{ fontWeight: 500, color: 'var(--color-ink)' }} title={j.job_type}>
+                            {formatJobLabel(j.job_type)}
+                          </td>
                           <td>
                             <span className={`ci-pill ${j.status === 'sent' ? 'ci-pill-green' : j.status === 'failed' ? 'ci-pill-red' : 'ci-pill-neutral'}`}>
                               {j.status}

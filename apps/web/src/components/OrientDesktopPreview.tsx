@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { trackOnboardingEvent } from '../api/track';
 import { OrientMark } from './OrientMark';
@@ -46,14 +46,56 @@ interface PatternSpec {
   nextStep: string;
 }
 
-const VIEWBOX_W = 880;
-const VIEWBOX_H = 228;
-const PLOT_LEFT = 54;
-const PLOT_RIGHT = 856;
-const PLOT_WIDTH = PLOT_RIGHT - PLOT_LEFT;
-const PLOT_BOTTOM = 192;
-const ZERO_Y = 78;
-const PX_PER_DEG = 90;
+interface ChartGeometry {
+  viewBoxW: number;
+  viewBoxH: number;
+  plotLeft: number;
+  plotRight: number;
+  plotWidth: number;
+  plotBottom: number;
+  zeroY: number;
+  pxPerDeg: number;
+  axisFontSize: number;
+  zoneFontSize: number;
+  pillFontSize: number;
+  pillHeight: number;
+  pillCharWidth: number;
+  zoneLabel: string;
+}
+
+const DESKTOP_GEOM: ChartGeometry = {
+  viewBoxW: 880,
+  viewBoxH: 236,
+  plotLeft: 62,
+  plotRight: 856,
+  plotWidth: 794,
+  plotBottom: 196,
+  zeroY: 80,
+  pxPerDeg: 90,
+  axisFontSize: 12,
+  zoneFontSize: 11,
+  pillFontSize: 12,
+  pillHeight: 28,
+  pillCharWidth: 7.4,
+  zoneLabel: 'IDEAL COOL ZONE (-1.0°C)',
+};
+
+const MOBILE_GEOM: ChartGeometry = {
+  viewBoxW: 440,
+  viewBoxH: 224,
+  plotLeft: 58,
+  plotRight: 418,
+  plotWidth: 360,
+  plotBottom: 184,
+  zeroY: 74,
+  pxPerDeg: 82,
+  axisFontSize: 15.5,
+  zoneFontSize: 14.5,
+  pillFontSize: 15,
+  pillHeight: 32,
+  pillCharWidth: 9.1,
+  zoneLabel: 'IDEAL -1°C ZONE',
+};
 
 const Y_TICKS: ReadonlyArray<{ deg: number; label: string }> = [
   { deg: 0.5, label: '+0.5°' },
@@ -207,20 +249,20 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
   },
 };
 
-function hourToX(hour: number): number {
-  return PLOT_LEFT + (hour / 8) * PLOT_WIDTH;
+function hourToX(hour: number, geom: ChartGeometry): number {
+  return geom.plotLeft + (hour / 8) * geom.plotWidth;
 }
 
-function xToHour(x: number): number {
-  return Math.max(0, Math.min(8, ((x - PLOT_LEFT) / PLOT_WIDTH) * 8));
+function xToHour(x: number, geom: ChartGeometry): number {
+  return Math.max(0, Math.min(8, ((x - geom.plotLeft) / geom.plotWidth) * 8));
 }
 
-function tempToY(deltaC: number): number {
-  return ZERO_Y - deltaC * PX_PER_DEG;
+function tempToY(deltaC: number, geom: ChartGeometry): number {
+  return geom.zeroY - deltaC * geom.pxPerDeg;
 }
 
-function yToTemp(y: number): number {
-  return (ZERO_Y - y) / PX_PER_DEG;
+function yToTemp(y: number, geom: ChartGeometry): number {
+  return (geom.zeroY - y) / geom.pxPerDeg;
 }
 
 function formatClockFromHour(hourOffset: number): string {
@@ -239,10 +281,10 @@ function formatSignedDelta(deltaC: number): string {
   return `${rounded > 0 ? '+' : ''}${rounded.toFixed(1)}°C`;
 }
 
-function buildMonotoneSpline(raw: readonly RawPoint[]): SplineData {
+function buildMonotoneSpline(raw: readonly RawPoint[], geom: ChartGeometry): SplineData {
   const points: CurvePoint[] = raw.map((p) => ({
-    x: hourToX(p.hour),
-    y: tempToY(p.deltaC),
+    x: hourToX(p.hour, geom),
+    y: tempToY(p.deltaC, geom),
   }));
   const n = points.length;
   if (n < 2) {
@@ -292,14 +334,14 @@ function buildMonotoneSpline(raw: readonly RawPoint[]): SplineData {
     strokePath += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
   }
 
-  const areaPath = `${strokePath} L ${last.x.toFixed(1)} ${PLOT_BOTTOM} L ${first.x.toFixed(1)} ${PLOT_BOTTOM} Z`;
+  const areaPath = `${strokePath} L ${last.x.toFixed(1)} ${geom.plotBottom} L ${first.x.toFixed(1)} ${geom.plotBottom} Z`;
   return { points, tangents, strokePath, areaPath };
 }
 
-function evaluateSplineY(spline: SplineData, targetX: number): number {
+function evaluateSplineY(spline: SplineData, targetX: number, fallbackY: number): number {
   const { points, tangents } = spline;
   const n = points.length;
-  if (n === 0) return ZERO_Y;
+  if (n === 0) return fallbackY;
   const first = points[0]!;
   const last = points[n - 1]!;
   if (targetX <= first.x) return first.y;
@@ -337,77 +379,150 @@ export function OrientDesktopPreview({
 }: OrientDesktopPreviewProps) {
   const uid = useId().replace(/:/g, '');
   const [patternId, setPatternId] = useState<PatternId>('spike_314');
-  const [hoverX, setHoverX] = useState<number | null>(null);
+  const [hoverHour, setHoverHour] = useState<number | null>(null);
+  const [isNarrow, setIsNarrow] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 640px)').matches
+      : false
+  );
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const isScrubbingRef = useRef(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mq = window.matchMedia('(max-width: 640px)');
+    const onChange = (ev: MediaQueryListEvent) => setIsNarrow(ev.matches);
+    setIsNarrow(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  const geom = isNarrow ? MOBILE_GEOM : DESKTOP_GEOM;
+  const visibleHourTicks = useMemo(
+    () => (isNarrow ? HOUR_TICKS.filter((t) => t.hour % 2 === 0) : HOUR_TICKS),
+    [isNarrow]
+  );
 
   const pattern = PATTERNS[patternId];
-  const idealSpline = useMemo(() => buildMonotoneSpline(IDEAL_RAW_POINTS), []);
+  const idealSpline = useMemo(
+    () => buildMonotoneSpline(IDEAL_RAW_POINTS, geom),
+    [geom]
+  );
   const activeSpline = useMemo(
-    () => buildMonotoneSpline(pattern.points),
-    [pattern.points]
+    () => buildMonotoneSpline(pattern.points, geom),
+    [pattern.points, geom]
   );
 
   const markerPoint =
     activeSpline.points[pattern.markerIndex] ??
-    activeSpline.points[0] ?? { x: PLOT_LEFT, y: ZERO_Y };
+    activeSpline.points[0] ?? { x: geom.plotLeft, y: geom.zeroY };
 
-  const winX1 = hourToX(pattern.windowStartHour);
-  const winX2 = hourToX(pattern.windowEndHour);
-  const winStartPct = (((winX1 - PLOT_LEFT) / PLOT_WIDTH) * 100).toFixed(1);
+  const winX1 = hourToX(pattern.windowStartHour, geom);
+  const winX2 = hourToX(pattern.windowEndHour, geom);
+  const winStartPct = (((winX1 - geom.plotLeft) / geom.plotWidth) * 100).toFixed(1);
   const winMidStartPct = (
-    ((winX1 + (winX2 - winX1) * 0.18 - PLOT_LEFT) / PLOT_WIDTH) *
+    ((winX1 + (winX2 - winX1) * 0.18 - geom.plotLeft) / geom.plotWidth) *
     100
   ).toFixed(1);
   const winMidEndPct = (
-    ((winX2 - (winX2 - winX1) * 0.18 - PLOT_LEFT) / PLOT_WIDTH) *
+    ((winX2 - (winX2 - winX1) * 0.18 - geom.plotLeft) / geom.plotWidth) *
     100
   ).toFixed(1);
-  const winEndPct = (((winX2 - PLOT_LEFT) / PLOT_WIDTH) * 100).toFixed(1);
+  const winEndPct = (((winX2 - geom.plotLeft) / geom.plotWidth) * 100).toFixed(1);
 
-  const pillWidth = Math.max(122, pattern.pillText.length * 6.8 + 26);
-  const pillHeight = 25;
-  const pillX = Math.min(
-    PLOT_RIGHT - pillWidth - 4,
-    Math.max(PLOT_LEFT + 4, markerPoint.x - pillWidth / 2)
+  const pillWidth = Math.min(
+    geom.plotWidth - 8,
+    Math.max(isNarrow ? 156 : 136, pattern.pillText.length * geom.pillCharWidth + 30)
   );
-  const pillY = Math.max(12, markerPoint.y - 44);
+  const pillHeight = geom.pillHeight;
+  const pillX = Math.min(
+    geom.plotRight - pillWidth - 4,
+    Math.max(geom.plotLeft + 4, markerPoint.x - pillWidth / 2)
+  );
+  const pillY = Math.max(8, markerPoint.y - pillHeight - 16);
 
   const scrub = useMemo(() => {
-    if (hoverX === null) return null;
-    const clampedX = Math.max(PLOT_LEFT, Math.min(PLOT_RIGHT, hoverX));
-    const y = evaluateSplineY(activeSpline, clampedX);
-    const hour = xToHour(clampedX);
-    const deltaC = yToTemp(y);
+    if (hoverHour === null) return null;
+    const clampedX = hourToX(hoverHour, geom);
+    const y = evaluateSplineY(activeSpline, clampedX, geom.zeroY);
+    const deltaC = yToTemp(y, geom);
     const inSpikeWindow =
-      hour >= pattern.windowStartHour && hour <= pattern.windowEndHour;
+      hoverHour >= pattern.windowStartHour && hoverHour <= pattern.windowEndHour;
     return {
       x: clampedX,
       y,
-      clock: formatClockFromHour(hour),
+      clock: formatClockFromHour(hoverHour),
       deltaLabel: formatSignedDelta(deltaC),
       inSpikeWindow,
     };
-  }, [hoverX, activeSpline, pattern.windowStartHour, pattern.windowEndHour]);
+  }, [hoverHour, geom, activeSpline, pattern.windowStartHour, pattern.windowEndHour]);
 
-  function handleSvgPointerMove(e: ReactPointerEvent<SVGSVGElement>) {
+  function updateScrubFromClientX(clientX: number, clearIfOutside: boolean) {
     const svg = svgRef.current;
     if (!svg) return;
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0) return;
-    const ratio = (e.clientX - rect.left) / rect.width;
-    const vbX = ratio * VIEWBOX_W;
-    if (vbX < PLOT_LEFT - 12 || vbX > PLOT_RIGHT + 12) {
-      setHoverX(null);
+    const ratio = (clientX - rect.left) / rect.width;
+    const vbX = ratio * geom.viewBoxW;
+    if (clearIfOutside && (vbX < geom.plotLeft - 12 || vbX > geom.plotRight + 12)) {
+      setHoverHour(null);
       return;
     }
-    setHoverX(Math.max(PLOT_LEFT, Math.min(PLOT_RIGHT, vbX)));
+    setHoverHour(xToHour(vbX, geom));
+  }
+
+  function handleSvgPointerDown(e: ReactPointerEvent<SVGSVGElement>) {
+    isScrubbingRef.current = true;
+    if (
+      e.pointerType !== 'mouse' &&
+      typeof e.currentTarget.setPointerCapture === 'function'
+    ) {
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore unsupported pointer capture
+      }
+    }
+    updateScrubFromClientX(e.clientX, false);
+  }
+
+  function handleSvgPointerMove(e: ReactPointerEvent<SVGSVGElement>) {
+    if (e.pointerType !== 'mouse' && !isScrubbingRef.current) return;
+    updateScrubFromClientX(e.clientX, e.pointerType === 'mouse');
+  }
+
+  function handleSvgPointerUp(e: ReactPointerEvent<SVGSVGElement>) {
+    isScrubbingRef.current = false;
+    if (
+      typeof e.currentTarget.hasPointerCapture === 'function' &&
+      e.currentTarget.hasPointerCapture(e.pointerId)
+    ) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore unsupported pointer capture release
+      }
+    }
+  }
+
+  function handleSvgPointerCancel() {
+    isScrubbingRef.current = false;
+  }
+
+  function handleSvgPointerLeave(e: ReactPointerEvent<SVGSVGElement>) {
+    isScrubbingRef.current = false;
+    if (e.pointerType === 'mouse') {
+      setHoverHour(null);
+    }
   }
 
   const strokeGradId = `orient-stroke-${uid}`;
   const areaGradId = `orient-area-${uid}`;
   const spikeBandId = `orient-band-${uid}`;
-  const coolZoneTop = tempToY(-0.72);
-  const coolZoneBottom = tempToY(-1.14);
+  const coolZoneTop = tempToY(-0.72, geom);
+  const coolZoneBottom = tempToY(-1.14, geom);
 
   return (
     <div
@@ -435,7 +550,7 @@ export function OrientDesktopPreview({
                 className={`or-report-tab ${selected ? 'is-active' : ''}`}
                 onClick={() => {
                   setPatternId(pid);
-                  setHoverX(null);
+                  setHoverHour(null);
                   trackOnboardingEvent('preview_pattern_tapped', { pattern: pid });
                 }}
               >
@@ -488,19 +603,23 @@ export function OrientDesktopPreview({
 
         <svg
           ref={svgRef}
-          viewBox={`0 0 ${VIEWBOX_W} ${VIEWBOX_H}`}
+          viewBox={`0 0 ${geom.viewBoxW} ${geom.viewBoxH}`}
           className="or-chart-svg"
+          style={{ touchAction: 'pan-y' }}
           role="img"
           aria-label={`Overnight temperature curve: ${pattern.tabLabel}, ${pattern.pillText}`}
+          onPointerDown={handleSvgPointerDown}
           onPointerMove={handleSvgPointerMove}
-          onPointerLeave={() => setHoverX(null)}
+          onPointerUp={handleSvgPointerUp}
+          onPointerCancel={handleSvgPointerCancel}
+          onPointerLeave={handleSvgPointerLeave}
         >
           <defs>
             <linearGradient
               id={strokeGradId}
-              x1={PLOT_LEFT}
+              x1={geom.plotLeft}
               y1="0"
-              x2={PLOT_RIGHT}
+              x2={geom.plotRight}
               y2="0"
               gradientUnits="userSpaceOnUse"
             >
@@ -524,23 +643,23 @@ export function OrientDesktopPreview({
           </defs>
 
           {Y_TICKS.map((tick) => {
-            const y = tempToY(tick.deg);
+            const y = tempToY(tick.deg, geom);
             return (
               <g key={tick.label}>
                 <line
-                  x1={PLOT_LEFT}
+                  x1={geom.plotLeft}
                   y1={y}
-                  x2={PLOT_RIGHT}
+                  x2={geom.plotRight}
                   y2={y}
                   stroke={tick.deg === 0 ? '#e6e6ea' : '#f4f4f6'}
                   strokeWidth="1"
                 />
                 <text
-                  x={PLOT_LEFT - 10}
-                  y={y + 3.5}
+                  x={geom.plotLeft - 8}
+                  y={y + geom.axisFontSize * 0.35}
                   textAnchor="end"
                   fill="#71717a"
-                  fontSize="10"
+                  fontSize={geom.axisFontSize}
                   fontFamily="var(--font-mono)"
                 >
                   {tick.label}
@@ -550,31 +669,31 @@ export function OrientDesktopPreview({
           })}
 
           <rect
-            x={PLOT_LEFT}
+            x={geom.plotLeft}
             y={coolZoneTop}
-            width={PLOT_WIDTH}
+            width={geom.plotWidth}
             height={coolZoneBottom - coolZoneTop}
             fill="#1874ce"
             fillOpacity="0.045"
           />
           <text
-            x={PLOT_LEFT + 8}
+            x={geom.plotLeft + 8}
             y={coolZoneBottom - 7}
             fill="#1565b8"
-            fillOpacity="0.72"
-            fontSize="9"
+            fillOpacity="0.82"
+            fontSize={geom.zoneFontSize}
             fontWeight="600"
-            letterSpacing="0.06em"
+            letterSpacing="0.04em"
             fontFamily="var(--font-mono)"
           >
-            IDEAL COOL ZONE (-1.0°C)
+            {geom.zoneLabel}
           </text>
 
           <rect
             x={winX1}
-            y={12}
+            y={10}
             width={Math.max(20, winX2 - winX1)}
-            height={PLOT_BOTTOM - 12}
+            height={geom.plotBottom - 10}
             fill={`url(#${spikeBandId})`}
           />
 
@@ -611,7 +730,7 @@ export function OrientDesktopPreview({
             x1={markerPoint.x}
             y1={markerPoint.y + 6}
             x2={markerPoint.x}
-            y2={PLOT_BOTTOM}
+            y2={geom.plotBottom}
             stroke="#dc4a1f"
             strokeWidth="1"
             strokeDasharray="2.5 3"
@@ -634,17 +753,17 @@ export function OrientDesktopPreview({
               y={pillY}
               width={pillWidth}
               height={pillHeight}
-              rx="12.5"
+              rx={pillHeight / 2}
               fill="#ffffff"
               stroke="rgba(220, 74, 31, 0.34)"
               strokeWidth="1"
             />
-            <circle cx={pillX + 12} cy={pillY + pillHeight / 2} r="3" fill="#dc4a1f" />
+            <circle cx={pillX + 12} cy={pillY + pillHeight / 2} r="3.2" fill="#dc4a1f" />
             <text
-              x={pillX + 21}
-              y={pillY + 16.2}
+              x={pillX + 22}
+              y={pillY + pillHeight * 0.65}
               fill="#0a0a0a"
-              fontSize="10.5"
+              fontSize={geom.pillFontSize}
               fontWeight="600"
               fontFamily="var(--font-mono)"
             >
@@ -656,9 +775,9 @@ export function OrientDesktopPreview({
             <g pointerEvents="none">
               <line
                 x1={scrub.x}
-                y1={12}
+                y1={10}
                 x2={scrub.x}
-                y2={PLOT_BOTTOM}
+                y2={geom.plotBottom}
                 stroke="#0a0a0a"
                 strokeOpacity="0.22"
                 strokeWidth="1"
@@ -667,7 +786,7 @@ export function OrientDesktopPreview({
               <circle
                 cx={scrub.x}
                 cy={scrub.y}
-                r="4.5"
+                r="4.8"
                 fill={scrub.inSpikeWindow ? '#dc4a1f' : '#1874ce'}
                 stroke="#ffffff"
                 strokeWidth="2"
@@ -675,24 +794,24 @@ export function OrientDesktopPreview({
             </g>
           )}
 
-          {HOUR_TICKS.map((tick) => {
-            const x = hourToX(tick.hour);
+          {visibleHourTicks.map((tick) => {
+            const x = hourToX(tick.hour, geom);
             return (
               <g key={tick.label}>
                 <line
                   x1={x}
-                  y1={PLOT_BOTTOM}
+                  y1={geom.plotBottom}
                   x2={x}
-                  y2={PLOT_BOTTOM + 4}
+                  y2={geom.plotBottom + 4}
                   stroke="#d4d4d8"
                   strokeWidth="1"
                 />
                 <text
                   x={x}
-                  y={PLOT_BOTTOM + 18}
+                  y={geom.plotBottom + (isNarrow ? 24 : 22)}
                   textAnchor="middle"
                   fill="#71717a"
-                  fontSize="10"
+                  fontSize={geom.axisFontSize}
                   fontFamily="var(--font-mono)"
                 >
                   {tick.label}

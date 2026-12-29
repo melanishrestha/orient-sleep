@@ -127,7 +127,7 @@ const NAV_ITEMS: Array<{
   icon: typeof IconSpark;
 }> = [
   { id: 'overview', title: 'Insights', subtitle: 'Plain-English verdict, price-adjusted signals & profit lift', group: 'Analyze', icon: IconSpark },
-  { id: 'pricing', title: 'Pricing & Bandit', subtitle: 'Smart discounts & what-if value (IPW / DR)', group: 'Analyze', icon: IconSliders },
+  { id: 'pricing', title: 'Pricing & Bandit', subtitle: 'Smart discounts & what-if net profit', group: 'Analyze', icon: IconSliders },
   { id: 'acquisition', title: 'Funnel & Ads', subtitle: 'Onboarding pulse, CAC-to-Zero & UTM ROI', group: 'Analyze', icon: IconFunnel },
   { id: 'people', title: 'People & X-Ray', subtitle: 'Ranked hot leads & visitor timelines', group: 'Operate', icon: IconUsers },
   { id: 'method', title: 'Method & Health', subtitle: 'Fair Split Check (SRM), calibration & caveats', group: 'Operate', icon: IconShield },
@@ -775,6 +775,49 @@ export function TeamPage() {
                 .filter((s) => s.median_latency_ms > 0)
                 .sort((a, b) => b.median_latency_ms - a.median_latency_ms)[0] ?? null;
 
+            const stageMacroLeak = (() => {
+              if (
+                obSummary?.biggest_macro_leak_label &&
+                typeof obSummary.biggest_macro_leak_drop_pct === 'number' &&
+                Number.isFinite(obSummary.biggest_macro_leak_drop_pct) &&
+                obSummary.biggest_macro_leak_drop_pct > 0
+              ) {
+                return {
+                  label: obSummary.biggest_macro_leak_label,
+                  dropPct: obSummary.biggest_macro_leak_drop_pct,
+                };
+              }
+              let worst: { label: string; dropPct: number } | null = null;
+              const stages = rep.funnel_dropoff.stages;
+              for (let i = 1; i < stages.length; i += 1) {
+                const prev = stages[i - 1];
+                const cur = stages[i];
+                if (!prev || !cur || prev.count <= 0) continue;
+                const pass = Number.isFinite(cur.step_conversion_pct)
+                  ? Math.max(0, Math.min(100, cur.step_conversion_pct))
+                  : (cur.count / prev.count) * 100;
+                const drop = Math.max(0, 100 - pass);
+                if (drop > 0 && (!worst || drop > worst.dropPct)) {
+                  worst = { label: `${prev.label} → ${cur.label}`, dropPct: drop };
+                }
+              }
+              return worst;
+            })();
+
+            const hasSignalRanking = (obSummary?.highest_signal_bits ?? 0) > 0;
+            const highSignalQ =
+              hasSignalRanking &&
+              obSummary?.highest_signal_question &&
+              !/pending/i.test(obSummary.highest_signal_question)
+                ? obSummary.highest_signal_question
+                : null;
+            const lowSignalQ =
+              hasSignalRanking &&
+              obSummary?.lowest_signal_question &&
+              !/pending/i.test(obSummary.lowest_signal_question)
+                ? obSummary.lowest_signal_question
+                : null;
+
             const workingHeadline =
               hasMature && verifiedTop
                 ? `“${verifiedTop.short_tag}” (+${verifiedTop.lift_pp.toFixed(1)}pp)`
@@ -793,21 +836,32 @@ export function TeamPage() {
                 ? `Top proven buyer answer after price adjustment, and ${workingChannelNote}`
                 : `${fmtInt(rep.kpis.total_offers)} offers claimed so far; ${workingChannelNote}`;
 
-            const leakHeadline =
+            const topQuizStepLeak =
               obSummary && obSummary.biggest_drop_step && obSummary.biggest_drop_rate > 0
                 ? `${obSummary.biggest_drop_step} (${fmtPct(obSummary.biggest_drop_rate)} drop)`
+                : fallbackDropStep
+                  ? `Q${fallbackDropStep.step_index + 1} (${fmtPct(fallbackDropStep.dropoff_rate)} drop)`
+                  : null;
+            const leakHeadline = stageMacroLeak
+              ? `${stageMacroLeak.label} (-${stageMacroLeak.dropPct.toFixed(0)}%)`
+              : topQuizStepLeak
+                ? topQuizStepLeak
                 : obSummary && obSummary.slowest_step && obSummary.slowest_step_seconds > 0
                   ? `${obSummary.slowest_step} (${fmtSeconds(obSummary.slowest_step_seconds)} wait)`
-                  : fallbackDropStep
-                    ? `Q${fallbackDropStep.step_index + 1} (${fmtPct(fallbackDropStep.dropoff_rate)} drop)`
-                    : fallbackSlowStep
-                      ? `Q${fallbackSlowStep.step_index + 1} (${fmtLatency(fallbackSlowStep.median_latency_ms)} wait)`
-                      : 'No drop-off leak yet';
-            const leakDetail = obSummary?.plain_english_headline
-              ? obSummary.plain_english_headline
-              : fallbackDropStep
-                ? `${fmtInt(fallbackDropStep.dropped)} of ${fmtInt(fallbackDropStep.shown)} people left on this question.`
-                : 'Drop-off and hesitation alerts populate as visitors answer the quiz.';
+                  : fallbackSlowStep
+                    ? `Q${fallbackSlowStep.step_index + 1} (${fmtLatency(fallbackSlowStep.median_latency_ms)} wait)`
+                    : 'No drop-off leak yet';
+            const leakDetail = stageMacroLeak
+              ? topQuizStepLeak
+                ? `Biggest stage drop is ${stageMacroLeak.label} (${stageMacroLeak.dropPct.toFixed(1)}% lost); top quiz-step drop is ${topQuizStepLeak}.`
+                : obSummary?.plain_english_headline
+                  ? obSummary.plain_english_headline
+                  : `${stageMacroLeak.dropPct.toFixed(1)}% of visitors drop between ${stageMacroLeak.label}.`
+              : obSummary?.plain_english_headline
+                ? obSummary.plain_english_headline
+                : fallbackDropStep
+                  ? `${fmtInt(fallbackDropStep.dropped)} of ${fmtInt(fallbackDropStep.shown)} people left on this question.`
+                  : 'Drop-off and hesitation alerts populate as visitors answer the quiz.';
 
             const pricingSummary = hasMature
               ? liftCents >= 0
@@ -816,18 +870,24 @@ export function TeamPage() {
               : '7-day outcomes keep building';
             const nextHeadline = pauseAd
               ? `Pause ${pauseAd.source} (${pauseAd.campaign})`
-              : obSummary?.lowest_signal_question
-                ? `Simplify ${obSummary.lowest_signal_question}`
-                : hasMature && liftCents > 0
-                  ? 'Keep smart pricing live'
-                  : hasMature && liftCents < 0
-                    ? 'Hold discounts & collect sample'
-                    : 'Grow $0-CAC partner referrals';
-            const nextDetail = pauseAd
-              ? `Cut low-yield ${pauseAd.source} spend, shift focus to ${zeroCacAd ? 'free referral shares' : 'top ads'}${obSummary?.lowest_signal_question ? `, and trim ${obSummary.lowest_signal_question}` : ''}; ${pricingSummary}.`
-              : obSummary?.highest_signal_question && obSummary?.lowest_signal_question
-                ? `Keep ${obSummary.highest_signal_question}, tighten weak ${obSummary.lowest_signal_question}, and grow ${zeroCacAd ? 'free partner shares' : 'top ads'} while ${pricingSummary}.`
-                : `Grow ${zeroCacAd ? 'free partner shares' : 'top-converting ads'} to lower acquisition cost while ${pricingSummary}.`;
+              : lowSignalQ
+                ? `Simplify ${lowSignalQ}`
+                : !hasSignalRanking
+                  ? 'Collect 7-day purchase maturity'
+                  : hasMature && liftCents > 0
+                    ? 'Keep smart pricing live'
+                    : hasMature && liftCents < 0
+                      ? 'Hold discounts & collect sample'
+                      : 'Grow $0-CAC partner referrals';
+            const nextDetail = !hasSignalRanking
+              ? pauseAd
+                ? `Cut low-yield ${pauseAd.source} spend and grow ${zeroCacAd ? 'free referral shares' : 'top ads'}; waiting for 7-day purchase maturity to rank question signal.`
+                : 'Waiting for 7-day purchase maturity to rank question signal.'
+              : pauseAd
+                ? `Cut low-yield ${pauseAd.source} spend, shift focus to ${zeroCacAd ? 'free referral shares' : 'top ads'}${lowSignalQ ? `, and trim ${lowSignalQ}` : ''}; ${pricingSummary}.`
+                : highSignalQ && lowSignalQ
+                  ? `Keep ${highSignalQ}, tighten weak ${lowSignalQ}, and grow ${zeroCacAd ? 'free partner shares' : 'top ads'} while ${pricingSummary}.`
+                  : `Grow ${zeroCacAd ? 'free partner shares' : 'top-converting ads'} to lower acquisition cost while ${pricingSummary}.`;
 
             return (
               <>
@@ -924,10 +984,13 @@ export function TeamPage() {
                           : `Fair Split Check · SRM ALERT p=${fmtP(srmStatus.minP)}`}
                     </span>
                   </div>
-                  <h2 className="ci-verdict-headline">
+                  <h2
+                    className="ci-verdict-headline"
+                    title={verifiedTop ? `BH-FDR q=${fmtP(verifiedTop.fdr_q_value)}` : undefined}
+                  >
                     {hasMature && verifiedTop ? (
                       <>
-                        &ldquo;{verifiedTop.short_tag}&rdquo; (+{verifiedTop.lift_pp.toFixed(1)}pp, q={fmtP(verifiedTop.fdr_q_value)}
+                        &ldquo;{verifiedTop.short_tag}&rdquo; (+{verifiedTop.lift_pp.toFixed(1)}pp
                         {verifiedTop.step_index === 1 ? ', within-branch' : ''}) is the strongest proven
                         price-adjusted buying signal, while smart pricing {banditVerdictClause}.
                       </>
@@ -1015,9 +1078,19 @@ export function TeamPage() {
                     <div className="ci-card-head">
                       <h3 className="ci-card-title">Proven Signals</h3>
                       <div className="ci-controls">
-                        <span className="ci-pill ci-pill-green mono">{fdrSig} BH-FDR</span>
+                        <span
+                          className="ci-pill ci-pill-green mono"
+                          title="BH-FDR adjusted statistically significant buying signals"
+                        >
+                          {fdrSig} Proven
+                        </span>
                         {misleadingCount > 0 && (
-                          <span className="ci-pill ci-pill-amber">{misleadingCount} price-skewed</span>
+                          <span
+                            className="ci-pill ci-pill-amber"
+                            title="Signals where raw conversion is confounded by personalized discounts"
+                          >
+                            {misleadingCount} discount effect
+                          </span>
                         )}
                       </div>
                     </div>
@@ -1037,8 +1110,11 @@ export function TeamPage() {
                               </div>
                             </div>
                             <ConfidenceWhisker liftPp={sig.lift_pp} lowPp={sig.ci_low_pp} highPp={sig.ci_high_pp} />
-                            <span className={`ci-pill mono ${sig.fdr_significant ? 'ci-pill-green' : 'ci-pill-neutral'}`}>
-                              {sig.fdr_significant ? `q=${fmtP(sig.fdr_q_value)}` : 'n.s.'}
+                            <span
+                              className={`ci-pill mono ${sig.fdr_significant ? 'ci-pill-green' : 'ci-pill-neutral'}`}
+                              title={`BH-FDR q=${fmtP(sig.fdr_q_value)}`}
+                            >
+                              {sig.fdr_significant ? 'Proven' : 'Not proven'}
                             </span>
                           </div>
                         ))
@@ -1077,9 +1153,10 @@ export function TeamPage() {
                         type="button"
                         className="ci-btn-silver"
                         data-active={onlyMisleading}
+                        title="Show only answers where raw conversion is confounded by personalized discounts"
                         onClick={() => setOnlyMisleading((v) => !v)}
                       >
-                        Confounded Only ({misleadingCount})
+                        Discount effect ({misleadingCount})
                       </button>
                     </div>
                   </div>
@@ -1088,8 +1165,8 @@ export function TeamPage() {
                       <thead>
                         <tr>
                           <th>Answer</th>
-                          <th className="ci-num">Naive</th>
-                          <th className="ci-num">Price-Adjusted</th>
+                          <th className="ci-num" title="Raw unadjusted conversion rate (naive)">Raw</th>
+                          <th className="ci-num" title="Price-deconfounded conversion rate on 30% random holdout">Price-Adjusted</th>
                           <th>Lift (95% CI)</th>
                           <th className="ci-num">Holdout n</th>
                           <th>Status</th>
@@ -1116,13 +1193,17 @@ export function TeamPage() {
                             <td>
                               <div className="ci-chips">
                                 {row.fdr_significant ? (
-                                  <span className="ci-pill ci-pill-green mono">q={fmtP(row.fdr_q_value)}</span>
+                                  <span className="ci-pill ci-pill-green mono" title={`BH-FDR q=${fmtP(row.fdr_q_value)}`}>
+                                    Proven
+                                  </span>
                                 ) : (
-                                  <span className="ci-pill ci-pill-neutral">n.s.</span>
+                                  <span className="ci-pill ci-pill-neutral" title={`Not statistically significant (BH-FDR q=${fmtP(row.fdr_q_value)})`}>
+                                    Not proven
+                                  </span>
                                 )}
                                 {row.naive_misleading && (
-                                  <span className="ci-pill ci-pill-amber" title={row.misleading_reason ?? 'Confounded by bandit'}>
-                                    Confounded
+                                  <span className="ci-pill ci-pill-amber" title={row.misleading_reason ?? 'Confounded by personalized discounts'}>
+                                    Discount effect
                                   </span>
                                 )}
                               </div>
@@ -1270,7 +1351,12 @@ export function TeamPage() {
                   <div className="ci-card-head">
                     <h3 className="ci-card-title">What If We Changed Discounts?</h3>
                     <div className="ci-controls">
-                      <span className="ci-pill ci-pill-blue mono">IPW / DR</span>
+                      <span
+                        className="ci-pill ci-pill-blue mono"
+                        title="Doubly Robust (DR / AIPW) & Inverse Propensity Weighting (IPW) off-policy evaluation"
+                      >
+                        What-If Est.
+                      </span>
                       <span className="ci-pill ci-pill-neutral mono">n={fmtInt(off_policy_eval.mature_observations)}</span>
                     </div>
                   </div>
@@ -1279,10 +1365,18 @@ export function TeamPage() {
                       <thead>
                         <tr>
                           <th>Policy</th>
-                          <th className="ci-num">DR Est. (95% CI)</th>
-                          <th className="ci-num">SNIPS</th>
-                          <th className="ci-num">Kish ESS</th>
-                          <th className="ci-num">vs Best Static</th>
+                          <th className="ci-num" title="Doubly Robust (DR / AIPW) expected net contribution with 95% confidence interval">
+                            Expected Net (95% CI)
+                          </th>
+                          <th className="ci-num" title="Self-Normalized Inverse Propensity Scoring (SNIPS) estimate">
+                            Weighted Est.
+                          </th>
+                          <th className="ci-num" title="Kish Effective Sample Size (ESS)">
+                            Effective n
+                          </th>
+                          <th className="ci-num" title="Lift vs best static fixed-discount policy">
+                            vs Fixed Discount
+                          </th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1400,7 +1494,13 @@ export function TeamPage() {
                       </div>
                       <div className="ci-pulse-item">
                         <span className="ci-pulse-label">Top Signal Question</span>
-                        <strong className="ci-pulse-val">{ob.highest_signal_question || 'Collecting'}</strong>
+                        <strong className="ci-pulse-val">
+                          {ob.highest_signal_bits > 0 &&
+                          ob.highest_signal_question &&
+                          !/pending/i.test(ob.highest_signal_question)
+                            ? ob.highest_signal_question
+                            : 'Waiting for 7d maturity'}
+                        </strong>
                         {ob.highest_signal_bits > 0 && (
                           <span className="ci-pulse-sub mono">{ob.highest_signal_bits.toFixed(3)} bits</span>
                         )}
@@ -1425,21 +1525,41 @@ export function TeamPage() {
                     <h3 className="ci-card-title">Conversion Waterfall</h3>
                   </div>
                   <div className="ci-waterfall">
-                    {rep.funnel_dropoff.stages.map((st) => (
-                      <div key={st.stage_key} className="ci-wf-row">
-                        <span className="ci-wf-label">{st.label}</span>
-                        <div className="ci-wf-track">
-                          <div
-                            className="ci-wf-fill"
-                            style={{ width: `${Math.min(100, Math.max(1.5, st.pct_of_visits))}%` }}
-                          />
+                    {rep.funnel_dropoff.stages.map((st, idx) => {
+                      const passPct = Math.max(
+                        0,
+                        Math.min(100, Number.isFinite(st.step_conversion_pct) ? st.step_conversion_pct : 0)
+                      );
+                      const dropPct = Math.max(0, 100 - passPct);
+                      return (
+                        <div key={st.stage_key} className="ci-wf-row">
+                          <span className="ci-wf-label">{st.label}</span>
+                          <div className="ci-wf-track">
+                            <div
+                              className="ci-wf-fill"
+                              style={{ width: `${Math.min(100, Math.max(1.5, st.pct_of_visits))}%` }}
+                            />
+                          </div>
+                          <div className="ci-wf-num mono">
+                            <div>
+                              <strong>{fmtInt(st.count)}</strong>{' '}
+                              <span className="ci-muted">({st.pct_of_visits.toFixed(1)}%)</span>
+                            </div>
+                            <div
+                              className={idx > 0 && dropPct >= 40 ? 'ci-bad' : 'ci-muted'}
+                              style={{ fontSize: 10.5, fontWeight: idx > 0 && dropPct >= 40 ? 600 : 400 }}
+                              title={
+                                idx === 0
+                                  ? 'Entry stage (100%)'
+                                  : `Stage-to-stage: ${passPct.toFixed(1)}% passed, ${dropPct.toFixed(1)}% dropped`
+                              }
+                            >
+                              {idx === 0 ? '100% entry' : `${passPct.toFixed(0)}% pass · -${dropPct.toFixed(0)}%`}
+                            </div>
+                          </div>
                         </div>
-                        <span className="ci-wf-num mono">
-                          <strong>{fmtInt(st.count)}</strong>{' '}
-                          <span className="ci-muted">({st.pct_of_visits.toFixed(1)}%)</span>
-                        </span>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </section>
 
@@ -1548,6 +1668,7 @@ export function TeamPage() {
                         <tr>
                           <th>Source · Campaign · Ad</th>
                           <th className="ci-num">Visits</th>
+                          <th className="ci-num">Quiz %</th>
                           <th className="ci-num">Offers</th>
                           <th className="ci-num">Orders</th>
                           <th className="ci-num">Net Rev</th>
@@ -1559,10 +1680,11 @@ export function TeamPage() {
                       </thead>
                       <tbody>
                         {sortedAds.length === 0 ? (
-                          <tr><td colSpan={9} className="ci-empty-state">No attributed ad links recorded yet.</td></tr>
+                          <tr><td colSpan={10} className="ci-empty-state">No attributed ad links recorded yet.</td></tr>
                         ) : (
                           sortedAds.map((a) => {
                             const actionMeta = CHANNEL_ACTION_META[adChannelAction(a)];
+                            const quizRate = a.visits > 0 ? a.quiz_completed / a.visits : 0;
                             return (
                               <tr key={`${a.source}-${a.campaign}-${a.ad_id}`}>
                                 <td>
@@ -1570,6 +1692,9 @@ export function TeamPage() {
                                   <span className="ci-muted mono" style={{ fontSize: 11.5 }}> · {a.campaign} · {a.ad_id}</span>
                                 </td>
                                 <td className="ci-num">{fmtInt(a.visits)}</td>
+                                <td className="ci-num" title={`${fmtInt(a.quiz_completed)} of ${fmtInt(a.visits)} completed quiz`}>
+                                  {a.visits > 0 ? fmtPct(quizRate) : '—'}
+                                </td>
                                 <td className="ci-num">{fmtInt(a.offers)}</td>
                                 <td className="ci-num" style={{ fontWeight: 600 }}>{fmtInt(a.orders)}</td>
                                 <td className="ci-num">{fmtUsd(a.net_revenue_cents)}</td>

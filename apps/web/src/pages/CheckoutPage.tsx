@@ -13,6 +13,7 @@ interface StoredOffer extends OfferSummary {
 interface ApplyResponse {
   valid?: boolean;
   ok?: boolean;
+  attempt_id?: string | null;
   code?: string;
   list_price_cents?: number;
   discount_cents?: number;
@@ -148,6 +149,7 @@ export function CheckoutPage() {
 
   const initialOffer = loadStoredOffer();
   const queryCode = searchParams.get('code')?.trim().toUpperCase() || '';
+  const queryAttempt = searchParams.get('attempt')?.trim() || '';
   const initialCode = queryCode || initialOffer?.code || '';
   const matchingInitialOffer =
     initialOffer &&
@@ -222,6 +224,16 @@ export function CheckoutPage() {
         // non-json error
       }
 
+      const resolvedAttemptId =
+        typeof data.attempt_id === 'string' ? data.attempt_id.trim() : '';
+      if (resolvedAttemptId) {
+        try {
+          sessionStorage.setItem(STORAGE_KEYS.attemptId, resolvedAttemptId);
+        } catch {
+          // ignore storage errors
+        }
+      }
+
       const nested = data.offer;
       const isRedeemed = Boolean(data.redeemed ?? nested?.redeemed);
       const reasonText = (data.reason || data.error || data.message || '').trim();
@@ -290,15 +302,9 @@ export function CheckoutPage() {
   }, [listPriceCents]);
 
   const [checkoutMode, setCheckoutMode] = useState<
-    'loading' | 'stripe-test' | 'test_builtin'
-  >('loading');
+    'stripe-test' | 'test_builtin'
+  >('stripe-test');
   const checkoutViewedRef = useRef(false);
-
-  useEffect(() => {
-    if (checkoutViewedRef.current) return;
-    checkoutViewedRef.current = true;
-    trackOnboardingEvent('checkout_page_viewed');
-  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -319,15 +325,32 @@ export function CheckoutPage() {
   }, []);
 
   useEffect(() => {
-    if (initialCode) {
-      void applyCode(initialCode);
+    if (queryAttempt) {
+      try {
+        sessionStorage.setItem(STORAGE_KEYS.attemptId, queryAttempt);
+      } catch {
+        // ignore storage errors
+      }
     }
+
+    const markCheckoutViewed = () => {
+      if (checkoutViewedRef.current) return;
+      checkoutViewedRef.current = true;
+      trackOnboardingEvent('checkout_page_viewed');
+    };
+
+    if (initialCode && !matchingInitialOffer) {
+      void applyCode(initialCode).finally(markCheckoutViewed);
+    } else {
+      markCheckoutViewed();
+    }
+
     if (searchParams.get('canceled') === '1') {
       setPaymentError(
         'Checkout canceled. No charge — your code is still valid.'
       );
     }
-    // Run once on mount for prefilled code
+    // Run once on mount for prefilled code & view tracking
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -699,20 +722,12 @@ export function CheckoutPage() {
               }}
             >
               <p className="os-eyebrow">
-                {checkoutMode === 'loading'
-                  ? 'LOADING'
-                  : checkoutMode === 'stripe-test'
-                    ? 'STRIPE TEST'
-                    : 'TEST CARD'}
+                {checkoutMode === 'stripe-test' ? 'STRIPE TEST' : 'TEST CARD'}
               </p>
               <span className="os-pill-neutral">No real charge</span>
             </div>
 
-            {checkoutMode === 'loading' ? (
-              <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ink-muted)' }}>
-                Loading…
-              </p>
-            ) : checkoutMode === 'stripe-test' ? (
+            {checkoutMode === 'stripe-test' ? (
               <form
                 onSubmit={handleCompleteCheckout}
                 style={{ display: 'flex', flexDirection: 'column', gap: 14 }}

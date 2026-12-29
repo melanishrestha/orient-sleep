@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent } from 'react';
+import type { KeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
 import type { SleepBrief } from '../api/types';
 import { trackOnboardingEvent } from '../api/track';
 import '../styles/result-visual.css';
@@ -8,6 +8,7 @@ export interface PersonalSleepProfileChartProps {
   answers: Record<number, number> | null;
   branchKey: string | null;
   brief: SleepBrief;
+  hideShareBar?: boolean;
 }
 
 type HeatLevel = 0 | 1 | 2 | 3 | 4;
@@ -423,7 +424,7 @@ function computeSleepProfile(
       : q1 === 0 && q2 === 3
         ? 'Sudden sweat spikes'
         : q5 === 2
-          ? 'Persists past topper'
+          ? 'Persists past cooling bedding'
           : q5 === 0
             ? 'Beats sheets & AC'
             : heatTrapScore >= 70
@@ -714,29 +715,22 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
-export function PersonalSleepProfileChart({
-  answers,
-  branchKey,
-  brief,
-}: PersonalSleepProfileChartProps) {
-  const profile = useMemo(
-    () => computeSleepProfile(answers, branchKey, brief),
-    [answers, branchKey, brief]
-  );
+export interface PartnerShareBarProps {
+  profileKey: string;
+}
 
-  const [activeSlotIdx, setActiveSlotIdx] = useState<number>(profile.peakSlotIdx);
+export function PartnerShareBar({ profileKey }: PartnerShareBarProps) {
+  const safeProfile = profileKey.trim() || 'rem_3am';
   const [shareStatus, setShareStatus] = useState<'idle' | 'copied' | 'shared'>('idle');
-  const cellRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const shareTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    setActiveSlotIdx(profile.peakSlotIdx);
     setShareStatus('idle');
     if (shareTimerRef.current !== null) {
       window.clearTimeout(shareTimerRef.current);
       shareTimerRef.current = null;
     }
-  }, [profile.peakSlotIdx, profile.signatureKey]);
+  }, [safeProfile]);
 
   useEffect(() => {
     return () => {
@@ -746,9 +740,11 @@ export function PersonalSleepProfileChart({
     };
   }, []);
 
-  const activeSlot = profile.slots[activeSlotIdx] ?? profile.slots[profile.peakSlotIdx] ?? profile.slots[0];
-
   function markShareFeedback(status: 'copied' | 'shared') {
+    trackOnboardingEvent('partner_link_shared', {
+      surface: 'result',
+      profile: safeProfile,
+    });
     setShareStatus(status);
     if (shareTimerRef.current !== null) {
       window.clearTimeout(shareTimerRef.current);
@@ -761,7 +757,8 @@ export function PersonalSleepProfileChart({
 
   async function handleSharePartnerLink() {
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    const shareUrl = `${origin}/?utm_source=referral&utm_medium=profile_share&utm_campaign=${profile.profileKey}&ad_id=share_${profile.profileKey}`;
+    const encodedProfile = encodeURIComponent(safeProfile);
+    const shareUrl = `${origin}/?utm_source=referral&utm_medium=profile_share&utm_campaign=${encodedProfile}&ad_id=share_${encodedProfile}`;
 
     const isTouchDevice =
       typeof window !== 'undefined' &&
@@ -788,6 +785,139 @@ export function PersonalSleepProfileChart({
     const copied = await copyTextToClipboard(shareUrl);
     if (copied) {
       markShareFeedback('copied');
+    }
+  }
+
+  return (
+    <div className="rp-share-bar">
+      <div className="rp-share-copy">
+        <strong>Share 45s check with a partner</strong>
+        <span>Zero personal info · Free 45s check</span>
+      </div>
+      <button
+        type="button"
+        className={`rp-share-btn${shareStatus !== 'idle' ? ' is-copied' : ''}`}
+        onClick={() => {
+          void handleSharePartnerLink();
+        }}
+        aria-live="polite"
+      >
+        {shareStatus === 'idle' && (
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path
+              d="M10.5 2.5h3v3M13.2 2.8L7.5 8.5M12.5 8.8v3.7a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3.7"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        )}
+        {shareStatus === 'copied'
+          ? 'Copied partner link ✓'
+          : shareStatus === 'shared'
+            ? 'Shared partner link ✓'
+            : 'Copy partner link'}
+      </button>
+    </div>
+  );
+}
+
+export function PersonalSleepProfileChart({
+  answers,
+  branchKey,
+  brief,
+  hideShareBar = false,
+}: PersonalSleepProfileChartProps) {
+  const profile = useMemo(
+    () => computeSleepProfile(answers, branchKey, brief),
+    [answers, branchKey, brief]
+  );
+
+  const [activeSlotIdx, setActiveSlotIdx] = useState<number>(profile.peakSlotIdx);
+  const cellRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const heatGridRef = useRef<HTMLDivElement | null>(null);
+  const scrubbingPointerRef = useRef<number | null>(null);
+  const scrubStartSlotRef = useRef<number | null>(null);
+  const didScrubRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    setActiveSlotIdx(profile.peakSlotIdx);
+    scrubbingPointerRef.current = null;
+    scrubStartSlotRef.current = null;
+    didScrubRef.current = false;
+  }, [profile.peakSlotIdx, profile.signatureKey]);
+
+  const activeSlot = profile.slots[activeSlotIdx] ?? profile.slots[profile.peakSlotIdx] ?? profile.slots[0];
+
+  function slotIndexFromClientX(clientX: number): number | null {
+    const grid = heatGridRef.current;
+    const count = profile.slots.length;
+    if (!grid || count <= 0) return null;
+    const rect = grid.getBoundingClientRect();
+    if (rect.width <= 0) return null;
+    const ratio = (clientX - rect.left) / rect.width;
+    return clamp(Math.floor(ratio * count), 0, count - 1);
+  }
+
+  function handleHeatGridPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const idx = slotIndexFromClientX(event.clientX);
+    scrubbingPointerRef.current = event.pointerId;
+    scrubStartSlotRef.current = idx;
+    didScrubRef.current = false;
+    if (idx !== null) {
+      setActiveSlotIdx(idx);
+    }
+  }
+
+  function handleHeatGridPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    if (scrubbingPointerRef.current !== event.pointerId) return;
+    if (event.pointerType === 'mouse' && (event.buttons & 1) === 0) {
+      scrubbingPointerRef.current = null;
+      scrubStartSlotRef.current = null;
+      return;
+    }
+    const idx = slotIndexFromClientX(event.clientX);
+    if (idx === null) return;
+    if (scrubStartSlotRef.current !== null && idx !== scrubStartSlotRef.current) {
+      didScrubRef.current = true;
+      try {
+        if (!event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }
+      } catch {
+        // Ignore pointer capture failures on unsupported environments
+      }
+    }
+    setActiveSlotIdx(idx);
+  }
+
+  function handleHeatGridPointerEnd(event: ReactPointerEvent<HTMLDivElement>) {
+    if (scrubbingPointerRef.current !== event.pointerId) return;
+    const wasScrub = didScrubRef.current;
+    const idx = slotIndexFromClientX(event.clientX);
+    scrubbingPointerRef.current = null;
+    scrubStartSlotRef.current = null;
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore release failures on unsupported environments
+    }
+    if (wasScrub && event.type === 'pointerup' && idx !== null) {
+      setActiveSlotIdx(idx);
+      trackOnboardingEvent('result_heatmap_tapped', { slot: idx });
+      if (typeof window !== 'undefined') {
+        window.setTimeout(() => {
+          didScrubRef.current = false;
+        }, 0);
+      } else {
+        didScrubRef.current = false;
+      }
+    } else {
+      didScrubRef.current = false;
     }
   }
 
@@ -900,7 +1030,17 @@ export function PersonalSleepProfileChart({
 
         <div className="rp-track">
           <span className="rp-track-label">HEAT RISK</span>
-          <div className="rp-heat-grid" role="group" aria-label="Half-hour overnight heat risk slots">
+          <div
+            ref={heatGridRef}
+            className="rp-heat-grid"
+            role="group"
+            aria-label="Half-hour overnight heat risk slots"
+            style={{ touchAction: 'pan-y' }}
+            onPointerDown={handleHeatGridPointerDown}
+            onPointerMove={handleHeatGridPointerMove}
+            onPointerUp={handleHeatGridPointerEnd}
+            onPointerCancel={handleHeatGridPointerEnd}
+          >
             {profile.slots.map((slot) => {
               const isActive = slot.index === activeSlotIdx;
               const isPeak = slot.index === profile.peakSlotIdx;
@@ -919,6 +1059,10 @@ export function PersonalSleepProfileChart({
                   onMouseEnter={() => setActiveSlotIdx(slot.index)}
                   onFocus={() => setActiveSlotIdx(slot.index)}
                   onClick={() => {
+                    if (didScrubRef.current) {
+                      didScrubRef.current = false;
+                      return;
+                    }
                     setActiveSlotIdx(slot.index);
                     trackOnboardingEvent('result_heatmap_tapped', { slot: slot.index });
                   }}
@@ -980,41 +1124,7 @@ export function PersonalSleepProfileChart({
         ))}
       </div>
 
-      <div className="rp-share-bar">
-        <div className="rp-share-copy">
-          <strong>Share 45s check with a partner</strong>
-          <span>Zero personal info · Free 45s check</span>
-        </div>
-        <button
-          type="button"
-          className={`rp-share-btn${shareStatus !== 'idle' ? ' is-copied' : ''}`}
-          onClick={() => {
-            trackOnboardingEvent('partner_link_shared', {
-              surface: 'result',
-              profile: profile.profileKey,
-            });
-            void handleSharePartnerLink();
-          }}
-          aria-live="polite"
-        >
-          {shareStatus === 'idle' && (
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path
-                d="M10.5 2.5h3v3M13.2 2.8L7.5 8.5M12.5 8.8v3.7a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3.7"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          )}
-          {shareStatus === 'copied'
-            ? 'Copied partner link ✓'
-            : shareStatus === 'shared'
-              ? 'Shared partner link ✓'
-              : 'Copy partner link'}
-        </button>
-      </div>
+      {!hideShareBar && <PartnerShareBar profileKey={profile.profileKey} />}
     </section>
   );
 }

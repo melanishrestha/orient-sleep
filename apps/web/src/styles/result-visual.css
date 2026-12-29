@@ -142,6 +142,54 @@
   overflow-wrap: break-word;
 }
 
+/* Compact Jump CTA to Email Gate (#claim-gate) */
+
+.rp-jump-cta,
+.rp-claim-jump,
+.rp-sheet a[href='#claim-gate']:not(.os-btn-primary),
+.os-container-brief a[href='#claim-gate']:not(.os-btn-primary) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 4px;
+  background: #0a0a0a;
+  border: 1px solid #0a0a0a;
+  color: #ffffff;
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  text-decoration: none;
+  white-space: nowrap;
+  width: fit-content;
+  max-width: 100%;
+  flex-shrink: 0;
+  touch-action: manipulation;
+  transition: opacity 0.14s ease, background 0.14s ease;
+}
+
+.rp-jump-cta:hover,
+.rp-claim-jump:hover,
+.rp-sheet a[href='#claim-gate']:not(.os-btn-primary):hover,
+.os-container-brief a[href='#claim-gate']:not(.os-btn-primary):hover {
+  opacity: 0.88;
+}
+
+.rp-jump-cta:focus-visible,
+.rp-claim-jump:focus-visible,
+.rp-sheet a[href='#claim-gate']:not(.os-btn-primary):focus-visible,
+.os-container-brief a[href='#claim-gate']:not(.os-btn-primary):focus-visible {
+  outline: 2px solid #0a0a0a;
+  outline-offset: 2px;
+}
+
+#claim-gate {
+  scroll-margin-top: 16px;
+}
+
 /* Action Pair: Try Tonight & Ask Your Advisor */
 
 .rp-actions-grid {
@@ -578,6 +626,9 @@
   gap: 3px;
   min-width: 0;
   width: 100%;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .rp-heat-cell {
@@ -588,14 +639,14 @@
   justify-content: center;
   width: 100%;
   min-width: 0;
-  height: 32px;
+  height: 40px;
   border: 1.5px solid transparent;
   border-radius: 4px;
   cursor: pointer;
   padding: 0;
   margin: 0;
   position: relative;
-  touch-action: manipulation;
+  touch-action: pan-y;
   transition: transform 0.1s ease, border-color 0.1s ease, box-shadow 0.1s ease;
 }
 
@@ -839,11 +890,43 @@
     gap: 7px;
   }
 
-  .rp-drivers,
+  .rp-drivers {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .rp-driver {
+    padding: 7px 9px;
+    gap: 3px;
+  }
+
+  .rp-driver-head {
+    font-size: 11px;
+    gap: 4px;
+  }
+
+  .rp-driver-head > :last-child:not(:first-child),
+  .rp-driver-score {
+    font-size: 10.5px;
+  }
+
+  .rp-driver-note {
+    font-size: 10.5px;
+  }
+
   .rp-actions-grid,
   .rp-details-body {
     grid-template-columns: 1fr;
     gap: 7px;
+  }
+
+  .rp-jump-cta,
+  .rp-claim-jump,
+  .rp-sheet a[href='#claim-gate']:not(.os-btn-primary),
+  .os-container-brief a[href='#claim-gate']:not(.os-btn-primary) {
+    height: 30px;
+    padding: 0 10px;
+    font-size: 12px;
   }
 
   .rp-track {
@@ -865,7 +948,8 @@
   }
 
   .rp-heat-cell {
-    height: 28px;
+    height: 40px;
+    touch-action: pan-y;
   }
 
   .rp-stage-seg {
@@ -905,6 +989,14 @@
     padding: 14px 12px;
   }
 
+  .rp-driver {
+    padding: 6px 8px;
+  }
+
+  .rp-driver-head {
+    font-size: 10.5px;
+  }
+
   .rp-heatmap-card {
     padding: 9px;
   }
@@ -919,7 +1011,11 @@
   .rp-details-summary,
   .rp-details-summary::after,
   .rp-driver-fill,
-  .rp-share-btn {
+  .rp-share-btn,
+  .rp-jump-cta,
+  .rp-claim-jump,
+  .rp-sheet a[href='#claim-gate']:not(.os-btn-primary),
+  .os-container-brief a[href='#claim-gate']:not(.os-btn-primary) {
     transition: none;
   }
 

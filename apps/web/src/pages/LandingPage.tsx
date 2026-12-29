@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { flushPendingOnboardingEvents } from '../api/track';
 import { OrientDesktopPreview } from '../components/OrientDesktopPreview';
 import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
@@ -23,8 +24,11 @@ const STORAGE_KEYS = {
   attemptId: 'orient_sleep_attempt_id',
   attribution: 'orient_sleep_attribution',
   answers: 'orient_sleep_answers',
+  branchKey: 'orient_sleep_branch_key',
   step: 'orient_sleep_step',
   brief: 'orient_sleep_brief',
+  offer: 'orient_sleep_offer',
+  receipt: 'orient_sleep_receipt',
   schemaCache: 'orient_sleep_schema_cache',
 };
 
@@ -205,8 +209,11 @@ export function LandingPage() {
         sessionStorage.removeItem(STORAGE_KEYS.visitorId);
         sessionStorage.removeItem(STORAGE_KEYS.attemptId);
         sessionStorage.removeItem(STORAGE_KEYS.answers);
+        sessionStorage.removeItem(STORAGE_KEYS.branchKey);
         sessionStorage.removeItem(STORAGE_KEYS.step);
         sessionStorage.removeItem(STORAGE_KEYS.brief);
+        sessionStorage.removeItem(STORAGE_KEYS.offer);
+        sessionStorage.removeItem(STORAGE_KEYS.receipt);
         sessionStorage.setItem(
           STORAGE_KEYS.attribution,
           JSON.stringify(incoming)
@@ -288,8 +295,12 @@ export function LandingPage() {
       sessionStorage.setItem(STORAGE_KEYS.visitorId, data.visitor_id);
       sessionStorage.setItem(STORAGE_KEYS.attemptId, data.attempt_id);
       sessionStorage.removeItem(STORAGE_KEYS.answers);
+      sessionStorage.removeItem(STORAGE_KEYS.branchKey);
       sessionStorage.setItem(STORAGE_KEYS.step, '0');
       sessionStorage.removeItem(STORAGE_KEYS.brief);
+      sessionStorage.removeItem(STORAGE_KEYS.offer);
+      sessionStorage.removeItem(STORAGE_KEYS.receipt);
+      flushPendingOnboardingEvents(data.visitor_id, data.attempt_id);
 
       navigate('/quiz');
     } catch (err) {

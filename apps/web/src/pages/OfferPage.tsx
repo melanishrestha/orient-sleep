@@ -232,28 +232,80 @@ export function OfferPage() {
 
   async function handleCopyShareLink() {
     const shareUrl = `${window.location.origin}/?utm_source=referral&utm_medium=offer_share&utm_campaign=partner_invite&ad_id=offer_share`;
-    trackOnboardingEvent('partner_link_shared', { surface: 'offer' });
-    try {
-      await navigator.clipboard.writeText(shareUrl);
+
+    function markShared() {
+      trackOnboardingEvent('partner_link_shared', { surface: 'offer' });
       setShareCopied(true);
-    } catch {
+      if (shareTimerRef.current !== null) {
+        window.clearTimeout(shareTimerRef.current);
+      }
+      shareTimerRef.current = window.setTimeout(
+        () => setShareCopied(false),
+        2000
+      );
+    }
+
+    const isTouchDevice =
+      (typeof window.matchMedia === 'function' &&
+        window.matchMedia('(pointer: coarse)').matches) ||
+      (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0);
+
+    if (
+      isTouchDevice &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.share === 'function'
+    ) {
+      try {
+        await navigator.share({
+          title: 'Orient 45-Second Sleep Check',
+          text: 'Check if overnight bed heat is behind your wake-ups (45s quiz).',
+          url: shareUrl,
+        });
+        markShared();
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          return;
+        }
+        // Fall through to clipboard copy if Web Share API fails
+      }
+    }
+
+    let copiedOk = false;
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+        copiedOk = true;
+      } catch {
+        // Fall through to legacy selection copy
+      }
+    }
+
+    if (!copiedOk && document.body) {
       const el = document.createElement('textarea');
       el.value = shareUrl;
+      el.setAttribute('readonly', '');
       el.style.position = 'fixed';
       el.style.opacity = '0';
       document.body.appendChild(el);
-      el.select();
-      document.execCommand('copy');
-      document.body.removeChild(el);
-      setShareCopied(true);
+      try {
+        el.focus();
+        el.select();
+        copiedOk = document.execCommand('copy');
+      } catch {
+        copiedOk = false;
+      } finally {
+        document.body.removeChild(el);
+      }
     }
-    if (shareTimerRef.current !== null) {
-      window.clearTimeout(shareTimerRef.current);
+
+    if (copiedOk) {
+      markShared();
     }
-    shareTimerRef.current = window.setTimeout(
-      () => setShareCopied(false),
-      2000
-    );
   }
 
   function handleProceedToCheckout() {
@@ -664,7 +716,7 @@ export function OfferPage() {
                               <>
                                 Code <strong className="mono">{offer.code}</strong>{' '}
                                 has already been redeemed on a completed Orient
-                                Sleep Disruption Test order.
+                                One-Night Thermal Sleep Test order.
                               </>
                             ) : (
                               <>

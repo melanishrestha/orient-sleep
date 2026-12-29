@@ -215,6 +215,17 @@ export async function startVisit(
   };
 }
 
+const SINGLETON_ONBOARDING_CAP = 1;
+const INTERACTIVE_ONBOARDING_CAP = 10;
+const ONBOARDING_EVENT_CAPS: Readonly<Record<string, number>> = {
+  partner_link_shared: SINGLETON_ONBOARDING_CAP,
+  offer_code_copied: SINGLETON_ONBOARDING_CAP,
+  checkout_page_viewed: SINGLETON_ONBOARDING_CAP,
+  preview_pattern_tapped: INTERACTIVE_ONBOARDING_CAP,
+  result_heatmap_tapped: INTERACTIVE_ONBOARDING_CAP,
+  result_details_toggled: INTERACTIVE_ONBOARDING_CAP,
+};
+
 export async function recordOnboardingEvent(
   db: D1Database,
   input: {
@@ -284,18 +295,30 @@ export async function recordOnboardingEvent(
     return { ok: true, recorded: false };
   }
 
+  const maxPerVisitor = ONBOARDING_EVENT_CAPS[eventType] ?? INTERACTIVE_ONBOARDING_CAP;
   const detail: Record<string, unknown> = input.meta ? { ...input.meta } : {};
-  await eventStmt(
-    db,
-    resolvedVisitorId,
-    resolvedPersonId,
-    resolvedAttemptId,
-    eventType,
-    detail,
-    nowMs()
-  ).run();
+  const insertRes = await db
+    .prepare(
+      `INSERT INTO v2_events (visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at, is_synthetic)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, 0
+       WHERE (
+         SELECT COUNT(*)
+         FROM v2_events
+         WHERE visitor_id = ?1 AND event_type = ?4 AND is_synthetic = 0
+       ) < ?7`
+    )
+    .bind(
+      resolvedVisitorId,
+      resolvedPersonId,
+      resolvedAttemptId,
+      eventType,
+      JSON.stringify(detail),
+      nowMs(),
+      maxPerVisitor
+    )
+    .run();
 
-  return { ok: true, recorded: true };
+  return { ok: true, recorded: (insertRes.meta?.changes ?? 0) === 1 };
 }
 
 export async function recordAnswer(
@@ -858,6 +881,22 @@ export async function claimOffer(
         .bind(emailNorm)
         .first<ExistingOfferRow>();
       if (raced) return buildExistingReturn(raced);
+
+      const racedAttempt = await db
+        .prepare("SELECT email_normalized FROM v2_offers WHERE first_attempt_id = ?1 AND is_synthetic = 0")
+        .bind(attempt.id)
+        .first<{ email_normalized: string }>();
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (
+        (racedAttempt && racedAttempt.email_normalized !== emailNorm) ||
+        errMsg.includes("first_attempt_id")
+      ) {
+        throw new HttpError(
+          409,
+          "This quiz attempt already claimed a discount code.",
+          "attempt_already_claimed"
+        );
+      }
     }
     throw err;
   }
@@ -937,6 +976,7 @@ export async function applyCode(db: D1Database, attemptId: string, rawCode: stri
       redeemed: false,
       code,
       offer_id: null,
+      attempt_id: null,
       list_price_cents: TEST_PRICE_CENTS,
       discount_cents: 0,
       final_price_cents: TEST_PRICE_CENTS,
@@ -968,6 +1008,7 @@ export async function applyCode(db: D1Database, attemptId: string, rawCode: stri
       redeemed: false,
       code,
       offer_id: null,
+      attempt_id: null,
       list_price_cents: TEST_PRICE_CENTS,
       discount_cents: 0,
       final_price_cents: TEST_PRICE_CENTS,
@@ -981,6 +1022,7 @@ export async function applyCode(db: D1Database, attemptId: string, rawCode: stri
       redeemed: true,
       code: offer.code,
       offer_id: offer.id,
+      attempt_id: offer.first_attempt_id ?? null,
       list_price_cents: offer.list_price_cents,
       discount_cents: 0,
       final_price_cents: offer.list_price_cents,
@@ -1005,6 +1047,7 @@ export async function applyCode(db: D1Database, attemptId: string, rawCode: stri
     redeemed: false,
     code: offer.code,
     offer_id: offer.id,
+    attempt_id: offer.first_attempt_id ?? null,
     list_price_cents: offer.list_price_cents,
     discount_cents: offer.discount_cents,
     final_price_cents: finalPrice,
@@ -1565,6 +1608,7 @@ export async function sendDueReminders(
   targetEmail: string | null
 ) {
   const ts = nowMs();
+  const staleCutoff = ts - 300_000;
   const origin = publicOrigin.trim().replace(/\/+$/, "");
 
   const eligibleRes = targetEmail
@@ -1596,12 +1640,16 @@ export async function sendDueReminders(
              AND NOT EXISTS (
                SELECT 1 FROM v2_email_jobs ej
                WHERE ej.offer_id = o.id AND ej.job_type = 'reminder_48h'
-                 AND (ej.status IN ('queued', 'sent', 'preview', 'suppressed') OR ej.attempts >= 3)
+                 AND (
+                   ej.status IN ('sent', 'preview', 'suppressed')
+                   OR ej.attempts >= 3
+                   OR (ej.status = 'queued' AND ej.created_at > ?2)
+                 )
              )
            ORDER BY o.issued_at ASC
            LIMIT 25`
         )
-        .bind(ts - FORTY_EIGHT_HOURS_MS)
+        .bind(ts - FORTY_EIGHT_HOURS_MS, staleCutoff)
         .all();
 
   const eligible = eligibleRes.results as Array<{
@@ -1625,11 +1673,18 @@ export async function sendDueReminders(
 
   for (const row of eligible) {
     const existing = await db
-      .prepare("SELECT id, status, attempts FROM v2_email_jobs WHERE offer_id = ?1 AND job_type = 'reminder_48h' ORDER BY created_at DESC LIMIT 1")
+      .prepare(
+        "SELECT id, status, attempts, created_at FROM v2_email_jobs WHERE offer_id = ?1 AND job_type = 'reminder_48h' ORDER BY created_at DESC LIMIT 1"
+      )
       .bind(row.offer_id)
-      .first<{ id: string; status: string; attempts: number }>();
+      .first<{ id: string; status: string; attempts: number; created_at: number }>();
 
-    if (existing && (existing.status !== "failed" || existing.attempts >= 3)) {
+    const isReclaimable =
+      existing !== null &&
+      existing.attempts < 3 &&
+      (existing.status === "failed" ||
+        (existing.status === "queued" && existing.created_at <= staleCutoff));
+    if (existing && !isReclaimable) {
       skipped++;
       continue;
     }
@@ -1654,10 +1709,12 @@ export async function sendDueReminders(
       const claimRes = await db
         .prepare(
           `UPDATE v2_email_jobs
-           SET status = 'queued', idempotency_key = ?1
-           WHERE id = ?2 AND status = 'failed' AND attempts < 3`
+           SET status = 'queued', idempotency_key = ?1, created_at = ?4
+           WHERE id = ?2
+             AND attempts < 3
+             AND (status = 'failed' OR (status = 'queued' AND created_at <= ?3))`
         )
-        .bind(idemKey, existing.id)
+        .bind(idemKey, existing.id, staleCutoff, ts)
         .run();
       if (claimRes.meta.changes !== 1) {
         skipped++;
@@ -1684,16 +1741,35 @@ export async function sendDueReminders(
 
     const remEvent =
       sendRes.status === "sent" ? "reminder_sent" : sendRes.status === "failed" ? "reminder_failed" : "reminder_preview";
-    await db.batch([
-      db
-        .prepare(
-          `UPDATE v2_email_jobs
-           SET status = ?1, provider_message_id = ?2, attempts = attempts + 1, last_error = ?3, sent_at = ?4
-           WHERE id = ?5 AND status = 'queued'`
-        )
-        .bind(sendRes.status, sendRes.provider_message_id, sendRes.error, sendRes.status === "sent" ? nowMs() : null, jobId),
-      eventStmt(db, row.first_visitor_id, row.person_id, row.first_attempt_id, remEvent, { job_id: jobId, offer_id: row.offer_id, status: sendRes.status, error: sendRes.error }, nowMs()),
-    ]);
+    const updateRes = await db
+      .prepare(
+        `UPDATE v2_email_jobs
+         SET status = ?1, provider_message_id = ?2, attempts = attempts + 1, last_error = ?3, sent_at = ?4
+         WHERE id = ?5 AND status = 'queued'`
+      )
+      .bind(
+        sendRes.status,
+        sendRes.provider_message_id,
+        sendRes.error,
+        sendRes.status === "sent" ? nowMs() : null,
+        jobId
+      )
+      .run();
+
+    if ((updateRes.meta?.changes ?? 0) !== 1) {
+      skipped++;
+      continue;
+    }
+
+    await eventStmt(
+      db,
+      row.first_visitor_id,
+      row.person_id,
+      row.first_attempt_id,
+      remEvent,
+      { job_id: jobId, offer_id: row.offer_id, status: sendRes.status, error: sendRes.error },
+      nowMs()
+    ).run();
 
     if (sendRes.status === "sent") sent++;
     else if (sendRes.status === "preview") preview++;
@@ -1795,7 +1871,8 @@ export async function buildRealReport(db: D1Database) {
       `SELECT id, visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at
        FROM v2_events
        WHERE is_synthetic = 0
-       ORDER BY occurred_at ASC, id ASC`
+       ORDER BY occurred_at DESC, id DESC
+       LIMIT 25000`
     ),
     db.prepare("SELECT weights_json FROM v2_policy_snapshots WHERE is_synthetic = 0 ORDER BY created_at ASC"),
   ]);
@@ -1958,7 +2035,7 @@ export async function buildRealReport(db: D1Database) {
       occurred_at: r.occurred_at,
       is_synthetic: false,
     };
-  });
+  }).reverse();
 
   const policyHistory: unknown[] = [];
   for (const s of (snapRes?.results ?? []) as Array<{ weights_json: string }>) {

@@ -10,6 +10,7 @@ Resend emails, and ZERO real Stripe traffic:
 """
 from __future__ import annotations
 
+import base64
 import csv
 import gzip
 import hashlib
@@ -23,6 +24,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -35,6 +37,7 @@ PERSIST_DIR = "/tmp/orient_harness_d1"
 WORKERD_LOG_PATH = "/tmp/orient_harness_workerd.log"
 TEAM_SECRET = "harness-isolated-team-key-99"
 WH_SECRET = "whsec_harness_isolated_test_secret_99"
+RESEND_WH_SECRET = "whsec_" + base64.b64encode(b"orient-harness-resend-svix-key-99").decode("ascii")
 STRIPE_KEY = "sk_test_harness_isolated_dummy_key_000"
 
 WASM_RAW_BUDGET_BYTES = 700 * 1024
@@ -133,6 +136,52 @@ def sign_stripe(secret: str, payload: str, ts: int | None = None) -> str:
         hashlib.sha256,
     ).hexdigest()
     return f"t={stamp},v1={sig}"
+
+
+def sign_svix(secret: str, svix_id: str, payload: str, ts: int | None = None) -> dict[str, str]:
+    stamp = str(int(time.time()) if ts is None else int(ts))
+    key_b64 = secret[6:] if secret.startswith("whsec_") else secret
+    key_bytes = base64.b64decode(key_b64)
+    mac = hmac.new(
+        key_bytes,
+        f"{svix_id}.{stamp}.{payload}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    sig_b64 = base64.b64encode(mac).decode("ascii")
+    return {
+        "svix-id": svix_id,
+        "svix-timestamp": stamp,
+        "svix-signature": f"v1,{sig_b64}",
+    }
+
+
+def set_local_d1_email_provider_id(persist_dir: str, offer_id: str, provider_msg_id: str) -> None:
+    """Attach a deterministic provider_message_id on the isolated local D1 welcome job (zero real Resend calls)."""
+    for root, dirs, files in os.walk(persist_dir):
+        dirs.sort()
+        for fname in sorted(files):
+            if not fname.endswith(".sqlite"):
+                continue
+            db_path = os.path.join(root, fname)
+            conn = sqlite3.connect(db_path, timeout=10.0)
+            try:
+                has_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_email_jobs'"
+                ).fetchone()
+                if not has_tbl:
+                    continue
+                cur = conn.execute(
+                    "UPDATE v2_email_jobs SET provider_message_id = ? WHERE offer_id = ? AND job_type = 'welcome_code'",
+                    (provider_msg_id, offer_id),
+                )
+                conn.commit()
+                if cur.rowcount == 1:
+                    return
+            finally:
+                conn.close()
+    raise AssertionError(
+        f"Could not attach provider_message_id={provider_msg_id!r} to welcome_code job for offer_id={offer_id!r}"
+    )
 
 
 class HttpClient:
@@ -508,6 +557,38 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         cwd=worker_dir,
         label="D1 migration 0004_hardening_indexes.sql (pass 2 idempotency)",
     )
+    run_checked(
+        [
+            "npx",
+            "wrangler",
+            "d1",
+            "execute",
+            "DB",
+            "--local",
+            "--persist-to",
+            PERSIST_DIR,
+            "--file",
+            "migrations/0005_onboarding_and_offer_indexes.sql",
+        ],
+        cwd=worker_dir,
+        label="D1 migration 0005_onboarding_and_offer_indexes.sql (pass 1)",
+    )
+    run_checked(
+        [
+            "npx",
+            "wrangler",
+            "d1",
+            "execute",
+            "DB",
+            "--local",
+            "--persist-to",
+            PERSIST_DIR,
+            "--file",
+            "migrations/0005_onboarding_and_offer_indexes.sql",
+        ],
+        cwd=worker_dir,
+        label="D1 migration 0005_onboarding_and_offer_indexes.sql (pass 2 idempotency)",
+    )
 
     # 3.2 Start local wrangler dev on free port with isolated dummy keys (ZERO real mail/Stripe).
     port = free_port()
@@ -534,6 +615,8 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         f"STRIPE_TEST_SECRET_KEY:{STRIPE_KEY}",
         "--var",
         f"STRIPE_TEST_WEBHOOK_SECRET:{WH_SECRET}",
+        "--var",
+        f"RESEND_WEBHOOK_SECRET:{RESEND_WH_SECRET}",
     ]
     with open(WORKERD_LOG_PATH, "w", encoding="utf-8") as log_fh:
         proc = subprocess.Popen(
@@ -666,6 +749,23 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             isinstance(syn_onb.get("plain_english_headline"), str)
             and bool(syn_onb["plain_english_headline"].strip())
         ), f"Expected non-empty synthetic plain_english_headline, got: {syn_onb.get('plain_english_headline')}"
+        assert (
+            isinstance(syn_onb.get("biggest_macro_leak_label"), str)
+            and bool(syn_onb["biggest_macro_leak_label"].strip())
+            and isinstance(syn_onb.get("biggest_macro_leak_drop_pct"), (int, float))
+            and not isinstance(syn_onb.get("biggest_macro_leak_drop_pct"), bool)
+            and syn_onb["biggest_macro_leak_drop_pct"] >= 0.0
+        ), f"Expected valid synthetic biggest_macro_leak fields, got: {syn_onb}"
+        assert (
+            isinstance(syn_onb.get("partner_shares_count"), int)
+            and not isinstance(syn_onb.get("partner_shares_count"), bool)
+            and syn_onb["partner_shares_count"] > 0
+        ), f"Expected synthetic partner_shares_count > 0, got: {syn_onb.get('partner_shares_count')}"
+        assert (
+            isinstance(syn_onb.get("heatmap_interactions_count"), int)
+            and not isinstance(syn_onb.get("heatmap_interactions_count"), bool)
+            and syn_onb["heatmap_interactions_count"] > 0
+        ), f"Expected synthetic heatmap_interactions_count > 0, got: {syn_onb.get('heatmap_interactions_count')}"
         syn_steps = syn_funnel.get("steps")
         assert isinstance(syn_steps, list) and len(syn_steps) > 0, (
             f"Expected non-empty synthetic funnel_dropoff.steps: {syn_steps}"
@@ -883,6 +983,19 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         assert st_sh == 200 and isinstance(ev_sh, dict) and ev_sh.get("ok") is True and ev_sh.get("recorded") is True, (
             f"Valid partner_link_shared event failed: {st_sh} {ev_sh}"
         )
+        st_sh2, ev_sh2 = client.req(
+            "POST",
+            "/api/event",
+            body={
+                "visitor_id": v1["visitor_id"],
+                "attempt_id": att1,
+                "event_type": "partner_link_shared",
+                "meta": {"surface": "offer"},
+            },
+        )
+        assert st_sh2 == 200 and isinstance(ev_sh2, dict) and ev_sh2.get("ok") is True and ev_sh2.get("recorded") is False, (
+            f"2nd partner_link_shared for same visitor must dedupe (recorded=False): {st_sh2} {ev_sh2}"
+        )
 
         alice_email = "Alice.Test+ad1@Example.Invalid"
         st, c1 = client.req(
@@ -921,12 +1034,17 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and c2.get("retake_count") == 0
         ), f"Double-submit invariant failed: {st} {c2}"
 
-        # Attempt hijack to different email -> 409; post-claim answer edit -> 409.
-        assert client.req(
+        # Duplicate first_attempt_id with a 2nd email -> 409 attempt_already_claimed; post-claim answer edit -> 409.
+        st_hijack, body_hijack = client.req(
             "POST",
             "/api/offer/claim",
             body={"attempt_id": att1, "email": "other@example.invalid"},
-        )[0] == 409, "Attempt hijack with different email must return 409"
+        )
+        assert (
+            st_hijack == 409
+            and isinstance(body_hijack, dict)
+            and body_hijack.get("code") == "attempt_already_claimed"
+        ), f"Duplicate first_attempt_id with 2nd email must return 409 attempt_already_claimed: {st_hijack} {body_hijack}"
         assert client.req(
             "POST",
             "/api/quiz/answer",
@@ -1178,11 +1296,13 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         assert isinstance(real_onb, dict), f"Missing real onboarding_summary: {real_onb}"
         assert (
             isinstance(real_onb.get("partner_shares_count"), int)
-            and real_onb["partner_shares_count"] >= 1
+            and real_onb["partner_shares_count"] == 1
             and isinstance(real_onb.get("heatmap_interactions_count"), int)
-            and real_onb["heatmap_interactions_count"] >= 1
+            and real_onb["heatmap_interactions_count"] == 1
             and isinstance(real_onb.get("plain_english_headline"), str)
             and bool(real_onb["plain_english_headline"].strip())
+            and isinstance(real_onb.get("biggest_macro_leak_label"), str)
+            and bool(real_onb["biggest_macro_leak_label"].strip())
         ), f"Real onboarding_summary invariant failed: {real_onb}"
         assert any(
             r.get("source") == "referral"
@@ -1249,6 +1369,163 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             "Bad unsubscribe token POST must return 404"
         )
         print("  [OK 3.8] CSV formula neutralization ('=CMD), Real Report (1 order + organic referral), Real X-Ray & Unsubscribe OK")
+
+        # 3.9 Reminder trigger idempotency + Resend Svix HMAC webhook & bounce auto-suppression.
+        # Redeemed + unsubscribed lead (Alice) must receive 0 reminders.
+        st, rem_alice = client.req(
+            "POST",
+            "/api/team/trigger-reminder",
+            body={"email": alice_email.lower()},
+            headers=hdr,
+        )
+        assert (
+            st == 200
+            and isinstance(rem_alice, dict)
+            and rem_alice.get("checked_eligible") == 0
+            and rem_alice.get("sent") == 0
+            and rem_alice.get("preview") == 0
+        ), f"Redeemed/unsubscribed lead must not trigger reminders: {st} {rem_alice}"
+
+        # Unredeemed opted-in lead Bob (9th and final /api/offer/claim call; strictly <= 9 under CLAIMS 10/60s cap).
+        st, v_bob = client.req("POST", "/api/visit/start", body={})
+        assert st == 200 and isinstance(v_bob, dict)
+        att_bob = v_bob["attempt_id"]
+        for step in range(7):
+            assert client.req(
+                "POST",
+                "/api/quiz/answer",
+                body={"attempt_id": att_bob, "step_index": step, "answer_index": 0},
+            )[0] == 200
+        bob_email = "bob.reminder@example.invalid"
+        st, c_bob = client.req(
+            "POST",
+            "/api/offer/claim",
+            body={"attempt_id": att_bob, "email": bob_email, "reminder_opt_in": True},
+        )
+        assert st == 200 and isinstance(c_bob, dict) and c_bob.get("offer_id"), (
+            f"Bob /api/offer/claim failed: {st} {c_bob}"
+        )
+
+        # 1st reminder trigger emits 1 preview reminder; 2nd trigger is idempotent (0 duplicates).
+        st, rem_b1 = client.req("POST", "/api/team/trigger-reminder", body={"email": bob_email}, headers=hdr)
+        assert (
+            st == 200
+            and isinstance(rem_b1, dict)
+            and rem_b1.get("checked_eligible") == 1
+            and rem_b1.get("preview") == 1
+            and rem_b1.get("sent") == 0
+            and rem_b1.get("failed") == 0
+            and rem_b1.get("skipped_already_queued") == 0
+        ), f"1st reminder trigger for Bob failed: {st} {rem_b1}"
+        st, rem_b2 = client.req("POST", "/api/team/trigger-reminder", body={"email": bob_email}, headers=hdr)
+        assert (
+            st == 200
+            and isinstance(rem_b2, dict)
+            and rem_b2.get("checked_eligible") == 1
+            and rem_b2.get("preview") == 0
+            and rem_b2.get("sent") == 0
+            and rem_b2.get("skipped_already_queued") == 1
+        ), f"2nd reminder trigger for Bob must be idempotent: {st} {rem_b2}"
+        st, rem_batch = client.req("POST", "/api/team/trigger-reminder", body={}, headers=hdr)
+        assert (
+            st == 200
+            and isinstance(rem_batch, dict)
+            and rem_batch.get("checked_eligible") == 0
+            and rem_batch.get("sent") == 0
+            and rem_batch.get("preview") == 0
+        ), f"Batch 48h reminder check should find 0 mature leads: {st} {rem_batch}"
+
+        # Resend Svix HMAC webhook matrix (missing/bad/stale/non-numeric -> 401; delivered & bounced -> 200 + auto-suppression).
+        bob_msg_id = "re_harness_bob_001"
+        set_local_d1_email_provider_id(PERSIST_DIR, str(c_bob["offer_id"]), bob_msg_id)
+        deliv_raw = json.dumps({"type": "email.delivered", "data": {"email_id": bob_msg_id}})
+        bounce_raw = json.dumps({"type": "email.bounced", "data": {"email_id": bob_msg_id}})
+
+        assert client.req("POST", "/api/webhooks/resend", raw_body=deliv_raw)[0] == 401, (
+            "Missing Svix headers on /api/webhooks/resend must return 401"
+        )
+        wrong_svix_secret = "whsec_" + base64.b64encode(b"wrong-resend-svix-secret").decode("ascii")
+        assert client.req(
+            "POST",
+            "/api/webhooks/resend",
+            raw_body=deliv_raw,
+            headers=sign_svix(wrong_svix_secret, "msg_bad_secret", deliv_raw),
+        )[0] == 401, "Wrong Svix secret on /api/webhooks/resend must return 401"
+        assert client.req(
+            "POST",
+            "/api/webhooks/resend",
+            raw_body=deliv_raw,
+            headers=sign_svix(RESEND_WH_SECRET, "msg_stale_ts", deliv_raw, ts=int(time.time()) - 600),
+        )[0] == 401, "Stale Svix timestamp (now-600s) on /api/webhooks/resend must return 401"
+        assert client.req(
+            "POST",
+            "/api/webhooks/resend",
+            raw_body=deliv_raw,
+            headers={"svix-id": "msg_nan_ts", "svix-timestamp": "abc", "svix-signature": "v1,AAAA"},
+        )[0] == 401, "Non-numeric Svix timestamp on /api/webhooks/resend must return 401"
+
+        st, rw_deliv = client.req(
+            "POST",
+            "/api/webhooks/resend",
+            raw_body=deliv_raw,
+            headers=sign_svix(RESEND_WH_SECRET, "msg_harness_deliv_1", deliv_raw),
+        )
+        assert (
+            st == 200
+            and isinstance(rw_deliv, dict)
+            and rw_deliv.get("matched") is True
+            and rw_deliv.get("recorded_event") == "email_delivered"
+        ), f"Valid Svix email.delivered webhook failed: {st} {rw_deliv}"
+
+        st, rw_bounce = client.req(
+            "POST",
+            "/api/webhooks/resend",
+            raw_body=bounce_raw,
+            headers=sign_svix(RESEND_WH_SECRET, "msg_harness_bounce_1", bounce_raw),
+        )
+        assert (
+            st == 200
+            and isinstance(rw_bounce, dict)
+            and rw_bounce.get("matched") is True
+            and rw_bounce.get("recorded_event") == "email_bounced"
+        ), f"Valid Svix email.bounced webhook failed: {st} {rw_bounce}"
+
+        st, bob_xr = client.req(
+            "GET",
+            f"/api/team/visitor/{urllib.parse.quote(bob_email, safe='')}?scope=real",
+            headers=hdr,
+        )
+        assert (
+            st == 200
+            and isinstance(bob_xr, dict)
+            and bob_xr.get("reminder_opt_in") is False
+            and bob_xr.get("unsubscribed_at") is not None
+        ), f"email.bounced must auto-suppress Bob in Real X-Ray: {st} {bob_xr}"
+        bob_events = {ev.get("event_type") for ev in bob_xr.get("events", []) if isinstance(ev, dict)}
+        assert "email_delivered" in bob_events and "email_bounced" in bob_events, (
+            f"Bob X-Ray missing Resend webhook events: {sorted(str(x) for x in bob_events)}"
+        )
+        bob_welcome = next(
+            (j for j in bob_xr.get("email_jobs", []) if isinstance(j, dict) and j.get("job_type") == "welcome_code"),
+            None,
+        )
+        assert (
+            bob_welcome is not None
+            and bob_welcome.get("delivered_at") is not None
+            and bob_welcome.get("status") == "failed"
+            and bob_welcome.get("last_error") == "email.bounced"
+        ), f"Bob welcome_code job not updated by delivered/bounced webhooks: {bob_welcome}"
+
+        # Post-bounce trigger-reminder must yield 0 eligible (permanently suppressed).
+        st, rem_b_after = client.req("POST", "/api/team/trigger-reminder", body={"email": bob_email}, headers=hdr)
+        assert (
+            st == 200
+            and isinstance(rem_b_after, dict)
+            and rem_b_after.get("checked_eligible") == 0
+            and rem_b_after.get("sent") == 0
+            and rem_b_after.get("preview") == 0
+        ), f"Bounced lead must stay suppressed on subsequent reminder trigger: {st} {rem_b_after}"
+        print("  [OK 3.9] Reminder trigger (0 redeemed/unsub, 1->0 idempotent) + Resend Svix HMAC (401x4, delivered/bounced auto-suppress) OK")
 
         metrics["gate3_health_ms"] = round(health_ms, 2)
         metrics["gate3_synthetic_cold_ms"] = round(cold_ms, 2)

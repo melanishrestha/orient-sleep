@@ -67,6 +67,22 @@ export interface OfferSummary {
   email_status: string;
 }
 
+export interface CheckoutApplyResponse {
+  valid?: boolean;
+  ok?: boolean;
+  redeemed?: boolean;
+  code?: string;
+  offer_id?: string | null;
+  attempt_id?: string | null;
+  list_price_cents?: number;
+  discount_cents?: number;
+  final_price_cents?: number;
+  reason?: string;
+  error?: string;
+  message?: string;
+  offer?: Partial<OfferSummary>;
+}
+
 export interface SrmCheck {
   observed: number[];
   expected?: number[];
@@ -250,6 +266,8 @@ export interface OnboardingSummary {
   partner_shares_count: number;
   heatmap_interactions_count: number;
   plain_english_headline: string;
+  biggest_macro_leak_label?: string;
+  biggest_macro_leak_drop_pct?: number;
 }
 
 export interface FunnelDropoffReport {

@@ -4,7 +4,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { trackOnboardingEvent } from '../api/track';
 import type { OfferSummary, QuizResultResponse, SleepBrief } from '../api/types';
 import { OrientMark } from '../components/OrientMark';
-import { PersonalSleepProfileChart } from '../components/PersonalSleepProfileChart';
+import { PartnerShareBar, PersonalSleepProfileChart } from '../components/PersonalSleepProfileChart';
 import '../styles/consumer.css';
 import '../styles/result-visual.css';
 
@@ -330,7 +330,7 @@ export function ResultPage() {
 
     const attemptId = sessionStorage.getItem(STORAGE_KEYS.attemptId);
     if (!attemptId) {
-      setClaimError('Your audit session expired. Please complete the quick audit again.');
+      setClaimError('Your sleep quiz session expired. Please complete the sleep quiz again.');
       return;
     }
 
@@ -356,7 +356,7 @@ export function ResultPage() {
       });
 
       if (!res.ok) {
-        let message = `Unable to unlock your credit (${res.status})`;
+        let message = `Unable to unlock your discount (${res.status})`;
         try {
           const errJson = (await res.json()) as { error?: string; message?: string };
           if (errJson.error || errJson.message) {
@@ -382,7 +382,7 @@ export function ResultPage() {
       navigate('/offer');
     } catch (err) {
       setClaimError(
-        err instanceof Error ? err.message : 'Could not unlock your credit right now.'
+        err instanceof Error ? err.message : 'Could not unlock your discount right now.'
       );
     } finally {
       setSubmitting(false);
@@ -443,7 +443,7 @@ export function ResultPage() {
                 >
                   <span className="rp-ai-dot" aria-hidden="true" />
                   {brief.result_source === 'claude'
-                    ? 'Claude AI · 7 answers'
+                    ? 'Personalized · 7 answers'
                     : 'Pattern Match · 7 answers'}
                 </span>
               </div>
@@ -451,12 +451,20 @@ export function ResultPage() {
               <div className="rp-head">
                 <h1 className="rp-title">{brief.headline}</h1>
                 <p className="rp-verdict">{brief.pattern_summary}</p>
+                <a
+                  href="#claim-gate"
+                  className="rp-jump-cta"
+                  style={{ marginTop: 4 }}
+                >
+                  Get $25 kit code ↓
+                </a>
               </div>
 
               <PersonalSleepProfileChart
                 answers={answers}
                 branchKey={branchKey}
                 brief={brief}
+                hideShareBar
               />
 
               <div className="rp-actions-grid">
@@ -495,7 +503,11 @@ export function ResultPage() {
               </details>
             </article>
 
-            <section className="os-surface-card" aria-labelledby="unlock-heading">
+            <section
+              id="claim-gate"
+              className="os-surface-card"
+              aria-labelledby="unlock-heading"
+            >
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                 <p className="os-eyebrow">SINGLE-USE CODE · $25 KIT</p>
                 <h2 id="unlock-heading" className="os-serif-md">
@@ -590,6 +602,8 @@ export function ResultPage() {
                 </button>
               </form>
             </section>
+
+            <PartnerShareBar profileKey={brief.curve_profile} />
           </>
         )}
       </main>

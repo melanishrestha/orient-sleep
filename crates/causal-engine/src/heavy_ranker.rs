@@ -1,6 +1,8 @@
 // Multi-task heavy ranker and entropy probe selector adapted from open-source feed ranking for causal funnels.
 
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ActionProbs {
@@ -141,6 +143,60 @@ impl HeavyRankerScorer {
             final_score,
         }
     }
+
+    /// Greedily re-ranks `(original_idx, base_score, group_key)` tuples with group diversity decay.
+    pub fn rerank_by_group(&self, items: &[(usize, f64, &str)]) -> Vec<usize> {
+        let n = items.len();
+        if n == 0 {
+            return Vec::new();
+        }
+
+        let mut chosen = vec![false; n];
+        let mut group_counts: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut ordered = Vec::with_capacity(n);
+
+        for _ in 0..n {
+            let mut best: Option<(usize, usize, f64, &str)> = None;
+
+            for (slot, &(orig_idx, raw_score, group_key)) in items.iter().enumerate() {
+                if chosen.get(slot).copied().unwrap_or(true) {
+                    continue;
+                }
+                let base_score = sanitize_finite(raw_score);
+                let seen_count = group_counts.get(group_key).copied().unwrap_or(0);
+                let adjusted = if base_score > 0.0 {
+                    sanitize_finite(base_score * self.diversity_multiplier(seen_count))
+                } else {
+                    base_score
+                };
+
+                let is_better = if let Some((_, best_orig_idx, best_score, _)) = best {
+                    match adjusted.total_cmp(&best_score) {
+                        Ordering::Greater => true,
+                        Ordering::Equal => orig_idx < best_orig_idx,
+                        Ordering::Less => false,
+                    }
+                } else {
+                    true
+                };
+                if is_better {
+                    best = Some((slot, orig_idx, adjusted, group_key));
+                }
+            }
+
+            let Some((best_slot, best_orig_idx, _, best_group)) = best else {
+                break;
+            };
+            if let Some(flag) = chosen.get_mut(best_slot) {
+                *flag = true;
+            }
+            let entry = group_counts.entry(best_group).or_insert(0);
+            *entry = entry.saturating_add(1);
+            ordered.push(best_orig_idx);
+        }
+
+        ordered
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -212,14 +268,19 @@ pub fn rank_probes_by_info_gain(candidates: &[ProbeCandidate]) -> Vec<ProbeRanki
                 };
             }
 
+            let mut active_options = 0_usize;
+            let mut total_weight = 0.0_f64;
             let mut prior_rate = 0.0_f64;
             let mut expected_post = 0.0_f64;
 
             for opt in &candidate.options {
-                let weight = sanitize_non_neg(opt.option_prob) / max_w;
-                if weight <= 0.0 {
+                let raw_weight = sanitize_non_neg(opt.option_prob);
+                if raw_weight <= 0.0 {
                     continue;
                 }
+                active_options += 1;
+                total_weight += raw_weight;
+                let weight = raw_weight / max_w;
                 let prob = weight / scaled_sum;
                 let rate = sanitize_prob(opt.positive_rate);
                 prior_rate += prob * rate;
@@ -229,8 +290,19 @@ pub fn rank_probes_by_info_gain(candidates: &[ProbeCandidate]) -> Vec<ProbeRanki
             let prior_entropy_bits = binary_entropy_bits(prior_rate);
             let expected_posterior_entropy_bits = sanitize_prob(expected_post);
             let raw_gain = prior_entropy_bits - expected_posterior_entropy_bits;
+            // Apply finite-sample Miller-Madow bias correction when weights represent empirical
+            // counts (`total_weight > 1.0`); normalized probability simplexes represent exact
+            // population distributions with zero finite-sample bias.
+            let has_counts = total_weight > 1.0 + 1e-9 && total_weight.is_finite();
+            let mm_bias = if active_options > 1 && has_counts {
+                let denom = 2.0 * total_weight * std::f64::consts::LN_2;
+                let penalty = (active_options.saturating_sub(1) as f64) / denom;
+                sanitize_non_neg(penalty)
+            } else {
+                0.0
+            };
             let info_gain_bits = if raw_gain.is_finite() {
-                raw_gain.max(0.0)
+                (raw_gain - mm_bias).max(0.0)
             } else {
                 0.0
             };
@@ -503,7 +575,8 @@ mod tests {
             assert!(approx_eq(first.prior_entropy_bits, 1.0, 1e-12));
             let post = first.expected_posterior_entropy_bits;
             assert!(approx_eq(post, 0.0, 1e-12));
-            assert!(approx_eq(first.info_gain_bits, 1.0, 1e-12));
+            let expected_gain = 1.0 - 1.0 / (2.0 * 50.0 * std::f64::consts::LN_2);
+            assert!(approx_eq(first.info_gain_bits, expected_gain, 1e-12));
         }
         if let Some(second) = ranked.get(1) {
             assert!(second.info_gain_bits > 0.25 && second.info_gain_bits < 1.0);
@@ -514,5 +587,96 @@ mod tests {
         if let Some(fourth) = ranked.get(3) {
             assert!(approx_eq(fourth.info_gain_bits, 0.0, 1e-15));
         }
+    }
+
+    #[test]
+    fn rank_probes_miller_madow_shrinks_sparse_noise_and_preserves_high_n_signal() {
+        let candidates = [
+            ProbeCandidate {
+                key: "sparse_noise".to_string(),
+                options: vec![
+                    ProbeOptionDist {
+                        option_prob: 5.0,
+                        positive_rate: 0.15,
+                    },
+                    ProbeOptionDist {
+                        option_prob: 5.0,
+                        positive_rate: 0.25,
+                    },
+                    ProbeOptionDist {
+                        option_prob: 5.0,
+                        positive_rate: 0.20,
+                    },
+                    ProbeOptionDist {
+                        option_prob: 5.0,
+                        positive_rate: 0.30,
+                    },
+                ],
+            },
+            ProbeCandidate {
+                key: "strong_high_n".to_string(),
+                options: vec![
+                    ProbeOptionDist {
+                        option_prob: 200.0,
+                        positive_rate: 0.52,
+                    },
+                    ProbeOptionDist {
+                        option_prob: 240.0,
+                        positive_rate: 0.24,
+                    },
+                    ProbeOptionDist {
+                        option_prob: 200.0,
+                        positive_rate: 0.11,
+                    },
+                    ProbeOptionDist {
+                        option_prob: 160.0,
+                        positive_rate: 0.03,
+                    },
+                ],
+            },
+        ];
+
+        let ranked = rank_probes_by_info_gain(&candidates);
+        assert_eq!(ranked.len(), 2);
+
+        if let Some(top) = ranked.first() {
+            assert_eq!(top.key, "strong_high_n");
+            let raw_gain = top.prior_entropy_bits - top.expected_posterior_entropy_bits;
+            let expected_mm = 3.0 / (2.0 * 800.0 * std::f64::consts::LN_2);
+            assert!(top.info_gain_bits > 0.12);
+            assert!(approx_eq(top.info_gain_bits, raw_gain - expected_mm, 1e-12));
+        }
+        if let Some(sparse) = ranked.get(1) {
+            assert_eq!(sparse.key, "sparse_noise");
+            let raw_gain = sparse.prior_entropy_bits - sparse.expected_posterior_entropy_bits;
+            assert!(raw_gain > 0.01);
+            assert!(approx_eq(sparse.info_gain_bits, 0.0, 1e-15));
+        }
+    }
+
+    #[test]
+    fn heavy_ranker_rerank_by_group_interleaves_close_scores_and_preserves_dominant_lead() {
+        let scorer = HeavyRankerScorer::new(base_weights());
+        assert!(scorer.rerank_by_group(&[]).is_empty());
+
+        let close_items = [
+            (0, 100.0, "meta"),
+            (1, 98.0, "meta"),
+            (2, 95.0, "meta"),
+            (3, 92.0, "google"),
+            (4, 90.0, "referral"),
+        ];
+        let interleaved = scorer.rerank_by_group(&close_items);
+        assert_eq!(interleaved, vec![0, 3, 4, 1, 2]);
+
+        let dominant_items = [(0, 500.0, "meta"), (1, 400.0, "meta"), (2, 100.0, "google")];
+        let dominant = scorer.rerank_by_group(&dominant_items);
+        assert_eq!(dominant, vec![0, 1, 2]);
+
+        let tie_items = [(7, 50.0, "a"), (2, 50.0, "b"), (4, 50.0, "c")];
+        assert_eq!(scorer.rerank_by_group(&tie_items), vec![2, 4, 7]);
+
+        let neg_items = [(0, -10.0, "meta"), (1, -20.0, "meta"), (2, -15.0, "google")];
+        assert_eq!(scorer.rerank_by_group(&neg_items), vec![0, 2, 1]);
     }
 }
