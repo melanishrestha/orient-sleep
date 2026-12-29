@@ -1,7 +1,7 @@
 import type { Scope, TeamReport } from '../../api/types';
 import { ElasticityCurve } from '../../components/ElasticityCurve';
 import { PolicyEvolutionChart } from '../../components/PolicyEvolutionChart';
-import { collecting, fmtInt, fmtPct, fmtUsd, hasSample, srmGate, subsetReadable } from './shared';
+import { collecting, fmtInt, fmtPct, fmtUsd, hasSample, srmGate } from './shared';
 
 interface Props {
   rep: TeamReport;
@@ -138,9 +138,7 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
             <tbody>
               {elasticity_segments.map((seg) => {
                 const observed = seg.recommended_discount_cents > 0;
-                const ready = observed && price_tiers.length === 3 && subsetReadable(
-                  seg.mature_random_offers, ...price_tiers.map(tier => tier.random_mature_offers)
-                );
+                const ready = observed && hasSample(Math.floor(seg.mature_random_offers / price_tiers.length));
                 return (
                   <tr key={seg.segment}>
                     <td>
