@@ -30,11 +30,29 @@ const base = {
   CHECKOUT_MODE: "stripe-test", STRIPE_TEST_SECRET_KEY: "sk_test_stub", TEAM_KEY: TEAM["X-Team-Key"],
   RESEND_WEBHOOK_SECRET: "whsec_" + SVIX_KEY.toString("base64"),
 };
-const worker = (name, extra = {}) => ({
+// Runs the request in X-Interpose just before the second database batch, which is where a claim or a refit saves.
+const interposer = `import app from "./index.js";
+export default { fetch(request, env, ctx) {
+  const inner = JSON.parse(request.headers.get("X-Interpose"));
+  let batches = 0;
+  const batch = async (statements) => {
+    if (++batches === 2) {
+      await new Promise((done) => setTimeout(done, 5)); // the inner request is always the later one
+      const res = await app.fetch(new Request(new URL(inner.path, request.url), {
+        method: "POST", headers: { "Content-Type": "application/json", ...inner.headers }, body: JSON.stringify(inner.body),
+      }), env, ctx);
+      if (!res.ok) throw new Error("interposed request failed: " + (await res.text()));
+    }
+    return env.DB.batch(statements);
+  };
+  return app.fetch(request, { ...env, DB: { prepare: (sql) => env.DB.prepare(sql), batch } }, ctx);
+} };`;
+const worker = (name, extra = {}, entry = []) => ({
   name,
   compatibilityDate: config.compatibility_date,
   compatibilityFlags: config.compatibility_flags,
   modules: [
+    ...entry,
     { type: "ESModule", path: "index.js", contents: bundle },
     { type: "CompiledWasm", path: "orion_wasm.wasm", contents: readFileSync(workerDir + "src/orion_wasm.wasm") },
   ],
@@ -48,6 +66,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
     worker("main"),
     worker("mailer", { MAIL_MODE: "resend", RESEND_API_KEY: "stub", MAIL_FROM: "noreply@orientsleep.com" }),
     worker("typo", { CHECKOUT_MODE: "stripe_test" }),
+    worker("race", {}, [{ type: "ESModule", path: "race.js", contents: interposer }]),
   ],
 }));
 
@@ -239,6 +258,8 @@ try {
   assert.ok(idle.promoted === false && idle.mature_observations === 0 && idle.policy_version === "v1-prior" && idle.srm_reason);
   assert.deepEqual([await state(), await all("SELECT * FROM v2_policy_snapshots")], [[], []]);
   await db.prepare("UPDATE v2_offers SET issued_at = issued_at - ?").bind(8 * DAY).run();
+  assert.deepEqual(await all("SELECT DISTINCT policy_version FROM v2_offers"), [{ policy_version: idle.policy_version }]);
+  assert.equal((await report()).telemetry.policy_version, idle.policy_version);
   const [one1, two] = [await refit(), await refit()];
   assert.ok(one1.promoted && two.promoted && one1.policy_version !== two.policy_version);
   let history = (await report()).bandit_comparison.policy_history;
@@ -279,6 +300,98 @@ try {
   assert.equal(await batches(), 1);
   assert.ok(restarted.kpis.total_visits < full.kpis.total_visits && restarted.scope === "synthetic");
   pass("simulate counts simultaneous clicks and restarts at batch 1 when full");
+
+  const during = (path, body, headers = {}) => ({ "X-Interpose": JSON.stringify({ path, body, headers }) });
+
+  // A claim never locks answers that changed underneath it.
+  const moving = await quiz();
+  const change = (step_index, answer_index) => during("/api/quiz/answer", { attempt_id: moving.attempt_id, step_index, answer_index });
+  for (const headers of [change(2, 1), change(0, 1)]) { // still complete, then missing the new Q2
+    assert.equal((await claim(moving, "moving@example.invalid", { app: "race", status: 409, headers })).code, "conflict");
+  }
+  assert.equal((await claim(moving, "moving@example.invalid", { status: 400 })).code, "quiz_incomplete");
+  for (const table of ["v2_offers", "v2_people"]) {
+    assert.equal((await one(`SELECT COUNT(*) AS n FROM ${table} WHERE email_normalized = 'moving@example.invalid'`)).n, 0);
+  }
+  await post("/api/quiz/answer", { attempt_id: moving.attempt_id, step_index: 1, answer_index: 0 });
+  assert.equal((await claim(moving, "moving@example.invalid")).is_retake_return, false);
+  pass("a claim during an answer change is refused and saves nothing");
+
+  // One browser, two emails: two claimants. One email, two attempts: one claimant and one excluded retake.
+  const basis = async () => (await report()).onboarding.basis;
+  const grew = (from, to) => ["attempts", "people", "extra_attempts_excluded", "claimed"].map((key) => to[key] - from[key]);
+  const b0 = await basis();
+  const shared = await quiz();
+  await claim(shared, "shared-one@example.invalid");
+  await claim(await quiz(shared.visitor_id), "shared-two@example.invalid");
+  const b1 = await basis();
+  assert.deepEqual(grew(b0, b1), [2, 2, 0, 2]);
+  await claim(await quiz(), "shared-one@example.invalid");
+  const b2 = await basis();
+  assert.deepEqual(grew(b1, b2), [1, 0, 1, 0]);
+  await quiz(shared.visitor_id); // restarted in the same browser, never claimed
+  assert.deepEqual(grew(b2, await basis()), [1, 0, 1, 0]);
+  pass("onboarding counts two emails in one browser as two claimants and reports excluded retakes");
+
+  // Two pricing updates at once: distinct versions, and the older one changes nothing.
+  const snapshots = async () => (await one("SELECT COUNT(*) AS n FROM v2_policy_snapshots")).n;
+  const savedBefore = await snapshots();
+  const older = await team("POST", "/api/team/refit", {}, { app: "race", headers: { ...TEAM, ...during("/api/team/refit", {}, TEAM) } });
+  const newest = await one("SELECT policy_version, created_at FROM v2_policy_snapshots ORDER BY id DESC LIMIT 1");
+  assert.equal(await snapshots(), savedBefore + 1);
+  assert.match(newest.policy_version, /^v1-cf-\d+-[0-9a-f]{8}$/);
+  assert.deepEqual([older.promoted, older.snapshot_saved, older.policy_version], [false, false, newest.policy_version]);
+  const [livePolicy, liveGate] = await state();
+  assert.equal(JSON.parse(livePolicy.value_json).policy_version, newest.policy_version);
+  assert.deepEqual([livePolicy.updated_at, liveGate.updated_at], [newest.created_at, newest.created_at]);
+  await Promise.all(Array.from({ length: 6 }, refit));
+  const versions = await all("SELECT policy_version FROM v2_policy_snapshots");
+  assert.equal(new Set(versions.map((v) => v.policy_version)).size, versions.length);
+  pass("simultaneous pricing updates never share a version, and an older one never overwrites a newer one");
+
+  // Real and synthetic orders never mix, even when a row points across.
+  const buyer = await one("SELECT * FROM v2_offers WHERE email_normalized = 'counted@example.invalid'");
+  const order = (id, offer, synthetic) => db.prepare(
+    `INSERT INTO v2_orders (id, offer_id, person_id, email_normalized, attempt_id, first_visitor_id, gross_cents, discount_cents, net_cents, purchased_at, is_synthetic)
+     VALUES (?, ?, ?, ?, ?, ?, 2500, 300, 2200, ?, ?)`
+  ).bind(id, offer, buyer.person_id, id + "@example.invalid", buyer.first_attempt_id, buyer.first_visitor_id, buyer.issued_at + 1, synthetic).run();
+  await db.prepare("INSERT INTO v2_people (id, email_normalized, first_visitor_id, created_at, is_synthetic) VALUES ('fake_p', 'fake@example.invalid', ?, 1, 1)").bind(buyer.first_visitor_id).run();
+  await db.prepare(
+    `INSERT INTO v2_offers (id, person_id, email_normalized, first_attempt_id, first_visitor_id, code, discount_cents, arm, policy_version, propensity_score, unsubscribe_token, issued_at, is_synthetic)
+     VALUES ('fake_o', 'fake_p', 'fake@example.invalid', ?, ?, 'FAKE-1', 300, 'bandit', 'v1', 0.5, 'fake_t', 1, 1)`
+  ).bind((await quiz()).attempt_id, buyer.first_visitor_id).run();
+  await order("fake_order", buyer.id, 1);
+  await order("stray_order", "fake_o", 0);
+  const exported = await team("GET", "/api/team/export?scope=real&dataset=visitors&format=json");
+  assert.equal(exported.matches.find((m) => m.email === "counted@example.invalid").purchased, false);
+  assert.equal((await report()).kpis.total_orders, 0);
+  const learned = await refit();
+  assert.ok(learned.promoted && learned.mature_observations > 0);
+  const weights = JSON.parse((await one("SELECT weights_json FROM v2_policy_snapshots WHERE policy_version = ?", learned.policy_version)).weights_json);
+  assert.deepEqual([weights.bandit_net_contribution_cents, weights.random_net_contribution_cents], [0, 0]);
+  pass("an order in the other scope never marks a real offer as bought or trains live pricing");
+
+  // A brief saved under older safety rules is replaced, not shown.
+  const read = await quiz();
+  const brief = () => post("/api/quiz/result", { attempt_id: read.attempt_id });
+  const fresh = await brief();
+  assert.equal((await brief()).cached, true);
+  await db.prepare("UPDATE v2_ai_results SET physiology_insight = 'This will cure your insomnia.' WHERE attempt_id = ?").bind(read.attempt_id).run();
+  const replaced = await brief();
+  assert.deepEqual([replaced.cached, replaced.brief], [false, fresh.brief]);
+  assert.equal((await brief()).cached, true);
+  pass("an unsafe saved Sleep Brief is regenerated before anyone sees it");
+
+  // An abandoned checkout stays in the funnel however many events follow.
+  const { id: offerId, first_visitor_id: visitorId } = await one("SELECT * FROM v2_offers WHERE email_normalized = 'moving@example.invalid'");
+  const started = stage(await report(), "checkout_started");
+  await db.prepare("INSERT INTO v2_events (visitor_id, event_type, detail_json, occurred_at) VALUES (?, 'checkout_started', json_object('offer_id', ?), 1)").bind(visitorId, offerId).run();
+  await db.prepare(
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 25000)
+     INSERT INTO v2_events (visitor_id, event_type, occurred_at) SELECT ?, 'landing_viewed', ? + i FROM n`
+  ).bind(visitorId, Date.now()).run();
+  assert.equal(stage(await report(), "checkout_started"), started + 1);
+  pass("a checkout start still counts after 25,000 newer events");
 
   console.log(`ALL ${passed} FUNNEL RULE CHECKS PASSED`);
 } finally {
