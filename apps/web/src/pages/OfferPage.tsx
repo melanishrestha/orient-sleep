@@ -235,6 +235,7 @@ export function OfferPage() {
       body: JSON.stringify({
         attempt_id: activeAttempt,
         code: queryCode,
+        resume: true,
       }),
     })
       .then(async (res) => {

@@ -20,10 +20,11 @@ interface StoredReceipt {
 interface StripeStatusResponse {
   ok?: boolean;
   status?: 'paid' | 'unpaid' | 'processing';
+  session_status?: 'open' | 'complete' | 'expired' | null;
   receipt?: StoredReceipt | null;
 }
 
-type Problem = 'invalid' | 'missing' | 'unpaid' | 'processing' | 'unreachable';
+type Problem = 'invalid' | 'missing' | 'unpaid' | 'expired' | 'processing' | 'unreachable';
 
 type StripeFetchState =
   | { kind: 'idle' }
@@ -35,11 +36,11 @@ const MAX_STRIPE_POLL_ATTEMPTS = 5;
 const STRIPE_POLL_DELAY_MS = 1200;
 const STRIPE_TIMEOUT_MS = 15000;
 
-// Stripe reports an expired or abandoned session as unpaid, so both share that message.
 const PROBLEMS: Record<Problem, { title: string; text: string; canRetry: boolean }> = {
   invalid: { title: 'This receipt link isn’t valid.', text: 'It may have been cut short.', canRetry: false },
   missing: { title: 'We can’t find this order.', text: 'Your checkout may not have finished.', canRetry: false },
   unpaid: { title: 'Not paid yet.', text: 'Just paid? Check again. If not, return to checkout.', canRetry: true },
+  expired: { title: 'This checkout expired.', text: 'No charge was made. Return to checkout.', canRetry: false },
   processing: { title: 'Still confirming.', text: 'This is taking longer than usual.', canRetry: true },
   unreachable: { title: 'We couldn’t check your order.', text: 'Try again in a moment.', canRetry: true },
 };
@@ -163,6 +164,10 @@ function Receipt({ sessionId }: { sessionId: string }) {
         if (signal.aborted) return;
 
         if (res.status === 202 && (data?.status === 'unpaid' || data?.status === 'processing')) {
+          if (data.session_status === 'expired') {
+            setStripeState({ kind: 'error', problem: 'expired' });
+            return;
+          }
           if (attempt < MAX_STRIPE_POLL_ATTEMPTS) {
             nextCheck = window.setTimeout(() => {
               setStripeState({ kind: 'loading', attempt: attempt + 1 });

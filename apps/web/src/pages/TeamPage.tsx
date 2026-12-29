@@ -433,7 +433,7 @@ export function TeamPage() {
       if (epoch !== scopeEpoch.current) return;
       reportReqRef.current += 1;
       acceptReport(report);
-      setToast({ tone: 'ok', text: `Simulated +500 visitors (${fmtInt(report.kpis.total_visits)} total). Smart pricing updated.` });
+      setToast({ tone: 'ok', text: `Simulation updated: ${fmtInt(report.kpis.total_visits)} visitors.` });
     } catch (err) {
       if (epoch !== scopeEpoch.current) return;
       const full = err instanceof ApiError && err.status === 400;
@@ -503,12 +503,13 @@ export function TeamPage() {
         sent?: number;
         preview?: number;
         failed?: number;
-        skipped_already_queued?: number;
+        status?: 'sent' | 'preview' | 'skipped' | 'failed';
+        reason?: string | null;
       };
       if (epoch !== scopeEpoch.current) return;
-      const sent = (data.sent ?? 0) > 0;
-      const previewed = !sent && (data.preview ?? 0) > 0;
-      const failed = !sent && !previewed && (data.failed ?? 0) > 0;
+      const sent = data.status === 'sent';
+      const previewed = data.status === 'preview';
+      const failed = data.status === 'failed';
       // Only a reminder that went out, or was previewed, is remembered. For the rest the reloaded record decides.
       if (sent || previewed) setSentOverrides((prev) => ({ ...prev, [email]: sent ? 'sent' : 'preview' }));
       setToast(failed ? { tone: 'error', text: 'Reminder failed.' } : {
@@ -517,9 +518,11 @@ export function TeamPage() {
           ? 'Reminder sent.'
           : previewed
             ? 'Reminder previewed, not sent.'
-            : (data.skipped_already_queued ?? 0) > 0
-              ? 'No new reminder sent. One is already on file.'
-              : 'Not sent. They already bought or opted out.',
+            : data.reason === 'too_many_failures'
+              ? 'Not sent. Earlier tries failed.'
+              : data.reason === 'not_eligible'
+                ? 'Not sent. They already bought or opted out.'
+                : 'No new reminder sent. One is already on file.',
       });
       if (selectedEmail === email) setXrayRetryNonce((n) => n + 1);
     } catch (err) {
