@@ -2693,6 +2693,31 @@ mod tests {
     }
 
     #[test]
+    fn a_tiny_extreme_group_never_wins_a_finding() {
+        let mut w = World::default();
+        // 100 on one branch: 10 leave at the last question. 19 on another: all leave at Q2.
+        for i in 0..119 {
+            let id = format!("a{i:03}");
+            let (source, answers): (_, &[usize]) = match i {
+                0..=9 => ("google", &FULL[..6]),
+                10..=99 => ("google", &FULL),
+                _ => ("tiktok", &[1]),
+            };
+            w.attempt(&id, &id, source, NOW - DAY, 1_000, answers);
+        }
+        let r = w.report();
+        let tiny = r.question_value.iter().find(|q| q.left_here.count == 19);
+        assert!(tiny.is_some_and(|q| q.left_here.rate.is_none()));
+        let leak = &r.findings[0];
+        assert!(leak.status.is_ready() && leak.detected);
+        assert_eq!((leak.n, leak.value), (100, Some(0.1)));
+        for f in &r.findings {
+            assert_ne!(f.subject_key.as_deref(), Some("tiktok"));
+            assert!(!f.detected || f.n >= MIN_GROUP, "{f:?}");
+        }
+    }
+
+    #[test]
     fn slow_answers_that_go_with_buying_are_flagged() {
         let mut w = cohort(200, &|_| FULL.to_vec(), &|i| {
             i % 10 < if i % 2 == 0 { 8 } else { 2 }

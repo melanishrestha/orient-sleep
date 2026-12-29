@@ -237,6 +237,7 @@ export function OfferPage() {
         code: queryCode,
         resume: true,
       }),
+      signal: AbortSignal.timeout(15_000),
     })
       .then(async (res) => {
         if (!res.ok) throw new Error();

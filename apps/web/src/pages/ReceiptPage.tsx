@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { session } from '../api/session';
+import { session, settleOffer } from '../api/session';
 import { trackOnboardingEvent } from '../api/track';
 import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
@@ -99,29 +99,6 @@ function initialReceiptState(sessionId: string): StripeFetchState {
   return sessionId ? { kind: 'loading', attempt: 1 } : { kind: 'idle' };
 }
 
-function markStoredOfferRedeemed(redeemedCode: string): void {
-  try {
-    const raw = session.getItem(STORAGE_KEYS.offer);
-    if (!raw) return;
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-    const record = parsed as Record<string, unknown>;
-    const storedCode =
-      typeof record['code'] === 'string'
-        ? record['code'].trim().toUpperCase()
-        : '';
-    const targetCode = redeemedCode.trim().toUpperCase();
-    if (storedCode && storedCode === targetCode) {
-      session.setItem(
-        STORAGE_KEYS.offer,
-        JSON.stringify({ ...record, redeemed: true })
-      );
-    }
-  } catch {
-    // ignore storage or JSON parse errors
-  }
-}
-
 export function ReceiptPage() {
   const [searchParams] = useSearchParams();
   const sessionId = searchParams.get('session_id')?.trim() || '';
@@ -180,6 +157,8 @@ function Receipt({ sessionId }: { sessionId: string }) {
         }
 
         const receipt = data?.receipt;
+        // A code paid for in another checkout comes back with that order's receipt
+        if (res.ok && data?.status === 'paid' && isReceipt(receipt)) settleOffer(receipt.code, 'used');
         if (
           res.ok &&
           data?.ok &&
@@ -189,7 +168,6 @@ function Receipt({ sessionId }: { sessionId: string }) {
         ) {
           session.setItem(STORAGE_KEYS.receipt, JSON.stringify(receipt));
           if (receipt.email) session.setItem(STORAGE_KEYS.email, receipt.email);
-          markStoredOfferRedeemed(receipt.code);
           setStripeState({ kind: 'resolved', receipt });
           return;
         }

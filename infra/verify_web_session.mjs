@@ -1,6 +1,6 @@
 // Checks the browser session rules without a browser: storage falls back to memory under Node.
 import { build } from "../apps/web/node_modules/esbuild/lib/main.js";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
@@ -17,7 +17,7 @@ try {
     bundle: true,
     logLevel: "silent",
   });
-  const { session, adoptAttempt } = await import(pathToFileURL(file).href);
+  const { session, adoptAttempt, settleOffer } = await import(pathToFileURL(file).href);
   const RESULT = ["orient_sleep_brief", "orient_sleep_answers", "orient_sleep_branch_key", "orient_sleep_step"];
   const seed = (attempt) => {
     session.setItem("orient_sleep_attempt_id", attempt);
@@ -42,7 +42,28 @@ try {
   assert.equal(session.getItem("orient_sleep_attempt_id"), "attempt-a");
   assert.equal(session.getItem("orient_sleep_brief"), "orient_sleep_brief:attempt-a");
 
-  console.log("ALL 3 WEB SESSION CHECKS PASSED");
+  // A used code is marked and an unknown one dropped; another code's offer is untouched.
+  const offer = { code: "ORIENT-AAAAAA", discount_cents: 600, redeemed: false };
+  const saved = () => JSON.parse(session.getItem("orient_sleep_offer"));
+  session.setItem("orient_sleep_offer", JSON.stringify(offer));
+  settleOffer("ORIENT-BBBBBB", "used");
+  settleOffer("ORIENT-BBBBBB", "unknown");
+  assert.deepEqual(saved(), offer);
+  settleOffer(" orient-aaaaaa ", "used");
+  assert.deepEqual(saved(), { ...offer, redeemed: true });
+  settleOffer("ORIENT-AAAAAA", "unknown");
+  assert.equal(saved(), null);
+  session.setItem("orient_sleep_offer", "not json");
+  settleOffer("ORIENT-AAAAAA", "used");
+
+  // Every request on the offer, checkout and receipt pages can be aborted, so none can hang forever.
+  for (const page of ["OfferPage", "CheckoutPage", "ReceiptPage"]) {
+    const calls = readFileSync(join(repo, `apps/web/src/pages/${page}.tsx`), "utf8").split(/\bfetch\(/).slice(1);
+    assert.ok(calls.length > 0, page);
+    for (const call of calls) assert.match(call.slice(0, call.indexOf(";")), /\bsignal\b/, `${page} has a fetch without a signal`);
+  }
+
+  console.log("ALL 5 WEB SESSION CHECKS PASSED");
 } finally {
   rmSync(out, { recursive: true, force: true });
 }
