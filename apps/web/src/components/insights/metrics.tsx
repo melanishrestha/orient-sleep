@@ -47,6 +47,8 @@ interface PlotSpec {
   legend?: Legend;
   /** Fixed axis top, such as 100 for a share of everyone. */
   max?: number;
+  /** Axis bottom for lines that all sit far above zero. Needs `max`. */
+  min?: number;
   mark?: { index: number; text: string };
   tickGap?: number;
   series: ChartSeries[];

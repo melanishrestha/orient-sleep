@@ -23,10 +23,12 @@ import {
   IconShield,
   IconSliders,
   IconSpark,
+  IconSteps,
   IconUsers,
 } from '../components/TeamIcons';
 import { AcquisitionTab } from './team/AcquisitionTab';
 import { MethodTab } from './team/MethodTab';
+import { OnboardingTab } from './team/OnboardingTab';
 import { OverviewTab } from './team/OverviewTab';
 import { PeopleStudio } from './team/PeopleStudio';
 import { Details } from './team/Plain';
@@ -52,6 +54,7 @@ const NAV_ITEMS: Array<{
   { id: 'overview', title: 'Insights', subtitle: 'Signals & profit lift', group: 'Analyze', icon: IconSpark },
   { id: 'pricing', title: 'Pricing', subtitle: 'Smart discounts', group: 'Analyze', icon: IconSliders },
   { id: 'acquisition', title: 'Funnel & Ads', subtitle: 'Where people drop and which ads pay', group: 'Analyze', icon: IconFunnel },
+  { id: 'onboarding', title: 'Onboarding', subtitle: 'Where the quiz wins and loses people', group: 'Analyze', icon: IconSteps },
   { id: 'people', title: 'People & X-Ray', subtitle: 'Hot leads & timelines', group: 'Operate', icon: IconUsers },
   { id: 'method', title: 'Method & Health', subtitle: 'Can we trust this?', group: 'Operate', icon: IconShield },
 ];
@@ -88,7 +91,7 @@ export function TeamPage() {
   const tabParam = searchParams.get('tab');
   const scopeParam = searchParams.get('scope');
   const validTab = (v: string | null): v is TeamTab =>
-    v === 'overview' || v === 'pricing' || v === 'acquisition' || v === 'people' || v === 'method';
+    v === 'overview' || v === 'pricing' || v === 'acquisition' || v === 'onboarding' || v === 'people' || v === 'method';
 
   const scope: Scope =
     scopeParam === 'real' ? 'real' : scopeParam === 'synthetic' ? 'synthetic' : linkedEmail ? 'real' : 'synthetic';
@@ -755,6 +758,9 @@ export function TeamPage() {
 
           case 'acquisition':
             return <AcquisitionTab rep={rep} adSort={adSort} setAdSort={setAdSort} />;
+
+          case 'onboarding':
+            return <OnboardingTab rep={rep} />;
 
           case 'people':
             return (

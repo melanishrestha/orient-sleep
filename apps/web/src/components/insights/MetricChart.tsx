@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from 'react';
 import { fmtPeople } from '../../pages/team/shared';
-import { buildAxis, clamp, formatAxisTick, monotoneSpline, roundedBarPath } from './chartMath';
+import { buildAxis, buildWindow, clamp, formatAxisTick, monotoneSpline, roundedBarPath } from './chartMath';
 import type { ChartSpec, Metric } from './metrics';
 import { RankedBars } from './RankedBars';
 
@@ -121,7 +121,9 @@ function Plot({ chart, active, onActive, picked, onPick }: {
   };
 
   const height = width < 520 ? 210 : 250;
-  const axis = buildAxis(series.flatMap((s) => [...s.values, ...(s.range?.flat() ?? [])]), unit, chart.max);
+  const axis = !bars && chart.min !== undefined && chart.max !== undefined
+    ? buildWindow(chart.min, chart.max)
+    : buildAxis(series.flatMap((s) => [...s.values, ...(s.range?.flat() ?? [])]), unit, chart.max);
   const tickLabels = axis.ticks.map((t) => formatAxisTick(t, unit, axis.step));
   const below = axis.ticks[0]! < 0;
   const top = bars ? 24 : 14;
@@ -139,7 +141,7 @@ function Plot({ chart, active, onActive, picked, onPick }: {
   const plotH = bottom - top;
   const y = (v: number) => axis.yAt(v, top, plotH);
   const crisp = (v: number) => Math.round(v - 0.5) + 0.5;
-  const baseline = y(0);
+  const baseline = Math.min(bottom, y(0));
 
   // Real day spacing on lines, equal slots on bars.
   const from = points[0]!.pos ?? 0;

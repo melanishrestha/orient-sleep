@@ -41,6 +41,14 @@ export function IconFunnel(props: IconProps) {
   );
 }
 
+export function IconSteps(props: IconProps) {
+  return (
+    <svg {...base} {...props}>
+      <path d="M2 3.5h3.5v3h3.5v3h3.5v3H14" />
+    </svg>
+  );
+}
+
 export function IconUsers(props: IconProps) {
   return (
     <svg {...base} {...props}>
