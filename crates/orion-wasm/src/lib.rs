@@ -443,6 +443,8 @@ struct BuildRealReportInput {
 
 #[derive(Deserialize)]
 struct RawRealOffer {
+    #[serde(default)]
+    is_synthetic: bool,
     offer_id: String,
     attempt_id: String,
     visit_id: String,
@@ -468,6 +470,14 @@ fn op_build_real_report(payload: Value) -> String {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid build_real_report payload: {e}")),
     };
+    if input.visits.iter().any(|v| v.is_synthetic)
+        || input.exposures.iter().any(|e| e.is_synthetic)
+        || input.offers.iter().any(|o| o.is_synthetic)
+        || input.orders.iter().any(|o| o.is_synthetic)
+        || input.events.iter().any(|e| e.is_synthetic)
+    {
+        return err_json(400, "Synthetic records in real report input.");
+    }
     let offers: Vec<RecordOffer> = input
         .offers
         .into_iter()
@@ -513,6 +523,7 @@ fn op_build_real_report(payload: Value) -> String {
         exposures: &input.exposures,
         offers: &offers,
         orders: &input.orders,
+        events: &input.events,
         answer_changes: &input.onboarding.answer_changes,
         checkout_starts: &input.onboarding.checkout_starts,
         repeat_attempt_ids: &input.onboarding.repeat_attempt_ids,
@@ -715,6 +726,7 @@ fn op_synthetic_report(payload: Value) -> String {
             exposures: &ds.exposures,
             offers: &ds.offers,
             orders: &ds.orders,
+            events: &ds.events,
             answer_changes: &simulate_answer_changes(&ds.exposures),
             checkout_starts: &checkout_starts,
             repeat_attempt_ids: &[],
@@ -1560,6 +1572,46 @@ mod tests {
         assert_eq!(expected_ratios.len(), 2);
         assert!((expected_ratios[0].as_f64().unwrap() - RANDOM_HOLDOUT_PROB).abs() < 1e-12);
         assert!((expected_ratios[1].as_f64().unwrap() - (1.0 - RANDOM_HOLDOUT_PROB)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn arrival_cells_gate_rates_and_intervals_in_json_and_reject_mixed_input() {
+        let mut payload = json!({
+            "now_ms": 1790000000000_i64, "visits": [], "offers": [], "orders": [], "events": [],
+            "policy_history": [], "onboarding": {"answer_changes": [], "checkout_starts": [],
+                "repeat_attempt_ids": [], "landing": null},
+            "exposures": (0..20).map(|i| json!({
+                "attempt_id": i.to_string(), "visit_id": i.to_string(), "visitor_id": i.to_string(),
+                "step_index": 0, "question_key": "q1_disruption", "branch_key": "core",
+                "shown_at": 1789900000000_i64, "is_synthetic": false
+            })).collect::<Vec<_>>()
+        });
+        let report = |p: &Value| -> Value {
+            serde_json::from_str(&op_build_real_report(p.clone())).unwrap()
+        };
+        let cell = |p: &Value| -> Value {
+            let r = report(p);
+            let a = &r["data"]["onboarding"]["arrivals"];
+            assert_eq!(a["timezone_label"], "PT");
+            a["cells"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["starts"] != 0)
+                .unwrap()
+                .clone()
+        };
+        let ready = cell(&payload);
+        assert_eq!(ready["finish_rate"], 0.0);
+        assert_eq!(ready["ci_high"], 0.161125);
+        payload["exposures"][19]["is_synthetic"] = json!(true);
+        assert_eq!(report(&payload)["ok"], false);
+        payload["exposures"].as_array_mut().unwrap().pop();
+        let pending = cell(&payload);
+        assert_eq!(pending["n"], 19);
+        for field in ["finish_rate", "ci_low", "ci_high"] {
+            assert_eq!(pending.get(field), Some(&Value::Null));
+        }
     }
 
     #[test]

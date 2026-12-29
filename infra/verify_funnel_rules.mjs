@@ -113,6 +113,7 @@ try {
 
   // Reports count people, not attempts.
   const start = await report();
+  await post("/api/landing", { utm_source: "Direct" });
   const first = await quiz();
   await claim(first, "counted@example.invalid");
   await claim(await quiz(), "counted@example.invalid"); // new tab
@@ -125,6 +126,14 @@ try {
     ["visits", "quiz_started", "quiz_completed", "offer_claimed"].map((key) => stage(counted, key)), [3, 3, 2, 1]);
   assert.equal(counted.ad_attribution.reduce((n, ad) => n + ad.visits, 0), 3);
   assert.equal(counted.kpis.total_visits, 3);
+  const onb = counted.onboarding;
+  assert.equal(onb.basis.attempts, 4);
+  assert.equal(onb.basis.extra_attempts_excluded, 2);
+  assert.equal(onb.basis.people, 2);
+  assert.equal(onb.basis.claimed, 1);
+  assert.equal(onb.landing.views, 1);
+  assert.equal(onb.landing.started.rate, null);
+  assert.equal(onb.channels[0].steps[0].left.n, 0, "a fresh view cannot be a loss");
   pass("a retake by the same person adds no visit or completion");
 
   // A shared tab keeps two people apart.
@@ -139,7 +148,19 @@ try {
   assert.ok((await xray("second@example.invalid")).events.some((e) => e.event_type === share.event_type));
   await post("/api/event", { ...share, attempt_id: alex.attempt_id });
   assert.ok((await xray("first@example.invalid")).events.some((e) => e.event_type === share.event_type));
+  const shared = await report();
+  assert.equal(shared.onboarding.basis.claimed, 3);
+  assert.equal(shared.onboarding.basis.claimed, stage(shared, "offer_claimed"));
   pass("two people in one tab never share a timeline");
+
+  const switched = await quiz();
+  await post("/api/quiz/answer", { attempt_id: switched.attempt_id, step_index: 0, answer_index: 1 });
+  const pending = await report();
+  assert.equal(pending.onboarding.basis.finished, shared.onboarding.basis.finished);
+  assert.equal(stage(pending, "quiz_completed"), stage(shared, "quiz_completed"));
+  await post("/api/quiz/answer", { attempt_id: switched.attempt_id, step_index: 1, answer_index: 0 });
+  assert.equal((await report()).onboarding.basis.finished, shared.onboarding.basis.finished + 1);
+  pass("a replacement branch must be answered before the quiz counts as finished");
 
   // A retake returns the code and nothing private.
   const retake = await claim(await quiz(), "first@example.invalid");

@@ -1,12 +1,11 @@
 //! Onboarding analysis: what happens between an ad click and a paid test, person by person.
 //!
-//! The unit is one journey per person: a visitor with several attempts counts once (the attempt
-//! that claimed the offer, else the one that got furthest, else the earliest), and a later retake by
-//! somebody who already holds an offer is left out. Every number is null until its group is large
-//! enough, and every comparison is an association, never a cause.
+//! Each distinct offer holder counts once, including people sharing a browser. For anonymous
+//! visitors, keep the furthest attempt, then the earliest. Exclude later retakes. Rates stay null
+//! until their group is large enough. Comparisons measure associations.
 
 use crate::analysis::{
-    RecordExposure, RecordOffer, RecordOrder, RecordVisit, DROP_IDLE_MS, SEVEN_DAYS_MS,
+    RecordEvent, RecordExposure, RecordOffer, RecordOrder, RecordVisit, DROP_IDLE_MS, SEVEN_DAYS_MS,
 };
 use crate::{benjamini_hochberg, erfc_approx, wilson_95};
 use causal_engine::{binary_entropy_bits, stable_order, stable_sort};
@@ -21,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 /// Smallest group for any rate, spread or comparison (same 20 as the price-split checks).
 pub const MIN_GROUP: usize = 20;
 /// Smallest number of settled starts behind the finish rate of one hour-and-day cell.
-pub const MIN_CELL: usize = 10;
+pub const MIN_CELL: usize = MIN_GROUP;
 /// Smallest number of people behind any drawn path, so no path describes a person.
 pub const MIN_PATH: usize = 5;
 /// Starts needed to test whether arrivals follow the clock (five expected per hour).
@@ -58,11 +57,15 @@ pub struct CheckoutStart {
 pub struct LandingCount {
     pub source: String,
     pub views: usize,
+    #[serde(default)]
+    pub settled_views: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LandingViews {
     pub recorded_since: i64,
+    #[serde(default)]
+    pub settled_before: i64,
     pub by_source: Vec<LandingCount>,
 }
 
@@ -82,6 +85,7 @@ pub struct OnboardingInput<'a> {
     pub exposures: &'a [RecordExposure],
     pub offers: &'a [RecordOffer],
     pub orders: &'a [RecordOrder],
+    pub events: &'a [RecordEvent],
     pub answer_changes: &'a [AnswerChange],
     pub checkout_starts: &'a [CheckoutStart],
     pub repeat_attempt_ids: &'a [String],
@@ -354,6 +358,8 @@ pub struct PathRow {
     pub node_ids: Vec<String>,
     pub count: usize,
     pub share: f64,
+    pub ci_low: f64,
+    pub ci_high: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -422,6 +428,8 @@ pub struct ArrivalCell {
     pub starts: usize,
     pub n: usize,
     pub finish_rate: Option<f64>,
+    pub ci_low: Option<f64>,
+    pub ci_high: Option<f64>,
     pub status: Status,
 }
 
@@ -458,27 +466,26 @@ fn order(n: usize, cmp: &dyn Fn(usize, usize) -> Ordering) -> Vec<usize> {
     stable_order(n, cmp)
 }
 
-/// Linear-interpolated percentile of sorted values.
-fn percentile(sorted: &[i64], p: f64) -> Option<i64> {
-    let last = sorted.len().checked_sub(1)?;
-    let pos = p.clamp(0.0, 1.0) * last as f64;
-    let lo = *sorted.get(pos.floor() as usize)?;
-    let hi = *sorted.get(pos.ceil() as usize)?;
-    Some(lo.saturating_add((hi.saturating_sub(lo) as f64 * pos.fract()).round() as i64))
+/// Interpolate on (n - 1) and round half milliseconds up, including at p90.
+fn percentile(sorted: &[i64], percent: usize) -> Option<i64> {
+    let pos = sorted.len().checked_sub(1)? * percent.min(100);
+    let lo = i128::from(*sorted.get(pos / 100)?);
+    let hi = i128::from(*sorted.get(pos.div_ceil(100))?);
+    Some((lo + ((hi - lo) * (pos % 100) as i128 + 50) / 100) as i64)
 }
 
 fn spread(mut values: Vec<i64>) -> Spread {
     stable_sort(&mut values, &|a, b| a.cmp(b));
     let n = values.len();
     let status = Status::from_n(n, MIN_GROUP);
-    let pick = |p: f64| percentile(&values, p).filter(|_| status.is_ready());
+    let pick = |p| percentile(&values, p).filter(|_| status.is_ready());
     Spread {
         n,
         status,
-        p25_ms: pick(0.25),
-        median_ms: pick(0.5),
-        p75_ms: pick(0.75),
-        p90_ms: pick(0.9),
+        p25_ms: pick(25),
+        median_ms: pick(50),
+        p75_ms: pick(75),
+        p90_ms: pick(90),
     }
 }
 
@@ -799,6 +806,23 @@ fn build_journeys<'a>(
             .iter()
             .map(|c| (c.offer_id.as_str(), c.started_at)),
     );
+    // Reading the result still counts as activity before an offer is claimed.
+    let mut activity = HashMap::new();
+    for e in input.events {
+        if matches!(
+            e.event_type.as_str(),
+            "result_viewed"
+                | "result_heatmap_tapped"
+                | "result_details_toggled"
+                | "preview_pattern_tapped"
+                | "partner_link_shared"
+        ) {
+            if let Some(id) = e.visit_id.as_deref() {
+                let last = activity.entry(id).or_insert(e.occurred_at);
+                *last = (*last).max(e.occurred_at);
+            }
+        }
+    }
     let repeats: HashSet<&str> = input
         .repeat_attempt_ids
         .iter()
@@ -825,7 +849,10 @@ fn build_journeys<'a>(
                         visitor_id: &e.visitor_id,
                         channel: channels.id(visit.and_then(|v| v.utm_source.as_deref())),
                         started_at: e.shown_at,
-                        last_activity: e.shown_at,
+                        last_activity: activity
+                            .get(e.visit_id.as_str())
+                            .copied()
+                            .unwrap_or(e.shown_at),
                         steps: [StepSeen::default(); TOTAL_QUIZ_STEPS],
                         reached: 0,
                         finished_at: None,
@@ -888,14 +915,20 @@ fn build_journeys<'a>(
             .and_then(|&i| input.offers.get(i))
         {
             j.offer = Some(o);
-            j.checkout_at = checkouts.get(o.offer_id.as_str()).copied();
-            j.ordered_at = ordered.get(o.offer_id.as_str()).copied();
+            j.ordered_at = ordered
+                .get(o.offer_id.as_str())
+                .copied()
+                .filter(|&ts| ts >= o.offered_at);
+            j.checkout_at = checkouts.get(o.offer_id.as_str()).copied().filter(|&ts| {
+                ts >= o.offered_at
+                    && ts.saturating_sub(o.offered_at) <= SEVEN_DAYS_MS
+                    && j.ordered_at.is_none_or(|paid| ts <= paid)
+            });
             j.mature = input.now_ms.saturating_sub(o.offered_at) >= SEVEN_DAYS_MS;
         }
     }
 
-    // One journey per person: strongest first, then the first of each visitor is kept. The sort
-    // also makes the report independent of input order.
+    // Rank claims first so an anonymous restart cannot displace a known person.
     let ranked = order(all.len(), &|a, b| {
         let (a, b) = (&all[a], &all[b]);
         (b.offer.is_some(), b.finished(), b.reached)
@@ -904,6 +937,7 @@ fn build_journeys<'a>(
             .then_with(|| a.attempt_id.cmp(b.attempt_id))
     });
     let mut seen: HashSet<&str> = HashSet::with_capacity(all.len());
+    let mut holders = HashSet::new();
     let mut keep = vec![false; all.len()];
     for i in ranked {
         let j = &all[i];
@@ -912,9 +946,21 @@ fn build_journeys<'a>(
         } else {
             j.visitor_id
         };
-        keep[i] = (j.offer.is_some() || !repeats.contains(j.attempt_id)) && seen.insert(person);
+        keep[i] = if let Some(o) = j.offer {
+            // Claims establish identity even when two people used one browser.
+            seen.insert(person);
+            holders.insert(o.person_id.as_str())
+        } else {
+            !repeats.contains(j.attempt_id) && seen.insert(person)
+        };
     }
-    let attempts = all.len();
+    // D1 already omits stitched repeats from both visits and exposures. Include
+    // them once in the audit count without subtracting them from people again.
+    let attempts = all.len()
+        + repeats
+            .iter()
+            .filter(|id| !index.contains_key(**id))
+            .count();
     let mut kept = keep.into_iter();
     all.retain(|_| kept.next().unwrap_or(false));
     (all, attempts)
@@ -1107,9 +1153,11 @@ fn compute_pace(journeys: &[Journey<'_>]) -> Pace {
     let n = sorted.len();
     let min_n = 3 * MIN_GROUP;
     let status = Status::from_n(n, min_n);
-    let cuts = percentile(&sorted, 1.0 / 3.0)
-        .zip(percentile(&sorted, 2.0 / 3.0))
-        .filter(|_| status.is_ready());
+    // Use the observations below each cut. Rounding an interpolated cut up to
+    // the next millisecond can move a distinct observation into the wrong third.
+    let cuts = status
+        .is_ready()
+        .then(|| (sorted[(n - 1) / 3], sorted[2 * (n - 1) / 3]));
     // Equal times always share a group.
     let group_of = |ms: i64| cuts.map(|(a, b)| usize::from(ms > a) + usize::from(ms > b));
 
@@ -1274,17 +1322,22 @@ fn compute_question_value(
         rows[i].signal_proven = q <= FDR_LIMIT && rows[i].signal_bits.is_some_and(|b| b > 0.0);
     }
 
-    let ranked = order(ready.len(), &|a, b| {
-        let v = |i: usize| rows[ready[i]].bits_per_minute.unwrap_or(0.0);
+    let mut ranked: Vec<usize> = ready
+        .iter()
+        .copied()
+        .filter(|&i| rows[i].bits_per_minute.is_some())
+        .collect();
+    stable_sort(&mut ranked, &|&a, &b| {
+        let v = |i: usize| rows[i].bits_per_minute.unwrap_or(0.0);
         v(b).total_cmp(&v(a))
     });
     for (rank, i) in ranked.into_iter().enumerate() {
-        rows[ready[i]].rank = Some(rank + 1);
+        rows[i].rank = Some(rank + 1);
     }
 
     let mut times: Vec<i64> = rows.iter().filter_map(|r| r.median_ms).collect();
     stable_sort(&mut times, &|a, b| a.cmp(b));
-    let typical_ms = percentile(&times, 0.5).unwrap_or(0) as f64;
+    let typical_ms = percentile(&times, 50).unwrap_or(0) as f64;
     let leaves: Vec<f64> = rows.iter().filter_map(|r| r.left_here.rate).collect();
     let typical_leave = order(leaves.len(), &|a, b| leaves[a].total_cmp(&leaves[b]))
         .get(leaves.len() / 2)
@@ -1508,53 +1561,75 @@ fn compute_paths(journeys: &[Journey<'_>], questions: &[QuizQuestion]) -> PathMa
         top_paths: top
             .into_iter()
             .take(10)
-            .map(|i| PathRow {
-                node_ids: path_nodes(paths[i].0).into_iter().skip(1).map(id).collect(),
-                count: paths[i].1,
-                share: tidy(paths[i].1 as f64 / n.max(1) as f64),
+            .filter_map(|i| {
+                let (path, count) = paths[i];
+                let interval = wilson_95(count, n)?;
+                Some(PathRow {
+                    node_ids: path_nodes(path).into_iter().skip(1).map(id).collect(),
+                    count,
+                    share: tidy(interval.rate),
+                    ci_low: tidy(interval.low),
+                    ci_high: tidy(interval.high),
+                })
             })
             .collect(),
     }
 }
 
-/// Per channel: people who started, out of landing views. `None` while nothing is counted.
+/// Starts per recorded view overall, plus channel tallies old enough to count a loss.
 fn landing_tallies(
     input: &OnboardingInput<'_>,
     journeys: &[Journey<'_>],
     channels: &mut Channels,
-) -> Option<Vec<Tally>> {
-    let mut views: Vec<(usize, usize)> = Vec::new();
-    let mut since = i64::MIN;
-    match input.landing {
+) -> Option<(Tally, Vec<Tally>)> {
+    let mut settled = vec![(0, 0); channels.names.len()];
+    let total = match input.landing {
         LandingSource::Visits => {
-            let mut seen: HashSet<&str> = HashSet::with_capacity(input.visits.len());
+            let started: HashSet<&str> = journeys.iter().map(|j| j.visitor_id).collect();
+            let mut seen = HashSet::new();
             for v in input.visits {
-                if seen.insert(v.visitor_id.as_str()) {
-                    views.push((channels.id(v.utm_source.as_deref()), 1));
+                if !seen.insert(v.visitor_id.as_str()) {
+                    continue;
+                }
+                let channel = channels.id(v.utm_source.as_deref());
+                settled.resize(channels.names.len(), (0, 0));
+                let hit = started.contains(v.visitor_id.as_str());
+                if hit || input.now_ms.saturating_sub(v.started_at) > DROP_IDLE_MS {
+                    add(&mut settled[channel], hit);
                 }
             }
+            (started.len(), seen.len())
         }
         LandingSource::Counter(counter) => {
             let counter = counter?;
-            since = counter.recorded_since;
+            let mut views = 0;
             for c in &counter.by_source {
-                views.push((channels.id(Some(&c.source)), c.views));
+                let channel = channels.id(Some(&c.source));
+                settled.resize(channels.names.len(), (0, 0));
+                settled[channel].1 += c.settled_views;
+                views += c.views;
             }
+            let mut starts = 0;
+            for j in journeys
+                .iter()
+                .filter(|j| j.started_at >= counter.recorded_since)
+            {
+                starts += 1;
+                if j.started_at < counter.settled_before {
+                    settled[j.channel].0 += 1;
+                }
+            }
+            (starts, views)
+        }
+    };
+    // Direct links and blocked counters can leave more starts than views.
+    // An inconsistent denominator cannot support a rate or an inferred loss.
+    for t in &mut settled {
+        if t.0 > t.1 {
+            *t = (0, 0);
         }
     }
-    let mut out: Vec<Tally> = vec![(0, 0); channels.names.len()];
-    for (channel, n) in views {
-        out[channel].1 += n;
-    }
-    for j in journeys.iter().filter(|j| j.started_at >= since) {
-        out[j.channel].0 += 1;
-    }
-    // Somebody can start without a counted view (a direct link, a blocked request). They still
-    // arrived, so arrivals are never fewer than starts and the rate never exceeds one.
-    for t in &mut out {
-        t.1 = t.1.max(t.0);
-    }
-    Some(out)
+    Some((total, settled))
 }
 
 fn compute_channels(
@@ -1727,13 +1802,8 @@ fn gap_row(
 
 fn compute_gaps(journeys: &[Journey<'_>]) -> Vec<GapRow> {
     let since = |from: Option<i64>, to: Option<i64>| Some(to?.saturating_sub(from?));
-    let within_week = |j: &Journey<'_>, ts: Option<i64>| {
-        j.offer
-            .zip(ts)
-            .is_some_and(|(o, ts)| ts.saturating_sub(o.offered_at) <= SEVEN_DAYS_MS)
-    };
     // Paying proves checkout was opened, even if the opening itself was not logged.
-    let checked_out = |j: &Journey<'_>| within_week(j, j.checkout_at) || j.bought_7d();
+    let checked_out = |j: &Journey<'_>| j.checkout_at.is_some() || j.bought_7d();
     vec![
         gap_row(
             "quiz_to_claim",
@@ -1818,7 +1888,7 @@ fn compute_arrivals(journeys: &[Journey<'_>]) -> Arrivals {
         .map(|h| h.index);
     Arrivals {
         timezone: "America/Los_Angeles",
-        timezone_label: "PST",
+        timezone_label: "PT",
         n,
         min_n: MIN_ARRIVALS,
         status,
@@ -1834,16 +1904,16 @@ fn compute_arrivals(journeys: &[Journey<'_>]) -> Arrivals {
                 row.iter()
                     .enumerate()
                     .map(move |(hour, &(starts, (finished, settled)))| {
-                        let status = Status::from_n(settled, MIN_CELL);
+                        let done = share((finished, settled));
                         ArrivalCell {
                             day,
                             hour,
                             starts,
                             n: settled,
-                            finish_rate: status
-                                .is_ready()
-                                .then(|| tidy(finished as f64 / settled as f64)),
-                            status,
+                            finish_rate: done.rate,
+                            ci_low: done.ci_low,
+                            ci_high: done.ci_high,
+                            status: done.status,
                         }
                     })
             })
@@ -2056,16 +2126,10 @@ pub fn compute_onboarding(input: &OnboardingInput<'_>) -> OnboardingReport {
     adjust(family);
 
     let landing = landing_tallies(input, &journeys, &mut channels);
-    let landing_total = landing
-        .iter()
-        .flatten()
-        .fold((0_usize, 0_usize), |acc, t| (acc.0 + t.0, acc.1 + t.1));
-    let (recorded_since, views) = match input.landing {
-        LandingSource::Visits => (None, landing_total.1),
-        LandingSource::Counter(c) => (
-            c.map(|c| c.recorded_since),
-            c.map_or(0, |c| c.by_source.iter().map(|s| s.views).sum()),
-        ),
+    let (starts, views) = landing.as_ref().map_or((0, 0), |(total, _)| *total);
+    let recorded_since = match input.landing {
+        LandingSource::Visits => None,
+        LandingSource::Counter(c) => c.map(|c| c.recorded_since),
     };
     let question_value = compute_question_value(&journeys, &questions, &hesitation);
 
@@ -2092,7 +2156,11 @@ pub fn compute_onboarding(input: &OnboardingInput<'_>) -> OnboardingReport {
             recorded: landing.is_some(),
             recorded_since,
             views,
-            started: share(landing_total),
+            started: share(if starts <= views {
+                (starts, views)
+            } else {
+                (0, 0)
+            }),
         },
         survival: compute_survival(&journeys),
         hesitation,
@@ -2100,7 +2168,13 @@ pub fn compute_onboarding(input: &OnboardingInput<'_>) -> OnboardingReport {
         pace,
         question_value,
         paths: compute_paths(&journeys, &questions),
-        channels: compute_channels(&journeys, &channels, landing.as_deref()),
+        channels: compute_channels(
+            &journeys,
+            &channels,
+            landing
+                .as_ref()
+                .map(|(_, by_channel)| by_channel.as_slice()),
+        ),
         gaps: compute_gaps(&journeys),
         arrivals: compute_arrivals(&journeys),
     };
@@ -2123,6 +2197,7 @@ mod tests {
         exposures: Vec<RecordExposure>,
         offers: Vec<RecordOffer>,
         orders: Vec<RecordOrder>,
+        events: Vec<RecordEvent>,
         changes: Vec<AnswerChange>,
         checkouts: Vec<CheckoutStart>,
         repeats: Vec<String>,
@@ -2226,6 +2301,7 @@ mod tests {
                 exposures: &self.exposures,
                 offers: &self.offers,
                 orders: &self.orders,
+                events: &self.events,
                 answer_changes: &self.changes,
                 checkout_starts: &self.checkouts,
                 repeat_attempt_ids: &self.repeats,
@@ -2276,7 +2352,7 @@ mod tests {
         for q in &r.question_value {
             check_share(&q.left_here);
             assert_eq!(q.status.is_ready(), q.n >= q.min_n, "{q:?}");
-            assert_eq!(q.rank.is_some(), q.status.is_ready());
+            assert_eq!(q.rank.is_some(), q.bits_per_minute.is_some());
         }
         for c in &r.channels {
             assert_eq!(c.steps.len(), TOTAL_QUIZ_STEPS + 2);
@@ -2388,6 +2464,26 @@ mod tests {
     }
 
     #[test]
+    fn active_result_reader_has_not_left_the_claim_step() {
+        let mut w = World::default();
+        w.attempt("a", "v", "direct", NOW - HOUR_MS, 1_000, &FULL);
+        w.events.push(RecordEvent {
+            event_id: "tap".into(),
+            person_id: None,
+            visit_id: Some("a".into()),
+            offer_id: None,
+            event_type: "result_heatmap_tapped".into(),
+            occurred_at: NOW - MINUTE_MS,
+            is_synthetic: false,
+        });
+        let r = w.report();
+        assert_eq!((r.basis.finished, r.basis.in_progress), (1, 1));
+        assert_eq!((r.gaps[0].still_open, r.gaps[0].stalled), (1, 0));
+        assert_eq!(r.paths.n, 0);
+        assert_eq!(r.channels[0].steps[8].left.n, 0);
+    }
+
+    #[test]
     fn all_one_branch_leaves_the_others_empty() {
         let r = cohort(60, &|_| FULL.to_vec(), &|i| i % 3 == 0).report();
         assert_eq!(r.survival[1].starts, 60);
@@ -2420,6 +2516,63 @@ mod tests {
         let r = cohort(90, &|_| FULL.to_vec(), &|_| false).report();
         assert_eq!(r.pace.groups[0].people, 90);
         assert!(!r.pace.claim_slow_vs_fast.status.is_ready());
+    }
+
+    #[test]
+    fn pace_cuts_keep_distinct_milliseconds_in_equal_thirds() {
+        let mut w = cohort(60, &|_| FULL.to_vec(), &|_| true);
+        for (i, e) in w
+            .exposures
+            .iter_mut()
+            .filter(|e| e.step_index == LAST_STEP)
+            .enumerate()
+        {
+            e.answered_at = Some(e.shown_at + i as i64);
+        }
+        let pace = w.report().pace;
+        assert!(pace
+            .groups
+            .iter()
+            .all(|g| g.people == 20 && g.bought.rate == Some(1.0)));
+    }
+
+    #[test]
+    fn separate_holders_in_one_browser_and_prefiltered_repeats_count_once() {
+        let mut w = World::default();
+        for id in ["first", "second"] {
+            w.attempt(id, "shared", "direct", NOW - 10 * DAY, 1_000, &FULL);
+            w.offer(id, "bandit", NOW - 10 * DAY + 60_000, Some(1_000));
+        }
+        w.repeats = vec!["stitched".into(), "stitched".into(), "first".into()];
+        let r = w.report();
+        assert_eq!((r.basis.attempts, r.basis.extra_attempts_excluded), (3, 1));
+        assert_eq!(
+            (r.basis.people, r.basis.claimed, r.basis.bought_7d),
+            (2, 2, 2)
+        );
+    }
+
+    #[test]
+    fn checkout_must_follow_claim_and_precede_payment_in_the_first_week() {
+        let mut w = cohort(22, &|_| FULL.to_vec(), &|i| i == 0 || i == 2);
+        // A pre-claim order cannot invalidate a later legitimate checkout.
+        w.orders[1].ordered_at = w.offers[2].offered_at - 1;
+        for (i, o) in w.offers.iter().enumerate() {
+            w.checkouts.push(CheckoutStart {
+                offer_id: o.offer_id.clone(),
+                started_at: o.offered_at
+                    + match i {
+                        0 => HOUR_MS + 1,
+                        1 => -1,
+                        _ => SEVEN_DAYS_MS,
+                    },
+            });
+        }
+        let r = w.report();
+        // The payment proves a checkout, but its logged timestamp cannot measure either gap.
+        assert_eq!((r.gaps[1].moved_on.count, r.gaps[1].moved_on.n), (21, 22));
+        assert_eq!((r.gaps[1].time.n, r.gaps[1].buckets[6].count), (20, 20));
+        assert_eq!((r.gaps[2].moved_on.count, r.gaps[2].time.n), (1, 0));
     }
 
     #[test]
@@ -2601,6 +2754,32 @@ mod tests {
     }
 
     #[test]
+    fn purchases_and_maturity_include_exactly_seven_days() {
+        let mut w = cohort(60, &|_| FULL.to_vec(), &|_| true);
+        for (i, (o, paid)) in w.offers.iter_mut().zip(&mut w.orders).enumerate() {
+            o.offered_at = NOW - SEVEN_DAYS_MS
+                + match i {
+                    0..=17 => 0,
+                    18..=19 => -1,
+                    _ => 1,
+                };
+            paid.ordered_at = if i < 20 { NOW } else { o.offered_at + 1 };
+            w.checkouts.push(CheckoutStart {
+                offer_id: o.offer_id.clone(),
+                started_at: o.offered_at,
+            });
+        }
+        let r = w.report();
+        assert_eq!((r.basis.mature_offers, r.basis.bought_7d), (20, 18));
+        assert_eq!(r.gaps[2].moved_on.rate, Some(0.9));
+        assert_eq!(r.gaps[2].buckets[6].count, 18);
+        w.offers[0].offered_at += 1;
+        let r = w.report();
+        assert_eq!(r.basis.mature_offers, 19);
+        assert!(r.gaps[1..].iter().all(|g| g.moved_on.rate.is_none()));
+    }
+
+    #[test]
     fn gap_times_fall_in_the_right_bucket() {
         let mut w = cohort(24, &|_| FULL.to_vec(), &|i| i < 4);
         for i in 0..8_usize {
@@ -2625,7 +2804,7 @@ mod tests {
     }
 
     #[test]
-    fn landing_views_are_unknown_until_counted_and_never_below_starts() {
+    fn landing_rates_require_measured_views_and_only_settled_hours_can_lose_people() {
         let mut w = cohort(30, &|_| FULL.to_vec(), &|_| false);
         let r = w.report();
         assert!(!r.landing.recorded);
@@ -2634,33 +2813,36 @@ mod tests {
         // Counting began before the twentieth person started.
         w.landing = Some(LandingViews {
             recorded_since: NOW - 10 * DAY + 20 * MINUTE_MS,
+            settled_before: NOW - 10 * DAY + 25 * MINUTE_MS,
             by_source: vec![
                 LandingCount {
                     source: "google".to_string(),
                     views: 25,
+                    settled_views: 20,
                 },
                 LandingCount {
                     source: "tiktok".to_string(),
                     views: 15,
+                    settled_views: 0,
                 },
             ],
         });
         let r = w.report();
         assert_eq!(r.landing.views, 40);
         assert_eq!((r.landing.started.count, r.landing.started.n), (10, 40));
-        assert_eq!(
-            r.channels.len(),
-            2,
-            "a channel nobody started from is still shown"
-        );
+        let lost = &r.channels[0].steps[0].left;
+        assert_eq!((lost.count, lost.n), (15, 20));
+        assert_eq!(r.channels.len(), 1, "recent views cannot be losses");
 
         w.landing = Some(LandingViews {
             recorded_since: 0,
+            settled_before: NOW,
             by_source: Vec::new(),
         });
         let r = w.report();
-        assert_eq!((r.landing.views, r.landing.started.n), (0, 30));
-        assert_eq!(r.landing.started.rate, Some(1.0));
+        assert_eq!((r.landing.views, r.landing.started.n), (0, 0));
+        assert_eq!(r.landing.started.rate, None);
+        assert_eq!(r.channels[0].steps[0].left.rate, None);
     }
 
     #[test]
@@ -2759,9 +2941,13 @@ mod tests {
             assert!((chi_square_tail_small(x, df) - 0.05).abs() < 1e-3);
         }
         assert!((chi_square_tail_large(35.172, 23) - 0.05).abs() < 1e-3);
-        assert_eq!(percentile(&[], 0.5), None);
-        assert_eq!(percentile(&[7], 0.9), Some(7));
-        assert_eq!(percentile(&[0, 10], 0.25), Some(3));
+        assert_eq!(percentile(&[], 50), None);
+        assert_eq!(percentile(&[7], 90), Some(7));
+        assert_eq!(percentile(&[0, 10], 25), Some(3));
+        assert_eq!(
+            percentile(&(0..24).map(|i| i * 5).collect::<Vec<_>>(), 90),
+            Some(104)
+        );
         for x in [f64::NAN, f64::INFINITY, -0.0] {
             assert!(tidy(x) == 0.0 && tidy(x).is_sign_positive());
         }
@@ -2787,6 +2973,7 @@ mod tests {
             exposures: &d.exposures,
             offers: &d.offers,
             orders: &d.orders,
+            events: &d.events,
             answer_changes: &changes,
             checkout_starts: &[],
             repeat_attempt_ids: &[],

@@ -1956,9 +1956,10 @@ export async function recordLandingView(db: D1Database, source: string | null): 
       .prepare(
         `INSERT INTO v2_landing_views (hour_start, utm_source, views, first_seen_at)
          VALUES (?1, ?2, 1, ?3)
-         ON CONFLICT(hour_start, utm_source) DO UPDATE SET views = views + 1`
+         ON CONFLICT(hour_start, utm_source) DO UPDATE SET views = views + 1,
+           first_seen_at = MIN(first_seen_at, excluded.first_seen_at)`
       )
-      .bind(Math.floor(ts / HOUR_MS) * HOUR_MS, source?.toLowerCase() || "direct", ts)
+      .bind(Math.floor(ts / HOUR_MS) * HOUR_MS, source?.trim().toLowerCase() || "direct", ts)
       .run();
     return true;
   } catch {
@@ -1967,18 +1968,24 @@ export async function recordLandingView(db: D1Database, source: string | null): 
 }
 
 /** Real landing views per source, or null while nothing has been counted (or migration 0006 is missing). */
-async function loadLandingViews(db: D1Database) {
+async function loadLandingViews(db: D1Database, now: number) {
+  // Anonymous views cannot be paired with a quiz start. For channel losses
+  // compare only whole hours that ended at least 30 minutes ago.
+  const settledBefore = Math.floor((now - 30 * 60_000) / HOUR_MS) * HOUR_MS;
   try {
     const { results } = await db
       .prepare(
-        `SELECT utm_source AS source, SUM(views) AS views, MIN(first_seen_at) AS since
+        `SELECT utm_source AS source, SUM(views) AS views, MIN(first_seen_at) AS since,
+                SUM(CASE WHEN hour_start < ?1 THEN views ELSE 0 END) AS settled_views
          FROM v2_landing_views GROUP BY utm_source ORDER BY utm_source`
       )
-      .all<{ source: string; views: number; since: number }>();
+      .bind(settledBefore)
+      .all<{ source: string; views: number; since: number; settled_views: number }>();
     if (results.length === 0) return null;
     return {
-      recorded_since: Math.min(...results.map((r) => r.since)),
-      by_source: results.map(({ source, views }) => ({ source, views })),
+      recorded_since: results.reduce((min, r) => Math.min(min, r.since), Infinity),
+      settled_before: settledBefore,
+      by_source: results.map(({ source, views, settled_views }) => ({ source, views, settled_views })),
     };
   } catch {
     return null;
@@ -1986,7 +1993,7 @@ async function loadLandingViews(db: D1Database) {
 }
 
 /** Real onboarding signals the shared report rows do not carry: ids, answers and times only. */
-async function loadOnboardingSignals(db: D1Database) {
+async function loadOnboardingSignals(db: D1Database, now: number) {
   const [[changes, checkouts, repeats], landing] = await Promise.all([
     db.batch([
       db.prepare(
@@ -2005,23 +2012,27 @@ async function loadOnboardingSignals(db: D1Database) {
          ORDER BY attempt_id, occurred_at, id`
       ),
       db.prepare(
-        `SELECT json_extract(detail_json, '$.offer_id') AS offer_id, MIN(occurred_at) AS started_at
-         FROM v2_events
-         WHERE is_synthetic = 0 AND event_type = 'checkout_started'
-           AND json_extract(detail_json, '$.offer_id') IS NOT NULL
-         GROUP BY 1 ORDER BY 1`
+        `SELECT o.id AS offer_id, MIN(e.occurred_at) AS started_at
+         FROM v2_events e
+         JOIN v2_offers o ON o.id = json_extract(e.detail_json, '$.offer_id')
+         WHERE e.is_synthetic = 0 AND o.is_synthetic = 0 AND e.event_type = 'checkout_started'
+           AND e.occurred_at >= o.issued_at
+         GROUP BY o.id ORDER BY o.id`
       ),
       db.prepare(
         `SELECT a.id FROM v2_quiz_attempts a
-         JOIN v2_offers o ON o.person_id = a.person_id AND o.first_attempt_id <> a.id
-         WHERE a.is_synthetic = 0 AND o.is_synthetic = 0
-         UNION
-         SELECT attempt_id FROM v2_events
-         WHERE is_synthetic = 0 AND event_type = 'retake_detected' AND attempt_id IS NOT NULL
-         ORDER BY 1`
+         JOIN v2_visitors v ON v.id = a.visitor_id
+         WHERE a.is_synthetic = 0 AND v.is_synthetic = 0
+           AND (NOT ${ONE_ATTEMPT_PER_PERSON} OR a.id IN (
+             SELECT attempt_id FROM v2_events
+             WHERE is_synthetic = 0 AND event_type = 'retake_detected' AND attempt_id IS NOT NULL
+           ))
+           AND EXISTS (SELECT 1 FROM v2_question_exposures e WHERE e.attempt_id = a.id
+                       AND e.step_index = 0 AND e.is_synthetic = 0 AND e.state IN ('shown', 'answered'))
+         ORDER BY a.id`
       ),
     ]),
-    loadLandingViews(db),
+    loadLandingViews(db, now),
   ]);
   return {
     answer_changes: changes?.results ?? [],
@@ -2043,11 +2054,19 @@ export async function buildRealReport(db: D1Database) {
          WHERE a.is_synthetic = 0 AND v.is_synthetic = 0 AND ${ONE_ATTEMPT_PER_PERSON}
          ORDER BY a.started_at ASC`
       ),
+      // A branch change clears Q2 but keeps later answers for reuse. Until
+      // the new Q2 is answered those rows cannot complete the current path.
       db.prepare(
-        `SELECT e.attempt_id, e.step_index, e.question_key, e.branch_key, e.answer_index, e.shown_at, e.answered_at, e.latency_ms
+        `SELECT e.attempt_id, e.step_index, e.question_key, e.branch_key, e.answer_index, e.shown_at,
+                CASE WHEN e.step_index = ${TOTAL_QUIZ_STEPS - 1} AND e.answered_at IS NOT NULL
+                     THEN COALESCE(a.completed_at, e.answered_at) ELSE e.answered_at END AS answered_at,
+                e.latency_ms
          FROM v2_question_exposures e
          JOIN v2_quiz_attempts a ON a.id = e.attempt_id
-         WHERE e.is_synthetic = 0 AND e.state IN ('shown', 'answered') AND ${ONE_ATTEMPT_PER_PERSON}`
+         JOIN v2_visitors v ON v.id = a.visitor_id
+         WHERE e.is_synthetic = 0 AND a.is_synthetic = 0 AND v.is_synthetic = 0
+           AND e.state IN ('shown', 'answered') AND ${ONE_ATTEMPT_PER_PERSON}
+           AND (e.step_index < 2 OR json_extract(a.answers_json, '$."1"') IS NOT NULL)`
       ),
       db.prepare(
         `SELECT o.id AS offer_id, o.first_attempt_id, o.person_id, o.email_normalized,
@@ -2058,7 +2077,8 @@ export async function buildRealReport(db: D1Database) {
          FROM v2_offers o
          JOIN v2_people p ON p.id = o.person_id
          JOIN v2_quiz_attempts a ON a.id = o.first_attempt_id
-         WHERE o.is_synthetic = 0
+         JOIN v2_visitors v ON v.id = a.visitor_id
+         WHERE o.is_synthetic = 0 AND a.is_synthetic = 0 AND v.is_synthetic = 0 AND p.is_synthetic = 0
          ORDER BY o.issued_at ASC`
       ),
       db.prepare(
@@ -2090,7 +2110,7 @@ export async function buildRealReport(db: D1Database) {
       ),
     ]),
     getLiveTelemetry(db),
-    loadOnboardingSignals(db),
+    loadOnboardingSignals(db, ts),
   ]);
 
   const attemptToVisitor = new Map<string, string>();
