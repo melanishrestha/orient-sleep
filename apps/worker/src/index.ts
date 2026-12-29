@@ -87,6 +87,7 @@ async function readJsonBody<T>(request: Request, maxBytes = 65_536): Promise<T> 
 }
 
 async function verifyTeamAccess(request: Request, env: WorkerEnv): Promise<void> {
+  if (String(env.REQUIRE_TEAM_KEY || "false").toLowerCase() !== "true") return;
   const expected = env.TEAM_KEY?.trim();
   if (!expected) return;
   const auth = request.headers.get("Authorization") || "";

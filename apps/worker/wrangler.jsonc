@@ -61,6 +61,7 @@
     "MAIL_MODE": "resend",
     "RESULT_WRITER": "claude",
     "SITE_ACCESS": "public",
-    "CHECKOUT_MODE": "test_builtin"
+    "CHECKOUT_MODE": "test_builtin",
+    "REQUIRE_TEAM_KEY": "false"
   }
 }
