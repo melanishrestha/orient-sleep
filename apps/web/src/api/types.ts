@@ -708,6 +708,160 @@ export interface ProofReport {
   }>;
 }
 
+/** What the product agent concludes from one scope's report. The worker decides, words and formats everything. */
+export type VerdictOverall = 'working' | 'mixed' | 'not_working' | 'too_early';
+export type VerdictTopic = 'pricing' | 'quiz' | 'funnel' | 'channels' | 'data_quality' | 'proof';
+export type VerdictList = 'working' | 'not_working' | 'uncertain';
+/** Only `strong` and `likely` items can be in `working` or `not_working`. */
+export type VerdictEvidence = 'strong' | 'likely' | 'suggestive' | 'none';
+/** `share` is a fraction from 0 to 1, `pp` is percentage points, `percent` is 0 to 100. */
+export type VerdictUnit = 'cents_per_offer' | 'cents_per_visit' | 'share' | 'pp' | 'percent';
+/** `random_group` is the only one that supports saying the price made the difference. */
+export type VerdictCaveatKey =
+  | 'association'
+  | 'random_group'
+  | 'plain_count'
+  | 'early_sign'
+  | 'no_clear_answer'
+  | 'not_enough_people'
+  | 'split_not_fair';
+export type VerdictClaimKey =
+  | 'split_check'
+  | 'smart_pricing_vs_random'
+  | 'big_discount_sales'
+  | 'big_discount_earnings'
+  | 'needs_big_discount'
+  | 'group_pricing_gain'
+  | 'answer_predicts_buying'
+  | 'question_adds_little'
+  | 'answer_check_progress'
+  | 'behaviour_signal'
+  | 'quiz_finished'
+  | 'offer_claimed'
+  | 'checkout_reached'
+  | 'checkout_paid'
+  | 'question_loses_people'
+  | 'channel_value'
+  | 'channel_leak'
+  | 'channels_undecided';
+
+export interface VerdictItem {
+  id: string;
+  topic: VerdictTopic;
+  claim_key: VerdictClaimKey;
+  subject: string;
+  value: number | null;
+  unit: VerdictUnit | null;
+  range_low: number | null;
+  range_high: number | null;
+  n: number;
+  evidence: VerdictEvidence;
+  /** The report field the item was read from. */
+  basis: string;
+  caveat_key: VerdictCaveatKey;
+  sentence: string;
+  /** `caveat_key` in words. */
+  caveat: string;
+  /** `value` ready to show, such as "$0.41" or "17 points". */
+  value_text: string | null;
+}
+
+export type VerdictActionKey =
+  | 'fix_split'
+  | 'pause_channel'
+  | 'fix_step'
+  | 'fix_question'
+  | 'keep_smart_pricing'
+  | 'grow_channel'
+  | 'collect_more';
+
+export interface VerdictAction {
+  id: string;
+  action_key: VerdictActionKey;
+  subject: string;
+  why_item_id: string;
+  expected_effect: {
+    value: number;
+    unit: VerdictUnit;
+    range_low: number;
+    range_high: number;
+    text: string;
+  } | null;
+  confidence: VerdictEvidence;
+  sentence: string;
+}
+
+export interface VerdictPending {
+  /** Offers younger than `details.offer_days` days. They count as neither buyers nor non-buyers. */
+  offers_waiting: number;
+  /** ISO dates (UTC): when the oldest and the newest waiting offer are ready. */
+  next_ready_on: string | null;
+  all_ready_on: string | null;
+  sentence: string;
+  questions: Array<{
+    claim_key: VerdictClaimKey;
+    subject: string;
+    /** Counted people only, so offers still waiting go towards it. Null when the gap is too small to say. */
+    more_people: number | null;
+    who: 'people_with_offers' | 'random_discount_group' | 'quiz_starters';
+    /** `minimum`: to pass the 20-person floor. `planned`: to finish the planned check. `current_gap`: if the gap stays as it is. */
+    basis: 'minimum' | 'planned' | 'current_gap';
+    expected_on: string | null;
+    sentence: string;
+  }>;
+}
+
+/** The exact statistics behind one claim, for the on-demand view. */
+export interface VerdictStat {
+  /** Matches `VerdictItem.id`. `shown` is false when the claim did not fit in its list. */
+  id: string;
+  claim_key: VerdictClaimKey;
+  topic: VerdictTopic;
+  subject: string;
+  list: VerdictList;
+  shown: boolean;
+  basis: string;
+  method: string;
+  groups: Array<{
+    label: string;
+    /** Null where the report has no size for this one group. */
+    n: number | null;
+    count: number | null;
+    rate: number | null;
+    rate_low: number | null;
+    rate_high: number | null;
+    mean_cents: number | null;
+  }>;
+  value: number | null;
+  unit: VerdictUnit | null;
+  range_low: number | null;
+  range_high: number | null;
+  p_value: number | null;
+  /** `p_value` after allowing for the other checks in its family. */
+  adjusted_p: number | null;
+  /** All of the above, formatted and ready to list. */
+  rows: Array<{ label: string; value: string }>;
+}
+
+export interface TeamVerdictResponse {
+  ok: boolean;
+  scope: Scope;
+  /** "Simulated data" or "Live data". Always show it. */
+  scope_label: string;
+  generated_at: number;
+  source: 'claude' | 'rules';
+  model_id: string;
+  overall: VerdictOverall;
+  overall_rule: { key: string; text: string };
+  headline: string;
+  working: VerdictItem[];
+  not_working: VerdictItem[];
+  uncertain: VerdictItem[];
+  next: VerdictAction[];
+  pending: VerdictPending;
+  details: { min_group: number; offer_days: number; stats: VerdictStat[] };
+}
+
 export interface TeamAiMemoResponse {
   ok: boolean;
   scope: 'real' | 'synthetic';

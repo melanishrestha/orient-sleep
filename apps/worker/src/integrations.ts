@@ -463,7 +463,7 @@ export interface TeamExecutiveMemoResult {
  * Asks Claude for one JSON object. Every failure (HTTP error, refusal, bad JSON, deadline) is logged
  * and returned as null, so callers always have their rule-based result to show instead.
  */
-async function askClaudeForJson(
+export async function askClaudeForJson(
   env: IntegrationSecrets,
   params: { event: string; system: string; userContent: string; maxTokens: number; temperature: number }
 ): Promise<{ model: string; json: Record<string, unknown> } | null> {
@@ -515,7 +515,7 @@ async function askClaudeForJson(
   }
 }
 
-function logFallback(event: string, reason: string, model: string): void {
+export function logFallback(event: string, reason: string, model: string): void {
   console.warn(JSON.stringify({ event, reason, model }));
 }
 
@@ -534,7 +534,7 @@ function extractJsonObject(text: string): Record<string, unknown> | null {
 }
 
 /** Model text as plain copy: no markdown marks, line breaks or em dashes. Oversized text reads as missing. */
-function cleanModelText(value: unknown): string {
+export function cleanModelText(value: unknown): string {
   if (typeof value !== "string") return "";
   const text = value
     .replace(/[*`]+/g, "")

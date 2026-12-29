@@ -830,6 +830,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             ("GET", "/api/team/export?scope=synthetic&dataset=intent&format=csv", None),
             ("POST", "/api/team/refit", {}),
             ("POST", "/api/team/ai-memo", {"scope": "synthetic"}),
+            ("POST", "/api/team/verdict", {"scope": "synthetic"}),
             ("POST", "/api/team/simulate-step", {}),
             ("POST", "/api/team/trigger-reminder", {}),
         ]

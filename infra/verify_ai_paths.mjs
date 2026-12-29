@@ -1,4 +1,4 @@
-// Proves the two Claude-written features (Sleep Brief, team readout) against a stub Messages API.
+// Proves the Claude-written features (Sleep Brief, team readout, team verdict) against a stub Messages API.
 // Runs the real Worker in workerd; every outbound request is caught here, so no key or network is used.
 // Usage: node infra/verify_ai_paths.mjs   (needs apps/worker/node_modules)
 import assert from "node:assert/strict";
@@ -20,9 +20,15 @@ const API_KEY = "stub-api-key";
 const entry = `
   import app from "./src/index.ts";
   import { writeTeamExecutiveMemo } from "./src/integrations.ts";
+  import { writeTeamVerdict } from "./src/verdict.ts";
   export default {
     async fetch(request, env, ctx) {
-      if (new URL(request.url).pathname !== "/__memo") return app.fetch(request, env, ctx);
+      const path = new URL(request.url).pathname;
+      if (path === "/__verdict") {
+        const { scope, report } = await request.json();
+        return Response.json(await writeTeamVerdict(env, scope, report).catch((err) => ({ error: err.message })));
+      }
+      if (path !== "/__memo") return app.fetch(request, env, ctx);
       return Response.json(await writeTeamExecutiveMemo(env, await request.json()));
     },
   };`;
@@ -192,6 +198,69 @@ async function direct(name, input, output, source) {
   return { memo: data, prompt: calls[0].body.messages[0].content };
 }
 
+/** What a careful Claude would send back: every line it was given, reworded only where `changes` says so. */
+let prompt;
+const answer = (changes = {}) => () => {
+  prompt = JSON.parse(calls.at(-1).body.messages[0].content);
+  const lines = (rows) => Object.fromEntries(rows.map((row) => [row.id, row.says]));
+  const good = { headline: prompt.headline, items: lines(prompt.items), next: lines(prompt.next) };
+  return message(json({
+    headline: changes.headline ?? good.headline,
+    items: { ...good.items, ...changes.items },
+    next: { ...good.next, ...changes.next },
+  }));
+};
+const rulesOnly = () => apiError(500, "api_error", "SECRET-UPSTREAM-TEXT");
+const LISTS = ["working", "not_working", "uncertain"];
+const itemsOf = (v) => LISTS.flatMap((list) => v[list]);
+const linesOf = (v) => [v.headline, ...itemsOf(v).map((i) => i.sentence), ...v.next.map((a) => a.sentence)];
+/** A verdict with only its wording removed. Rules and Claude must agree on everything else. */
+const bones = (v) => JSON.parse(json({ ...v, source: "", model_id: "", headline: "" }, (key, value) => (key === "sentence" ? "" : value)));
+
+function checkVerdict(v, scope) {
+  assert.equal(v.scope, scope);
+  assert.equal(v.scope_label, scope === "real" ? "Live data" : "Simulated data");
+  assert.ok(v.headline.split(" ").length <= 12, v.headline);
+  assert.equal(/simulated/i.test(v.headline), scope === "synthetic", v.headline);
+  assert.ok(v.next.length <= 3 && LISTS.every((list) => v[list].length <= 5));
+  const ids = itemsOf(v).map((i) => i.id);
+  assert.equal(new Set(ids).size, ids.length);
+  for (const item of [...v.working, ...v.not_working]) {
+    assert.ok(["strong", "likely"].includes(item.evidence) && item.n >= 20, json(item));
+  }
+  for (const item of v.uncertain) assert.ok(["suggestive", "none"].includes(item.evidence), json(item));
+  for (const g of v.details.stats.flatMap((s) => s.groups)) assert.ok(g.n === null || g.n >= 20 || (g.rate === null && g.mean_cents === null), json(g));
+  for (const action of v.next) assert.ok(ids.includes(action.why_item_id), json(action));
+  assert.deepEqual(v.details.stats.filter((s) => s.shown).map((s) => s.id).sort(), [...ids].sort());
+  for (const line of [...linesOf(v), v.pending.sentence, ...v.pending.questions.map((q) => q.sentence), ...itemsOf(v).map((i) => i.caveat)]) {
+    assert.ok(line);
+    assert.doesNotMatch(line, /\u2014|undefined|NaN|CHANNEL_|\bpp\b|p-value|\bCI\b|\bAUC\b|bandit|propensity|\bSRM\b/i, line);
+  }
+}
+
+async function verdict(name, scope, stub, source, report) {
+  calls.length = 0;
+  reply = stub;
+  const { data, ms } = await post(report ? "/__verdict" : "/api/team/verdict", { scope, report }, team);
+  assert.equal(data.source, source, `verdict / ${name}: ${json(data).slice(0, 600)}`);
+  calls.forEach(checkRequest);
+  assert.doesNotMatch(json(calls.map((c) => c.body.messages)), /@|jane|example\.|ignore all rules|555|tiktok|youtube|instagram|google|menopause/i);
+  checkVerdict(data, scope);
+  pass(`verdict / ${name} -> ${source}`, `${ms} ms`);
+  return { v: data, ms };
+}
+
+/** The same report worded by the rules, then by a Claude that repeats them: both must be accepted and identical. */
+async function bothWays(name, scope, report) {
+  const rules = await verdict(name, scope, rulesOnly, "rules", report);
+  const claude = await verdict(name, scope, answer(), "claude", report);
+  assert.deepEqual(bones(claude.v), { ...bones(rules.v), generated_at: claude.v.generated_at });
+  assert.deepEqual(linesOf(claude.v), linesOf(rules.v), "every rule-based line passes the screen Claude's lines go through");
+  return rules.v;
+}
+const find = (v, claim) => v.details.stats.find((s) => s.claim_key === claim);
+const listOf = (v, claim) => find(v, claim)?.list;
+
 const withinDeadline = (ms) => assert.ok(ms >= DEADLINE_MS - 200 && ms < DEADLINE_MS + 1500, `${ms} ms`);
 
 try {
@@ -200,6 +269,157 @@ try {
     const sql = readFileSync(workerDir + "migrations/" + file, "utf8").replace(/^\s*--.*$/gm, "");
     for (const statement of sql.match(/\s*CREATE TRIGGER[\s\S]*?\bEND;|[^;]+;/gi) ?? []) await db.prepare(statement).run();
   }
+
+  // Live verdict: an empty site, then 19 and 20 people, then young and old offers.
+  const empty = await bothWays("empty live site", "real");
+  assert.equal(empty.overall, "too_early");
+  assert.deepEqual([empty.working, empty.not_working], [[], []]);
+  assert.ok(empty.uncertain.length > 0 && empty.uncertain.every((i) => i.value === null && i.n === 0 && i.value_text === null));
+  assert.doesNotMatch(linesOf(empty).join(" "), /\d/);
+  assert.deepEqual([empty.pending.offers_waiting, empty.pending.next_ready_on, empty.pending.all_ready_on], [0, null, null]);
+
+  // Claiming settles a visitor straight away; until then a fresh finisher is still "in progress" and counts nowhere.
+  const visitor = async (i) => post("/api/offer/claim", { attempt_id: await finishedQuiz(), email: `person${i}@verdict.invalid` });
+  for (let i = 0; i < 19; i++) await visitor(i);
+  const nineteen = await bothWays("19 people finished", "real");
+  assert.deepEqual([listOf(nineteen, "quiz_finished"), find(nineteen, "quiz_finished").value], ["uncertain", null]);
+  assert.equal(nineteen.pending.questions.find((q) => q.claim_key === "quiz_finished").more_people, 1);
+  await visitor(19);
+  const twenty = await bothWays("20 people finished", "real");
+  assert.deepEqual([listOf(twenty, "quiz_finished"), find(twenty, "quiz_finished").value], ["working", 1]);
+  assert.equal(twenty.overall, "too_early", "a finished quiz says nothing about pricing");
+
+  const young = twenty;
+  assert.equal(young.pending.offers_waiting, 20);
+  const day = (ms) => new Date(Date.now() + ms).toISOString().slice(0, 10);
+  assert.equal(young.pending.all_ready_on, day(7 * 864e5));
+  assert.ok(find(young, "smart_pricing_vs_random").groups.every((g) => g.n === 0 && g.count === 0));
+  assert.equal(find(young, "checkout_reached"), undefined, "nobody has failed to reach checkout yet");
+  assert.equal(young.overall, "too_early");
+  await db.prepare("UPDATE v2_offers SET issued_at = issued_at - ?1").bind(8 * 864e5).run();
+  const old = await bothWays("the same 20 offers, 8 days old", "real");
+  assert.equal(old.pending.offers_waiting, 0);
+  assert.equal(find(old, "smart_pricing_vs_random").groups.reduce((n, g) => n + g.n, 0), 20);
+  assert.deepEqual([listOf(old, "checkout_reached"), find(old, "checkout_reached").value], ["not_working", 0]);
+  await db.prepare("UPDATE v2_offers SET issued_at = issued_at + ?1").bind(8 * 864e5).run();
+
+  // Simulated verdict, on one frozen report so every answer can be compared word for word.
+  const simulated = await (await app.fetch("http://127.0.0.1/api/team/report?scope=synthetic", { headers: team })).json();
+  const sim = await bothWays("simulated report", "synthetic", simulated);
+  await verdict("simulated scope through the API", "synthetic", answer(), "claude");
+  assert.ok(["mixed", "working", "not_working"].includes(sim.overall) && sim.working.length > 1 && sim.not_working.length > 1);
+  assert.equal(sim.pending.offers_waiting, simulated.kpis.immature_offers);
+  const figures = (v) => v.details.stats.flatMap((s) => [s.value, s.range_low, s.range_high]).filter((n) => n !== null && !Number.isInteger(n));
+  assert.ok(figures(sim).length > 10 && figures(young).length > 0);
+  assert.deepEqual(figures(sim).filter((n) => figures(young).includes(n)), []);
+  calls.length = 0;
+  const { data: mixedUp } = await post("/__verdict", { scope: "real", report: simulated });
+  assert.ok(mixedUp.error && calls.length === 0);
+  pass("verdict / a simulated report is refused for the live scope");
+
+  const change = (edit) => { const copy = structuredClone(simulated); edit(copy); return copy; };
+  const noSales = (random) => (rep) => {
+    rep.bandit_comparison.random_holdout.mature_offers = random;
+    for (const tier of rep.bandit_comparison.price_tiers) tier.random_orders_7d = 0;
+  };
+  const pricing19 = await bothWays("19 random offers", "synthetic", change(noSales(19)));
+  assert.deepEqual([listOf(pricing19, "smart_pricing_vs_random"), pricing19.overall], ["uncertain", "too_early"]);
+  const pricing20 = await bothWays("20 random offers", "synthetic", change(noSales(20)));
+  assert.equal(listOf(pricing20, "smart_pricing_vs_random"), "working");
+
+  for (const split of ["arm_split", "random_price_split"]) {
+    for (const status of ["failed", "pending"]) {
+      const held = await bothWays(`${split} ${status}`, "synthetic", change((rep) => {
+        rep.srm[split].status = status;
+        if (split === "random_price_split") rep.proof.randomization = status;
+      }));
+      const priced = held.details.stats.filter((s) => s.topic === "pricing");
+      assert.ok(priced.length >= 3 && priced.every((s) => s.list === "uncertain" && s.value === null), json(priced.map((s) => [s.id, s.list, s.value])));
+      assert.equal(held.overall, status === "failed" ? "not_working" : "too_early");
+      assert.equal(held.next.some((a) => a.action_key === "keep_smart_pricing"), false);
+      if (status === "failed") assert.equal(held.next[0].action_key, "fix_split");
+    }
+  }
+  const behind = await bothWays("smart pricing earns less", "synthetic", change((rep) => {
+    for (const tier of rep.bandit_comparison.price_tiers) tier.bandit_orders_7d = Math.round(tier.bandit_orders_7d / 3);
+  }));
+  assert.deepEqual([listOf(behind, "smart_pricing_vs_random"), behind.overall], ["not_working", "not_working"]);
+  const flat = await bothWays("smart pricing too close to call", "synthetic", change((rep) => {
+    for (const tier of rep.bandit_comparison.price_tiers) tier.bandit_orders_7d = Math.round(tier.bandit_orders_7d * 0.85);
+  }));
+  assert.deepEqual([listOf(flat, "smart_pricing_vs_random"), flat.overall], ["uncertain", "mixed"]);
+
+  // Screen: one bad line and the whole reply gives way to the rules, unchanged. These need the usual simulated items.
+  const LIFT = "smart_pricing_vs_random";
+  const [seen, wants, worst_channel, unsure] = [
+    sim.working.find((i) => i.claim_key === "answer_predicts_buying"), sim.working.find((i) => i.claim_key === "needs_big_discount"),
+    sim.not_working.find((i) => i.claim_key === "channel_value"), sim.uncertain.find((i) => i.claim_key === "answer_predicts_buying"),
+  ];
+  // The simulation moves with the date, so the pricing line is pinned to a clear win here.
+  const pinned = change((rep) => {
+    for (const tier of rep.bandit_comparison.price_tiers) tier.bandit_orders_7d = Math.round(tier.bandit_orders_7d * 1.2);
+  });
+  const base = (await verdict("report for the wording checks", "synthetic", rulesOnly, "rules", pinned)).v;
+  assert.ok(seen && wants && worst_channel && base.working.some((i) => i.id === LIFT));
+  const lift = base.working.find((i) => i.id === LIFT).value_text;
+  const answered = `People who answer "${seen.subject}"`;
+  const way = seen.value > 0 ? "more" : "less";
+  const reworded = await verdict("plain rewording", "synthetic", answer({
+    headline: "Simulated data looks mixed: smart pricing earns more, but problems remain",
+    items: {
+      [LIFT]: `Each offer earns ${lift} more with smart pricing than with random discounts.`,
+      [seen.id]: `${answered} buy ${seen.value_text} ${way} often than everyone else.`,
+      [wants.id]: `$10 off makes people who answer "${wants.subject}" buy ${wants.value_text} more than $3 off.`,
+      quiz_finished: `Clearly, most people who start the quiz finish it: ${(find(base, "quiz_finished").value * 100).toFixed(1)}%.`,
+    },
+  }), "claude", pinned);
+  assert.deepEqual(bones(reworded.v), bones(base));
+  assert.match(json(reworded.v.not_working), new RegExp(worst_channel.subject));
+
+  const one = (id, text) => ({ items: { [id]: text } });
+  const badReplies = {
+    "made-up number": one(LIFT, "Smart pricing earns $9.87 more per offer than random discounts."),
+    "made-up number in words": one(LIFT, "Smart pricing earns twice as much more per offer than random discounts."),
+    "number from another item": one(LIFT, `Smart pricing earns ${worst_channel.value_text} more per offer than random discounts.`),
+    "points called percent": one(seen.id, `${answered} buy ${seen.value_text.replace(" points", "%")} ${way} often than other people.`),
+    "cause claimed for an observation": one(seen.id, `Answering "${seen.subject}" makes people buy ${seen.value_text} ${way} often.`),
+    "cause claimed for smart pricing": one(LIFT, `Smart pricing leads to ${lift} more per offer than random discounts.`),
+    "certainty on likely evidence": one(seen.id, `${answered} definitely buy ${seen.value_text} ${way} often than other people.`),
+    "proven on likely evidence": one(LIFT, `Smart pricing is proven to earn ${lift} more per offer than random discounts.`),
+    "open question stated as fact": one(unsure?.id ?? "answer_check_progress", "People who answer this buy more often."),
+    "p-value": one(LIFT, "Smart pricing earns more per offer than random discounts, going by the p-value."),
+    "statistical jargon": one(LIFT, "Smart pricing earns significantly more per offer than random discounts."),
+    "bandit": one(LIFT, "The bandit earns more per offer than random discounts, with smart pricing."),
+    "unknown item": one("email_open_rate", "People open the emails."),
+    "missing item": one(LIFT, ""),
+    "subject from outside its item": one(LIFT, "Smart pricing earns more per offer than random discounts, and reminders work too."),
+    "quiz answer that does not exist": one(seen.id, `People who answer "Next year" buy ${seen.value_text} ${way} often than other people.`),
+    "channel that does not exist": one(worst_channel.id, "CHANNEL_9 earns less per visit so far than the other channels."),
+    "link tag": one(worst_channel.id, "tiktok earns less per visit so far than the other channels."),
+    "campaign tag": one(worst_channel.id, "3am-wakeup earns less per visit so far than the other channels."),
+    "web link": one(worst_channel.id, "CHANNEL_1 earns less than the other channels, see https://example.invalid."),
+    "email address": one(LIFT, "Smart pricing earns more per offer than random discounts, ask a@b.co."),
+    "direction turned around": one(LIFT, `Smart pricing earns ${lift} less per offer than random discounts.`),
+    "problem dressed up": one("checkout_reached", "A healthy share of people with an offer reach checkout."),
+    "simulated people called real": one("quiz_finished", "Most real people who start the quiz finish it."),
+    "headline disagrees": { headline: "Simulated data. It is working: smart pricing earns more" },
+    "headline hides the simulation": { headline: "Mixed: smart pricing earns more, but problems remain" },
+    "headline too long": { headline: "Simulated data. Mixed: smart pricing earns more, but quite a few problems still remain" },
+    "headline with a number": { headline: "Simulated data. Mixed: smart pricing earns 40% more" },
+    "action turned around": { next: { pause_channel: "Bring in more people through CHANNEL_1." } },
+    "action promises a result": { next: { fix_step: "Find out why people do not reach checkout, which will add sales." } },
+    "unknown action": { next: { raise_price: "Raise the price." } },
+  };
+  for (const [name, changes] of Object.entries(badReplies)) {
+    const { v } = await verdict(`refused: ${name}`, "synthetic", answer(changes), "rules", pinned);
+    assert.deepEqual(v, base, name);
+  }
+  for (const [name, stub] of Object.entries(shared({ headline: "x", items: {}, next: {} }))) {
+    if (name !== "missing field") assert.deepEqual((await verdict(name, "synthetic", stub, "rules", pinned)).v, base);
+  }
+  const verdictHang = await verdict("no response", "synthetic", () => new Promise(() => {}), "rules", pinned);
+  assert.deepEqual(verdictHang.v, base);
+  withinDeadline(verdictHang.ms);
 
   for (const [name, stub] of Object.entries(wrapped(brief))) {
     const { brief: got } = await runBrief(name, stub, "claude", name.startsWith("unknown") ? 2 : 1);
@@ -288,7 +508,7 @@ try {
   assert.doesNotMatch(json([small.memo.headline, small.memo.bullets, small.memo.next_action]), /%|1\.37/);
 
   const worst = (...runs) => Math.max(...runs.map(({ ms }) => ms));
-  console.log(`\nWorst case: brief ${worst(briefHang, briefStall, briefRetryHang)} ms, memo ${worst(memoHang, memoStall)} ms`);
+  console.log(`\nWorst case: brief ${worst(briefHang, briefStall, briefRetryHang)} ms, memo ${worst(memoHang, memoStall)} ms, verdict ${verdictHang.ms} ms`);
   console.log(`ALL ${passed} AI PATH CHECKS PASSED`);
 } finally {
   await mf.dispose();

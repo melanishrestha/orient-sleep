@@ -316,6 +316,7 @@ def main(persist):
         assert st == 200 and refit["ok"] is True and refit["srm_blocked"] is False
         assert refit["promoted"] is False and refit["policy_version"] == "v1-prior" and refit["srm_reason"], "A refit with no 7-day-old offers must change nothing"
         assert req("POST", "/api/team/ai-memo", {"scope": "synthetic"})[0] == 401
+        assert req("POST", "/api/team/verdict", {"scope": "synthetic"})[0] == 401
         st, memo = req("POST", "/api/team/ai-memo", {"scope": "synthetic"}, headers=hdr)
         assert st == 200 and isinstance(memo, dict) and memo.get("ok") is True and isinstance(memo.get("bullets"), list) and len(memo["bullets"]) == 3 and memo.get("headline") and memo.get("next_action"), f"Unexpected /api/team/ai-memo response: {st} {memo}"
         assert req("POST", "/api/offer/claim", {"attempt_id": att, "email": "bot@example.invalid", "website": "https://spam.invalid"})[0] == 400
