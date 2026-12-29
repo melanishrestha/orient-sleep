@@ -413,6 +413,47 @@ try {
   assert.equal(await optIn(), 0, "a later opt-in never overrides an earlier answer");
   pass("declining reminders on a retake stops them, and a retake cannot switch them back on");
 
+  // A retake with the same email retries a failed welcome email under the first claim's rules.
+  const sends = [];
+  const mailStatus = (status) => {
+    outbound = async (request) => {
+      sends.push({ key: request.headers.get("Idempotency-Key"), body: await request.text() });
+      return Response.json(status === 200 ? { id: "re_stub_retry" } : { message: "stub" }, { status });
+    };
+  };
+  const mailer = { app: "mailer" };
+  const job = (offer) => one("SELECT status, attempts FROM v2_email_jobs WHERE offer_id = ? AND job_type = 'welcome_code'", offer.offer_id);
+  mailStatus(500);
+  const failed = await claim(await quiz(), "retry@example.invalid", mailer);
+  assert.equal(failed.email_status, "failed");
+  mailStatus(200);
+  const retried = await claim(await quiz(), "retry@example.invalid", mailer);
+  assert.deepEqual([retried.is_retake_return, retried.code, retried.email_status], [true, failed.code, "sent"]);
+  for (const key of ["retake_count", "reminder_opt_in", "unsubscribe_token", "email_preview_html", "email_preview_text"]) assert.ok(!(key in retried), key);
+  assert.equal(sends.length, 2);
+  assert.deepEqual(sends[1], sends[0], "the retry is the same email under the same idempotency key");
+  assert.deepEqual(await job(failed), { status: "sent", attempts: 2 });
+  await claim(await quiz(), "retry@example.invalid", mailer);
+  assert.equal(sends.length, 2, "a sent email is never sent again");
+  mailStatus(500);
+  const capped = await claim(await quiz(), "capped@example.invalid", mailer);
+  for (let i = 0; i < 4; i++) await claim(await quiz(), "capped@example.invalid", mailer);
+  assert.deepEqual(await job(capped), { status: "failed", attempts: 3 });
+  assert.equal(sends.length, 5);
+  const silent = async (email, stop) => {
+    const offer = await claim(await quiz(), email, mailer);
+    await stop(offer);
+    const before = sends.length;
+    assert.equal((await claim(await quiz(), email, mailer)).email_status, "failed");
+    assert.equal(sends.length, before, `${email} must not be emailed`);
+  };
+  await silent("left@example.invalid", (offer) => post("/api/unsubscribe/" + offer.unsubscribe_token));
+  await silent("bought@example.invalid", (offer) => db.prepare(
+    `INSERT INTO v2_orders (id, offer_id, person_id, email_normalized, attempt_id, first_visitor_id, gross_cents, discount_cents, net_cents, purchased_at, is_synthetic)
+     SELECT 'bought_order', id, person_id, email_normalized, first_attempt_id, first_visitor_id, 2500, discount_cents, 2500 - discount_cents, issued_at + 1, 0 FROM v2_offers WHERE id = ?`
+  ).bind(offer.offer_id).run());
+  pass("a retake retries a failed welcome email at most 3 times, never after an unsubscribe or a purchase");
+
   console.log(`ALL ${passed} FUNNEL RULE CHECKS PASSED`);
 } finally {
   await mf.dispose();

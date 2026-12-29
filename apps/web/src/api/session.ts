@@ -53,3 +53,21 @@ export function adoptAttempt(attemptId: string): void {
   }
   session.setItem(ATTEMPT_KEY, attemptId);
 }
+
+const OFFER_KEY = 'orient_sleep_offer';
+
+/**
+ * Apply the server's word on `code` to the saved offer. A used code stays, marked
+ * redeemed; an unknown one is dropped. A saved offer with another code is left alone.
+ */
+export function settleOffer(code: string, state: 'used' | 'unknown'): void {
+  try {
+    const offer = JSON.parse(session.getItem(OFFER_KEY) || 'null') as { code?: unknown } | null;
+    if (typeof offer?.code !== 'string') return;
+    if (offer.code.trim().toUpperCase() !== code.trim().toUpperCase()) return;
+    if (state === 'unknown') session.removeItem(OFFER_KEY);
+    else session.setItem(OFFER_KEY, JSON.stringify({ ...offer, redeemed: true }));
+  } catch {
+    // An unreadable offer is never shown
+  }
+}

@@ -804,7 +804,7 @@ export async function claimOffer(
     };
 
     let emailStatus = lastJob?.status || "preview";
-    if (!isGenuineRetake && isEmailLive(env) && (emailStatus === "failed" || emailStatus === "queued")) {
+    if (isEmailLive(env) && (emailStatus === "failed" || emailStatus === "queued")) {
       const job = await db
         .prepare(
           `UPDATE v2_email_jobs SET status = 'queued', attempts = attempts + 1, created_at = ?3

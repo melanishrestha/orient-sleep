@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { session } from '../api/session';
+import { session, settleOffer } from '../api/session';
 import { trackOnboardingEvent } from '../api/track';
 import type { OfferSummary } from '../api/types';
 import { OrientMark } from '../components/OrientMark';
@@ -84,7 +84,7 @@ async function postJson<T>(path: string, body: unknown, signal: AbortSignal) {
 
 async function fetchCheckoutMode(): Promise<CheckoutMode> {
   try {
-    const res = await fetch('/api/config');
+    const res = await fetch('/api/config', { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     if (!res.ok) return 'stripe-test';
     const { checkout_mode: mode } = (await res.json()) as { checkout_mode?: unknown };
     return mode === 'stripe-test' || mode === 'test_builtin' ? mode : 'off';
@@ -147,6 +147,7 @@ export function CheckoutPage() {
         return;
       }
       if (!data.valid || data.redeemed) {
+        settleOffer(code, data.redeemed ? 'used' : 'unknown');
         setCodeProblem(
           data.redeemed
             ? { kind: 'used', text: CODE_USED }
@@ -261,10 +262,7 @@ export function CheckoutPage() {
         if (controller.signal.aborted) return;
         if (result.ok && result.data.ok && result.data.order_id) {
           session.setItem(STORAGE_KEYS.receipt, JSON.stringify(result.data));
-          const saved = readStored(STORAGE_KEYS.offer);
-          if (saved?.code === offer.code) {
-            session.setItem(STORAGE_KEYS.offer, JSON.stringify({ ...saved, redeemed: true }));
-          }
+          settleOffer(offer.code, 'used');
           navigate('/receipt');
           return;
         }
@@ -286,6 +284,7 @@ export function CheckoutPage() {
 
       setPaying(false);
       if (status === 409 || status === 404) {
+        settleOffer(offer.code, status === 409 ? 'used' : 'unknown');
         setOffer(null);
         setCodeProblem(
           status === 409
