@@ -303,7 +303,7 @@ def read_workerd_log_tail(max_chars: int = 3500) -> str:
 def run_gate_1(repo: str, worker_dir: str, metrics: dict[str, float | int]) -> None:
     print("\n=== GATE 1: Static Analysis, Hygiene & Budgets ===")
     run_checked(
-        ["cargo", "fmt", "--manifest-path", "crates/Cargo.toml", "--check"],
+        ["cargo", "fmt", "--manifest-path", "crates/Cargo.toml", "--all", "--check"],
         cwd=repo,
         label="cargo fmt --check",
     )
@@ -767,7 +767,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         team_routes: list[tuple[str, str, object]] = [
             ("GET", "/api/team/report?scope=synthetic", None),
             ("GET", "/api/team/visitors?scope=synthetic", None),
-            ("GET", "/api/team/visitor/test@example.invalid?scope=synthetic", None),
+            ("POST", "/api/team/visitor", {"email": "test@example.invalid", "scope": "synthetic"}),
             ("GET", "/api/team/export?scope=synthetic&dataset=intent&format=csv", None),
             ("POST", "/api/team/refit", {}),
             ("POST", "/api/team/ai-memo", {"scope": "synthetic"}),
@@ -872,8 +872,9 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
 
         lead_email = syn1["hot_leads"][0]["email"]
         st, syn_xr, xr_ms = client.request_timed(
-            "GET",
-            f"/api/team/visitor/{urllib.parse.quote(lead_email, safe='')}?scope=synthetic",
+            "POST",
+            "/api/team/visitor",
+            {"email": lead_email, "scope": "synthetic"},
             headers=hdr,
         )
         assert (
@@ -1501,8 +1502,9 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         assert "telemetry" in real_rep
 
         st, real_xr = client.req(
-            "GET",
-            f"/api/team/visitor/{urllib.parse.quote(alice_email.lower(), safe='')}?scope=real",
+            "POST",
+            "/api/team/visitor",
+            {"email": alice_email.lower(), "scope": "real"},
             headers=hdr,
         )
         assert (
@@ -1681,8 +1683,9 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         ), f"Valid Svix email.bounced webhook failed: {st} {rw_bounce}"
 
         st, bob_xr = client.req(
-            "GET",
-            f"/api/team/visitor/{urllib.parse.quote(bob_email, safe='')}?scope=real",
+            "POST",
+            "/api/team/visitor",
+            {"email": bob_email, "scope": "real"},
             headers=hdr,
         )
         assert (

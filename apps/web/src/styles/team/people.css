@@ -1,0 +1,325 @@
+.ci-people-grid {
+  gap: 12px;
+}
+
+.ci-people-rail {
+  position: sticky;
+  top: 64px;
+  max-height: calc(100vh - 80px);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ci-people-head {
+  padding: 10px;
+  border-bottom: var(--section-edge);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ci-people-head .ci-seg-full {
+  grid-template-columns: auto 1fr;
+}
+
+.ci-people-head .ci-seg-btn {
+  height: auto;
+  min-height: 32px;
+  padding: 5px 7px;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ci-people-search {
+  display: flex;
+  gap: 8px;
+}
+
+.ci-people-search input {
+  flex: 1;
+}
+
+.ci-people-search input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.ci-cal-strip {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  font-size: 11px;
+  color: var(--color-muted);
+  padding: 6px 10px;
+  border-radius: var(--radius-lg);
+  background: var(--color-chrome);
+  border: var(--section-edge);
+}
+
+.ci-people-list {
+  overflow-y: auto;
+}
+
+.ci-person-row {
+  width: 100%;
+  padding: 9px 12px;
+  border: 0;
+  border-bottom: var(--section-edge);
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: background 110ms ease;
+}
+
+.ci-person-row:hover {
+  background: var(--color-zinc-50);
+}
+
+.ci-person-row[aria-current='true'] {
+  background: var(--status-blue-bg);
+  box-shadow: inset 3px 0 0 var(--color-ink);
+}
+
+.ci-person-top,
+.ci-person-meta,
+.ci-brief-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+}
+
+.ci-person-rank,
+.ci-person-meta {
+  font-size: 11px;
+  color: var(--color-muted);
+}
+
+.ci-person-meta,
+.ci-brief-meta {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+
+.ci-person-email {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+}
+
+.ci-prob-num {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-ink);
+  white-space: nowrap;
+}
+
+.ci-prob-track,
+.ci-lat-bar {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--color-hairline-soft);
+  overflow: hidden;
+}
+
+.ci-prob-fill,
+.ci-lat-bar > div {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--report-blue);
+}
+
+.ci-people-back {
+  display: none;
+}
+
+.ci-xray-pane {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+
+nav.ci-card[aria-label='Onboarding journey'] {
+  border-color: #eaeaea;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ci-kv-cell {
+  padding: 10px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ci-kv-cell + .ci-kv-cell {
+  border-left: var(--section-edge);
+}
+
+.ci-kv-val {
+  font-size: 12px;
+  color: var(--color-ink);
+}
+
+.ci-brief-obsidian {
+  background: var(--bg-obsidian);
+  color: var(--ink-on-dark);
+  flex-direction: column;
+  align-items: stretch;
+  padding: 14px 16px;
+  gap: 6px;
+}
+
+.ci-brief-obsidian .ci-card-title {
+  color: inherit;
+}
+
+.ci-obs-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.ci-quiz-table {
+  table-layout: fixed;
+}
+
+.ci-quiz-table th.ci-num {
+  width: 156px;
+}
+
+.ci-lat-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ci-lat-bar {
+  width: 56px;
+}
+
+.ci-jobs-table td.ci-muted span {
+  display: none;
+}
+
+.ci-timeline {
+  padding: 8px 16px 10px;
+}
+
+.ci-timeline-row {
+  display: grid;
+  grid-template-columns: 10px 118px 155px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0;
+  font-size: 12px;
+}
+
+.ci-timeline-row + .ci-timeline-row {
+  border-top: var(--section-edge);
+}
+
+.ci-tl-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-on-dark-muted);
+}
+
+.ci-tl-type {
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+@media (max-width: 1080px) {
+  .ci-people-rail {
+    position: static;
+    max-height: 360px;
+  }
+
+  .ci-people-back {
+    display: inline-flex;
+    align-self: flex-start;
+    scroll-margin-top: 150px;
+  }
+
+  .ci-xray-pane {
+    min-height: calc(100svh - 150px);
+  }
+}
+
+@media (max-width: 820px) {
+  .ci-people-head .ci-seg-btn,
+  .ci-people-grid :is(button, input) {
+    min-height: 44px;
+  }
+
+  .ci-people-search input {
+    font-size: 16px;
+  }
+
+  .ci-kv-cell + .ci-kv-cell {
+    border-left: 0;
+    border-top: var(--section-edge);
+  }
+}
+
+@container (max-width: 560px) {
+  .ci-xray-pane .ci-table thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+
+  .ci-xray-pane .ci-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    padding: 8px 16px;
+    gap: 6px 10px;
+  }
+
+  .ci-xray-pane .ci-table tr + tr {
+    border-top: var(--section-edge);
+  }
+
+  .ci-xray-pane .ci-table td {
+    padding: 0;
+    border: 0;
+  }
+
+  .ci-quiz-table td:first-child,
+  .ci-jobs-table td.ci-muted {
+    grid-column: 1 / -1;
+    color: var(--color-muted);
+  }
+
+  .ci-jobs-table td.ci-muted span {
+    display: inline;
+  }
+
+  .ci-lat-bar {
+    width: 36px;
+  }
+
+  .ci-timeline-row {
+    grid-template-columns: 6px 118px minmax(0, 1fr);
+    gap: 4px 8px;
+  }
+
+  .ci-tl-detail {
+    grid-column: 2 / -1;
+  }
+}

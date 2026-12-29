@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { api } from '../api/client';
 import { flushPendingOnboardingEvents } from '../api/track';
 import { OrientDesktopPreview } from '../components/OrientDesktopPreview';
 import { OrientMark } from '../components/OrientMark';
@@ -24,6 +25,7 @@ const STORAGE_KEYS = {
   attemptId: 'orient_sleep_attempt_id',
   attribution: 'orient_sleep_attribution',
   answers: 'orient_sleep_answers',
+  pendingAnswers: 'orient_sleep_pending_answers',
   branchKey: 'orient_sleep_branch_key',
   step: 'orient_sleep_step',
   brief: 'orient_sleep_brief',
@@ -189,9 +191,23 @@ function resolveIntentPill(attribution: AttributionPayload | null): string | nul
   return null;
 }
 
+let schemaPrefetch: Promise<void> | undefined;
+
+async function prefetchSchema() {
+  try {
+    if (sessionStorage.getItem(STORAGE_KEYS.schemaCache)) return;
+    const schema = await api.getQuizSchema();
+    if (!schema || typeof schema !== 'object') return;
+    sessionStorage.setItem(STORAGE_KEYS.schemaCache, JSON.stringify(schema));
+  } catch {
+    // Silent prefetch; QuizPage fetches directly if cache is absent
+  }
+}
+
 export function LandingPage() {
   const location = useLocation();
   const navigate = useNavigate();
+  const visitPending = useRef(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -209,6 +225,7 @@ export function LandingPage() {
         sessionStorage.removeItem(STORAGE_KEYS.visitorId);
         sessionStorage.removeItem(STORAGE_KEYS.attemptId);
         sessionStorage.removeItem(STORAGE_KEYS.answers);
+        sessionStorage.removeItem(STORAGE_KEYS.pendingAnswers);
         sessionStorage.removeItem(STORAGE_KEYS.branchKey);
         sessionStorage.removeItem(STORAGE_KEYS.step);
         sessionStorage.removeItem(STORAGE_KEYS.brief);
@@ -235,41 +252,14 @@ export function LandingPage() {
   }, [location.search]);
 
   useEffect(() => {
-    try {
-      if (sessionStorage.getItem(STORAGE_KEYS.schemaCache)) {
-        return;
-      }
-    } catch {
-      return;
-    }
-
-    const controller = new AbortController();
-    let cancelled = false;
-
-    void (async () => {
-      try {
-        const res = await fetch('/api/quiz/schema', {
-          signal: controller.signal,
-        });
-        if (!res.ok || cancelled) return;
-        const text = await res.text();
-        if (!text || cancelled) return;
-        const parsed: unknown = JSON.parse(text);
-        if (!parsed || typeof parsed !== 'object' || cancelled) return;
-        sessionStorage.setItem(STORAGE_KEYS.schemaCache, text);
-      } catch {
-        // Silent prefetch; QuizPage fetches directly if cache is absent
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
+    schemaPrefetch ??= prefetchSchema().finally(() => {
+      schemaPrefetch = undefined;
+    });
   }, []);
 
   async function handleStartAudit() {
-    if (starting) return;
+    if (visitPending.current) return;
+    visitPending.current = true;
     setStarting(true);
     setError(null);
 
@@ -295,6 +285,7 @@ export function LandingPage() {
       sessionStorage.setItem(STORAGE_KEYS.visitorId, data.visitor_id);
       sessionStorage.setItem(STORAGE_KEYS.attemptId, data.attempt_id);
       sessionStorage.removeItem(STORAGE_KEYS.answers);
+      sessionStorage.removeItem(STORAGE_KEYS.pendingAnswers);
       sessionStorage.removeItem(STORAGE_KEYS.branchKey);
       sessionStorage.setItem(STORAGE_KEYS.step, '0');
       sessionStorage.removeItem(STORAGE_KEYS.brief);
@@ -309,7 +300,7 @@ export function LandingPage() {
           ? err.message
           : 'Could not start the quiz. Please try again.'
       );
-    } finally {
+      visitPending.current = false;
       setStarting(false);
     }
   }
@@ -327,7 +318,6 @@ export function LandingPage() {
             <a href="#how-it-works">How It Works</a>
             <a href="#compare">vs. Wearables</a>
             <a href="#faq">FAQ</a>
-            <Link to="/team">Insights</Link>
           </nav>
 
           <div className="cos-header-actions">
@@ -394,9 +384,9 @@ export function LandingPage() {
           </div>
         </section>
 
-        <section id="how-it-works" className="cos-section cos-workflow-section">
+        <section id="how-it-works" className="cos-section">
           <div className="cos-workflow-grid">
-            <div className="cos-workflow-left">
+            <div>
               <p className="cos-eyebrow">
                 <span className="cos-eyebrow-sq" aria-hidden="true" />
                 How It Works
@@ -453,7 +443,7 @@ export function LandingPage() {
 
         <section id="faq" className="cos-section">
           <div className="cos-workflow-grid">
-            <div className="cos-workflow-left">
+            <div>
               <p className="cos-eyebrow">
                 <span className="cos-eyebrow-sq" aria-hidden="true" />
                 FAQ
@@ -489,9 +479,6 @@ export function LandingPage() {
               <OrientMark size={14} />
               <span>{starting ? 'Starting Quiz…' : 'Take the 45-Second Quiz'}</span>
             </button>
-            <Link to="/team" className="cos-btn-silver-lg">
-              Team Insights
-            </Link>
           </div>
         </section>
       </main>

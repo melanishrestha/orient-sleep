@@ -9,8 +9,8 @@ import {
   bumpStripeWebhookHealth,
   claimOffer,
   completeCheckout,
+  exportRealVisitors,
   generateOrGetResult,
-  getLiveTelemetry,
   getOrderReceiptByStripeSession,
   getSyntheticExtraBatches,
   handleResendWebhook,
@@ -30,10 +30,13 @@ import {
   unsubscribeByToken,
 } from "./db";
 import {
+  containsEmailMarker,
   createStripeTestCheckoutSession,
   fetchStripeTestCheckoutSession,
   isAiLive,
   isEmailLive,
+  sanitizeChannelLabel,
+  type SrmState,
   UpstreamHttpError,
   writeTeamExecutiveMemo,
 } from "./integrations";
@@ -82,15 +85,30 @@ const ALLOWED_ONBOARDING_EVENTS = new Set<string>([
 const SYNTHETIC_CACHE = new Map<string, Record<string, unknown>>();
 const SYNTHETIC_BUCKET_MS = 5 * 60_000;
 
+type SyntheticReport = Record<string, unknown> & {
+  bandit_comparison: { policy_history: Array<{ policy_version: string; timestamp_ms: number }> };
+};
+
 function getCachedSyntheticReport(extraBatches: number): Record<string, unknown> {
   const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
   const key = `${bucketMs}:${extraBatches}`;
   const hit = SYNTHETIC_CACHE.get(key);
   if (hit) return hit;
-  const fresh = callWasm<Record<string, unknown>>("synthetic_report", {
+  const report = callWasm<SyntheticReport>("synthetic_report", {
     now_ms: bucketMs,
     extra_batches: extraBatches,
   });
+  const policy = report.bandit_comparison.policy_history.at(-1);
+  const fresh = {
+    ...report,
+    telemetry: {
+      email_counts: { sent: 0, preview: 0, failed: 0, queued: 0, suppressed: 0 },
+      policy_version: policy?.policy_version ?? "v1-prior",
+      policy_updated_at: policy?.timestamp_ms ?? null,
+      refit_gate: null,
+      stripe_webhooks: [],
+    },
+  };
   if (SYNTHETIC_CACHE.size >= 2) {
     const oldest = SYNTHETIC_CACHE.keys().next().value;
     if (oldest !== undefined) SYNTHETIC_CACHE.delete(oldest);
@@ -195,6 +213,12 @@ function readOptionalNullableString(body: Record<string, unknown>, key: string):
   return val;
 }
 
+function readAttributionField(body: Record<string, unknown>, key: string, maxLength: number): string | null {
+  const val = readOptionalNullableString(body, key);
+  if (val === null) return null;
+  return containsEmailMarker(val) ? "redacted" : val.trim().slice(0, maxLength);
+}
+
 function readRequiredNonNegativeInt(body: Record<string, unknown>, key: string): number {
   const val = body[key];
   if (typeof val !== "number" || !Number.isInteger(val) || val < 0) {
@@ -280,17 +304,24 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+const MIN_SAMPLE = 20;
+
 function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string, unknown>) {
   const rawKpis = report["kpis"];
   const kpis: Record<string, unknown> = isRecord(rawKpis) ? rawKpis : {};
 
   const rawLeaderboard = report["intent_leaderboard"];
   const leaderboard = Array.isArray(rawLeaderboard) ? rawLeaderboard : [];
+  const groupN = new Map<string, number>();
+  const groupKey = (row: Record<string, unknown>) => `${row["question_key"]}:${row["branch_key"]}`;
+  for (const item of leaderboard) {
+    if (isRecord(item)) groupN.set(groupKey(item), (groupN.get(groupKey(item)) ?? 0) + Number(item["mature_random_n"]));
+  }
   const parsedSignals: Array<{ label: string; lift_pp: number; significant: boolean }> = [];
   for (const item of leaderboard) {
     if (!isRecord(item)) continue;
-    const rawMatureN = item["mature_random_n"];
-    if (typeof rawMatureN === "number" && (!Number.isFinite(rawMatureN) || rawMatureN <= 0)) continue;
+    const matureN = Number(item["mature_random_n"]);
+    if (!(matureN >= MIN_SAMPLE && (groupN.get(groupKey(item)) ?? 0) - matureN >= MIN_SAMPLE)) continue;
     const rawShortTag = item["short_tag"];
     const rawAnswerLabel = item["answer_label"];
     const rawQuestionKey = item["question_key"];
@@ -311,27 +342,19 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
   const top_signals = parsedSignals.slice(0, 5);
 
   const rawKpiLift = kpis["bandit_lift_cents"];
-  let bandit_lift_cents = typeof rawKpiLift === "number" && Number.isFinite(rawKpiLift) ? rawKpiLift : 0;
-  const rawBanditComp = report["bandit_comparison"];
-  const rawNestedOpe = isRecord(rawBanditComp) ? rawBanditComp["off_policy_eval"] : null;
-  const rawTopOpe = report["off_policy_eval"];
-  const offPolicyEval = isRecord(rawNestedOpe) ? rawNestedOpe : isRecord(rawTopOpe) ? rawTopOpe : null;
-  const rawPolicies = offPolicyEval ? offPolicyEval["policies"] : null;
-  if (Array.isArray(rawPolicies)) {
-    for (const pol of rawPolicies) {
-      if (!isRecord(pol) || pol["policy_key"] !== "current_bandit") continue;
-      const rawOpeLift = pol["lift_vs_best_static_cents"];
-      if (typeof rawOpeLift === "number" && Number.isFinite(rawOpeLift)) {
-        bandit_lift_cents = rawOpeLift;
-      }
-      break;
-    }
-  }
-
+  const bandit_lift_cents = typeof rawKpiLift === "number" && Number.isFinite(rawKpiLift) ? rawKpiLift : 0;
+  const comparison = isRecord(report["bandit_comparison"]) ? report["bandit_comparison"] : {};
+  const lift_readable = ["bandit", "random_holdout"].every((arm) => {
+    const metrics = comparison[arm];
+    return isRecord(metrics) && Number(metrics["mature_offers"]) >= MIN_SAMPLE;
+  });
   const rawSrm = report["srm"];
-  const rawArmSplit = isRecord(rawSrm) ? rawSrm["arm_split"] : null;
-  const rawPassed = isRecord(rawArmSplit) ? rawArmSplit["passed"] : null;
-  const srm_passed = typeof rawPassed === "boolean" ? rawPassed : true;
+  const srmState = (key: string): SrmState => {
+    const split = isRecord(rawSrm) ? rawSrm[key] : null;
+    const status = isRecord(split) ? split["status"] : null;
+    return status === "passed" || status === "failed" ? status : "pending";
+  };
+  const srm = { arm_split: srmState("arm_split"), random_price_split: srmState("random_price_split") };
 
   const rawFunnel = report["funnel_dropoff"];
   const rawSteps = isRecord(rawFunnel) ? rawFunnel["steps"] : null;
@@ -370,6 +393,7 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     max_cac_cents: number;
     is_zero_cac: boolean;
     action: string;
+    mature: boolean;
   };
   const rawAds = report["ad_attribution"];
   const adRows = Array.isArray(rawAds) ? rawAds : [];
@@ -399,13 +423,10 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
         : sourceLower === "referral" || sourceLower === "direct" || sourceLower === "organic";
 
     const rawMaxCac = row["max_cac_cents"];
-    const rawNetRevPerVis = row["net_rev_per_visitor_cents"];
     const max_cac_cents =
       typeof rawMaxCac === "number" && Number.isFinite(rawMaxCac)
         ? Math.max(0, Math.round(rawMaxCac))
-        : typeof rawNetRevPerVis === "number" && Number.isFinite(rawNetRevPerVis)
-          ? Math.max(0, Math.round(rawNetRevPerVis))
-          : 0;
+        : 0;
 
     const rawAction = row["channel_action"];
     const action =
@@ -425,9 +446,10 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     } else if (adId && adId.toLowerCase() !== "none") {
       labelParts.push(adId);
     }
-    const label = labelParts.join(" / ") || "direct";
+    const label = sanitizeChannelLabel(labelParts.join(" / ") || "direct");
 
-    parsedAds.push({ label, visits, max_cac_cents, is_zero_cac, action });
+    const mature = Number(row["mature_offers"]) >= MIN_SAMPLE;
+    parsedAds.push({ label, visits, max_cac_cents, is_zero_cac, action, mature });
   }
 
   const zero_cac_share_pct =
@@ -435,7 +457,7 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
 
   let bestRow: ParsedAdRow | null = null;
   for (const ad of parsedAds) {
-    if (ad.visits <= 0) continue;
+    if (!ad.mature || ad.visits <= 0 || ad.max_cac_cents <= 0 || (ad.action !== "scale" && ad.action !== "organic")) continue;
     if (
       bestRow === null ||
       ad.max_cac_cents > bestRow.max_cac_cents ||
@@ -450,22 +472,18 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
 
   let worstRow: ParsedAdRow | null = null;
   for (const ad of parsedAds) {
-    if (ad.is_zero_cac || ad.action === "organic") continue;
-    if (ad.visits < 20 && ad.action !== "pause") continue;
+    if (!ad.mature || ad.action !== "pause") continue;
     if (
       worstRow === null ||
       ad.max_cac_cents < worstRow.max_cac_cents ||
-      (ad.max_cac_cents === worstRow.max_cac_cents &&
-        ((ad.action === "pause" && worstRow.action !== "pause") ||
-          (ad.action === worstRow.action && ad.visits > worstRow.visits)))
+      (ad.max_cac_cents === worstRow.max_cac_cents && ad.visits > worstRow.visits)
     ) {
       worstRow = ad;
     }
   }
-  const worst_ad: { label: string; max_cac_cents: number; action: string } | null =
-    worstRow && (worstRow.action === "pause" || worstRow !== bestRow)
-      ? { label: worstRow.label, max_cac_cents: worstRow.max_cac_cents, action: worstRow.action }
-      : null;
+  const worst_ad: { label: string; max_cac_cents: number; action: string } | null = worstRow
+    ? { label: worstRow.label, max_cac_cents: worstRow.max_cac_cents, action: worstRow.action }
+    : null;
 
   const rawOnboarding = isRecord(rawFunnel) ? rawFunnel["onboarding_summary"] : null;
   let onboarding:
@@ -496,7 +514,9 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
       const val = rawOnboarding[key];
       return typeof val === "string" ? val.trim() : "";
     };
-    const rawLift = rawOnboarding["heatmap_claim_lift_pp"];
+    const signalReadable = groupN.size > 0 && [...groupN.values()].every((n) => n >= MIN_SAMPLE);
+    const tapped = readNum("heatmap_interactions_count");
+    const heatmapReadable = tapped >= MIN_SAMPLE && Number(kpis["quiz_completed"]) - tapped >= MIN_SAMPLE;
     onboarding = {
       median_quiz_seconds: readNum("median_quiz_seconds"),
       biggest_macro_leak_label: readStr("biggest_macro_leak_label"),
@@ -505,16 +525,14 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
       biggest_drop_rate: readNum("biggest_drop_rate"),
       slowest_step: readStr("slowest_step"),
       slowest_step_seconds: readNum("slowest_step_seconds"),
-      highest_signal_question: readStr("highest_signal_question"),
-      highest_signal_bits: readNum("highest_signal_bits"),
-      lowest_signal_question: readStr("lowest_signal_question"),
-      lowest_signal_bits: readNum("lowest_signal_bits"),
+      highest_signal_question: signalReadable ? readStr("highest_signal_question") : "",
+      highest_signal_bits: signalReadable ? readNum("highest_signal_bits") : 0,
+      lowest_signal_question: signalReadable ? readStr("lowest_signal_question") : "",
+      lowest_signal_bits: signalReadable ? readNum("lowest_signal_bits") : 0,
       partner_shares_count: Math.max(0, Math.round(readNum("partner_shares_count"))),
-      heatmap_interactions_count: Math.max(0, Math.round(readNum("heatmap_interactions_count"))),
-      ...(typeof rawLift === "number" && Number.isFinite(rawLift)
-        ? { heatmap_claim_lift_pp: rawLift }
-        : {}),
-      plain_english_headline: readStr("plain_english_headline"),
+      heatmap_interactions_count: Math.max(0, Math.round(tapped)),
+      ...(heatmapReadable ? { heatmap_claim_lift_pp: readNum("heatmap_claim_lift_pp") } : {}),
+      plain_english_headline: signalReadable ? readStr("plain_english_headline") : "",
     };
   }
 
@@ -523,7 +541,8 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     kpis,
     top_signals,
     bandit_lift_cents,
-    srm_passed,
+    lift_readable,
+    srm,
     top_drop_step,
     zero_cac_share_pct,
     best_ad,
@@ -625,12 +644,12 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       }
       const attrObj = rawAttr as Record<string, unknown>;
       attribution = {
-        utm_source: readOptionalNullableString(attrObj, "utm_source"),
-        utm_medium: readOptionalNullableString(attrObj, "utm_medium"),
-        utm_campaign: readOptionalNullableString(attrObj, "utm_campaign"),
-        utm_content: readOptionalNullableString(attrObj, "utm_content"),
-        ad_id: readOptionalNullableString(attrObj, "ad_id"),
-        referrer: readOptionalNullableString(attrObj, "referrer"),
+        utm_source: readAttributionField(attrObj, "utm_source", 100),
+        utm_medium: readAttributionField(attrObj, "utm_medium", 100),
+        utm_campaign: readAttributionField(attrObj, "utm_campaign", 160),
+        utm_content: readAttributionField(attrObj, "utm_content", 160),
+        ad_id: readAttributionField(attrObj, "ad_id", 160),
+        referrer: readAttributionField(attrObj, "referrer", 240),
       };
     }
     return jsonResponse(await startVisit(env.DB, { visitor_id: visitorId, attribution }));
@@ -664,14 +683,14 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       }
       const sanitized: Record<string, string | number | boolean> = {};
       for (const [k, v] of entries) {
-        if (!k || k.length > 48 || k === "__proto__" || k === "constructor" || k === "prototype") {
+        if (!k || k.length > 48 || k === "__proto__" || k === "constructor" || k === "prototype" || containsEmailMarker(k)) {
           throw new HttpError(400, "Invalid key in field 'meta'.", "bad_request");
         }
         if (typeof v === "string") {
           if (v.length > 120) {
             throw new HttpError(400, "Field 'meta' string values must be at most 120 characters.", "bad_request");
           }
-          sanitized[k] = v;
+          sanitized[k] = containsEmailMarker(v) ? "redacted" : v;
         } else if (typeof v === "number") {
           if (!Number.isFinite(v)) {
             throw new HttpError(400, "Field 'meta' numeric values must be finite.", "bad_request");
@@ -970,6 +989,12 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       await checkRateLimit(env.REQUESTS, `unsub:${clientIp}`, "Too many requests. Please wait a moment and try again.");
     }
     const token = decodeUriParam(path.slice("/api/unsubscribe/".length));
+    if (method === "GET" && (request.headers.get("Accept") || "").includes("text/html")) {
+      return new Response(null, {
+        status: 302,
+        headers: { ...SECURITY_HEADERS, "Content-Security-Policy": API_CSP, "Cache-Control": "private, no-store", Location: `/unsubscribe/${encodeURIComponent(token)}` },
+      });
+    }
     return jsonResponse(await unsubscribeByToken(env.DB, token, method === "POST" ? "apply" : "check"));
   }
 
@@ -1018,11 +1043,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     await verifyTeamAccess(request, env, clientIp);
     const scope = url.searchParams.get("scope") === "real" ? "real" : "synthetic";
     if (scope === "real") return jsonResponse(await buildRealReport(env.DB));
-    const [extraBatches, telemetry] = await Promise.all([
-      getSyntheticExtraBatches(env.DB),
-      getLiveTelemetry(env.DB),
-    ]);
-    return jsonResponse({ ...getCachedSyntheticReport(extraBatches), telemetry });
+    return jsonResponse(getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB)));
   }
 
   if (path === "/api/team/visitors" && method === "GET") {
@@ -1035,10 +1056,11 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     return jsonResponse(callWasm("synthetic_visitors", { now_ms: bucketMs, extra_batches: extraBatches, query: q }));
   }
 
-  if (path.startsWith("/api/team/visitor/") && method === "GET") {
+  if (path === "/api/team/visitor" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
-    const email = decodeUriParam(path.slice("/api/team/visitor/".length));
-    const scope = url.searchParams.get("scope") === "synthetic" ? "synthetic" : "real";
+    const body = await readJsonObject(request);
+    const email = readRequiredString(body, "email");
+    const scope = readOptionalString(body, "scope") === "synthetic" ? "synthetic" : "real";
     if (scope === "synthetic") {
       const extraBatches = await getSyntheticExtraBatches(env.DB);
       const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
@@ -1049,11 +1071,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
 
   if (path === "/api/team/simulate-step" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
-    const [nextBatches, telemetry] = await Promise.all([
-      incrementSyntheticExtraBatches(env.DB),
-      getLiveTelemetry(env.DB),
-    ]);
-    return jsonResponse({ ...getCachedSyntheticReport(nextBatches), telemetry });
+    return jsonResponse(getCachedSyntheticReport(await incrementSyntheticExtraBatches(env.DB)));
   }
 
   if (path === "/api/team/refit" && method === "POST") {
@@ -1093,19 +1111,21 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
       const res =
         scope === "real"
-          ? await searchRealVisitors(env.DB, "")
-          : callWasm<{ matches: Array<Record<string, unknown>> }>("synthetic_visitors", {
+          ? await exportRealVisitors(env.DB)
+          : callWasm<{ total: number; matches: Array<Record<string, unknown>> }>("synthetic_visitors", {
               now_ms: bucketMs,
               extra_batches: extraBatches,
               query: "",
+              all: true,
             });
       if (format === "json") return jsonResponse(res);
-      const csv = toCsv(res.matches, ["email", "offer_code", "discount_cents", "arm", "purchased", "unsubscribed", "source", "campaign", "ad_id", "offered_at"]);
+      const csv = toCsv(res.matches, ["is_synthetic", "email", "offer_code", "discount_cents", "arm", "purchased", "unsubscribed", "source", "campaign", "ad_id", "offered_at"]);
       return new Response(csv, {
         status: 200,
         headers: {
           "Content-Type": "text/csv; charset=utf-8",
           "Content-Disposition": `attachment; filename="orient-${scope}-visitors.csv"`,
+          "X-Total-Count": String(res.total),
           "Cache-Control": "private, no-store",
           "Content-Security-Policy": API_CSP,
           ...SECURITY_HEADERS,
@@ -1117,9 +1137,13 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       scope === "real"
         ? await buildRealReport(env.DB)
         : getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB));
-    const rows = (rep["intent_leaderboard"] as Array<Record<string, unknown>> | undefined) ?? [];
+    const rows = ((rep["intent_leaderboard"] as Array<Record<string, unknown>> | undefined) ?? []).map((r) => ({
+      ...r,
+      is_synthetic: scope === "synthetic",
+    }));
     if (format === "json") return jsonResponse({ scope, intent_leaderboard: rows });
     const csv = toCsv(rows, [
+      "is_synthetic",
       "question_key",
       "branch_key",
       "short_tag",

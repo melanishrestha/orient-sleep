@@ -67,6 +67,8 @@ export interface OfferSummary {
   email_status: string;
 }
 
+export type CheckStatus = 'pending' | 'passed' | 'failed';
+
 export interface CheckoutApplyResponse {
   valid?: boolean;
   ok?: boolean;
@@ -92,6 +94,8 @@ export interface SrmCheck {
   passed: boolean;
   is_alert?: boolean;
   total_n?: number;
+  min_n?: number;
+  status?: CheckStatus;
 }
 
 export interface TeamKpis {
@@ -172,6 +176,7 @@ export interface ElasticitySegment {
   archetype: string;
   description: string;
   mature_random_offers: number;
+  random_tier_offers: [number, number, number];
   mature_bandit_offers: number;
   conv_300: number;
   conv_600: number;
@@ -286,10 +291,12 @@ export interface AdAttributionRow {
   quiz_started?: number;
   quiz_completed: number;
   offers: number;
+  mature_offers: number;
   orders: number;
   avg_discount_cents: number;
   net_revenue_cents: number;
   net_rev_per_visitor_cents: number;
+  net_contribution_per_visitor_cents?: number;
   intent_index: number;
   max_cac_cents?: number;
   is_zero_cac?: boolean;
@@ -336,7 +343,11 @@ export interface TeamReport {
   scope: Scope;
   generated_at: number;
   kpis: TeamKpis;
-  srm: { arm_split: SrmCheck; random_price_split: SrmCheck };
+  srm: {
+    arm_split: SrmCheck;
+    random_price_split: SrmCheck;
+    promotion_gate?: { total_n: number; min_n: number; status: CheckStatus };
+  };
   model_calibration?: CalibrationMetrics;
   intent_leaderboard: IntentSignalRow[];
   bandit_comparison: {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
 import type { SleepBrief } from '../api/types';
 import { trackOnboardingEvent } from '../api/track';
@@ -43,7 +43,6 @@ interface DriverItem {
 
 interface ComputedProfile {
   signatureKey: string;
-  profileKey: SleepBrief['curve_profile'];
   thermalMatchPct: number;
   thermalTier: MatchTier;
   thermalMatchSub: string;
@@ -403,7 +402,6 @@ function computeSleepProfile(
   const q4 = readAnswer(answers, 3) ?? 2;
   const q5 = readAnswer(answers, 4) ?? 3;
   const q6 = readAnswer(answers, 5) ?? 1;
-  const q7 = readAnswer(answers, 6) ?? 1;
 
   // 1. Overnight Heat Trap (0–100)
   const heatBase = q1 === 0 ? 72 : q1 === 1 ? 54 : q1 === 2 ? 42 : 46;
@@ -443,8 +441,7 @@ function computeSleepProfile(
 
   const remQ3 = q3 === 2 ? 10 : q3 === 1 ? 6 : q3 === 3 ? 2 : 0;
   const remQ4 = q4 === 0 ? -18 : q4 === 1 ? -4 : q4 === 2 ? 6 : 12;
-  const remQ7 = q7 === 0 ? 3 : q7 === 1 ? 1 : q7 === 3 ? -2 : 0;
-  const remWakeScore = clamp(remBase + remQ2 + remQ3 + remQ4 + remQ7, 14, 96);
+  const remWakeScore = clamp(remBase + remQ2 + remQ3 + remQ4, 14, 96);
 
   const remWakeNote =
     q1 === 1 && q2 === 0
@@ -523,8 +520,7 @@ function computeSleepProfile(
             : q1 === 0
               ? 4
               : 0;
-  const urgencyAdj = q7 === 0 ? 2 : q7 === 3 ? -2 : 0;
-  const thermalMatchPct = clamp(Math.round(topTwoAvg * 0.92 + specificityAdj + urgencyAdj), 34, 95);
+  const thermalMatchPct = clamp(Math.round(topTwoAvg * 0.92 + specificityAdj), 34, 95);
 
   const thermalTier: MatchTier =
     thermalMatchPct >= 74 ? 'High' : thermalMatchPct >= 54 ? 'Moderate' : 'Mixed';
@@ -628,18 +624,8 @@ function computeSleepProfile(
     },
   ];
 
-  const profileKey: SleepBrief['curve_profile'] =
-    q1 === 0
-      ? 'heat_spike'
-      : q1 === 1
-        ? 'rem_3am'
-        : q1 === 2
-          ? 'delayed_onset'
-          : 'flat_recovery';
-
   return {
-    signatureKey: `${q1}-${q2}-${q3}-${q4}-${q5}-${q6}-${q7}`,
-    profileKey,
+    signatureKey: `${q1}-${q2}-${q3}-${q4}-${q5}-${q6}`,
     thermalMatchPct,
     thermalTier,
     thermalMatchSub,
@@ -757,8 +743,7 @@ export function PartnerShareBar({ profileKey }: PartnerShareBarProps) {
 
   async function handleSharePartnerLink() {
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    const encodedProfile = encodeURIComponent(safeProfile);
-    const shareUrl = `${origin}/?utm_source=referral&utm_medium=profile_share&utm_campaign=${encodedProfile}&ad_id=share_${encodedProfile}`;
+    const shareUrl = `${origin}/?utm_source=referral&utm_medium=profile_share&utm_campaign=partner_invite&ad_id=profile_share`;
 
     const isTouchDevice =
       typeof window !== 'undefined' &&
@@ -836,12 +821,18 @@ export function PersonalSleepProfileChart({
 
   const [activeSlotIdx, setActiveSlotIdx] = useState<number>(profile.peakSlotIdx);
   const cellRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const timelineRef = useRef<HTMLDivElement>(null);
   const heatGridRef = useRef<HTMLDivElement | null>(null);
   const scrubbingPointerRef = useRef<number | null>(null);
   const scrubStartSlotRef = useRef<number | null>(null);
   const didScrubRef = useRef<boolean>(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const timeline = timelineRef.current;
+    const peak = cellRefs.current[profile.peakSlotIdx];
+    if (timeline && peak && timeline.scrollWidth > timeline.clientWidth) {
+      timeline.scrollLeft = peak.offsetLeft + (peak.offsetWidth - timeline.clientWidth) / 2;
+    }
     setActiveSlotIdx(profile.peakSlotIdx);
     scrubbingPointerRef.current = null;
     scrubStartSlotRef.current = null;
@@ -862,6 +853,15 @@ export function PersonalSleepProfileChart({
 
   function handleHeatGridPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.pointerType === 'mouse' && event.button !== 0) return;
+    // On phones the timeline scrolls sideways, so a drag must pan it instead of scrubbing
+    const timeline = timelineRef.current;
+    if (
+      event.pointerType !== 'mouse' &&
+      timeline &&
+      timeline.scrollWidth > timeline.clientWidth
+    ) {
+      return;
+    }
     const idx = slotIndexFromClientX(event.clientX);
     scrubbingPointerRef.current = event.pointerId;
     scrubStartSlotRef.current = idx;
@@ -933,7 +933,7 @@ export function PersonalSleepProfileChart({
       nextIdx = profile.slots.length - 1;
     }
 
-    if (nextIdx !== null && nextIdx !== idx) {
+    if (nextIdx !== null) {
       event.preventDefault();
       setActiveSlotIdx(nextIdx);
       cellRefs.current[nextIdx]?.focus();
@@ -986,6 +986,7 @@ export function PersonalSleepProfileChart({
               Peak
             </span>
           </div>
+          <span className="rp-scroll-hint" aria-hidden="true">↔ Swipe</span>
         </div>
 
         {activeSlot && (
@@ -1002,7 +1003,7 @@ export function PersonalSleepProfileChart({
           </div>
         )}
 
-        <div className="rp-track">
+        <div className="rp-timeline" ref={timelineRef}>
           <span className="rp-track-label">STAGE</span>
           <div className="rp-stage-grid" aria-label="Sleep stages from 10 PM to 6 AM">
             {profile.stages.map((seg) => {
@@ -1021,21 +1022,18 @@ export function PersonalSleepProfileChart({
                   }}
                   title={`${seg.readoutLabel} · ${seg.timeSpan}`}
                 >
-                  {seg.label}
+                  <span>{seg.label}</span>
                 </div>
               );
             })}
           </div>
-        </div>
 
-        <div className="rp-track">
           <span className="rp-track-label">HEAT RISK</span>
           <div
             ref={heatGridRef}
             className="rp-heat-grid"
             role="group"
             aria-label="Half-hour overnight heat risk slots"
-            style={{ touchAction: 'pan-y' }}
             onPointerDown={handleHeatGridPointerDown}
             onPointerMove={handleHeatGridPointerMove}
             onPointerUp={handleHeatGridPointerEnd}
@@ -1086,12 +1084,12 @@ export function PersonalSleepProfileChart({
               );
             })}
           </div>
-        </div>
 
-        <div className="rp-time-axis" aria-hidden="true">
-          {TIME_AXIS_TICKS.map((tick) => (
-            <span key={tick}>{tick}</span>
-          ))}
+          <div className="rp-time-axis" aria-hidden="true">
+            {TIME_AXIS_TICKS.map((tick) => (
+              <span key={tick}>{tick}</span>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -1124,7 +1122,7 @@ export function PersonalSleepProfileChart({
         ))}
       </div>
 
-      {!hideShareBar && <PartnerShareBar profileKey={profile.profileKey} />}
+      {!hideShareBar && <PartnerShareBar profileKey={brief.curve_profile} />}
     </section>
   );
 }

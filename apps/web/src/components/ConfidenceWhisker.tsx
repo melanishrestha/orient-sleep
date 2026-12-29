@@ -1,4 +1,5 @@
-export interface ConfidenceWhiskerProps {
+interface ConfidenceWhiskerProps {
+  significant: boolean;
   liftPp: number;
   lowPp: number;
   highPp: number;
@@ -12,52 +13,47 @@ function fmtSigned(v: number): string {
 }
 
 export function ConfidenceWhisker({
+  significant,
   liftPp,
   lowPp,
   highPp,
   domainMin = -35,
   domainMax = 35,
 }: ConfidenceWhiskerProps) {
-  const lift = Number.isFinite(liftPp) ? liftPp : 0;
-  const rawLow = Number.isFinite(lowPp) ? lowPp : lift;
-  const rawHigh = Number.isFinite(highPp) ? highPp : lift;
-  const low = Math.min(rawLow, rawHigh);
-  const high = Math.max(rawLow, rawHigh);
-  const dMin = Number.isFinite(domainMin) ? domainMin : -35;
-  const dMax = Number.isFinite(domainMax) && domainMax > dMin ? domainMax : dMin + 70;
-  const span = dMax - dMin;
+  if (![liftPp, lowPp, highPp, domainMin, domainMax].every(Number.isFinite) || domainMin >= domainMax || lowPp === highPp) {
+    return <span className="ci-muted">n/a</span>;
+  }
+
+  const low = Math.min(lowPp, highPp);
+  const high = Math.max(lowPp, highPp);
+  const span = domainMax - domainMin;
   const w = 148;
   const h = 18;
   const cy = h / 2;
   const pad = 6;
-  const toX = (val: number) =>
-    pad + ((Math.max(dMin, Math.min(dMax, val)) - dMin) / span) * (w - pad * 2);
+  const toX = (val: number) => pad + ((Math.max(domainMin, Math.min(domainMax, val)) - domainMin) / span) * (w - pad * 2);
 
-  const clippedLow = low < dMin;
-  const clippedHigh = high > dMax;
-  const tone = low > 0 ? 'good' : high < 0 ? 'bad' : 'neutral';
+  const clippedLow = low < domainMin;
+  const clippedHigh = high > domainMax;
+  const tone = !significant ? 'neutral' : low > 0 ? 'good' : high < 0 ? 'bad' : 'neutral';
   const stroke =
     tone === 'good' ? 'var(--delta-good)' : tone === 'bad' ? 'var(--delta-bad)' : 'var(--color-muted)';
   const zeroX = toX(0);
   const x1 = toX(low);
   const x2 = toX(high);
-  const xMid = toX(lift);
+  const xMid = toX(liftPp);
   const ciText = `[${fmtSigned(low)}, ${fmtSigned(high)}]`;
 
   return (
     <div
       className="ci-whisker"
+      role="img"
+      aria-label={`Lift ${fmtSigned(liftPp)} percentage points, 95% confidence interval ${fmtSigned(low)} to ${fmtSigned(high)} percentage points`}
       title={`95% CI ${ciText} pp${clippedLow || clippedHigh ? ' · clipped' : ''}`}
     >
-      <svg
-        width={w}
-        height={h}
-        viewBox={`0 0 ${w} ${h}`}
-        style={{ display: 'block', flexShrink: 0 }}
-        aria-hidden="true"
-      >
+      <svg width="100%" viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
         <line x1={pad} y1={cy} x2={w - pad} y2={cy} stroke="var(--color-hairline-soft)" strokeWidth={1} />
-        {dMin <= 0 && dMax >= 0 && (
+        {domainMin <= 0 && domainMax >= 0 && (
           <line x1={zeroX} y1={2} x2={zeroX} y2={h - 2} stroke="var(--color-hairline)" strokeWidth={1} strokeDasharray="2 2" />
         )}
         <line x1={x1} y1={cy} x2={x2} y2={cy} stroke={stroke} strokeWidth={2} strokeLinecap="round" />
@@ -88,11 +84,9 @@ export function ConfidenceWhisker({
         <circle cx={xMid} cy={cy} r={3} fill={stroke} />
       </svg>
       <div className="ci-whisker-meta mono">
-        <span className={`ci-val-${tone}`}>{fmtSigned(lift)} pp</span>
+        <span className={`ci-val-${tone}`}>{fmtSigned(liftPp)} pp</span>
         <span className="ci-range">{ciText}</span>
       </div>
     </div>
   );
 }
-
-export default ConfidenceWhisker;

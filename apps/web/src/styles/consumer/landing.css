@@ -1,0 +1,558 @@
+/* ── Exact cosene.ai Storefront Layout System ──────────────────────────────── */
+
+.cos-page {
+  min-height: 100vh;
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  display: flex;
+  flex-direction: column;
+  overflow-x: clip;
+}
+
+.cos-header {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-bottom: 1px solid var(--color-hairline);
+}
+
+.cos-header-inner {
+  width: 100%;
+  max-width: 1440px;
+  height: var(--site-bar);
+  margin: 0 auto;
+  padding: 0 var(--gutter);
+  display: flex;
+  align-items: center;
+  gap: 24px;
+}
+
+.cos-nav {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 24px;
+}
+
+.cos-nav a {
+  text-decoration: none;
+  font-size: 14px;
+  font-weight: 400;
+  letter-spacing: var(--tracking-tight-4);
+  color: var(--color-nav);
+  transition: color 150ms ease;
+}
+
+.cos-nav a:hover {
+  color: var(--color-ink);
+}
+
+.cos-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.cos-btn-silver,
+.cos-btn-ink-nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--radius-control);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  border: 0;
+  transition: opacity 150ms ease, filter 150ms ease;
+}
+
+.cos-btn-silver {
+  background-image: var(--button-silver);
+  color: var(--color-ink);
+  box-shadow: var(--shadow-btn-light);
+}
+
+.cos-btn-silver:hover {
+  filter: brightness(0.97);
+}
+
+.cos-btn-ink-nav {
+  background: var(--button-ink-nav);
+  color: #ffffff;
+}
+
+.cos-btn-ink-nav:hover:not(:disabled) {
+  opacity: 0.85;
+}
+
+.cos-main {
+  flex: 1;
+}
+
+/* White Editorial Hero */
+.cos-hero {
+  width: 100%;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 36px var(--gutter) 0;
+}
+
+.cos-intent-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin: 0 0 10px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #eef6ff;
+  border: 1px solid #cfe3fb;
+  color: #1565b8;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.cos-hero-h1 {
+  margin: 0 0 10px;
+  font-family: var(--font-sans);
+  font-size: clamp(28px, calc(26px + (100vw - 640px) * 0.015), 42px);
+  font-weight: 500;
+  line-height: 1.24;
+  letter-spacing: var(--tracking-tight-4);
+  color: #000000;
+}
+
+.cos-hero-sub {
+  margin: 0;
+  max-width: 680px;
+  font-size: clamp(16px, 1.35vw, 19px);
+  font-weight: 400;
+  line-height: 1.38;
+  letter-spacing: -0.025em;
+  color: var(--color-muted);
+}
+
+.cos-hero-actions {
+  margin-top: 18px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.cos-btn-dark,
+.cos-btn-silver-lg {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius-control);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: var(--tracking-tight-4);
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  border: 0;
+  transition: filter 150ms ease;
+}
+
+.cos-btn-dark {
+  background: var(--button-ink);
+  color: #ffffff;
+  box-shadow: var(--shadow-btn-dark);
+}
+
+.cos-btn-dark:hover:not(:disabled) {
+  filter: brightness(1.25);
+}
+
+.cos-btn-dark:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.cos-btn-silver-lg {
+  background-image: var(--button-silver);
+  color: #000000;
+  box-shadow: var(--shadow-btn-light);
+}
+
+.cos-btn-silver-lg:hover {
+  filter: brightness(0.97);
+}
+
+.cos-error-note {
+  margin: 12px 0 0;
+  font-size: 13px;
+  color: var(--delta-bad);
+}
+
+/* Iconic cosene.ai Metallic Gradient Stage + Elevated Studio Window */
+.cos-stage-section {
+  width: 100%;
+  max-width: 1440px;
+  margin: 28px auto 56px;
+  padding: 0 var(--gutter);
+}
+
+.cos-stage-backdrop {
+  background: linear-gradient(120deg, #e9eaee, #929398 35%, #37383c 59%, #e5e6ea);
+  padding: clamp(18px, 3vw, 42px);
+  border-radius: 2px;
+}
+
+/* Editorial Sections */
+.cos-section {
+  width: 100%;
+  scroll-margin-top: calc(var(--site-bar) + 1px);
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 0 var(--gutter) 56px;
+}
+
+.cos-eyebrow {
+  margin: 0 0 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: rgba(60, 60, 67, 0.74);
+}
+
+.cos-eyebrow-sq {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  background-image: var(--chrome-accent);
+  flex-shrink: 0;
+}
+
+.cos-heading-grad {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: clamp(24px, 2.25vw, 30px);
+  font-weight: 500;
+  line-height: 1.28;
+  letter-spacing: -0.025em;
+  background: linear-gradient(90deg, #353535 0%, #151414 50%, #090909 62.622%, #000000 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* 2-Column Asymmetric Numbered Workflow */
+.cos-workflow-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 420px) minmax(0, 1fr);
+  align-items: start;
+  gap: 36px;
+}
+
+.cos-step-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--color-hairline-soft);
+}
+
+.cos-step-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  gap: 16px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--color-hairline-soft);
+}
+
+.cos-step-idx {
+  font-size: 12px;
+  color: var(--color-muted);
+  padding-top: 3px;
+}
+
+.cos-step-body h3 {
+  margin: 0 0 4px;
+  font-family: var(--font-sans);
+  font-size: 18px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: var(--color-ink);
+}
+
+.cos-step-body p {
+  margin: 0;
+  font-family: var(--font-ui);
+  font-size: 14.5px;
+  line-height: 1.54;
+  color: var(--color-nav);
+}
+
+/* Minimal Hairline Spec Table */
+.cos-table-wrap {
+  margin-top: 16px;
+  width: 100%;
+  overflow-x: auto;
+  border-top: 1px solid var(--color-hairline);
+  border-bottom: 1px solid var(--color-hairline);
+}
+
+.cos-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-ui);
+  font-size: 14px;
+}
+
+.cos-table th {
+  text-align: left;
+  padding: 10px 14px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--color-muted);
+  background: var(--color-zinc-50);
+  border-bottom: 1px solid var(--color-hairline-soft);
+}
+
+.cos-table td {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--color-hairline-soft);
+  vertical-align: top;
+  line-height: 1.48;
+}
+
+.cos-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.cos-td-metric {
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.cos-td-orient {
+  color: var(--color-ink);
+  font-weight: 500;
+}
+
+.cos-td-other {
+  color: var(--color-muted);
+}
+
+/* Hairline FAQ */
+.cos-faq-list {
+  border-top: 1px solid var(--color-hairline-soft);
+}
+
+.cos-faq-item {
+  border-bottom: 1px solid var(--color-hairline-soft);
+}
+
+.cos-faq-summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 14px 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  font-family: var(--font-sans);
+  font-size: 16px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  color: var(--color-ink);
+}
+
+.cos-faq-summary::-webkit-details-marker {
+  display: none;
+}
+
+.cos-faq-plus {
+  position: relative;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.cos-faq-plus::before,
+.cos-faq-plus::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  background: var(--color-muted);
+  transform: translate(-50%, -50%);
+}
+
+.cos-faq-plus::before {
+  width: 12px;
+  height: 1.5px;
+}
+
+.cos-faq-plus::after {
+  width: 1.5px;
+  height: 12px;
+  transition: opacity 150ms ease;
+}
+
+.cos-faq-item[open] .cos-faq-plus::after {
+  opacity: 0;
+}
+
+.cos-faq-answer {
+  margin: 0 0 14px;
+  font-family: var(--font-ui);
+  font-size: 14.5px;
+  line-height: 1.56;
+  color: var(--color-nav);
+  max-width: 68ch;
+}
+
+/* Closing Editorial CTA & Footer */
+.cos-closing {
+  width: 100%;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 36px var(--gutter) 52px;
+  border-top: 1px solid var(--color-hairline-soft);
+}
+
+.cos-footer {
+  border-top: 1px solid var(--color-hairline);
+  background: var(--color-canvas);
+}
+
+.cos-footer-inner {
+  width: 100%;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 18px var(--gutter);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.cos-footer-brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.cos-footer-copy {
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  color: var(--color-muted);
+}
+
+.cos-footer-links {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+
+.cos-footer-links a {
+  text-decoration: none;
+  font-size: 13px;
+  color: var(--color-nav);
+  transition: color 140ms ease;
+}
+
+.cos-footer-links a:hover {
+  color: var(--color-ink);
+}
+
+@media (max-width: 960px) {
+  .cos-workflow-grid {
+    grid-template-columns: 1fr;
+    gap: 18px;
+  }
+}
+
+@media (max-width: 720px) {
+  .cos-btn-silver,
+  .cos-btn-ink-nav,
+  .cos-btn-dark,
+  .cos-btn-silver-lg,
+  .cos-footer-links a {
+    min-height: 44px;
+  }
+  .cos-footer-links {
+    row-gap: 0;
+  }
+  .cos-footer-links a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+  }
+  .cos-nav {
+    display: none;
+  }
+  .cos-header-inner {
+    gap: 8px;
+    justify-content: space-between;
+  }
+  .cos-hero {
+    padding-top: 22px;
+  }
+  .cos-stage-section {
+    margin: 20px auto 38px;
+  }
+  .cos-stage-backdrop {
+    padding: 12px;
+  }
+  .cos-section {
+    padding-bottom: 40px;
+  }
+  .cos-closing {
+    padding: 28px var(--gutter) 40px;
+  }
+  .cos-table :is(th, td) {
+    padding-inline: 8px;
+  }
+  .cos-step-row {
+    grid-template-columns: 32px minmax(0, 1fr);
+    gap: 10px;
+  }
+}
+
+.cos-nav a:focus-visible,
+.cos-btn-silver:focus-visible,
+.cos-btn-ink-nav:focus-visible,
+.cos-btn-dark:focus-visible,
+.cos-btn-silver-lg:focus-visible,
+.cos-faq-summary:focus-visible,
+.cos-footer-links a:focus-visible {
+  outline: 2px solid var(--color-ink);
+  outline-offset: 2px;
+}
+
+.cos-faq-summary:focus-visible {
+  border-radius: var(--radius-control);
+}

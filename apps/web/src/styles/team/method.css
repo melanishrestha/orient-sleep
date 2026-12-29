@@ -1,0 +1,45 @@
+.ci-plan-card {
+  overflow-wrap: anywhere;
+}
+
+.ci-plan-card ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--color-app-text);
+}
+
+.ci-plan-card summary {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+}
+
+.ci-plan-card summary::-webkit-details-marker {
+  display: none;
+}
+
+.ci-plan-card summary::after {
+  content: '';
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border: solid var(--color-nav);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+.ci-plan-card[open] summary::after {
+  transform: rotate(225deg);
+}
+
+@media (max-width: 640px) {
+  .ci-plan-card ul {
+    margin-block: 6px 10px;
+  }
+}

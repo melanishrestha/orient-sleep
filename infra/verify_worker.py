@@ -3,6 +3,7 @@
 Verifies every production safeguard, regression fix, and performance invariant with ZERO real mail,
 ZERO real Stripe traffic, and ZERO production D1 writes.
 """
+import csv
 import hashlib
 import hmac
 import html
@@ -11,7 +12,7 @@ import os
 import signal
 import socket
 import subprocess
-import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -24,9 +25,8 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
-PORT = free_port()
+PORT = int(os.environ.get("VERIFY_WORKER_PORT") or free_port())
 BASE = f"http://127.0.0.1:{PORT}"
-PERSIST = "/tmp/orient_verify_worker_d1"
 TEAM_SECRET = "isolated-team-key-99"
 WH_SECRET = "whsec_isolated_test_secret_99"
 STRIPE_KEY = "sk_test_isolated_dummy_key_000"
@@ -65,33 +65,37 @@ def sign_stripe(secret: str, payload: str) -> str:
     return f"t={ts},v1={sig}"
 
 
-def main():
+def main(persist):
+    os.environ.update(WRANGLER_SEND_METRICS="false", WRANGLER_HIDE_BANNER="true", CLOUDFLARE_CF_FETCH_ENABLED="false")
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     worker_dir = os.path.join(repo, "apps", "worker")
+    wrangler = os.path.join(worker_dir, "node_modules", ".bin", "wrangler")
 
     # 1. Dry-run bundle exports inbound email() rejection handler
     dry_js_path = os.path.join(worker_dir, "dist-dry-run", "index.js")
     assert os.path.exists(dry_js_path), "Run npm --prefix apps/worker run dry-run first"
     dry_js = open(dry_js_path, encoding="utf-8").read()
     assert "setReject(" in dry_js and "This address does not accept replies." in dry_js
-    print("[PASS 1/10] Worker bundle exports inbound email() rejection for noreply@orientsleep.com")
+    print("[PASS 1/11] Worker bundle exports inbound email() rejection for noreply@orientsleep.com")
 
     # 2. Prepare clean isolated local D1
-    subprocess.run(["rm", "-rf", PERSIST], check=True)
+    schema = os.path.join(persist, "schema.sql")
+    with open(schema, "w", encoding="utf-8") as out:
+        for migration in ("0003_orient_v2.sql", "0004_hardening_indexes.sql", "0005_onboarding_and_offer_indexes.sql"):
+            with open(os.path.join(worker_dir, "migrations", migration), encoding="utf-8") as src:
+                print(src.read(), file=out)
     subprocess.run(
-        ["npx", "wrangler", "d1", "execute", "DB", "--local", "--persist-to", PERSIST, "--file", "migrations/0003_orient_v2.sql"],
-        cwd=worker_dir, check=True, stdout=subprocess.DEVNULL,
-    )
-    subprocess.run(
-        ["npx", "wrangler", "d1", "execute", "DB", "--local", "--persist-to", PERSIST, "--file", "migrations/0004_hardening_indexes.sql"],
+        [wrangler, "d1", "execute", "DB", "--local", "--persist-to", persist, "--file", schema],
         cwd=worker_dir, check=True, stdout=subprocess.DEVNULL,
     )
 
     cmd = [
-        "npx", "wrangler", "dev", "--local", "--port", str(PORT),
-        "--persist-to", PERSIST, "--show-interactive-dev-session=false",
+        wrangler, "dev", "--local", "--port", str(PORT),
+        "--persist-to", persist, "--show-interactive-dev-session=false",
         "--var", "CHECKOUT_MODE:stripe-test",
         "--var", "MAIL_MODE:preview",
+        "--var", "TURNSTILE_SITE_KEY:",
+        "--var", "TURNSTILE_SECRET_KEY:",
         "--var", "RESULT_WRITER:rules_fallback",
         "--var", f"TEAM_KEY:{TEAM_SECRET}",
         "--var", f"STRIPE_TEST_SECRET_KEY:{STRIPE_KEY}",
@@ -99,7 +103,9 @@ def main():
     ]
     proc = subprocess.Popen(cmd, cwd=worker_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     try:
-        for _ in range(45):
+        for _ in range(120):
+            if proc.poll() is not None:
+                raise AssertionError("wrangler exited before becoming healthy")
             try:
                 st, health = req("GET", "/api/health")
                 if st == 200 and isinstance(health, dict) and health.get("ok"):
@@ -110,7 +116,7 @@ def main():
         else:
             raise AssertionError("workerd did not become healthy")
         assert health["checkout"] == "stripe-test" and health["team_protected"] is True
-        print(f"[PASS 2/10] /api/health healthy (checkout=stripe-test, team_protected=True)")
+        print(f"[PASS 2/11] /api/health healthy (checkout=stripe-test, team_protected=True)")
 
         # 3. TEAM_KEY auth + synthetic cache speedup + export endpoint
         assert req("GET", "/api/team/report?scope=synthetic")[0] == 401
@@ -128,16 +134,27 @@ def main():
         assert st == 200 and warm_ms < 250, f"Expected cached synthetic report <250ms, got {warm_ms:.1f}ms"
         st, csv_out = req("GET", "/api/team/export?scope=synthetic&dataset=intent&format=csv", headers=hdr)
         assert st == 200 and "deconfounded_rate" in str(csv_out)
+        intent_rows = list(csv.DictReader(csv_out.splitlines()))
+        assert len(intent_rows) == 40 and all(r["is_synthetic"] == "true" for r in intent_rows)
+        for check, min_n in (("arm_split", 20), ("random_price_split", 20), ("promotion_gate", 30)):
+            gate = syn1["srm"][check]
+            assert gate["min_n"] == min_n and gate["total_n"] >= min_n and gate["status"] == "passed", f"Unexpected {check}: {gate}"
+        assert all(r["max_cac_cents"] < r["net_rev_per_visitor_cents"] for r in syn1["ad_attribution"] if r["orders"]), "Max CPA must exclude kit cost"
+        assert syn1["telemetry"]["policy_version"] == syn1["bandit_comparison"]["policy_history"][-1]["policy_version"], "Simulated telemetry must describe the simulated policy"
         t_vis = time.monotonic()
         st, sv = req("GET", "/api/team/visitors?scope=synthetic&q=", headers=hdr)
         vis_ms = (time.monotonic() - t_vis) * 1000
         assert st == 200 and sv["total"] >= 1000 and len(sv["matches"]) >= 10 and vis_ms < 80, f"Expected cached visitors <80ms, got {vis_ms:.1f}ms"
+        st, vis_csv = req("GET", "/api/team/export?scope=synthetic&dataset=visitors&format=csv", headers=hdr)
+        vis_rows = list(csv.DictReader(vis_csv.splitlines()))
+        assert st == 200 and len(vis_rows) == sv["total"] and all(r["is_synthetic"] == "true" for r in vis_rows), f"Expected all {sv['total']} visitors exported, got {len(vis_rows)}"
+        assert len(sv["matches"]) == 50
         lead_email = syn1["hot_leads"][0]["email"]
         t_xr = time.monotonic()
-        st, sx = req("GET", f"/api/team/visitor/{urllib.parse.quote(lead_email, safe='')}?scope=synthetic", headers=hdr)
+        st, sx = req("POST", "/api/team/visitor", {"email": lead_email, "scope": "synthetic"}, headers=hdr)
         xr_ms = (time.monotonic() - t_xr) * 1000
         assert st == 200 and sx["email"] == lead_email and len(sx["exposures"]) >= 7 and sx["ai_result"]["headline"] and xr_ms < 80, f"Expected cached xray <80ms, got {xr_ms:.1f}ms"
-        print(f"[PASS 3/10] TEAM_KEY enforced (401/200), synthetic cache {cold_ms:.0f}ms -> {warm_ms:.1f}ms, visitors {vis_ms:.1f}ms, X-Ray {xr_ms:.1f}ms, CAC-to-Zero verdicts & CSV OK")
+        print(f"[PASS 3/11] TEAM_KEY enforced (401/200), synthetic cache {cold_ms:.0f}ms -> {warm_ms:.1f}ms, visitors {vis_ms:.1f}ms, X-Ray {xr_ms:.1f}ms, CAC-to-Zero verdicts & CSV OK")
 
         # 4. Zero-answer lockout & Q1 branch-switch regression
         st, v = req("POST", "/api/visit/start", {"attribution": {"utm_source": "google", "utm_campaign": "sleep-test", "ad_id": "ad-1"}})
@@ -155,7 +172,7 @@ def main():
         st, brief = req("POST", "/api/quiz/result", {"attempt_id": att})
         assert st == 200 and brief["branch_key"] == "wake_3am" and brief["brief"]["headline"]
         assert isinstance(brief.get("answers"), dict) and len(brief["answers"]) == 7, f"Expected 7 answers in brief payload, got: {brief.get('answers')}"
-        print("[PASS 4/10] Zero-answer claim lockout + Q1 back-button branch-switch + 7-answer brief payload verified")
+        print("[PASS 4/11] Zero-answer claim lockout + Q1 back-button branch-switch + 7-answer brief payload verified")
 
         # 5. Atomic stable code + double-submit retake guard + attempt reuse lockout
         email = "Jane.Doe+Tag@Example.Invalid"
@@ -167,7 +184,7 @@ def main():
         assert st == 200 and c2["code"] == c1["code"] and c2["retake_count"] == 0
         # Farming a different email from the same attempt must be rejected (409)
         assert req("POST", "/api/offer/claim", {"attempt_id": att, "email": "other@example.invalid"})[0] == 409
-        print(f"[PASS 5/10] Stable code ({c1['code']}), Sleep Brief in email, double-submit safe, attempt-farming blocked (409)")
+        print(f"[PASS 5/11] Stable code ({c1['code']}), Sleep Brief in email, double-submit safe, attempt-farming blocked (409)")
 
         # 6. Built-in checkout lockout & Stripe Test webhook invariants
         assert req("POST", "/api/checkout/complete", {"attempt_id": att, "code": c1["code"], "test_card_last4": "4242"})[0] == 400
@@ -192,16 +209,19 @@ def main():
         # P0 regression: 0-answer attempt must NOT enumerate/leak existing email's code
         st_v2, v2 = req("POST", "/api/visit/start", {})
         assert st_v2 == 200 and req("POST", "/api/offer/claim", {"attempt_id": v2["attempt_id"], "email": email})[0] == 400
-        print("[PASS 6/10] Stripe Test checkout/webhook: 400 builtin lock, 405 GET, 401 bad-sig, 403 live, 400 bad-amount, 200 idempotent + single-use + 0-answer enum locked")
+        print("[PASS 6/11] Stripe Test checkout/webhook: 400 builtin lock, 405 GET, 401 bad-sig, 403 live, 400 bad-amount, 200 idempotent + single-use + 0-answer enum locked")
 
         # 7. Real-time KPIs show Day-1 order + Q2 wake_3am branch visible + Visitor X-Ray complete
         st, real_rep = req("GET", "/api/team/report?scope=real", headers=hdr)
         assert st == 200 and real_rep["kpis"]["total_orders"] == 1 and real_rep["kpis"]["total_net_revenue_cents"] == c1["final_price_cents"]
         assert any(s["branch_key"] == "wake_3am" and s["answered"] == 1 for s in real_rep["funnel_dropoff"]["steps"])
         assert "telemetry" in real_rep
-        st, xray = req("GET", f"/api/team/visitor/{urllib.parse.quote(email.lower())}?scope=real", headers=hdr)
+        st, xray = req("POST", "/api/team/visitor", {"email": email.lower(), "scope": "real"}, headers=hdr)
         assert st == 200 and xray["visitor_id"] and xray["order"]["payment_mode"] == "stripe_test"
-        print("[PASS 7/10] Live Real Traffic shows Day-1 order, re-branched Q2 wake_3am, telemetry & full Visitor X-Ray")
+        for check, min_n in (("arm_split", 20), ("random_price_split", 20), ("promotion_gate", 30)):
+            gate = real_rep["srm"][check]
+            assert gate["min_n"] == min_n and gate["total_n"] <= 1 and gate["status"] == "pending", f"Unexpected live {check}: {gate}"
+        print("[PASS 7/11] Live Real Traffic shows Day-1 order, re-branched Q2 wake_3am, telemetry & full Visitor X-Ray")
 
         # 8. Unsubscribe GET is read-only; POST unsubscribes & suppresses reminders
         tok = c1["unsubscribe_token"]
@@ -211,7 +231,7 @@ def main():
         assert st == 200 and u_post["ok"] is True and u_post["already_unsubscribed"] is False
         st, u_post2 = req("POST", f"/api/unsubscribe/{urllib.parse.quote(tok)}")
         assert st == 200 and u_post2["already_unsubscribed"] is True
-        print("[PASS 8/10] Unsubscribe GET is prefetch-safe read-only; POST unsubscribes idempotently")
+        print("[PASS 8/11] Unsubscribe GET is prefetch-safe read-only; POST unsubscribes idempotently")
 
         # 9. Manual policy refit + AI executive memo endpoints protected by TEAM_KEY + SRM gate + bot/honeypot guards + calibration
         assert syn1["model_calibration"]["roc_auc"] > 0.55 and syn1["model_calibration"]["method"] == "l2_logistic_cv5_temp"
@@ -223,13 +243,42 @@ def main():
         assert st == 200 and isinstance(memo, dict) and memo.get("ok") is True and isinstance(memo.get("bullets"), list) and len(memo["bullets"]) == 3 and memo.get("headline") and memo.get("next_action"), f"Unexpected /api/team/ai-memo response: {st} {memo}"
         assert req("POST", "/api/offer/claim", {"attempt_id": att, "email": "bot@example.invalid", "website": "https://spam.invalid"})[0] == 400
         assert req("POST", "/api/visit/start", {}, headers={"User-Agent": "sqlmap/1.7"})[0] == 403
-        print(f"[PASS 9/10] SRM-gated refit ({refit['policy_version']}), AI memo (401/200), L2 CV5 AUC={syn1['model_calibration']['roc_auc']:.3f}, honeypot & bot UA blocked")
+        print(f"[PASS 9/11] SRM-gated refit ({refit['policy_version']}), AI memo (401/200), L2 CV5 AUC={syn1['model_calibration']['roc_auc']:.3f}, honeypot & bot UA blocked")
+
+        leaks = ["a@b.co", "a%40b.co", "a%2540b.co", "a%252540b.co", "a\uff20b.co", "a%EF%BC%A0b.co"]
+        keys = ("utm_source", "utm_medium", "utm_campaign", "utm_content", "ad_id", "referrer")
+        st, leaked = req("POST", "/api/visit/start", {"attribution": dict(zip(keys, leaks))})
+        st_long, long_visit = req("POST", "/api/visit/start", {"attribution": {k: "x" * 5000 for k in keys}})
+        assert st == 200 and st_long == 200
+        seed = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2100)"
+        columns = ", ".join(f"v.{k}" for k in keys)
+        rows = json.loads(subprocess.run(
+            [wrangler, "d1", "execute", "DB", "--local", "--persist-to", persist, "--json", "--command", f"""
+             {seed} INSERT INTO v2_visitors (id, first_seen_at) SELECT 'bulk_v' || i, 1 FROM n;
+             {seed} INSERT INTO v2_people (id, email_normalized, first_visitor_id, created_at) SELECT 'bulk_p' || i, 'bulk' || i || '@example.invalid', 'bulk_v' || i, 1 FROM n;
+             {seed} INSERT INTO v2_quiz_attempts (id, visitor_id, started_at, last_active_at) SELECT 'bulk_a' || i, 'bulk_v' || i, 1, 1 FROM n;
+             {seed} INSERT INTO v2_offers (id, person_id, email_normalized, first_attempt_id, first_visitor_id, code, discount_cents, arm, policy_version, propensity_score, unsubscribe_token, issued_at)
+               SELECT 'bulk_o' || i, 'bulk_p' || i, 'bulk' || i || '@example.invalid', 'bulk_a' || i, 'bulk_v' || i, 'BULK-' || i, 600, 'bandit', 'v1', 0.5, 'bulk_t' || i, i / 700 FROM n;
+             SELECT v.id, {columns}, e.detail_json FROM v2_visitors v JOIN v2_events e ON e.visitor_id = v.id AND e.event_type = 'landing_viewed'
+               WHERE v.id IN ('{leaked['visitor_id']}', '{long_visit['visitor_id']}')"""],
+            cwd=worker_dir, check=True, capture_output=True, text=True,
+        ).stdout)[-1]["results"]
+        stored = {r["id"]: r for r in rows}
+        clean = stored[leaked["visitor_id"]]
+        assert all(clean[k] == "redacted" for k in keys) and "b.co" not in clean["detail_json"], f"Email leaked into attribution: {clean}"
+        assert all(0 < len(stored[long_visit["visitor_id"]][k]) <= 240 for k in keys)
+        st, live = req("GET", "/api/team/visitors?scope=real&q=", headers=hdr)
+        assert st == 200 and live["total"] == 2101 and len(live["matches"]) == 50
+        st, live_csv = req("GET", "/api/team/export?scope=real&dataset=visitors&format=csv", headers=hdr)
+        live_rows = list(csv.DictReader(live_csv.splitlines()))
+        assert st == 200 and len(live_rows) == len({r["email"] for r in live_rows}) == 2101 and all(r["is_synthetic"] == "false" for r in live_rows), f"Expected 2101 live visitors exported, got {len(live_rows)}"
+        st, live_json = req("GET", "/api/team/export?scope=real&dataset=visitors&format=json", headers=hdr)
+        assert st == 200 and live_json["total"] == len(live_json["matches"]) == 2101
 
         # 10. Landing page & index.html contain zero legacy bed-cooler leaks
         st, landing_html = req("GET", "/")
         assert st == 200 and "Dual-Zone" not in str(landing_html) and "50°F" not in str(landing_html)
-        print("[PASS 10/10] Landing HTML strictly $25-only (zero Dual-Zone / 50°F leaks)")
-        print("\nALL 10/10 ISOLATED WORKER INVARIANT TESTS PASSED!")
+        print("[PASS 10/11] Landing HTML strictly $25-only (zero Dual-Zone / 50°F leaks)")
     except Exception:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
@@ -257,8 +306,12 @@ def main():
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        subprocess.run(["rm", "-rf", PERSIST], check=False)
+
+    subprocess.run(["node", os.path.join(repo, "infra", "verify_turnstile.mjs"), persist], cwd=worker_dir, check=True)
+    print("[PASS 11/11] Turnstile config, token limits, Siteverify failures, both hosts, stable codes & partial keys")
+    print("\nALL 11/11 ISOLATED WORKER INVARIANT TESTS PASSED!")
 
 
 if __name__ == "__main__":
-    main()
+    with tempfile.TemporaryDirectory(prefix="orient_verify_worker_") as persist:
+        main(persist)

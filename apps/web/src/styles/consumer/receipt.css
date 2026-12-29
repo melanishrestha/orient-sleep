@@ -1,0 +1,14 @@
+.os-actions-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.os-receipt .os-btn-ghost {
+  min-height: 44px;
+  justify-content: center;
+}
+
+.os-receipt .os-receipt-check {
+  flex-shrink: 0;
+}

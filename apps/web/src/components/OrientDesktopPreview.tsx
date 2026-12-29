@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { trackOnboardingEvent } from '../api/track';
 import { OrientMark } from './OrientMark';
@@ -55,47 +55,33 @@ interface ChartGeometry {
   plotBottom: number;
   zeroY: number;
   pxPerDeg: number;
-  axisFontSize: number;
-  zoneFontSize: number;
-  pillFontSize: number;
-  pillHeight: number;
-  pillCharWidth: number;
+  tickStep: number;
   zoneLabel: string;
 }
 
-const DESKTOP_GEOM: ChartGeometry = {
-  viewBoxW: 880,
-  viewBoxH: 236,
-  plotLeft: 62,
-  plotRight: 856,
-  plotWidth: 794,
-  plotBottom: 196,
-  zeroY: 80,
-  pxPerDeg: 90,
-  axisFontSize: 12,
-  zoneFontSize: 11,
-  pillFontSize: 12,
-  pillHeight: 28,
-  pillCharWidth: 7.4,
-  zoneLabel: 'IDEAL COOL ZONE (-1.0°C)',
-};
+const PLOT_LEFT = 50;
+const RIGHT_MARGIN = 24;
+const LABEL_FONT_SIZE = 12;
+const PILL_HEIGHT = 28;
+const PILL_CHAR_WIDTH = 7.4;
 
-const MOBILE_GEOM: ChartGeometry = {
-  viewBoxW: 440,
-  viewBoxH: 224,
-  plotLeft: 58,
-  plotRight: 418,
-  plotWidth: 360,
-  plotBottom: 184,
-  zeroY: 74,
-  pxPerDeg: 82,
-  axisFontSize: 15.5,
-  zoneFontSize: 14.5,
-  pillFontSize: 15,
-  pillHeight: 32,
-  pillCharWidth: 9.1,
-  zoneLabel: 'IDEAL -1°C ZONE',
-};
+// One viewBox unit is one CSS pixel, so labels stay readable at every width.
+function chartGeometry(width: number): ChartGeometry {
+  const plotRight = width - RIGHT_MARGIN;
+  const plotWidth = plotRight - PLOT_LEFT;
+  return {
+    viewBoxW: width,
+    viewBoxH: 236,
+    plotLeft: PLOT_LEFT,
+    plotRight,
+    plotWidth,
+    plotBottom: 196,
+    zeroY: 80,
+    pxPerDeg: 90,
+    tickStep: plotWidth < 200 ? 4 : plotWidth < 420 ? 2 : 1,
+    zoneLabel: plotWidth < 420 ? 'IDEAL -1°C ZONE' : 'IDEAL COOL ZONE (-1.0°C)',
+  };
+}
 
 const Y_TICKS: ReadonlyArray<{ deg: number; label: string }> = [
   { deg: 0.5, label: '+0.5°' },
@@ -380,30 +366,25 @@ export function OrientDesktopPreview({
   const uid = useId().replace(/:/g, '');
   const [patternId, setPatternId] = useState<PatternId>('spike_314');
   const [hoverHour, setHoverHour] = useState<number | null>(null);
-  const [isNarrow, setIsNarrow] = useState<boolean>(() =>
-    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia('(max-width: 640px)').matches
-      : false
-  );
+  const [chartWidth, setChartWidth] = useState(880);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const isScrubbingRef = useRef(false);
 
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-      return;
-    }
-    const mq = window.matchMedia('(max-width: 640px)');
-    const onChange = (ev: MediaQueryListEvent) => setIsNarrow(ev.matches);
-    setIsNarrow(mq.matches);
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
+  useLayoutEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const measure = () => {
+      const width = svg.clientWidth;
+      if (width > PLOT_LEFT + RIGHT_MARGIN) setChartWidth(width);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(svg);
+    return () => observer.disconnect();
   }, []);
 
-  const geom = isNarrow ? MOBILE_GEOM : DESKTOP_GEOM;
-  const visibleHourTicks = useMemo(
-    () => (isNarrow ? HOUR_TICKS.filter((t) => t.hour % 2 === 0) : HOUR_TICKS),
-    [isNarrow]
-  );
+  const geom = useMemo(() => chartGeometry(chartWidth), [chartWidth]);
+  const visibleHourTicks = HOUR_TICKS.filter((t) => t.hour % geom.tickStep === 0);
 
   const pattern = PATTERNS[patternId];
   const idealSpline = useMemo(
@@ -434,9 +415,9 @@ export function OrientDesktopPreview({
 
   const pillWidth = Math.min(
     geom.plotWidth - 8,
-    Math.max(isNarrow ? 156 : 136, pattern.pillText.length * geom.pillCharWidth + 30)
+    Math.max(136, pattern.pillText.length * PILL_CHAR_WIDTH + 30)
   );
-  const pillHeight = geom.pillHeight;
+  const pillHeight = PILL_HEIGHT;
   const pillX = Math.min(
     geom.plotRight - pillWidth - 4,
     Math.max(geom.plotLeft + 4, markerPoint.x - pillWidth / 2)
@@ -656,10 +637,10 @@ export function OrientDesktopPreview({
                 />
                 <text
                   x={geom.plotLeft - 8}
-                  y={y + geom.axisFontSize * 0.35}
+                  y={y + LABEL_FONT_SIZE * 0.35}
                   textAnchor="end"
                   fill="#71717a"
-                  fontSize={geom.axisFontSize}
+                  fontSize={LABEL_FONT_SIZE}
                   fontFamily="var(--font-mono)"
                 >
                   {tick.label}
@@ -679,9 +660,8 @@ export function OrientDesktopPreview({
           <text
             x={geom.plotLeft + 8}
             y={coolZoneBottom - 7}
-            fill="#1565b8"
-            fillOpacity="0.82"
-            fontSize={geom.zoneFontSize}
+            fill="var(--status-blue-ink)"
+            fontSize={LABEL_FONT_SIZE}
             fontWeight="600"
             letterSpacing="0.04em"
             fontFamily="var(--font-mono)"
@@ -700,10 +680,9 @@ export function OrientDesktopPreview({
           <path
             d={idealSpline.strokePath}
             fill="none"
-            stroke="#94a3b8"
+            stroke="var(--color-muted)"
             strokeWidth="1.25"
             strokeDasharray="4 4"
-            opacity="0.72"
           />
 
           <path d={activeSpline.areaPath} fill={`url(#${areaGradId})`} />
@@ -763,7 +742,7 @@ export function OrientDesktopPreview({
               x={pillX + 22}
               y={pillY + pillHeight * 0.65}
               fill="#0a0a0a"
-              fontSize={geom.pillFontSize}
+              fontSize={LABEL_FONT_SIZE}
               fontWeight="600"
               fontFamily="var(--font-mono)"
             >
@@ -808,10 +787,10 @@ export function OrientDesktopPreview({
                 />
                 <text
                   x={x}
-                  y={geom.plotBottom + (isNarrow ? 24 : 22)}
+                  y={geom.plotBottom + 22}
                   textAnchor="middle"
                   fill="#71717a"
-                  fontSize={geom.axisFontSize}
+                  fontSize={LABEL_FONT_SIZE}
                   fontFamily="var(--font-mono)"
                 >
                   {tick.label}

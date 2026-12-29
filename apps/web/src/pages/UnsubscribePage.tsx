@@ -63,7 +63,7 @@ export function UnsubscribePage() {
           // ignore empty body
         }
 
-        if (!res.ok || data.ok === false) {
+        if (!res.ok || !data.ok) {
           throw new Error(
             data.error ||
               data.message ||
@@ -84,7 +84,7 @@ export function UnsubscribePage() {
       .catch((err) => {
         if (!cancelled) {
           setErrorMessage(
-            err instanceof Error
+            err instanceof Error && !(err instanceof TypeError)
               ? err.message
               : 'Unable to check your email preferences right now.'
           );
@@ -120,7 +120,7 @@ export function UnsubscribePage() {
         // ignore empty body
       }
 
-      if (!res.ok || data.ok === false) {
+      if (!res.ok || !data.ok) {
         throw new Error(
           data.error ||
             data.message ||
@@ -138,7 +138,7 @@ export function UnsubscribePage() {
     } catch (err) {
       if (mountedRef.current && activeTokenRef.current === targetToken) {
         setSubmitError(
-          err instanceof Error
+          err instanceof Error && !(err instanceof TypeError)
             ? err.message
             : 'Unable to update your email preferences right now.'
         );
@@ -154,7 +154,7 @@ export function UnsubscribePage() {
     <div className="os-page">
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
-          <Link to="/" className="os-brand-mark">
+          <Link to="/" className="os-brand-mark" style={{ minHeight: 44 }}>
             <OrientMark size={18} />
             <span className="cos-wordmark">orient</span>
             <span className="os-brand-sep"> · </span>
@@ -164,7 +164,7 @@ export function UnsubscribePage() {
       </header>
 
       <main className="os-container-brief">
-        <section className="os-surface-card" style={{ marginTop: 24, gap: 16 }}>
+        <section className="os-surface-card" style={{ gap: 16 }}>
           {status === 'loading' && (
             <>
               <p className="os-eyebrow">EMAIL PREFERENCES</p>
@@ -176,7 +176,7 @@ export function UnsubscribePage() {
             <>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <p className="os-eyebrow">48H REMINDERS</p>
-                <h1 className="os-serif-lg">Stop 48h code reminders?</h1>
+                <h1 className="os-serif-lg" style={{ textWrap: 'balance' }}>Stop 48h code reminders?</h1>
                 {email && (
                   <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ink-secondary)' }}>
                     <span className="mono" style={{ overflowWrap: 'anywhere' }}>{email}</span>
@@ -191,16 +191,17 @@ export function UnsubscribePage() {
                 </div>
               )}
 
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
                 <button
                   type="button"
                   className="os-btn-primary"
+                  style={{ flex: '1 1 auto' }}
                   onClick={handleConfirmUnsubscribe}
                   disabled={submitting}
                 >
                   {submitting ? 'Unsubscribing…' : 'Confirm Unsubscribe'}
                 </button>
-                <Link to="/" className="os-btn-secondary">
+                <Link to="/" className="os-btn-secondary" style={{ flex: '1 1 auto' }}>
                   Back to Orient
                 </Link>
               </div>
@@ -228,7 +229,7 @@ export function UnsubscribePage() {
                 <p className="os-eyebrow">
                   {alreadyUnsubscribed ? 'ALREADY UNSUBSCRIBED' : 'UNSUBSCRIBED'}
                 </p>
-                <h1 className="os-serif-lg">
+                <h1 className="os-serif-lg" style={{ textWrap: 'balance' }}>
                   {alreadyUnsubscribed ? 'Already unsubscribed.' : 'Unsubscribed.'}
                 </h1>
                 <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ink-secondary)' }}>

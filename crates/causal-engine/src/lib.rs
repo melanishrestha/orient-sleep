@@ -78,15 +78,36 @@ pub fn erfc_approx(x: f64) -> f64 {
     }
 }
 
+pub const SRM_MIN_N: usize = 20;
+pub const PROMOTION_MIN_N: usize = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Pending,
+    Passed,
+    Failed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SrmCheck {
     pub chi_square: f64,
     pub p_value: f64,
     pub passed: bool,
     pub total_n: usize,
+    pub min_n: usize,
+    pub status: CheckStatus,
     pub is_alert: bool,
     pub observed: Vec<usize>,
     pub expected_ratios: Vec<f64>,
+}
+
+fn evaluated_status(passed: bool) -> CheckStatus {
+    if passed {
+        CheckStatus::Passed
+    } else {
+        CheckStatus::Failed
+    }
 }
 
 /// Chi-square Sample Ratio Mismatch check (`df = k - 1`, fails when `p < 0.01`).
@@ -94,7 +115,7 @@ pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
     let total_n: usize = observed.iter().sum();
     let invalid_ratios = expected_ratios.iter().any(|r| !r.is_finite() || *r < 0.0);
     let ratio_sum: f64 = expected_ratios.iter().sum();
-    if total_n < 20
+    if total_n < SRM_MIN_N
         || observed.len() != expected_ratios.len()
         || observed.len() < 2
         || invalid_ratios
@@ -106,6 +127,8 @@ pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
             p_value: 1.0,
             passed: true,
             total_n,
+            min_n: SRM_MIN_N,
+            status: CheckStatus::Pending,
             is_alert: false,
             observed: observed.to_vec(),
             expected_ratios: expected_ratios.to_vec(),
@@ -124,7 +147,9 @@ pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
                 p_value: 0.0,
                 passed: false,
                 total_n,
-                is_alert: total_n >= 20,
+                min_n: SRM_MIN_N,
+                status: CheckStatus::Failed,
+                is_alert: true,
                 observed: observed.to_vec(),
                 expected_ratios: expected_ratios.to_vec(),
             };
@@ -142,7 +167,9 @@ pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
             p_value: if chi2.is_sign_positive() { 0.0 } else { 1.0 },
             passed,
             total_n,
-            is_alert: !passed && total_n >= 20,
+            min_n: SRM_MIN_N,
+            status: evaluated_status(passed),
+            is_alert: !passed,
             observed: observed.to_vec(),
             expected_ratios: expected_ratios.to_vec(),
         };
@@ -169,7 +196,9 @@ pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
         p_value,
         passed,
         total_n,
-        is_alert: !passed && total_n >= 20,
+        min_n: SRM_MIN_N,
+        status: evaluated_status(passed),
+        is_alert: !passed,
         observed: observed.to_vec(),
         expected_ratios: expected_ratios.to_vec(),
     }
@@ -178,6 +207,9 @@ pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromotionDecision {
     pub allowed: bool,
+    pub status: CheckStatus,
+    pub total_n: usize,
+    pub min_n: usize,
     pub reason: String,
     pub arm_srm: SrmCheck,
     pub holdout_srm: SrmCheck,
@@ -202,6 +234,9 @@ impl SrmPromotionGate {
         if total < min_total_n {
             return PromotionDecision {
                 allowed: true,
+                status: CheckStatus::Pending,
+                total_n: total,
+                min_n: min_total_n,
                 reason: format!("Below SRM enforcement threshold ({total}/{min_total_n})."),
                 arm_srm,
                 holdout_srm,
@@ -210,6 +245,9 @@ impl SrmPromotionGate {
         if !arm_srm.passed {
             return PromotionDecision {
                 allowed: false,
+                status: CheckStatus::Failed,
+                total_n: total,
+                min_n: min_total_n,
                 reason: format!(
                     "Blocked promotion: arm split SRM failed (p={:.4}, chi2={:.2}).",
                     arm_srm.p_value, arm_srm.chi_square
@@ -221,6 +259,9 @@ impl SrmPromotionGate {
         if !holdout_srm.passed {
             return PromotionDecision {
                 allowed: false,
+                status: CheckStatus::Failed,
+                total_n: total,
+                min_n: min_total_n,
                 reason: format!(
                     "Blocked promotion: holdout split SRM failed (p={:.4}, chi2={:.2}).",
                     holdout_srm.p_value, holdout_srm.chi_square
@@ -229,8 +270,18 @@ impl SrmPromotionGate {
                 holdout_srm,
             };
         }
+        let evaluated = [&arm_srm, &holdout_srm]
+            .iter()
+            .all(|c| c.status == CheckStatus::Passed);
         PromotionDecision {
             allowed: true,
+            status: if evaluated {
+                CheckStatus::Passed
+            } else {
+                CheckStatus::Pending
+            },
+            total_n: total,
+            min_n: min_total_n,
             reason: format!(
                 "SRM healthy (arm p={:.3}, holdout p={:.3}).",
                 arm_srm.p_value, holdout_srm.p_value
@@ -1372,6 +1423,32 @@ mod tests {
         assert!(!ok.arm_srm.is_alert);
         assert_eq!(ok.holdout_srm.total_n, 305);
         assert!(!ok.holdout_srm.is_alert);
+        assert_eq!(ok.status, CheckStatus::Passed);
+        assert_eq!((ok.total_n, ok.min_n), (1000, 30));
+        assert_eq!(ok.arm_srm.status, CheckStatus::Passed);
+        assert_eq!(ok.arm_srm.min_n, SRM_MIN_N);
+
+        let gate = |arms: [usize; 2], tiers: [usize; 3]| {
+            SrmPromotionGate::evaluate(
+                &arms,
+                &[0.3, 0.7],
+                &tiers,
+                &[1.0, 1.0, 1.0],
+                PROMOTION_MIN_N,
+            )
+        };
+        let warming = gate([9, 20], [3, 3, 3]);
+        assert!(warming.allowed);
+        assert_eq!(warming.status, CheckStatus::Pending);
+        assert_eq!(warming.arm_srm.status, CheckStatus::Passed);
+        let early_skew = gate([29, 0], [10, 10, 9]);
+        assert!(early_skew.allowed);
+        assert_eq!(early_skew.status, CheckStatus::Pending);
+        assert_eq!(early_skew.arm_srm.status, CheckStatus::Failed);
+        let tiers_pending = gate([9, 21], [3, 3, 3]);
+        assert!(tiers_pending.allowed);
+        assert_eq!(tiers_pending.status, CheckStatus::Pending);
+        assert_eq!(tiers_pending.holdout_srm.status, CheckStatus::Pending);
 
         let arm_bad = SrmPromotionGate::evaluate(
             &[150, 850],
@@ -1384,6 +1461,8 @@ mod tests {
         assert!(!arm_bad.arm_srm.passed);
         assert_eq!(arm_bad.arm_srm.total_n, 1000);
         assert!(arm_bad.arm_srm.is_alert);
+        assert_eq!(arm_bad.status, CheckStatus::Failed);
+        assert_eq!(arm_bad.arm_srm.status, CheckStatus::Failed);
         assert_eq!(arm_bad.holdout_srm.total_n, 150);
         assert!(!arm_bad.holdout_srm.is_alert);
 
@@ -1398,6 +1477,7 @@ mod tests {
         assert!(!holdout_bad.holdout_srm.passed);
         assert_eq!(holdout_bad.holdout_srm.total_n, 300);
         assert!(holdout_bad.holdout_srm.is_alert);
+        assert_eq!(holdout_bad.status, CheckStatus::Failed);
 
         let warming = srm_chi_square(&[19, 0], &[0.5, 0.5]);
         assert!(warming.passed);

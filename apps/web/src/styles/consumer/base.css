@@ -1,0 +1,431 @@
+/* Orient Sleep Consumer Storefront & Funnel — Cosene-Harmonized Design System */
+
+.os-page {
+  min-height: 100vh;
+  background: var(--color-canvas);
+  color: var(--ink-primary);
+  display: flex;
+  flex-direction: column;
+  overflow-x: clip;
+}
+
+.os-container-brief {
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
+  padding: 20px 20px 44px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* ── Header / Microbar ─────────────────────────────────────────────────────── */
+
+.os-microbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-bottom: var(--section-edge);
+}
+
+.os-microbar-inner {
+  width: 100%;
+  max-width: 680px;
+  margin: 0 auto;
+  padding: 0 20px;
+  height: 58px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.os-brand-mark,
+.cos-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  text-decoration: none;
+  color: var(--ink-primary);
+}
+
+.os-brand-mark {
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 15px;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+
+.cos-brand {
+  flex-shrink: 0;
+}
+
+.cos-wordmark {
+  font-family: var(--font-sans);
+  font-size: 20px;
+  font-weight: 500;
+  letter-spacing: var(--tracking-tight-4);
+  line-height: 1;
+  color: var(--color-ink);
+}
+
+.os-brand-sep {
+  color: var(--color-hairline);
+}
+
+.os-brand-sub {
+  color: var(--ink-muted);
+  font-weight: 400;
+}
+
+.os-team-link {
+  text-decoration: none;
+  color: var(--color-nav);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.os-team-link:hover,
+.os-btn-ghost:hover {
+  background: var(--color-chrome);
+  color: var(--ink-primary);
+}
+
+/* ── Typography ────────────────────────────────────────────────────────────── */
+
+.os-eyebrow {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+
+.os-eyebrow-dark {
+  color: var(--ink-on-dark-muted);
+}
+
+.os-serif-lg,
+.os-serif-md {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-weight: 400;
+  color: var(--ink-primary);
+}
+
+.os-serif-lg {
+  font-size: clamp(1.85rem, 3.2vw, 2.55rem);
+  line-height: 1.1;
+  letter-spacing: -0.015em;
+}
+
+.os-serif-md {
+  font-size: clamp(1.45rem, 2.4vw, 1.9rem);
+  line-height: 1.16;
+  letter-spacing: -0.01em;
+}
+
+/* ── Cosene-Style Tactile Buttons ──────────────────────────────────────────── */
+
+.os-btn-primary,
+.os-btn-secondary,
+.os-btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--font-sans);
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.os-btn-primary,
+.os-btn-secondary {
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 20px;
+  border-radius: var(--radius-md);
+  line-height: 1.3;
+  text-align: center;
+}
+
+.os-btn-primary {
+  min-height: 46px;
+  border: 1px solid #18181b;
+  background: var(--button-ink);
+  color: var(--color-canvas);
+  font-size: 14.5px;
+  letter-spacing: -0.01em;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 3px rgba(0, 0, 0, 0.14);
+  transition: transform 0.15s var(--ease-serene), box-shadow 0.15s ease, opacity 0.15s ease;
+}
+
+.os-btn-primary:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 4px 12px rgba(0, 0, 0, 0.18);
+}
+
+.os-btn-primary:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.os-btn-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.os-btn-secondary {
+  min-height: 44px;
+  border: 1px solid var(--color-hairline);
+  background: var(--button-silver);
+  color: var(--ink-primary);
+  font-size: 14px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), inset 0 1px 0 var(--color-canvas);
+  transition: border-color 0.15s ease, transform 0.15s var(--ease-serene);
+}
+
+.os-btn-secondary:hover:not(:disabled) {
+  border-color: var(--ink-on-dark-muted);
+  transform: translateY(-1px);
+}
+
+.os-btn-ghost {
+  gap: 6px;
+  padding: 8px 12px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-nav);
+  font-size: 13.5px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+@keyframes osSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ── Code Vault & Surface Cards ────────────────────────────────────────────── */
+
+.os-surface-card {
+  background: var(--color-canvas);
+  border: 1px solid var(--border-stone);
+  border-radius: var(--radius-lg);
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* ── Forms, Inputs & Banners ───────────────────────────────────────────────── */
+
+.os-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.os-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-primary);
+}
+
+.os-input {
+  width: 100%;
+  height: 44px;
+  padding: 0 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-hairline);
+  background: var(--color-canvas);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 14.5px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.os-input:focus {
+  border-color: var(--ink-primary);
+  box-shadow: 0 0 0 3px rgba(10, 10, 10, 0.08);
+}
+
+.os-page .os-checkbox-row {
+  min-height: 44px;
+  align-items: center;
+}
+
+.os-checkbox-row input[type='checkbox'] {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+}
+
+.os-banner {
+  overflow-wrap: anywhere;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.os-banner-warn {
+  background: var(--status-amber-bg);
+  color: var(--status-amber-ink);
+}
+
+.os-banner-error {
+  background: var(--status-red-bg);
+  color: var(--status-red-ink);
+}
+
+.os-price-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.os-price-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 14px;
+  color: var(--ink-secondary);
+}
+
+.os-price-row > span:last-child {
+  overflow-wrap: anywhere;
+}
+
+.os-price-row-discount {
+  color: var(--delta-good);
+  font-weight: 500;
+}
+
+.os-price-divider {
+  height: 1px;
+  background: var(--border-stone);
+}
+
+.os-price-row-total {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+/* ── Pills, Checkout Simulator & Receipt ───────────────────────────────────── */
+
+.os-pill-neutral,
+.os-pill-emerald {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.os-pill-neutral {
+  background: var(--color-chrome);
+  border: 1px solid var(--border-stone);
+  color: var(--ink-secondary);
+}
+
+.os-pill-emerald {
+  background: var(--status-green-bg);
+  color: var(--status-green-ink);
+}
+
+.os-receipt-check {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: var(--status-green-bg);
+  color: var(--status-green-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ── Responsive Mobile Rules ───────────────────────────────────────────────── */
+
+@media (max-width: 720px) {
+  .os-page input {
+    font-size: 16px;
+  }
+}
+
+@media (max-width: 520px) {
+  .os-team-link {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .os-brand-mark,
+  a.cos-brand,
+  .os-team-link,
+  .os-btn-ghost {
+    min-height: 44px;
+  }
+
+  .os-microbar-inner {
+    padding: 0 16px;
+  }
+
+  .os-container-brief {
+    padding: 16px 14px 36px;
+    gap: 12px;
+  }
+
+  .os-brand-sep,
+  .os-brand-sub {
+    display: none;
+  }
+
+  .os-surface-card {
+    padding: 16px;
+  }
+}
+
+/* ── Accessible Keyboard Focus Rings (.os-* & .cos-*) ──────────────────────── */
+
+.cos-page :is(a, button, summary):focus-visible,
+:is(.os-page, .os-quiz-page, .os-transition-screen) :focus-visible,
+.os-checkbox-row:has(:focus-visible) {
+  outline: 2px solid var(--color-ink);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #root > :is(.cos-page, .os-page, .os-quiz-page, .os-transition-screen) {
+    *,
+    ::before,
+    ::after {
+      animation: none;
+      transition: none;
+    }
+
+    .os-curve-path-animated {
+      stroke-dashoffset: 0;
+    }
+  }
+}

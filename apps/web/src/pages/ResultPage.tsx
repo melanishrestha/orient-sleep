@@ -69,7 +69,11 @@ const STORAGE_KEYS = {
   offer: 'orient_sleep_offer',
 };
 
-function loadStoredBrief(): SleepBrief | null {
+function loadStoredBrief(
+  attemptId: string | undefined,
+  answers: Record<number, number> | null
+): SleepBrief | null {
+  if (!attemptId || !answers) return null;
   try {
     const raw = sessionStorage.getItem(STORAGE_KEYS.brief);
     return raw ? (JSON.parse(raw) as SleepBrief) : null;
@@ -82,21 +86,15 @@ function normalizeAnswersMap(raw: unknown): Record<number, number> | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null;
   }
-  const out: Record<number, number> = {};
-  let count = 0;
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    const idx = Number(k);
-    if (
-      Number.isInteger(idx) &&
-      idx >= 0 &&
-      typeof v === 'number' &&
-      Number.isFinite(v)
-    ) {
-      out[idx] = v;
-      count += 1;
+  const answers: Record<number, number> = {};
+  for (let step = 0; step < 7; step += 1) {
+    const value = (raw as Record<string, unknown>)[step];
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 3) {
+      return null;
     }
+    answers[step] = value;
   }
-  return count > 0 ? out : null;
+  return answers;
 }
 
 function loadStoredAnswers(): Record<number, number> | null {
@@ -159,120 +157,167 @@ function extractOfferFromResponse(
   };
 }
 
-export function ResultPage() {
-  const navigate = useNavigate();
+function useTurnstile(hasBrief: boolean) {
+  const [siteKey, setSiteKey] = useState<string | null>();
+  const [verificationError, setVerificationError] = useState(false);
+  const [token, setToken] = useState('');
+  const boxRef = useRef<HTMLDivElement>(null);
+  const widgetIdRef = useRef<string | null>(null);
+  const scriptRetries = useRef(0);
 
-  const [brief, setBrief] = useState<SleepBrief | null>(loadStoredBrief);
-  const [answers, setAnswers] = useState<Record<number, number> | null>(
-    loadStoredAnswers
-  );
-  const [branchKey, setBranchKey] = useState<string | null>(loadStoredBranchKey);
-  const [hasClaimedOffer, setHasClaimedOffer] = useState<boolean>(hasStoredOffer);
-  const [loadingBrief, setLoadingBrief] = useState(false);
-  const [briefError, setBriefError] = useState<string | null>(null);
+  function retryVerification() {
+    setToken('');
+    setVerificationError(false);
+    setSiteKey(undefined);
+  }
 
-  const [email, setEmail] = useState<string>(
-    () => sessionStorage.getItem(STORAGE_KEYS.email) ?? ''
-  );
-  const [reminderOptIn, setReminderOptIn] = useState<boolean>(true);
-  const [website, setWebsite] = useState<string>('');
-  const [turnstileSiteKey, setTurnstileSiteKey] = useState<string | null>(null);
-  const [turnstileToken, setTurnstileToken] = useState<string>('');
-  const turnstileBoxRef = useRef<HTMLDivElement | null>(null);
-  const turnstileWidgetIdRef = useRef<string | null>(null);
-  const [submitting, setSubmitting] = useState<boolean>(false);
-  const [claimError, setClaimError] = useState<string | null>(null);
+  function resetVerification() {
+    setToken('');
+    if (widgetIdRef.current) {
+      try {
+        window.turnstile?.reset(widgetIdRef.current);
+      } catch {
+        setVerificationError(true);
+      }
+    }
+  }
 
   useEffect(() => {
+    if (!hasBrief || siteKey !== undefined || verificationError) return;
     let cancelled = false;
-    fetch('/api/config')
-      .then((r) => (r.ok ? (r.json() as Promise<{ turnstile_enabled?: boolean; turnstile_site_key?: string | null }>) : null))
-      .then((cfg) => {
-        if (!cancelled && cfg?.turnstile_enabled && cfg.turnstile_site_key) {
-          setTurnstileSiteKey(cfg.turnstile_site_key);
+    fetch('/api/config', { cache: 'no-store', signal: AbortSignal.timeout(10_000) })
+      .then(async (res) => {
+        if (!res.ok) throw new Error();
+        const config = await res.json();
+        if (cancelled) return;
+        if (config?.turnstile_enabled === false && config.turnstile_site_key == null) {
+          setSiteKey(null);
+        } else if (
+          config?.turnstile_enabled === true &&
+          typeof config.turnstile_site_key === 'string' &&
+          config.turnstile_site_key.trim()
+        ) {
+          setSiteKey(config.turnstile_site_key.trim());
+        } else {
+          setVerificationError(true);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setVerificationError(true);
+      });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [hasBrief, siteKey, verificationError]);
 
   useEffect(() => {
-    if (!turnstileSiteKey || !brief || !turnstileBoxRef.current) return;
+    const box = boxRef.current;
+    if (!siteKey || !box || verificationError) return;
+
     let cancelled = false;
+    let script: HTMLScriptElement | null = null;
+    let timeout: number | undefined;
+    const failVerification = () => {
+      if (cancelled) return;
+      setToken('');
+      setVerificationError(true);
+    };
+    const failLoad = () => {
+      scriptRetries.current += 1;
+      script?.remove();
+      failVerification();
+    };
     const mountWidget = () => {
-      if (cancelled || !turnstileBoxRef.current || !window.turnstile) return;
-      if (turnstileWidgetIdRef.current) {
-        try {
-          window.turnstile.remove(turnstileWidgetIdRef.current);
-        } catch {
-          // ignore
-        }
+      window.clearTimeout(timeout);
+      if (cancelled) return;
+      if (!window.turnstile) return failLoad();
+      try {
+        widgetIdRef.current = window.turnstile.render(box, {
+          sitekey: siteKey,
+          action: 'offer_claim',
+          theme: 'light',
+          size: box.clientWidth < 300 ? 'compact' : 'flexible',
+          callback: (value) => {
+            if (!cancelled) setToken(value);
+          },
+          'expired-callback': () => {
+            if (!cancelled) setToken('');
+          },
+          'error-callback': failVerification,
+        });
+      } catch {
+        failVerification();
       }
-      turnstileWidgetIdRef.current = window.turnstile.render(turnstileBoxRef.current, {
-        sitekey: turnstileSiteKey,
-        action: 'offer_claim',
-        theme: 'light',
-        size: 'flexible',
-        callback: (token: string) => {
-          if (!cancelled) setTurnstileToken(token);
-        },
-        'expired-callback': () => {
-          if (!cancelled) setTurnstileToken('');
-        },
-        'error-callback': () => {
-          if (!cancelled) setTurnstileToken('');
-        },
-      });
     };
 
     if (window.turnstile) {
       mountWidget();
     } else {
-      let script = document.querySelector<HTMLScriptElement>('script[data-orient-turnstile="1"]');
-      if (!script) {
-        script = document.createElement('script');
-        script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-        script.async = true;
-        script.defer = true;
-        script.dataset['orientTurnstile'] = '1';
-        document.head.appendChild(script);
-      }
+      script = document.createElement('script');
+      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      if (scriptRetries.current) script.src += `&retry=${scriptRetries.current}`;
+      script.async = true;
+      script.dataset.orientTurnstile = '1';
       script.addEventListener('load', mountWidget);
-      return () => {
-        cancelled = true;
-        script?.removeEventListener('load', mountWidget);
-      };
+      script.addEventListener('error', failLoad);
+      timeout = window.setTimeout(failLoad, 10_000);
+      document.head.appendChild(script);
     }
 
     return () => {
       cancelled = true;
-      if (turnstileWidgetIdRef.current && window.turnstile) {
+      window.clearTimeout(timeout);
+      script?.removeEventListener('load', mountWidget);
+      script?.removeEventListener('error', failLoad);
+      if (!window.turnstile) script?.remove();
+      if (widgetIdRef.current) {
         try {
-          window.turnstile.remove(turnstileWidgetIdRef.current);
+          window.turnstile?.remove(widgetIdRef.current);
         } catch {
           // ignore
         }
-        turnstileWidgetIdRef.current = null;
+        widgetIdRef.current = null;
       }
     };
-  }, [turnstileSiteKey, brief]);
+  }, [siteKey, verificationError]);
+
+  return {
+    boxRef,
+    siteKey,
+    token,
+    verificationError,
+    retryVerification,
+    resetVerification,
+    ready: !verificationError && (siteKey === null || Boolean(siteKey && token)),
+  };
+}
+
+export function ResultPage() {
+  const navigate = useNavigate();
+  const attemptId = sessionStorage.getItem(STORAGE_KEYS.attemptId)?.trim();
+  const [answers, setAnswers] = useState(loadStoredAnswers);
+  const [brief, setBrief] = useState(() => loadStoredBrief(attemptId, answers));
+  const [branchKey, setBranchKey] = useState<string | null>(loadStoredBranchKey);
+  const [hasClaimedOffer, setHasClaimedOffer] = useState<boolean>(hasStoredOffer);
+  const [recovery, setRecovery] = useState<'loading' | 'required' | 'error'>(
+    attemptId ? 'loading' : 'required'
+  );
+
+  const [email, setEmail] = useState<string>(
+    () => sessionStorage.getItem(STORAGE_KEYS.email) ?? ''
+  );
+  const reminderKey = `orient_sleep_reminder:${attemptId}`;
+  const [reminderOptIn, setReminderOptIn] = useState(
+    () => sessionStorage.getItem(reminderKey) !== 'false'
+  );
+  const [website, setWebsite] = useState<string>('');
+  const verification = useTurnstile(Boolean(brief));
+  const [submitting, setSubmitting] = useState<boolean>(false);
+  const [claimError, setClaimError] = useState<string | null>(null);
 
   useEffect(() => {
-    const storedBrief = loadStoredBrief();
-    if (storedBrief) return;
-
-    const attemptId = sessionStorage.getItem(STORAGE_KEYS.attemptId);
-    if (!attemptId) {
-      setBrief(null);
-      return;
-    }
-
+    if (brief || !attemptId || recovery !== 'loading') return;
     let cancelled = false;
-    setBrief(null);
-    setLoadingBrief(true);
-    setBriefError(null);
 
     fetch('/api/quiz/result', {
       method: 'POST',
@@ -280,9 +325,11 @@ export function ResultPage() {
       body: JSON.stringify({ attempt_id: attemptId }),
     })
       .then(async (res) => {
-        if (!res.ok) {
-          throw new Error(`Could not load your sleep profile (${res.status})`);
+        if (res.status === 400 || res.status === 404) {
+          if (!cancelled) setRecovery('required');
+          return;
         }
+        if (!res.ok) throw new Error();
         const data = (await res.json()) as SleepBrief | QuizResultResponse;
         let resolvedBrief: SleepBrief;
         let resolvedAnswers: Record<number, number> | null = null;
@@ -300,6 +347,7 @@ export function ResultPage() {
           resolvedBrief = data;
         }
 
+        if (!resolvedBrief?.headline || (!resolvedAnswers && !answers)) throw new Error();
         if (!cancelled) {
           try {
             sessionStorage.setItem(
@@ -327,53 +375,36 @@ export function ResultPage() {
           }
         }
       })
-      .catch((err) => {
-        if (!cancelled) {
-          setBriefError(
-            err instanceof Error
-              ? err.message
-              : 'Unable to recover your sleep profile.'
-          );
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingBrief(false);
+      .catch(() => {
+        if (!cancelled) setRecovery('error');
       });
 
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [answers, attemptId, brief, recovery]);
 
   const trimmedEmail = email.trim();
   const isEmailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail);
 
   async function handleClaimOffer(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || !verification.ready) return;
 
-    const trimmed = email.trim();
-    if (trimmed !== email) {
-      setEmail(trimmed);
-    }
-    if (!trimmed || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+    if (trimmedEmail !== email) setEmail(trimmedEmail);
+    if (!isEmailValid) {
       setClaimError('Please enter a valid email address to receive your code.');
       return;
     }
 
-    const attemptId = sessionStorage.getItem(STORAGE_KEYS.attemptId);
     if (!attemptId) {
       setClaimError('Your sleep quiz session expired. Please complete the sleep quiz again.');
       return;
     }
 
-    if (turnstileSiteKey && !turnstileToken) {
-      setClaimError('Please complete the quick human verification check below.');
-      return;
-    }
-
     setSubmitting(true);
     setClaimError(null);
+    let failureMessage = 'Could not unlock your discount right now.';
 
     try {
       const res = await fetch('/api/offer/claim', {
@@ -381,43 +412,36 @@ export function ResultPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           attempt_id: attemptId,
-          email: trimmed,
+          email: trimmedEmail,
           reminder_opt_in: reminderOptIn,
           website,
-          ...(turnstileSiteKey ? { 'cf-turnstile-response': turnstileToken } : {}),
+          ...(verification.siteKey ? { 'cf-turnstile-response': verification.token } : {}),
         }),
       });
 
+      const data = await res.json().catch(() => null);
       if (!res.ok) {
-        let message = `Unable to unlock your discount (${res.status})`;
-        try {
-          const errJson = (await res.json()) as { error?: string; message?: string };
-          if (errJson.error || errJson.message) {
-            message = errJson.error || errJson.message || message;
-          }
-        } catch {
-          const text = await res.text();
-          if (text) message = text;
+        if (res.status === 403 && data?.code === 'turnstile_required') {
+          verification.retryVerification();
         }
-        if (turnstileWidgetIdRef.current && window.turnstile) {
-          window.turnstile.reset(turnstileWidgetIdRef.current);
-          setTurnstileToken('');
-        }
-        throw new Error(message);
+        const message = data?.error || data?.message;
+        if (typeof message === 'string' && message) failureMessage = message;
+        throw new Error();
       }
 
-      const raw = (await res.json()) as ClaimApiResponse;
-      const storedOffer = extractOfferFromResponse(raw, trimmed);
+      if (!data) throw new Error();
+      const storedOffer = extractOfferFromResponse(data, trimmedEmail);
+      if (!storedOffer.code || !storedOffer.offer_id) throw new Error();
 
-      sessionStorage.setItem(STORAGE_KEYS.email, trimmed);
+      sessionStorage.setItem(STORAGE_KEYS.email, trimmedEmail);
       sessionStorage.setItem(STORAGE_KEYS.offer, JSON.stringify(storedOffer));
       setHasClaimedOffer(true);
 
+      window.scrollTo(0, 0);
       navigate('/offer');
-    } catch (err) {
-      setClaimError(
-        err instanceof Error ? err.message : 'Could not unlock your discount right now.'
-      );
+    } catch {
+      verification.resetVerification();
+      setClaimError(failureMessage);
     } finally {
       setSubmitting(false);
     }
@@ -446,23 +470,29 @@ export function ResultPage() {
       </header>
 
       <main className="os-container-brief">
-        {loadingBrief && (
+        {!brief && recovery === 'loading' && (
           <div className="os-surface-card" style={{ textAlign: 'center' }}>
             <p className="os-eyebrow">LOADING SUMMARY…</p>
           </div>
         )}
 
-        {!loadingBrief && !brief && (
+        {!brief && recovery === 'error' && (
+          <div className="os-surface-card">
+            <div className="os-banner os-banner-error" role="alert">
+              Unable to recover your sleep profile.
+            </div>
+            <button type="button" className="os-btn-primary" onClick={() => setRecovery('loading')}>
+              Try Again
+            </button>
+          </div>
+        )}
+
+        {!brief && recovery === 'required' && (
           <div className="os-surface-card">
             <p className="os-eyebrow">QUIZ REQUIRED</p>
             <h1 className="os-serif-md">
               Take the 45-second quiz first.
             </h1>
-            {briefError && (
-              <div className="os-banner os-banner-error" role="alert">
-                {briefError}
-              </div>
-            )}
             <Link to="/quiz" className="os-btn-primary">
               Start Quiz →
             </Link>
@@ -598,7 +628,10 @@ export function ResultPage() {
                   <input
                     type="checkbox"
                     checked={reminderOptIn}
-                    onChange={(e) => setReminderOptIn(e.target.checked)}
+                    onChange={(e) => {
+                      setReminderOptIn(e.target.checked);
+                      sessionStorage.setItem(reminderKey, String(e.target.checked));
+                    }}
                   />
                   <span>
                     1 reminder in 48h if unused · 1-click opt-out
@@ -629,14 +662,22 @@ export function ResultPage() {
                   }}
                 />
 
-                {turnstileSiteKey && (
-                  <div ref={turnstileBoxRef} aria-label="Human verification" />
+                {verification.verificationError ? (
+                  <button
+                    type="button"
+                    className="os-btn-secondary"
+                    onClick={verification.retryVerification}
+                  >
+                    Retry verification
+                  </button>
+                ) : verification.siteKey && (
+                  <div ref={verification.boxRef} aria-label="Human verification" />
                 )}
 
                 <button
                   type="submit"
                   className="os-btn-primary"
-                  disabled={submitting}
+                  disabled={submitting || !verification.ready}
                 >
                   {submitting ? 'Sending your code…' : 'Email My Code →'}
                 </button>

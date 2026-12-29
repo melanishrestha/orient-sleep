@@ -3,7 +3,7 @@ use crate::bandit::{
     BetaArm, OfferObservation, PolicySegmentAllocation, SegmentKey,
 };
 use crate::hot_leads::{score_hot_leads, train_hot_lead_model};
-use crate::{erfc_approx, srm_chi_square, wilson_95, SrmCheck};
+use crate::{erfc_approx, wilson_95, CheckStatus, SrmCheck, SrmPromotionGate, PROMOTION_MIN_N};
 use causal_engine::{rank_probes_by_info_gain, ProbeCandidate, ProbeOptionDist};
 use orion_core::{
     all_branch_keys, branch_key_for_q1, q2_for_branch, question_for_step, BANDIT_EXPLORE_FLOOR,
@@ -145,6 +145,14 @@ pub struct TeamKpis {
 pub struct SrmReport {
     pub arm_split: SrmCheck,
     pub random_price_split: SrmCheck,
+    pub promotion_gate: GateCheck,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GateCheck {
+    pub total_n: usize,
+    pub min_n: usize,
+    pub status: CheckStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,6 +259,7 @@ pub struct ElasticitySegment {
     pub archetype: String,
     pub description: String,
     pub mature_random_offers: usize,
+    pub random_tier_offers: [usize; 3],
     pub mature_bandit_offers: usize,
     pub conv_300: f64,
     pub conv_600: f64,
@@ -343,10 +352,12 @@ pub struct AdAttributionRow {
     pub quiz_started: usize,
     pub quiz_completed: usize,
     pub offers: usize,
+    pub mature_offers: usize,
     pub orders: usize,
     pub avg_discount_cents: f64,
     pub net_revenue_cents: i64,
     pub net_rev_per_visitor_cents: f64,
+    pub net_contribution_per_visitor_cents: f64,
     pub intent_index: f64,
     pub simulated_advisor_calls: usize,
     pub simulated_system_orders: usize,
@@ -470,8 +481,15 @@ pub fn compute_team_report(
     let hot_lead_model = train_hot_lead_model(now_ms, visits, offers, orders);
 
     // 6. Ad Attribution with deconfounded intent_index
-    let ad_attribution =
-        compute_ad_attribution(visits, exposures, offers, orders, events, &hot_lead_model);
+    let ad_attribution = compute_ad_attribution(
+        visits,
+        exposures,
+        offers,
+        orders,
+        events,
+        &hot_lead_model,
+        &is_mature,
+    );
 
     // 7. Ranked Today's Hot Leads (unpurchased, non-unsubscribed, offered in last 24h)
     let hot_leads = score_hot_leads(now_ms, visits, offers, orders, events, &hot_lead_model);
@@ -577,16 +595,22 @@ fn compute_srm(offers: &[RecordOffer]) -> SrmReport {
         }
     }
 
-    let arm_split = srm_chi_square(
+    let gate = SrmPromotionGate::evaluate(
         &[random_count, bandit_count],
         &[RANDOM_HOLDOUT_PROB, 1.0 - RANDOM_HOLDOUT_PROB],
+        &random_tier_counts,
+        &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        PROMOTION_MIN_N,
     );
-    let random_price_split =
-        srm_chi_square(&random_tier_counts, &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]);
 
     SrmReport {
-        arm_split,
-        random_price_split,
+        arm_split: gate.arm_srm,
+        random_price_split: gate.holdout_srm,
+        promotion_gate: GateCheck {
+            total_n: gate.total_n,
+            min_n: gate.min_n,
+            status: gate.status,
+        },
     }
 }
 
@@ -813,6 +837,7 @@ fn compute_bandit_comparison<'a>(
             archetype: seg.archetype().to_string(),
             description: seg.description().to_string(),
             mature_random_offers: r_total,
+            random_tier_offers: r_n_tier,
             mature_bandit_offers: b_total,
             conv_300,
             conv_600,
@@ -2308,10 +2333,12 @@ struct AdBucket {
     quiz_started: usize,
     quiz_completed: usize,
     offers: usize,
+    mature_offers: usize,
     discount_sum: i64,
     intent_sum: f64,
     orders: usize,
     net_revenue_cents: i64,
+    net_contribution_cents: i64,
     advisor_calls: usize,
     system_orders: usize,
     system_revenue_cents: i64,
@@ -2324,6 +2351,7 @@ fn compute_ad_attribution(
     orders: &[RecordOrder],
     events: &[RecordEvent],
     hot_lead_model: &crate::hot_leads::HotLeadModel,
+    is_mature: &impl Fn(&RecordOffer) -> bool,
 ) -> Vec<AdAttributionRow> {
     const DEFAULT_AD_KEY: (&str, &str, &str) = ("direct", "organic", "none");
 
@@ -2396,6 +2424,7 @@ fn compute_ad_attribution(
             .unwrap_or(DEFAULT_AD_KEY);
         if let Some(bucket) = buckets.get_mut(&key) {
             bucket.offers += 1;
+            bucket.mature_offers += usize::from(is_mature(o));
             bucket.discount_sum = bucket.discount_sum.saturating_add(o.discount_cents);
             bucket.intent_sum += quiz_prob;
         }
@@ -2416,6 +2445,9 @@ fn compute_ad_attribution(
         if let Some(bucket) = buckets.get_mut(&key) {
             bucket.orders += 1;
             bucket.net_revenue_cents = bucket.net_revenue_cents.saturating_add(ord.net_paid_cents);
+            bucket.net_contribution_cents = bucket
+                .net_contribution_cents
+                .saturating_add(ord.net_paid_cents.saturating_sub(ESTIMATED_COGS_CENTS));
             if ord.advisor_call_booked {
                 bucket.advisor_calls += 1;
             }
@@ -2446,11 +2478,12 @@ fn compute_ad_attribution(
         } else {
             100.0
         };
-        let max_cac_cents = if net_rev_per_visitor_cents.is_finite() {
-            net_rev_per_visitor_cents.round().max(0.0) as i64
+        let net_contribution_per_visitor_cents = if bucket.visits > 0 {
+            bucket.net_contribution_cents as f64 / bucket.visits as f64
         } else {
-            0
+            0.0
         };
+        let max_cac_cents = net_contribution_per_visitor_cents.round().max(0.0) as i64;
         let source_trimmed = source.trim();
         let is_zero_cac = source_trimmed.eq_ignore_ascii_case("referral")
             || source_trimmed.eq_ignore_ascii_case("direct")
@@ -2459,9 +2492,12 @@ fn compute_ad_attribution(
             wilson_95(bucket.orders.min(bucket.visits), bucket.visits).map_or(0.0, |w| w.low);
         let channel_action = if is_zero_cac {
             "organic"
-        } else if bucket.visits >= 30 && net_rev_per_visitor_cents >= 150.0 && conv_ci_low >= 0.06 {
+        } else if bucket.visits >= 30
+            && net_contribution_per_visitor_cents >= 150.0
+            && conv_ci_low >= 0.06
+        {
             "scale"
-        } else if bucket.visits >= 40 && net_rev_per_visitor_cents < 50.0 {
+        } else if bucket.visits >= 40 && net_contribution_per_visitor_cents < 50.0 {
             "pause"
         } else {
             "hold"
@@ -2476,10 +2512,12 @@ fn compute_ad_attribution(
             quiz_started: bucket.quiz_started,
             quiz_completed: bucket.quiz_completed,
             offers: bucket.offers,
+            mature_offers: bucket.mature_offers,
             orders: bucket.orders,
             avg_discount_cents,
             net_revenue_cents: bucket.net_revenue_cents,
             net_rev_per_visitor_cents,
+            net_contribution_per_visitor_cents,
             intent_index,
             simulated_advisor_calls: bucket.advisor_calls,
             simulated_system_orders: bucket.system_orders,
