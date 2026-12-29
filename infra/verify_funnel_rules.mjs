@@ -363,15 +363,15 @@ try {
   const basis = async () => (await report()).onboarding.basis;
   const grew = (from, to) => ["attempts", "people", "extra_attempts_excluded", "claimed"].map((key) => to[key] - from[key]);
   const b0 = await basis();
-  const shared = await quiz();
-  await claim(shared, "shared-one@example.invalid");
-  await claim(await quiz(shared.visitor_id), "shared-two@example.invalid");
+  const sharedTab = await quiz();
+  await claim(sharedTab, "shared-one@example.invalid");
+  await claim(await quiz(sharedTab.visitor_id), "shared-two@example.invalid");
   const b1 = await basis();
   assert.deepEqual(grew(b0, b1), [2, 2, 0, 2]);
   await claim(await quiz(), "shared-one@example.invalid");
   const b2 = await basis();
   assert.deepEqual(grew(b1, b2), [1, 0, 1, 0]);
-  await quiz(shared.visitor_id); // restarted in the same browser, never claimed
+  await quiz(sharedTab.visitor_id); // restarted in the same browser, never claimed
   assert.deepEqual(grew(b2, await basis()), [1, 0, 1, 0]);
   pass("onboarding counts two emails in one browser as two claimants and reports excluded retakes");
 
@@ -419,7 +419,7 @@ try {
   const NEUTRAL = "Your Orient Sleep Brief & Personal Code";
   const UNSAFE = {
     headline: "Bed heat wakes you around 3 AM", pattern_summary: "OLD-COPY: heat is the cause of your wake-ups.",
-    physiology_insight: "OLD-COPY: this will cure your insomnia.", patch_value: "OLD-COPY: includes a sleep advisor call.",
+    physiology_insight: "OLD-COPY: this will cure your insomnia.", patch_value: "OLD-COPY: the patch can diagnose you.",
     tonight_experiment: "OLD-COPY: stop your medication tonight.", advisor_question: "OLD-COPY: does heat cause your insomnia?",
   };
   const CLAUDE = {
