@@ -142,6 +142,15 @@
   --radius-pill: 999px;
 }
 
+/* An unsupported color inside a custom property invalidates the entire backdrop. */
+@supports not (color: color-mix(in srgb, red, blue)) {
+  :root {
+    --glass-field-cool: rgba(24, 116, 206, 0.27);
+    --glass-field-warm: rgba(224, 133, 79, 0.25);
+    --glass-field-dusk: rgba(107, 95, 199, 0.19);
+  }
+}
+
 /* Near-opaque glass, on request or where blur is missing. This is the only copy. */
 @media (prefers-reduced-transparency: reduce) {
   :root {

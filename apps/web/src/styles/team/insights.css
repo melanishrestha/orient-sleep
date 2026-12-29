@@ -212,6 +212,9 @@
 .ix-plot {
   position: relative;
   touch-action: pan-y;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
   cursor: crosshair;
   outline-offset: 4px;
 }
@@ -431,6 +434,22 @@
 .ix-signal-track i[data-up] {
   border-radius: 0 3px 3px 0;
   background: linear-gradient(to right, color-mix(in srgb, var(--tone) 26%, white), color-mix(in srgb, var(--tone) 58%, white));
+}
+
+@supports not (color: color-mix(in srgb, red, blue)) {
+  .ix-tile[aria-pressed='true'] {
+    background: linear-gradient(135deg, #ffffffb3, #ffffffe6), var(--metric-color);
+  }
+
+  .ix-rank-track i {
+    background: linear-gradient(to right, #ffffff38, #ffffff94), var(--metric-color, #7f86dd);
+  }
+
+  .ix-signal-track i,
+  .ix-signal-track i[data-up] {
+    background: var(--tone);
+    opacity: 0.42;
+  }
 }
 
 .ix-signal-track b {

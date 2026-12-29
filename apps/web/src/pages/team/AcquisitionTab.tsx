@@ -39,8 +39,8 @@ function CopyLink({ href }: { href: string }) {
   const [status, setStatus] = useState('');
 
   useEffect(() => {
-    if (!status) return;
-    const timer = window.setTimeout(() => setStatus(''), status === 'Copied' ? 1800 : 4000);
+    if (status !== 'Copied') return;
+    const timer = window.setTimeout(() => setStatus(''), 1800);
     return () => window.clearTimeout(timer);
   }, [status]);
 
@@ -54,9 +54,20 @@ function CopyLink({ href }: { href: string }) {
   }
 
   return (
-    <button type="button" className="ci-btn-silver ci-btn-xs" title={href} onClick={copy}>
-      <span aria-live="polite">{status || 'Copy Link'}</span>
-    </button>
+    <>
+      <button type="button" className="ci-btn-silver ci-btn-xs" title={href} onClick={copy}>
+        <span aria-live="polite">{status || 'Copy Link'}</span>
+      </button>
+      {status === 'Copy failed' && (
+        <input
+          className="ci-input"
+          aria-label="Campaign link"
+          readOnly
+          value={href}
+          onClick={(event) => event.currentTarget.select()}
+        />
+      )}
+    </>
   );
 }
 

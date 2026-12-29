@@ -72,9 +72,11 @@
   box-shadow: var(--shadow-btn-light);
 }
 
-.ci-btn-icon:hover {
-  color: var(--color-ink);
-  filter: brightness(0.97);
+@media (hover: hover) {
+  .ci-btn-icon:hover {
+    color: var(--color-ink);
+    filter: brightness(0.97);
+  }
 }
 
 .ci-btn-ink {
@@ -84,8 +86,10 @@
   box-shadow: var(--shadow-btn-dark);
 }
 
-.ci-btn-ink:hover:not(:disabled) {
-  filter: brightness(1.22);
+@media (hover: hover) {
+  .ci-btn-ink:hover:not(:disabled) {
+    filter: brightness(1.22);
+  }
 }
 
 .ci-btn-silver {
@@ -95,8 +99,10 @@
   box-shadow: var(--shadow-btn-light);
 }
 
-.ci-btn-silver:hover:not(:disabled) {
-  filter: brightness(0.97);
+@media (hover: hover) {
+  .ci-btn-silver:hover:not(:disabled) {
+    filter: brightness(0.97);
+  }
 }
 
 .ci-btn-silver[data-active='true'] {
@@ -321,8 +327,10 @@
   border-bottom: none;
 }
 
-.ci-table tbody tr:hover {
-  background: rgba(255, 255, 255, 0.35);
+@media (hover: hover) {
+  .ci-table tbody tr:hover {
+    background: rgba(255, 255, 255, 0.35);
+  }
 }
 
 .ci-num,
@@ -396,6 +404,14 @@
   }
 }
 
+/* A landscape phone can be wider than the mobile layout. */
+@media (max-width: 640px), (pointer: coarse) {
+  .ci-input,
+  .ci-select {
+    font-size: 16px;
+  }
+}
+
 @media (max-width: 640px) {
   .ci-card-head,
   .ci-kpi,
@@ -405,11 +421,6 @@
   :is(.ci-shell, .ci-auth-shell) :is(button, a, input, select) {
     min-height: 44px;
     min-width: 44px;
-  }
-  /* Under 16px, iOS zooms the page when a field takes focus */
-  .ci-input,
-  .ci-select {
-    font-size: 16px;
   }
   .ci-seg-full .ci-seg-btn {
     padding-inline: 4px;

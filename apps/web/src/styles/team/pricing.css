@@ -316,6 +316,13 @@
   background: color-mix(in srgb, var(--tone) 34%, transparent);
 }
 
+@supports not (color: color-mix(in srgb, red, blue)) {
+  .ci-net-range i {
+    background: var(--tone);
+    opacity: 0.34;
+  }
+}
+
 .ci-net-range b {
   width: 10px;
   height: 10px;

@@ -210,9 +210,10 @@ function Receipt({ sessionId }: { sessionId: string }) {
     };
   }, [activeOrderId]);
 
+  const shareUrl = `${window.location.origin}/?utm_source=referral&utm_medium=buyer_share&utm_campaign=post_order&ad_id=buyer_share`;
+
   async function handleSharePartnerLink(): Promise<void> {
     if (!activeReceipt) return;
-    const shareUrl = `${window.location.origin}/?utm_source=referral&utm_medium=buyer_share&utm_campaign=post_order&ad_id=buyer_share`;
 
     function markShared(status: 'copied' | 'shared' | 'failed'): void {
       if (status !== 'failed') trackOnboardingEvent('partner_link_shared', { surface: 'receipt' });
@@ -220,6 +221,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
       if (shareTimerRef.current !== null) {
         window.clearTimeout(shareTimerRef.current);
       }
+      if (status === 'failed') return;
       shareTimerRef.current = window.setTimeout(() => {
         setShareStatus('idle');
         shareTimerRef.current = null;
@@ -279,7 +281,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
       el.style.opacity = '0';
       document.body.appendChild(el);
       try {
-        el.focus();
+        el.focus({ preventScroll: true });
         el.select();
         copiedOk = document.execCommand('copy');
       } catch {
@@ -373,9 +375,18 @@ function Receipt({ sessionId }: { sessionId: string }) {
                   : shareStatus === 'copied'
                     ? 'Link copied ✓'
                     : shareStatus === 'failed'
-                      ? 'Couldn’t copy. Try again.'
+                      ? 'Couldn’t copy. Select the link below.'
                       : 'Share with a partner'}
               </button>
+              {shareStatus === 'failed' && (
+                <input
+                  className="os-input"
+                  aria-label="Partner link"
+                  readOnly
+                  value={shareUrl}
+                  onClick={(event) => event.currentTarget.select()}
+                />
+              )}
               <button type="button" className="os-btn-ghost" onClick={handleStartNewVisit}>
                 Start Over
               </button>
