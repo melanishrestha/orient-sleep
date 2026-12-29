@@ -1,8 +1,23 @@
 .ci-arm-card {
-  padding: 18px 20px;
-  display: flex;
-  flex-direction: column;
+  padding: 16px 20px;
+  display: grid;
   gap: 14px;
+}
+
+.ci-arm-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.ci-arm-card > .ci-pill {
+  justify-self: start;
+}
+
+.ci-arm-card .ci-arm-metrics {
+  grid-template-columns: 1.25fr 1fr 1fr;
+  gap: 8px;
 }
 
 .ci-arm-sub {
@@ -12,11 +27,103 @@
   margin-top: 2px;
 }
 
+.ci-discount-mix .mono {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin-top: 6px;
+  font-size: 11px;
+}
+
+.ci-discount-mix span {
+  white-space: nowrap;
+}
+
 .ci-split-bar {
   display: flex;
   height: 9px;
-  border-radius: 99px;
+  border-radius: var(--radius-pill);
   overflow: hidden;
-  background: #eceef2;
-  gap: 2px;
+}
+
+.ci-split-bar > :first-child { background: var(--report-blue); }
+.ci-split-bar > :nth-child(2) { background: #078eac; }
+.ci-split-bar > :last-child { background: #cc457f; }
+
+.ci-policy-action:focus-visible {
+  outline: 2px solid var(--report-blue);
+  outline-offset: 3px;
+}
+
+.ci-pricing-table :is(th, td) {
+  padding-inline: 12px;
+}
+
+@media (width > 1150px) {
+  .ci-pricing-table :is(th, td):first-child { padding-left: 20px; }
+  .ci-pricing-table :is(th, td):last-child { padding-right: 20px; }
+}
+
+.ci-pricing-table .ci-muted { font-size: 11.5px; }
+.ci-pricing-table .ci-discount-mix { width: 168px; }
+.ci-pricing-table .ci-discount-mix .mono { justify-content: space-between; gap: 2px; }
+
+@media (max-width: 1150px) {
+  .ci-pricing-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .ci-pricing-table,
+  .ci-pricing-table tbody {
+    display: block;
+  }
+
+  .ci-pricing-table tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 24px;
+    padding: 14px 20px;
+  }
+
+  .ci-pricing-table tr + tr { border-top: 1px solid var(--color-hairline-soft); }
+
+  .ci-pricing-table tbody tr td {
+    padding: 0;
+    border: none;
+    white-space: normal;
+    min-width: 0;
+  }
+
+  .ci-pricing-table td:first-child {
+    grid-column: 1 / -1;
+    margin-bottom: 4px;
+  }
+
+  .ci-pricing-table td[data-label] {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .ci-pricing-table td[data-label]::before {
+    content: attr(data-label);
+    color: var(--color-muted);
+    font: 500 12px/1.4 var(--font-ui);
+    text-align: left;
+  }
+}
+
+@media (max-width: 660px), (min-width: 821px) and (max-width: 920px) {
+  .ci-pricing-table tr { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 640px) {
+  .ci-policy-action { min-height: 44px; }
+  .ci-arm-card .ci-arm-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ci-arm-metrics > :first-child { grid-column: 1 / -1; }
 }

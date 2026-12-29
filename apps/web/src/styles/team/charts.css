@@ -1,43 +1,36 @@
-/* Charts & Whisker */
 .ci-chart-wrap {
   padding: 16px 20px 18px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
-.ci-chart-legend {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  font-size: 11.5px;
-  color: var(--color-nav);
-}
-
+.ci-chart-legend,
 .ci-legend-group {
   display: flex;
   align-items: center;
-  gap: 12px;
   flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--color-nav);
+}
+
+.ci-chart-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .ci-swatch {
-  display: inline-block;
-  width: 9px;
-  height: 9px;
-  border-radius: 2px;
-  margin-right: 5px;
-  vertical-align: -1px;
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: var(--radius-sm);
 }
 
 .ci-line-swatch {
-  display: inline-block;
+  flex: none;
   width: 14px;
-  height: 0;
-  margin-right: 5px;
-  vertical-align: 3px;
 }
 
 .ci-line-swatch.solid {
@@ -49,21 +42,71 @@
 }
 
 .ci-chart-readout {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--color-muted);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-lg);
+  background: var(--color-chrome);
+  font-size: 11.5px;
+  color: var(--color-nav);
 }
+
+.ci-chart-readout > div {
+  display: flex;
+  flex: 1 1 240px;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+}
+
+.ci-chart-readout .ci-select:focus-visible {
+  outline: 2px solid var(--report-blue);
+}
+
+.ci-chart-plot {
+  margin: 12px 50px 0 40px;
+}
+
+.ci-policy-plot { margin-bottom: 26px; }
 
 .ci-axis-label {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11.5px;
   fill: var(--color-muted);
 }
 
 .ci-chart-svg {
   width: 100%;
-  height: auto;
+  height: 160px;
   display: block;
+  overflow: visible;
+}
+
+.ci-tier-readout {
+  display: flex;
+  margin-top: 12px;
+  font-size: 11.5px;
+  position: relative;
+}
+
+.ci-tier-readout > div {
+  display: grid;
+  text-align: center;
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ci-tier-readout > div:first-child {
+  position: absolute;
+  right: calc(100% + 8px);
+  text-align: right;
+  overflow-wrap: normal;
+}
+
+@media (max-width: 640px) {
+  .ci-chart-readout .ci-select { min-height: 44px; }
 }
 
 .ci-whisker {
