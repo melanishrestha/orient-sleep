@@ -1,33 +1,90 @@
+/* System fonts scaled to the web fonts' width and height, so text does not move
+   when the web fonts arrive */
+@font-face {
+  font-family: 'Outfit Fallback';
+  font-weight: 400 500;
+  src: local('Arial'), local('Liberation Sans');
+  size-adjust: 99.3%;
+  ascent-override: 100.7%;
+  descent-override: 26.2%;
+  line-gap-override: 0%;
+  unicode-range: U+0020-007E;
+}
+
+@font-face {
+  font-family: 'Outfit Fallback';
+  font-weight: 600 700;
+  src: local('Arial Bold'), local('Arial-BoldMT'), local('Liberation Sans Bold');
+  size-adjust: 95.3%;
+  ascent-override: 105%;
+  descent-override: 27.3%;
+  line-gap-override: 0%;
+  unicode-range: U+0020-007E;
+}
+
+@font-face {
+  font-family: 'Inter Fallback';
+  font-weight: 400 500;
+  src: local('Arial'), local('Liberation Sans');
+  size-adjust: 107.6%;
+  ascent-override: 90.1%;
+  descent-override: 22.4%;
+  line-gap-override: 0%;
+  unicode-range: U+0020-007E;
+}
+
+@font-face {
+  font-family: 'Inter Fallback';
+  font-weight: 600 700;
+  src: local('Arial Bold'), local('Arial-BoldMT'), local('Liberation Sans Bold');
+  size-adjust: 103.1%;
+  ascent-override: 94.1%;
+  descent-override: 23.3%;
+  line-gap-override: 0%;
+  unicode-range: U+0020-007E;
+}
+
+@font-face {
+  font-family: 'Instrument Serif Fallback';
+  font-weight: 400;
+  src: local('Times New Roman'), local('Liberation Serif');
+  size-adjust: 83.6%;
+  ascent-override: 118.4%;
+  descent-override: 37.1%;
+  line-gap-override: 0%;
+  unicode-range: U+0020-007E;
+}
+
 :root {
   /* Cosene Studio & Insights Core Palette */
   --color-canvas: #ffffff;
-  --color-chrome: #f7f7f7;
-  --color-zinc-50: #fafafa;
-  --color-hairline-soft: #e4e4e7;
+  --color-chrome: var(--glass-inset);
+  --color-zinc-50: var(--glass-inset);
+  --color-hairline-soft: rgba(15, 23, 42, 0.11);
   --color-hairline: #d4d4d8;
   --color-ink: #0a0a0a;
   --color-app-strong: #1a1a1a;
   --color-app-text: #2c2c2c;
-  --color-app-label: #686870;
-  --color-muted: #686870;
+  --color-app-label: #484a54;
+  --color-muted: #484a54;
   --color-nav: #44444b;
 
   /* Cosene.ai Exact Structural & Surface Tokens */
   --site-bar: 56px;
   --gutter: clamp(20px, 5vw, 56px);
-  --radius-control: 2px;
+  --radius-control: 8px;
   --tracking-tight-4: -0.04em;
   --button-ink: linear-gradient(171deg, #2b2b2b 14.644%, #131313 50%, #000000 85.356%);
   --button-ink-nav: linear-gradient(90deg, #353535 0%, #151414 50%, #090909 62.622%, #000000 100%);
-  --button-silver: linear-gradient(180deg, #fefefe 0%, #f6f7f8 55%, #eef0f2 100%);
+  --button-silver: linear-gradient(var(--glass-raised), var(--glass-control));
   --chrome-accent: linear-gradient(90deg, #e2e4e8 0%, #9a9da4 45%, #3c3e43 100%);
-  --shadow-btn-dark: inset 0 1px 2px 0 rgba(255, 255, 255, 0.18), 0 2px 2px 0 var(--color-hairline-soft);
-  --shadow-btn-light: inset 0 1px 0 rgba(255, 255, 255, 0.8), inset 0 0 0 0.5px rgba(20, 24, 34, 0.08), 0 2px 2px 0 var(--color-hairline);
-  --section-edge: 1px solid rgba(30, 36, 50, 0.08);
+  --shadow-btn-dark: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 1px 3px rgba(23, 37, 63, 0.3);
+  --shadow-btn-light: inset 0 0 0 1px var(--glass-edge), 0 1px 3px rgba(23, 37, 63, 0.16);
+  --section-edge: 1px solid var(--glass-line);
 
   /* Semantic Deltas & Status Tints */
-  --delta-good: #00803b;
-  --delta-bad: #dc0026;
+  --delta-good: #00672e;
+  --delta-bad: #b70021;
   --status-green-bg: #e4f3e9;
   --status-green-ink: #226446;
   --status-amber-bg: #fff0d4;
@@ -59,41 +116,33 @@
   --glass-shadow-pop: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 2px 6px rgba(23, 37, 63, 0.08), 0 20px 48px -12px rgba(23, 37, 63, 0.32);
 
   --glass-smoke: rgba(16, 21, 33, 0.9);
-  --glass-backdrop:
-    radial-gradient(60vmax 50vmax at 8% 4%, var(--glass-field-cool), transparent 70%),
-    radial-gradient(55vmax 46vmax at 96% 12%, var(--glass-field-warm), transparent 70%),
-    radial-gradient(60vmax 50vmax at 88% 100%, var(--glass-field-cool), transparent 70%),
-    radial-gradient(56vmax 48vmax at 22% 104%, var(--glass-field-dusk), transparent 70%),
-    var(--glass-base);
   --field-line: #747a88;
 
   /* Consumer Storefront Aliases (Unified) */
-  --bg-obsidian: #0b0d12;
   --ink-primary: #0a0a0a;
-  --ink-secondary: #44444b;
-  --ink-muted: #686870;
+  --ink-secondary: #3d3f48;
+  --ink-muted: #484a54;
   --ink-on-dark: #f7f7f7;
   --ink-on-dark-muted: #a1a1aa;
-  --border-stone: #e4e4e7;
+  --border-stone: rgba(15, 23, 42, 0.11);
   --accent-ember: #a84a1c;
-  --accent-emerald: #00803b;
 
-  /* Typography — Exact cosene.ai Outfit + Inter + Geist Mono */
-  --font-display: 'Outfit', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-serif: 'Instrument Serif', Georgia, serif;
-  --font-sans: 'Outfit', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-ui: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  /* Typography: exact cosene.ai Outfit + Inter + Geist Mono */
+  --font-display: 'Outfit', 'Outfit Fallback', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-serif: 'Instrument Serif', 'Instrument Serif Fallback', Georgia, serif;
+  --font-sans: 'Outfit', 'Outfit Fallback', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-ui: 'Inter', 'Inter Fallback', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: 'Geist Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 
   /* Motion & Radii */
   --ease-serene: cubic-bezier(0.23, 1, 0.32, 1);
-  --radius-sm: 2px;
-  --radius-md: 4px;
-  --radius-lg: 8px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 14px;
   --radius-pill: 999px;
 }
 
-/* Near-opaque glass, on request or where blur is missing */
+/* Near-opaque glass, on request or where blur is missing. This is the only copy. */
 @media (prefers-reduced-transparency: reduce) {
   :root {
     --glass-rail: #f3f5f9;
@@ -108,7 +157,7 @@
   }
 }
 
-@supports not (backdrop-filter: blur(1px)) {
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   :root {
     --glass-rail: #f3f5f9;
     --glass-bar: #f6f8fb;
@@ -131,11 +180,34 @@ html,
 body {
   margin: 0;
   padding: 0;
-  background: var(--color-canvas);
   color: var(--color-ink);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   overflow-x: clip;
+}
+
+/* The page colour shows on overscroll and before the first paint */
+html {
+  background: var(--glass-base);
+  -webkit-text-size-adjust: 100%;
+}
+
+/* The one backdrop every page sits on. Its own layer, so scrolling never repaints
+   it; a fixed 100vh, so it holds still when a phone browser hides its toolbar. */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0 0 auto;
+  height: 100vh;
+  z-index: -1;
+  pointer-events: none;
+  will-change: transform;
+  background:
+    radial-gradient(60vmax 50vmax at 8% 4%, var(--glass-field-cool), transparent 70%),
+    radial-gradient(55vmax 46vmax at 96% 12%, var(--glass-field-warm), transparent 70%),
+    radial-gradient(60vmax 50vmax at 88% 100%, var(--glass-field-cool), transparent 70%),
+    radial-gradient(56vmax 48vmax at 22% 104%, var(--glass-field-dusk), transparent 70%),
+    var(--glass-base);
 }
 
 .tabular {
