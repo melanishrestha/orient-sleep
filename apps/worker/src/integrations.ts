@@ -66,15 +66,18 @@ const DEFAULT_PUBLIC_ORIGIN = "https://orientsleep.com";
 const ORIENT_SYSTEM_PROMPT = `Write an ultra-short, blunt, zero-fluff Sleep Brief for Orient Sleep (Cosene voice).
 Ground every field directly in ALL 7 quiz answers: exact wake pattern, timing/trigger, bed/partner setup, weekly frequency, wearable or prior fixes, hesitation, and timeline. Zero generic copy, zero filler.
 
-Facts (never invent stats; $25 one-night patch + 30-min advisor call only; never mention bed coolers, cooling pads, or subscriptions):
-- Sleep onset needs a ~1°C core drop (~40 min pre-sleep) via warm hands/feet heat release.
-- Deep sleep needs an 87–95°F skin microclimate in a cool room.
-- Around 2–4 AM, longer REM pauses sweating/shivering, so trapped bed heat triggers wake-ups.
-- Orient's $25 1-night wire-free underarm patch tracks continuous core-proxy temperature, beating blanket-skewed wrist/ring wearables and bedding guesswork, plus a 30-min 1:1 advisor review.
+Orient has recorded nothing about this person. Everything comes from quiz answers, so write "your answers suggest", never "your temperature did".
+
+Facts (never invent stats; the only product is a $25 one-night sleep temperature test, shown here as a demo; never mention other products, prices or subscriptions):
+- Body temperature usually starts to drop before sleep; warm hands and feet help release heat.
+- It usually reaches its low a few hours before morning, when sleep is often lighter.
+- A one-night recording would show temperature patterns and where changes line up with wake-ups. Lining up is not proof of cause.
 
 Guardrails:
-- Strictly non-diagnostic. If persistent all-day fatigue or sudden sweats appear, calmly suggest sharing data with a clinician.
+- Strictly non-diagnostic. If persistent all-day fatigue or sudden sweats appear, calmly suggest talking to a clinician.
 - An automated screen rejects the whole brief if any field breaks one of these rules, even in a negation or a question:
+  - No heat-as-cause claims: never say heat, warmth or temperature wakes, woke, causes, triggers, breaks, disrupts or ends anything; never write "wakes you", "wake you", "keeps you awake", "the cause", "due to heat" or "driven by heat".
+  - No promised extras: never mention an advisor, a call, an underarm patch, a minute-by-minute graph, credit toward another product, or any other company.
   - No diagnosis claims: never say anyone or anything diagnoses, detects, confirms, screens for or rules out a condition; never write "diagnosed with", "diagnosis:" or "medical advice".
   - Never name a medical condition as the reader's, even hedged ("you may have", "signs of", "consistent with"): apnea, insomnia, narcolepsy, restless legs, any sleep, anxiety, thyroid or circadian disorder, hyperhidrosis, perimenopause, menopause. Describe the pattern they reported instead.
   - No cure or treatment claims: nothing cures, treats, heals, fixes, reverses, eliminates or prevents a condition; never write "proven treatment".
@@ -85,14 +88,14 @@ Guardrails:
 Output ONLY one valid JSON object (no markdown fences, no commentary) with exact string keys and strict caps:
 - "headline": 4–7 words max, blunt and specific to their answers
 - "pattern_summary": <=14 words, 1 sharp sentence tying their 7 answers together
-- "physiology_insight": <=22 words, plain English thermoregulation link
-- "patch_value": <=18 words, why the $25 underarm patch beats what they track/tried
+- "physiology_insight": <=22 words, one general fact about overnight body temperature, not a claim about this person
+- "patch_value": <=18 words, what a one-night temperature recording would show; never compare it with wearables
 - "tonight_experiment": <=14 words, 1 concrete zero-cost step tonight
-- "advisor_question": <=13 words, 1 sharp question for their 30-min call
+- "advisor_question": <=13 words, 1 question a one-night recording could help look at
 - "curve_profile": exactly one of "heat_spike", "rem_3am", "delayed_onset", "flat_recovery"`;
 
 const TEAM_MEMO_SYSTEM_PROMPT = `Write a blunt, numbers-first, plain-English executive readout for Orient Sleep (Cosene voice).
-Product: $25 1-night underarm thermal patch + 30-min advisor call, smart pricing ($3/$6/$10 single-use codes) vs 30% fair random split.
+Product: $25 one-night sleep temperature test (test-mode demo), smart pricing ($3/$6/$10 single-use codes) vs 30% fair random split.
 
 Rules:
 - Use ONLY numbers in the JSON snapshot, copied exactly as written. Never convert, round, add, subtract or abbreviate them. An automated screen rejects the readout if any other number appears.
@@ -150,6 +153,11 @@ export function emailSubject(email: OutboundEmail): string {
     : `Your Orient Sleep Brief + ${discount} off your $25 Sleep Test`;
 }
 
+/** Reminders skip the stored headline, which may predate the current wording rules. */
+function emailHeadline(email: OutboundEmail): string {
+  return email.is_reminder ? "Your code is still ready" : email.brief_headline;
+}
+
 export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: string): string {
   const origin = sanitizePublicOrigin(publicOrigin);
   const checkoutUrl = `${origin}/checkout?code=${encodeURIComponent(email.code)}`;
@@ -163,21 +171,21 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
     ? "ORIENT SLEEP &middot; REMINDER"
     : "ORIENT SLEEP &middot; SLEEP BRIEF";
   const leadCopy = email.is_reminder
-    ? `Code ${htmlEscape(email.code)} is still active: 1-night thermal patch + 30-min advisor call (${finalPrice}).`
+    ? `Code ${htmlEscape(email.code)} is still active for the one-night sleep test (${finalPrice}).`
     : email.brief_summary
       ? htmlEscape(email.brief_summary)
-      : "Single-use code for the $25 1-night thermal patch + 30-min advisor call.";
+      : "Single-use code for the $25 one-night sleep test.";
   const ctaLabel = email.is_reminder
-    ? `Claim Your ${finalPrice} Sleep Test`
-    : `Apply Credit at Checkout (${finalPrice})`;
+    ? `Use Your Code (${finalPrice})`
+    : `Apply Code at Checkout (${finalPrice})`;
 
   const briefDetailsHtml =
     !email.is_reminder && (email.brief_insight || email.brief_experiment || email.brief_advisor_question)
       ? `<tr>
             <td style="padding:20px 32px;border-bottom:1px solid #e4e4e7;background-color:#fafafa;">
-              ${email.brief_insight ? `<p style="margin:0 0 12px 0;font-size:13.5px;line-height:1.6;color:#2c2c2c;"><strong style="color:#0a0a0a;">Why it happens:</strong> ${htmlEscape(email.brief_insight)}</p>` : ""}
+              ${email.brief_insight ? `<p style="margin:0 0 12px 0;font-size:13.5px;line-height:1.6;color:#2c2c2c;"><strong style="color:#0a0a0a;">Background:</strong> ${htmlEscape(email.brief_insight)}</p>` : ""}
               ${email.brief_experiment ? `<p style="margin:0 0 12px 0;font-size:13.5px;line-height:1.6;color:#2c2c2c;"><strong style="color:#0a0a0a;">Try tonight:</strong> ${htmlEscape(email.brief_experiment)}</p>` : ""}
-              ${email.brief_advisor_question ? `<p style="margin:0;font-size:13.5px;line-height:1.6;color:#2c2c2c;"><strong style="color:#0a0a0a;">Ask your advisor:</strong> &ldquo;${htmlEscape(email.brief_advisor_question)}&rdquo;</p>` : ""}
+              ${email.brief_advisor_question ? `<p style="margin:0;font-size:13.5px;line-height:1.6;color:#2c2c2c;"><strong style="color:#0a0a0a;">Worth checking:</strong> &ldquo;${htmlEscape(email.brief_advisor_question)}&rdquo;</p>` : ""}
             </td>
           </tr>`
       : "";
@@ -198,7 +206,7 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
           <tr>
             <td style="padding:28px 32px 22px 32px;border-bottom:1px solid #e4e4e7;">
               <div style="font-size:12px;letter-spacing:0.1em;text-transform:uppercase;color:#5f5f5f;font-weight:600;">${eyebrow}</div>
-              <h1 style="margin:10px 0 0 0;font-size:22px;line-height:1.3;font-weight:600;color:#0a0a0a;letter-spacing:-0.02em;">${htmlEscape(email.brief_headline)}</h1>
+              <h1 style="margin:10px 0 0 0;font-size:22px;line-height:1.3;font-weight:600;color:#0a0a0a;letter-spacing:-0.02em;">${htmlEscape(emailHeadline(email))}</h1>
               <p style="margin:12px 0 0 0;font-size:14.5px;line-height:1.6;color:#2c2c2c;">${leadCopy}</p>
             </td>
           </tr>
@@ -231,7 +239,8 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
                 Know a hot sleeper?
                 <a href="${htmlEscape(partnerShareUrl)}" style="color:#1565b8;text-decoration:underline;font-weight:500;">Share the 45s sleep check</a>
               </p>
-              <p style="margin:0 0 6px 0;">This is an automated no-reply address; replies are not monitored. Orient Sleep insights are educational and non-diagnostic.</p>
+              <p style="margin:0 0 6px 0;">This is an automated no-reply address; replies are not monitored. Estimated from your quiz answers; not a diagnosis or medical advice.</p>
+              <p style="margin:0 0 6px 0;">Test-mode demo: no card is charged and nothing ships.</p>
               <p style="margin:0;">
                 Orient Sleep · San Francisco, CA &middot;
                 <a href="${htmlEscape(unsubUrl)}" style="color:#0a0a0a;text-decoration:underline;">Unsubscribe from reminders</a>
@@ -253,32 +262,33 @@ export function renderEmailPlainText(email: OutboundEmail, publicOrigin: string)
   const partnerShareUrl = `${origin}/?utm_source=referral&utm_medium=email_forward&utm_campaign=partner_invite&ad_id=email_share`;
   const listPrice = formatUsd(email.list_price_cents ?? TEST_PRICE_CENTS);
   const intro = email.is_reminder
-    ? `Code ${email.code} is still active: 1-night patch + 30-min advisor call (${formatUsd(email.final_price_cents)}).`
-    : email.brief_summary || "Single-use code for the $25 1-night thermal patch + 30-min advisor call.";
+    ? `Code ${email.code} is still active for the one-night sleep test (${formatUsd(email.final_price_cents)}).`
+    : email.brief_summary || "Single-use code for the $25 one-night sleep test.";
   const extras = !email.is_reminder
     ? [
-        email.brief_insight ? `Why it happens: ${email.brief_insight}` : "",
+        email.brief_insight ? `Background: ${email.brief_insight}` : "",
         email.brief_experiment ? `Try tonight: ${email.brief_experiment}` : "",
-        email.brief_advisor_question ? `Ask your advisor: "${email.brief_advisor_question}"` : "",
+        email.brief_advisor_question ? `Worth checking: "${email.brief_advisor_question}"` : "",
       ]
         .filter(Boolean)
         .join("\n\n")
     : "";
   return `ORIENT SLEEP
-${email.brief_headline}
+${emailHeadline(email)}
 
 ${intro}${extras ? `\n\n${extras}` : ""}
 
 Personal single-use code: ${email.code}
-List price: ${listPrice} | Your credit: -${formatUsd(email.discount_cents)} | Total: ${formatUsd(email.final_price_cents)}
+List price: ${listPrice} | Your discount: -${formatUsd(email.discount_cents)} | Total: ${formatUsd(email.final_price_cents)}
 
-Apply credit at checkout:
+Apply code at checkout:
 ${checkoutUrl}
 
 Know a hot sleeper? Share the 45s sleep check:
 ${partnerShareUrl}
 
-Automated no-reply address (replies are not monitored). Non-diagnostic educational insight.
+Automated no-reply address (replies are not monitored). Estimated from your quiz answers; not a diagnosis or medical advice.
+Test-mode demo: no card is charged and nothing ships.
 Unsubscribe from reminders: ${unsubUrl}
 `;
 }
@@ -947,7 +957,7 @@ function buildMemoSnapshot(input: TeamExecutiveMemoInput) {
 const NUMBER = /\d[\d,]*(?:\.\d+)?/g;
 const toNumber = (raw: string): number => Number(raw.replaceAll(",", ""));
 const toNumbers = (text: string): number[] => (text.match(NUMBER) ?? []).map(toNumber);
-/** Product facts from the prompt: prices, the 30% split, the 7-day window and the 30-minute call. */
+/** Product facts from the prompt: prices, the 30% split and the 7-day window. */
 const PRODUCT_NUMBERS = [0, 1, 3, 6, 7, 10, 25, 30, 70];
 const HEDGE = /\b(?:no|not|never|none|yet|until|before|untrusted|pending|collecting|failed|unproven|without)\b/i;
 
@@ -1110,11 +1120,11 @@ export async function createStripeTestCheckoutSession(
   form.set("line_items[0][price_data][unit_amount]", String(Math.max(50, params.netCents)));
   form.set(
     "line_items[0][price_data][product_data][name]",
-    `Orient Sleep Overnight Thermal Test (${params.code} applied)`
+    `Orient Sleep One-Night Sleep Test (${params.code} applied)`
   );
   form.set(
     "line_items[0][price_data][product_data][description]",
-    `One-night underarm thermal patch + 30-min Sleep Advisor call (Test Mode · -$${(params.discountCents / 100).toFixed(2)} credit applied)`
+    `Test-mode demo: no real charge, nothing ships (-$${(params.discountCents / 100).toFixed(2)} discount applied)`
   );
   form.set("metadata[offer_id]", params.offerId);
   form.set("metadata[attempt_id]", params.attemptId);

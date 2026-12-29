@@ -159,28 +159,28 @@ function getPeakWindowSpec(q1: number, q2: number): PeakWindowSpec {
         return {
           preferredPeakIdx: 2,
           windowLabel: '10:30 PM – 12:00 AM',
-          windowSub: 'Early bed buildup',
+          windowSub: 'Early-night warmth',
           baseCurve: [2.4, 3.4, 4.0, 3.5, 2.7, 2.0, 1.5, 1.4, 1.6, 2.0, 2.3, 2.1, 1.7, 1.4, 1.1, 0.9],
         };
       case 2:
         return {
           preferredPeakIdx: 13,
           windowLabel: '4:30 – 6:00 AM',
-          windowSub: 'Pre-wake heat rise',
+          windowSub: 'Warmth before waking',
           baseCurve: [0.4, 0.5, 0.7, 0.9, 1.1, 1.3, 1.5, 1.8, 2.1, 2.5, 2.9, 3.3, 3.7, 4.0, 3.6, 3.0],
         };
       case 3:
         return {
           preferredPeakIdx: 10,
           windowLabel: '2:30 – 4:00 AM',
-          windowSub: 'REM sweat surge',
+          windowSub: 'Estimated from sweats',
           baseCurve: [0.8, 1.2, 1.6, 1.4, 2.2, 3.3, 3.0, 2.0, 2.5, 3.5, 4.0, 3.6, 2.6, 3.2, 2.4, 1.5],
         };
       default:
         return {
           preferredPeakIdx: 7,
           windowLabel: '1:00 – 2:30 AM',
-          windowSub: 'Mid-night buildup',
+          windowSub: 'Mid-night warmth',
           baseCurve: [0.6, 1.0, 1.5, 2.1, 2.6, 3.1, 3.6, 4.0, 3.7, 3.2, 2.8, 2.4, 2.0, 1.6, 1.2, 0.9],
         };
     }
@@ -192,28 +192,28 @@ function getPeakWindowSpec(q1: number, q2: number): PeakWindowSpec {
         return {
           preferredPeakIdx: 11,
           windowLabel: '3:00 – 4:30 AM',
-          windowSub: 'REM cooling pause',
+          windowSub: 'Estimated from wake-ups',
           baseCurve: [0.7, 0.9, 0.8, 0.7, 0.9, 1.1, 1.4, 1.8, 2.3, 2.8, 3.2, 3.5, 3.1, 2.5, 1.9, 1.4],
         };
       case 2:
         return {
           preferredPeakIdx: 9,
           windowLabel: '2:00 – 3:30 AM',
-          windowSub: 'Partner heat drift',
+          windowSub: 'Shared-bed warmth',
           baseCurve: [0.6, 0.8, 1.2, 1.6, 1.9, 2.2, 2.5, 2.9, 3.5, 4.0, 3.7, 3.2, 2.7, 2.1, 1.5, 1.0],
         };
       case 3:
         return {
           preferredPeakIdx: 10,
           windowLabel: '2:30 – 4:00 AM',
-          windowSub: 'REM cooling pause',
+          windowSub: 'Estimated from wake-ups',
           baseCurve: [0.4, 0.5, 0.7, 0.9, 1.1, 1.3, 1.6, 2.0, 2.6, 3.2, 3.7, 3.4, 2.8, 2.2, 1.5, 1.0],
         };
       default:
         return {
           preferredPeakIdx: 10,
           windowLabel: '2:30 – 4:00 AM',
-          windowSub: 'REM cooling pause',
+          windowSub: 'Estimated from wake-ups',
           baseCurve: [0.5, 0.6, 0.8, 1.0, 1.2, 1.4, 1.7, 2.2, 2.8, 3.5, 4.0, 3.7, 3.1, 2.4, 1.6, 1.1],
         };
     }
@@ -225,28 +225,28 @@ function getPeakWindowSpec(q1: number, q2: number): PeakWindowSpec {
         return {
           preferredPeakIdx: 2,
           windowLabel: '10:30 PM – 12:00 AM',
-          windowSub: 'Pre-sleep drop lag',
+          windowSub: 'Slower cool-down',
           baseCurve: [2.8, 3.5, 4.0, 3.4, 2.4, 1.5, 1.0, 0.8, 0.9, 1.2, 1.5, 1.6, 1.3, 1.0, 0.8, 0.6],
         };
       case 2:
         return {
           preferredPeakIdx: 1,
           windowLabel: '10:00 – 11:30 PM',
-          windowSub: 'Pre-sleep drop lag',
+          windowSub: 'Slower cool-down',
           baseCurve: [2.5, 3.1, 2.7, 1.9, 1.2, 0.8, 0.6, 0.5, 0.6, 0.9, 1.2, 1.3, 1.0, 0.8, 0.6, 0.5],
         };
       case 3:
         return {
           preferredPeakIdx: 2,
           windowLabel: '10:30 PM – 12:00 AM',
-          windowSub: 'Pre-sleep drop lag',
+          windowSub: 'Slower cool-down',
           baseCurve: [2.6, 3.2, 3.6, 2.9, 2.0, 1.4, 1.1, 1.0, 1.2, 1.6, 2.0, 2.1, 1.7, 1.3, 0.9, 0.7],
         };
       default:
         return {
           preferredPeakIdx: 1,
           windowLabel: '10:00 – 11:30 PM',
-          windowSub: 'Pre-sleep drop lag',
+          windowSub: 'Slower cool-down',
           baseCurve: [3.4, 4.0, 3.6, 2.9, 2.0, 1.4, 1.0, 0.9, 1.0, 1.3, 1.6, 1.7, 1.4, 1.1, 0.8, 0.6],
         };
     }
@@ -257,28 +257,28 @@ function getPeakWindowSpec(q1: number, q2: number): PeakWindowSpec {
       return {
         preferredPeakIdx: 13,
         windowLabel: '4:00 – 5:30 AM',
-        windowSub: 'Shallow deep phase',
+        windowSub: 'Estimated from fatigue',
         baseCurve: [1.2, 1.5, 1.8, 2.0, 2.2, 2.3, 2.3, 2.4, 2.6, 2.9, 3.1, 3.3, 3.5, 3.8, 3.4, 2.9],
       };
     case 1:
       return {
         preferredPeakIdx: 8,
         windowLabel: '1:30 – 3:00 AM',
-        windowSub: 'Shallow deep phase',
+        windowSub: 'Estimated from fatigue',
         baseCurve: [1.1, 1.5, 1.9, 2.3, 2.7, 3.0, 3.2, 3.4, 3.7, 3.3, 3.0, 2.7, 2.4, 2.1, 1.8, 1.5],
       };
     case 2:
       return {
         preferredPeakIdx: 7,
         windowLabel: '1:00 – 2:30 AM',
-        windowSub: 'Shallow deep phase',
+        windowSub: 'Estimated from fatigue',
         baseCurve: [1.1, 1.6, 2.1, 2.5, 2.9, 3.2, 3.5, 3.8, 3.4, 3.0, 2.7, 2.4, 2.1, 1.8, 1.5, 1.2],
       };
     default:
       return {
         preferredPeakIdx: 10,
         windowLabel: '2:30 – 4:00 AM',
-        windowSub: 'Shallow deep phase',
+        windowSub: 'Estimated from fatigue',
         baseCurve: [1.3, 1.7, 2.1, 2.4, 2.7, 2.9, 3.1, 3.2, 3.4, 3.7, 4.0, 3.6, 3.3, 3.0, 2.6, 2.2],
       };
   }
@@ -312,61 +312,61 @@ function buildSlotExplanation(
   if (stageKind === 'onset') {
     if (level >= 3) {
       if (q1 === 2 && q2 === 1) {
-        return 'Cold feet slow heat release, stalling your 1°C pre-sleep core drop.';
+        return 'Cold feet can slow heat release before sleep.';
       }
       if (q1 === 0 && q2 === 0) {
-        return 'Trapped duvet heat builds early right as your body tries cooling.';
+        return 'You said you feel warm early in the night.';
       }
-      return 'Warm bedding delays the 1°C core drop needed to fall asleep.';
+      return 'Warm bedding can slow the usual cool-down before sleep.';
     }
     if (level === 2) {
-      return 'Bedding holds mild warmth while your core starts dropping for sleep.';
+      return 'Some warmth is likely here, from your answers.';
     }
-    return 'Core temperature drops steadily toward your cool pre-sleep comfort zone.';
+    return 'Likely cool here, from your answers.';
   }
 
   if (stageKind === 'deep') {
     if (level >= 3) {
       if (q3 === 1) {
-        return 'Shared-bed warmth traps mattress heat and cuts slow-wave deep sleep short.';
+        return 'You and your partner prefer different temperatures.';
       }
       if (q1 === 3) {
-        return 'Bed warmth keeps core temperature too shallow for full deep recovery.';
+        return 'A recording would show how far you cool here.';
       }
-      return 'Mattress heat builds and interrupts your deepest cooling window.';
+      return 'Likely warm here, from your answers.';
     }
     if (level === 2) {
-      return 'Mild duvet warmth starts flattening your deep-sleep cooling curve here.';
+      return 'Some warmth is likely here, from your answers.';
     }
-    return 'Steady overnight cooling supports deep slow-wave sleep without thermal jolts.';
+    return 'Likely cool here, from your answers.';
   }
 
   if (stageKind === 'rem') {
     if (level >= 3) {
       if (q3 === 1 || q3 === 2) {
-        return 'Shared-duvet warmth spikes while REM pauses your body’s natural cooling.';
+        return 'A shared bed can feel warmer here.';
       }
       if (q1 === 0 && q2 === 3) {
-        return 'Active cooling pauses in REM, turning sudden warmth into sweat wake-ups.';
+        return 'A recording would show when sudden warmth happens.';
       }
       if (q1 === 0 && q2 === 2) {
-        return 'Late REM heat stacks on morning warming, causing warm early wake-ups.';
+        return 'You said you feel warm before waking.';
       }
-      return 'REM pauses sweating, so trapped duvet heat can snap you awake.';
+      return 'Likely warm here, from your answers.';
     }
     if (level === 2) {
-      return 'Active cooling relaxes in REM, leaving this window sensitive to warmth.';
+      return 'Some warmth is likely here, from your answers.';
     }
-    return 'Cool bed air helps you stay asleep through this lighter REM cycle.';
+    return 'Likely cool here, from your answers.';
   }
 
   if (level >= 3) {
-    return 'Extra duvet warmth amplifies pre-wake rise and sparks restless early waking.';
+    return 'Likely warm here, from your answers.';
   }
   if (level === 2) {
-    return 'Warm bedding speeds up morning heat rise before your alarm sounds.';
+    return 'Some warmth is likely here, from your answers.';
   }
-  return 'Gentle natural morning warming cues a smoother, clearer wake-up transition.';
+  return 'Body temperature usually starts rising before morning.';
 }
 
 function findStageForSlot(stages: readonly StageSegment[], slotIdx: number): StageSegment {
@@ -413,18 +413,18 @@ function computeSleepProfile(
 
   const heatTrapNote =
     q3 === 1
-      ? 'Opposite-temp duvet trap'
+      ? 'Partner prefers another temp'
       : q1 === 0 && q2 === 3
-        ? 'Sudden sweat spikes'
+        ? 'Sudden sweats'
         : q5 === 2
-          ? 'Persists past cooling bedding'
+          ? 'After a mattress change'
           : q5 === 0
-            ? 'Beats sheets & AC'
+            ? 'After cooling sheets or AC'
             : heatTrapScore >= 70
-              ? 'Trapped duvet warmth'
+              ? 'Strong warmth clues'
               : heatTrapScore >= 45
-                ? 'Mild mattress buildup'
-                : 'Low duvet heat';
+                ? 'Some warmth clues'
+                : 'Few warmth clues';
 
   // 2. REM Wake Risk (0–100)
   const remBase = q1 === 1 ? 76 : q1 === 0 ? 62 : q1 === 3 ? 58 : 34;
@@ -440,18 +440,18 @@ function computeSleepProfile(
 
   const remWakeNote =
     q1 === 1 && q2 === 0
-      ? 'Warm bed wake-ups'
+      ? 'Bed felt warm'
       : q1 === 1 && q2 === 2
-        ? 'Shared-bed REM jolts'
+        ? 'Partner moved or felt warm'
         : q1 === 0 && q2 === 2
-          ? 'Late-REM heat spike'
+          ? 'Warm before waking'
           : q1 === 3
-            ? 'Silent REM breaks'
+            ? 'Tired after a full night'
             : remWakeScore >= 70
-              ? 'REM cooling pause'
+              ? 'Strong wake-up clues'
               : remWakeScore >= 45
-                ? 'Late-night drift risk'
-                : 'Stable REM window';
+                ? 'Some wake-up clues'
+                : 'Few wake-up clues';
 
   // 3. Slow Cool-Down (0–100)
   const coolBase = q1 === 2 ? 78 : q1 === 3 ? 52 : q1 === 0 ? 48 : 38;
@@ -468,16 +468,16 @@ function computeSleepProfile(
 
   const slowCooldownNote =
     q1 === 2 && q2 === 1
-      ? 'Cold feet lag'
+      ? 'Cold feet at bedtime'
       : q1 === 2 && q2 === 0
-        ? 'Warm bed onset'
+        ? 'Warm bed at bedtime'
         : q1 === 0 && q2 === 0
-          ? 'Early-night heat spike'
+          ? 'Warm early in the night'
           : slowCooldownScore >= 70
-            ? 'Delayed 1°C drop'
+            ? 'Strong slow-cooling clues'
             : slowCooldownScore >= 45
-              ? 'Moderate onset lag'
-              : 'Normal pre-sleep drop';
+              ? 'Some slow-cooling clues'
+              : 'Few slow-cooling clues';
 
   // 4. Wearable Blind Spot (0–100)
   const blindBase = q5 === 1 ? 86 : q5 === 2 ? 68 : q5 === 0 ? 62 : 54;
@@ -488,14 +488,14 @@ function computeSleepProfile(
 
   const wearableBlindSpotNote =
     q5 === 1
-      ? 'Wrist misses core'
+      ? 'Tracker tried'
       : q5 === 2
-        ? 'Unmeasured bed fix'
+        ? 'Mattress change tried'
         : q5 === 0
-          ? 'No overnight trace'
+          ? 'Cooling tried'
           : q1 === 3
-            ? 'Hidden deep breaks'
-            : 'Zero core baseline';
+            ? 'Tired after a full night'
+            : 'Nothing tried yet';
 
   // Band 1 KPI 1: Thermal Match %
   const thermalAxes = [heatTrapScore, remWakeScore, slowCooldownScore].sort((a, b) => b - a);
@@ -526,10 +526,10 @@ function computeSleepProfile(
       : thermalTier === 'High' && q3 === 1
         ? 'Shared bed mismatch'
         : thermalTier === 'High'
-          ? 'Strong heat signal'
+          ? 'Strong warmth clues'
           : thermalTier === 'Moderate'
-            ? 'Likely thermal link'
-            : 'Mixed non-heat clues';
+            ? 'Some warmth clues'
+            : 'Few warmth clues';
 
   // Band 1 KPI 2 & Band 2 Heatmap
   const peakSpec = getPeakWindowSpec(q1, q2);
@@ -577,32 +577,27 @@ function computeSleepProfile(
   // Band 1 KPI 3: What to Measure
   const whatToMeasure =
     q5 === 1
-      ? 'Core vs. Wrist'
+      ? 'Overnight curve'
       : q1 === 0
-        ? 'Bed Heat Spike'
+        ? 'Warm periods'
         : q1 === 1
-          ? '2–4 AM Drift'
+          ? '2–4 AM changes'
           : q1 === 2
-            ? 'Drop Timing'
-            : 'Deep-Phase Trough';
+            ? 'Cool-down time'
+            : 'Lowest point';
 
-  const whatToMeasureSub =
-    q6 === 2
-      ? 'Thin patch, 1 night'
-      : q6 === 1
-        ? '1-night core trace'
-        : 'Underarm patch, 1 night';
+  const whatToMeasureSub = 'One-night recording';
 
   const drivers: DriverItem[] = [
     {
       id: 'heat-trap',
-      label: 'Overnight Heat Trap',
+      label: 'Overnight Warmth',
       score: heatTrapScore,
       note: heatTrapNote,
     },
     {
       id: 'rem-wake',
-      label: 'REM Wake Risk',
+      label: 'Night Wake-Ups',
       score: remWakeScore,
       note: remWakeNote,
     },
@@ -614,7 +609,7 @@ function computeSleepProfile(
     },
     {
       id: 'wearable-blind-spot',
-      label: 'Wearable Blind Spot',
+      label: 'Worth Measuring',
       score: wearableBlindSpotScore,
       note: wearableBlindSpotNote,
     },
@@ -752,7 +747,7 @@ export function PartnerShareBar({ profileKey }: PartnerShareBarProps) {
       try {
         await navigator.share({
           title: 'Orient 45-Second Sleep Check',
-          text: 'Check if overnight bed heat is behind your wake-ups (45s quiz).',
+          text: 'A 45-second quiz about warmth and sleep.',
           url: shareUrl,
         });
         showShareStatus('shared');
@@ -941,11 +936,11 @@ export function PersonalSleepProfileChart({
   }
 
   return (
-    <section className="rp-viz" aria-label="Personalized overnight sleep heat risk profile">
+    <section className="rp-viz" aria-label="Estimated overnight warmth, from your quiz answers">
       {/* Band 1: 3-Column Personalized Signal KPIs */}
       <div className="rp-signals">
         <div className="rp-sig">
-          <span className="rp-sig-label">Thermal Match</span>
+          <span className="rp-sig-label">Warmth Score</span>
           <div className="rp-sig-val">
             <span>{profile.thermalMatchPct}%</span>
             <span className={`rp-sig-pill ${tierPillClass(profile.thermalTier)}`}>
@@ -956,13 +951,13 @@ export function PersonalSleepProfileChart({
         </div>
 
         <div className="rp-sig">
-          <span className="rp-sig-label">Peak Risk Window</span>
+          <span className="rp-sig-label">Likely Warm Window</span>
           <div className="rp-sig-val">{profile.peakWindowLabel}</div>
           <span className="rp-sig-sub">{profile.peakWindowSub}</span>
         </div>
 
         <div className="rp-sig">
-          <span className="rp-sig-label">What to Measure</span>
+          <span className="rp-sig-label">What to Record</span>
           <div className="rp-sig-val">{profile.whatToMeasure}</div>
           <span className="rp-sig-sub">{profile.whatToMeasureSub}</span>
         </div>
@@ -971,8 +966,8 @@ export function PersonalSleepProfileChart({
       {/* Band 2: Interactive 16-Slot 10 PM -> 6 AM Sleep-Stage x Bed-Heat Matrix */}
       <div className="rp-heatmap-card">
         <div className="rp-heatmap-head">
-          <h2 className="rp-heatmap-title">Your Predicted 8-Hour Heat Risk Map</h2>
-          <div className="rp-heatmap-legend" role="img" aria-label="Heat risk scale, from cool to peak">
+          <h2 className="rp-heatmap-title">Your Likely Warm Hours</h2>
+          <div className="rp-heatmap-legend" role="img" aria-label="Estimated warmth scale, from cool to peak">
             Cool
             <span className="rp-heat-ramp">
               {HEAT_LEVELS.map((level) => (
@@ -1000,7 +995,7 @@ export function PersonalSleepProfileChart({
 
         <div className="rp-timeline" ref={timelineRef}>
           <span className="rp-track-label">STAGE</span>
-          <div className="rp-stage-grid" aria-label="Sleep stages from 10 PM to 6 AM">
+          <div className="rp-stage-grid" aria-label="Typical sleep stages from 10 PM to 6 AM">
             {profile.stages.map((seg) => {
               const containsActive =
                 activeSlotIdx >= seg.start && activeSlotIdx < seg.start + seg.span;
@@ -1023,12 +1018,12 @@ export function PersonalSleepProfileChart({
             })}
           </div>
 
-          <span className="rp-track-label">HEAT RISK</span>
+          <span className="rp-track-label">WARMTH</span>
           <div
             ref={heatGridRef}
             className="rp-heat-grid"
             role="group"
-            aria-label="Half-hour overnight heat risk slots"
+            aria-label="Half-hour estimated warmth slots"
             onPointerDown={handleHeatGridPointerDown}
             onPointerMove={handleHeatGridPointerMove}
             onPointerUp={handleHeatGridPointerEnd}
@@ -1090,7 +1085,7 @@ export function PersonalSleepProfileChart({
       </div>
 
       {/* Band 3: 4-Axis Personalized Driver Bars */}
-      <div className="rp-drivers" aria-label="Personalized thermal driver scores">
+      <div className="rp-drivers" aria-label="Scores from your quiz answers">
         {profile.drivers.map((driver) => (
           <div key={driver.id} className="rp-driver">
             <div className="rp-driver-head">

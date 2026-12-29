@@ -261,7 +261,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
       try {
         await navigator.share({
           title: 'Orient 45-Second Sleep Check',
-          text: 'Check if overnight bed heat is behind your wake-ups (45s quiz).',
+          text: 'A 45-second quiz about warmth and sleep.',
           url: shareUrl,
         });
         markShared('shared');

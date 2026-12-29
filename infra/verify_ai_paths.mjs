@@ -65,12 +65,12 @@ const stalledBody = () => new Response(new ReadableStream({
 }), { headers: { "Content-Type": "application/json" } });
 
 const brief = {
-  headline: "Your bed runs hot at 3 AM",
+  headline: "Your answers suggest warm nights",
   pattern_summary: "You wake hot most nights, even after cooling sheets.",
-  physiology_insight: "Deep sleep needs an 87-95°F skin zone, and trapped heat ends it early.",
-  patch_value: "The $25 underarm patch tracks core heat your wrist tracker cannot see.",
+  physiology_insight: "Body temperature usually dips overnight.",
+  patch_value: "A $25 one-night test would show temperature patterns near wake-ups.",
   tonight_experiment: "Fold the duvet to your waist before lights out.",
-  advisor_question: "When does my core temperature start climbing?",
+  advisor_question: "When does my temperature start climbing?",
   curve_profile: "heat_spike",
 };
 const memo = {
@@ -209,6 +209,8 @@ try {
   assert.equal(marked.brief.headline, "Hot bed, 3 AM");
   for (const [name, stub] of Object.entries(shared(brief))) await runBrief(name, stub, "rules_fallback");
   await runBrief("unsafe: diagnosis", () => message(json({ ...brief, headline: "You have sleep apnea" })), "rules_fallback");
+  await runBrief("unsafe: heat as cause", () => message(json({ ...brief, headline: "Bed heat wakes you at 3 AM" })), "rules_fallback");
+  await runBrief("unsafe: promised extras", () => message(json({ ...brief, patch_value: "Includes a 30-minute advisor call." })), "rules_fallback");
   await runBrief("unsafe: medication", () => message(json({ ...brief, tonight_experiment: "Take melatonin before bed." })), "rules_fallback");
   await runBrief("invented price", () => message(json({ ...brief, patch_value: "Beats a $2,499 smart bed." })), "rules_fallback");
   const briefHang = await runBrief("no response", () => new Promise(() => {}), "rules_fallback");

@@ -475,7 +475,7 @@ export function ResultPage() {
     }
   }
 
-  // The label above the headline already says "non-diagnostic"
+  // The note under the actions already says this is not a diagnosis
   const verdict = (brief?.pattern_summary ?? '')
     .replace(/^non-diagnostic:\s*/i, '')
     .replace(/^./, (first) => first.toUpperCase());
@@ -534,7 +534,7 @@ export function ResultPage() {
             <article className="rp-sheet">
               <div className="rp-top-bar">
                 <span className="rp-eyebrow">
-                  NON-DIAGNOSTIC
+                  QUIZ ESTIMATE
                 </span>
                 <span
                   className={`rp-ai-pill ${
@@ -557,7 +557,7 @@ export function ResultPage() {
                   </Link>
                 ) : (
                   <a href="#claim-gate" className="os-btn-primary os-result-cta" onClick={jumpToClaim}>
-                    Get $25 kit code ↓
+                    Get discount code ↓
                   </a>
                 )}
               </div>
@@ -576,10 +576,15 @@ export function ResultPage() {
                 </div>
 
                 <div className="rp-action-card is-accent">
-                  <span className="rp-action-label">ASK ADVISOR</span>
+                  <span className="rp-action-label">WORTH CHECKING</span>
                   <p className="rp-action-text">“{brief.advisor_question}”</p>
                 </div>
               </div>
+
+              <p className="os-offer-note">
+                Estimated from your quiz, not a recording. Warmth near a wake-up is not proof it was
+                the reason. Not a diagnosis of sleep apnea or any sleep disorder, and not medical advice.
+              </p>
 
               <details
                 className="rp-details"
@@ -590,15 +595,15 @@ export function ResultPage() {
                 }
               >
                 <summary className="rp-details-summary">
-                  How the $25 patch works
+                  What a one-night test would show
                 </summary>
                 <div className="rp-details-body">
                   <div className="rp-detail-block">
-                    <h3>Why this happens</h3>
+                    <h3>Background</h3>
                     <p>{brief.physiology_insight}</p>
                   </div>
                   <div className="rp-detail-block">
-                    <h3>What the patch measures</h3>
+                    <h3>What a recording adds</h3>
                     <p>{brief.patch_value}</p>
                   </div>
                 </div>
@@ -611,7 +616,7 @@ export function ResultPage() {
               aria-labelledby="unlock-heading"
             >
               <h2 id="unlock-heading" className="os-serif-md">
-                Get your $25 kit code
+                Get your discount code
               </h2>
 
               <form
