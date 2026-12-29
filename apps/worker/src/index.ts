@@ -1328,7 +1328,15 @@ export default {
       if (url.pathname.startsWith("/api/")) {
         response = await handleApi(request, env, url);
       } else {
-        const assetRes = await env.ASSETS.fetch(request);
+        let assetRes = await env.ASSETS.fetch(request);
+        // Only page routes can fall back to HTML. Missing chunks must stay 404s.
+        if (
+          assetRes.status === 404 &&
+          !url.pathname.startsWith("/assets/") &&
+          (request.method === "GET" || request.method === "HEAD")
+        ) {
+          assetRes = await env.ASSETS.fetch(new Request(new URL("/", url), request));
+        }
         const assetContentType = (assetRes.headers.get("Content-Type") || "").toLowerCase();
         const assetCsp = assetContentType.includes("text/html") || !assetContentType ? SPA_CSP : API_CSP;
         response = withSecurityHeaders(assetRes, assetCsp);

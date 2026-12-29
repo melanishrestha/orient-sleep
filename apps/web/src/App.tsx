@@ -6,8 +6,8 @@ import { OfferPage } from './pages/OfferPage';
 import { QuizPage } from './pages/QuizPage';
 import { ReceiptPage } from './pages/ReceiptPage';
 import { ResultPage } from './pages/ResultPage';
-import { TeamPage } from './pages/TeamPage';
 import { UnsubscribePage } from './pages/UnsubscribePage';
+import { TeamRoute, useTeamPreload } from './TeamRoute';
 
 /** Tab title by first path segment. Anything else is the landing page. */
 const TITLES: Record<string, string> = {
@@ -21,6 +21,7 @@ const TITLES: Record<string, string> = {
 };
 
 export function App() {
+  useTeamPreload();
   const page = useLocation().pathname.split('/')[1] ?? '';
   useEffect(() => {
     document.title = TITLES[page] ?? 'Orient Sleep · $25 Overnight Sleep Test';
@@ -35,8 +36,7 @@ export function App() {
       <Route path="/checkout" element={<CheckoutPage />} />
       <Route path="/receipt" element={<ReceiptPage />} />
       <Route path="/unsubscribe/:token" element={<UnsubscribePage />} />
-      <Route path="/team" element={<TeamPage />} />
-      <Route path="/team/*" element={<TeamPage />} />
+      <Route path="/team/*" element={<TeamRoute />} />
       <Route path="*" element={<LandingPage />} />
     </Routes>
   );
