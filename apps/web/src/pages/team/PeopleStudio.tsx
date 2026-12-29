@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { Details } from './Plain';
 import { buyerPicks, fmtInt, fmtLatency, fmtPct, fmtPoints, fmtUsd, RANDOM_GROUP, SMART_GROUP, stepLabel, TOO_EARLY, trainedModel } from './shared';
 import type {
   CalibrationMetrics,
@@ -36,6 +37,7 @@ const fmtUsdCompact = (cents: number) => {
   const abs = Math.abs(Number.isFinite(cents) ? cents : 0);
   return abs % 100 === 0 ? `$${(abs / 100).toLocaleString('en-US')}` : fmtUsd(abs);
 };
+const fmtOff = (cents: number) => `${fmtUsdCompact(cents)} off`;
 const fmtTime = (ms: number | null | undefined) =>
   ms ? new Date(ms).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'n/a';
 type JourneyStatus = 'done' | 'stopped' | 'pending';
@@ -44,7 +46,6 @@ interface JourneyStep {
   key: string;
   label: string;
   status: JourneyStatus;
-  title?: string;
 }
 
 const EVENT_LABELS: Record<string, string> = {
@@ -60,11 +61,11 @@ const EVENT_LABELS: Record<string, string> = {
   result_details_toggled: 'Opened patch details',
   partner_link_shared: 'Shared partner link',
   email_submitted: 'Submitted email',
-  offer_claimed: 'Unlocked kit code',
-  discount_assigned: 'Unlocked kit code',
-  offer_code_copied: 'Copied kit code',
+  offer_claimed: 'Unlocked code',
+  discount_assigned: 'Unlocked code',
+  offer_code_copied: 'Copied code',
   retake_detected: 'Retook quiz (same code)',
-  code_applied: 'Applied kit code',
+  code_applied: 'Applied code',
   checkout_started: 'Opened checkout',
   checkout_page_viewed: 'Opened checkout',
   checkout_declined: 'Test card declined',
@@ -77,10 +78,10 @@ const EVENT_LABELS: Record<string, string> = {
   email_opened: 'Opened email',
   email_clicked: 'Clicked email link',
   email_failed: 'Email failed',
-  email_preview: 'Email previewed',
-  reminder_sent: '48h reminder sent',
-  reminder_preview: '48h reminder preview',
-  reminder_failed: '48h reminder failed',
+  email_preview: 'Email previewed, not sent',
+  reminder_sent: 'Reminder sent',
+  reminder_preview: 'Reminder previewed, not sent',
+  reminder_failed: 'Reminder failed',
 };
 
 function formatEventLabel(eventType: string): string {
@@ -128,14 +129,14 @@ function buildJourneySteps(xray: VisitorXRay): JourneyStep[] {
     eventTypes.has('question_answered') ||
     eventTypes.has('quiz_answer');
 
-  const sourceHint = xray.attribution.utm_source || 'direct';
+  const { utm_source, ad_id } = xray.attribution;
+  const cameFromAd = Boolean(ad_id) || !['', 'direct', 'referral', 'organic'].includes(utm_source);
 
   return [
     {
       key: 'ad_click',
-      label: 'Ad Click',
+      label: cameFromAd ? 'Ad Click' : 'Visit',
       status: 'done',
-      title: `Source: ${sourceHint}`,
     },
     {
       key: 'quiz',
@@ -180,14 +181,19 @@ const FOCUS_LABELS: Record<string, string> = {
 };
 
 const JOB_LABELS: Record<string, string> = {
-  welcome_code: 'Welcome Code Email',
-  reminder_48h: '48h Reminder Email',
+  welcome_code: 'Welcome email',
+  reminder_48h: 'Reminder email',
 };
 
 const PAYMENT_MODE_LABELS: Record<string, string> = {
-  stripe_test: 'Stripe Test',
-  'stripe-test': 'Stripe Test',
+  stripe_test: 'Stripe test',
+  'stripe-test': 'Stripe test',
   simulated: 'Simulated',
+};
+
+const MAIL_STATUS_LABELS: Record<string, string> = {
+  preview: 'Preview only',
+  suppressed: 'Stopped',
 };
 
 const RESULT_SOURCE_LABELS: Record<string, string> = {
@@ -224,11 +230,11 @@ const DIAGNOSIS_PILLS: Record<DiagnosisTone, string> = {
   muted: 'ci-pill ci-pill-neutral',
 };
 
-const BARRIER_INFO: Record<number, { label: string; short: string; action: string }> = {
-  0: { label: 'paying $25 up front', short: 'price sensitivity', action: 'highlight discount' },
-  1: { label: 'unsure what 1 night proves', short: 'proof skepticism', action: 'heat curve + advisor call' },
-  2: { label: 'wearing an overnight patch', short: 'patch comfort', action: '1-night skin-safe wear' },
-  3: { label: 'no stated barrier', short: 'checkout friction', action: 'direct checkout link' },
+const BARRIER_INFO: Record<number, { label: string; action: string }> = {
+  0: { label: 'paying $25 up front', action: 'Lead with the discount' },
+  1: { label: 'unsure what 1 night proves', action: 'Show what one night reveals' },
+  2: { label: 'wearing an overnight patch', action: 'Reassure on patch comfort' },
+  3: { label: 'no stated barrier', action: 'Share a direct checkout link' },
 };
 
 const TIMELINE_INFO: Record<number, { label: string; urgent: boolean }> = {
@@ -244,7 +250,7 @@ function buildVisitorDiagnosis(xray: VisitorXRay, canSendReminder: boolean): Vis
   const q7 = xray.answers['6'];
   const barrier = q6 !== undefined ? BARRIER_INFO[q6] : undefined;
   const timeline = q7 !== undefined ? TIMELINE_INFO[q7] : undefined;
-  const barrierAction = barrier?.action ?? 'personal sleep brief';
+  const barrierAction = barrier?.action ?? 'Share their Sleep Brief';
 
   const clickedEmail = eventTypes.has('email_clicked') || xray.email_jobs.some((j) => Boolean(j.clicked_at));
   const openedEmail = clickedEmail || eventTypes.has('email_opened') || xray.email_jobs.some((j) => Boolean(j.opened_at));
@@ -254,8 +260,22 @@ function buildVisitorDiagnosis(xray: VisitorXRay, canSendReminder: boolean): Vis
     eventTypes.has('code_applied');
   const declined = eventTypes.has('checkout_declined');
   const sharedPartner = eventTypes.has('partner_link_shared');
-  const failedEmail = xray.email_jobs.some((j) => j.status === 'failed');
-  const reminderSent = xray.email_jobs.some((j) => j.job_type === 'reminder_48h' && j.status !== 'failed');
+  const failedJob = xray.email_jobs.find((j) => j.status === 'failed');
+  const mailed = xray.email_jobs.some((j) => Boolean(j.sent_at));
+  const reminder = xray.email_jobs.find((j) => j.job_type === 'reminder_48h' && j.status !== 'failed');
+  const followUp = canSendReminder
+    ? 'Send the reminder'
+    : reminder
+      ? reminder.status === 'preview'
+        ? 'Reminder previewed, not sent'
+        : reminder.status === 'suppressed'
+          ? 'Reminder stopped'
+          : reminder.status === 'queued'
+            ? 'Reminder queued'
+            : 'Reminder sent'
+      : !xray.reminder_opt_in
+        ? 'No reminder opt-in'
+        : barrierAction;
   const answeredCount = Object.keys(xray.answers).length;
 
   const qContext = [
@@ -274,9 +294,11 @@ function buildVisitorDiagnosis(xray: VisitorXRay, canSendReminder: boolean): Vis
       tone: 'good',
       tag: 'Converted',
       summary: `Paid ${fmtUsdCompact(xray.order.net_cents)} via ${source}${discountPart}${timeline ? ` (${timeline.label})` : ''}.`,
-      nextMove: sharedPartner
-        ? 'Partner link shared'
-        : 'Prompt partner referral',
+      nextMove: xray.unsubscribed_at
+        ? 'Do not email'
+        : sharedPartner
+          ? 'Partner link shared'
+          : 'Invite them to share with a partner',
     };
   }
 
@@ -294,9 +316,7 @@ function buildVisitorDiagnosis(xray: VisitorXRay, canSendReminder: boolean): Vis
       tone: 'warn',
       tag: 'Payment declined',
       summary: `Card declined at checkout${qContext ? ` · ${qContext}` : ''}.`,
-      nextMove: canSendReminder
-        ? 'Send 48h reminder; code still works'
-        : 'Code still works',
+      nextMove: followUp,
     };
   }
 
@@ -305,20 +325,16 @@ function buildVisitorDiagnosis(xray: VisitorXRay, canSendReminder: boolean): Vis
       tone: 'warn',
       tag: 'Opened checkout',
       summary: `Opened checkout without paying${qContext ? ` · ${qContext}` : ''}.`,
-      nextMove: canSendReminder
-        ? `Send 48h reminder: ${barrierAction}`
-        : reminderSent
-          ? '48h reminder sent'
-          : `Remove ${barrier?.short ?? 'checkout friction'}`,
+      nextMove: followUp,
     };
   }
 
-  if (failedEmail && xray.offer) {
+  if (failedJob && xray.offer) {
     return {
       tone: 'warn',
       tag: 'Email failed',
-      summary: `Unlocked ${xray.offer.code} but welcome email failed to deliver${qContext ? ` · ${qContext}` : ''}.`,
-      nextMove: 'Verify email deliverability',
+      summary: `Unlocked ${xray.offer.code} but the ${formatJobLabel(failedJob.job_type).toLowerCase()} failed${qContext ? ` · ${qContext}` : ''}.`,
+      nextMove: 'Check the email address',
     };
   }
 
@@ -327,18 +343,14 @@ function buildVisitorDiagnosis(xray: VisitorXRay, canSendReminder: boolean): Vis
       ? 'Clicked email link, has not opened checkout'
       : openedEmail
         ? 'Opened email, has not clicked through'
-        : 'Unlocked code, has not opened email yet';
+        : mailed
+          ? 'Unlocked code, has not opened email yet'
+          : 'Unlocked code, no email sent yet';
     return {
       tone: timeline?.urgent || clickedEmail || openedEmail ? 'warn' : 'info',
       tag: clickedEmail ? 'Clicked email' : openedEmail ? 'Opened email' : 'Code unlocked',
       summary: `${eng}${qContext ? ` · ${qContext}` : ''}.`,
-      nextMove: canSendReminder
-        ? `Send 48h reminder: ${barrierAction}`
-        : reminderSent
-          ? '48h reminder sent'
-          : !xray.reminder_opt_in
-            ? 'No reminder opt-in'
-            : `Follow up in 48h: ${barrierAction}`,
+      nextMove: followUp,
     };
   }
 
@@ -351,8 +363,8 @@ function buildVisitorDiagnosis(xray: VisitorXRay, canSendReminder: boolean): Vis
         : `Viewed sleep profile without claiming code${qContext ? ` · ${qContext}` : ''}.`,
     nextMove:
       answeredCount < 7
-        ? 'Tighten drop-off step'
-        : `Sharpen email gate: ${barrierAction}`,
+        ? 'Fix the question where they left'
+        : 'Make the code offer clearer',
   };
 }
 
@@ -370,14 +382,55 @@ function formatEventDetail(detail: Record<string, unknown>): string {
             ? formatJobLabel(raw)
             : k === 'payment_mode'
               ? formatPaymentMode(raw)
-              : raw;
-    parts.push(`${k}: ${val}`);
+              : typeof v === 'number' && !Number.isInteger(v)
+                ? v.toFixed(3)
+                : raw;
+    parts.push(`${k.replace(/_/g, ' ')}: ${val}`);
   }
-  return parts.slice(0, 4).join(' · ');
+  return parts.join(' · ');
+}
+
+/** Back-to-back repeats of one event read as a single row with a count. */
+function groupEvents(events: VisitorXRay['events']) {
+  const rows: Array<{ id: string; label: string; at: number; count: number; error: string }> = [];
+  for (const ev of events) {
+    const label = formatEventLabel(ev.event_type);
+    const error = ev.event_type.endsWith('_failed') && ev.detail.error ? String(ev.detail.error) : '';
+    const last = rows[rows.length - 1];
+    if (last && last.label === label && !error) {
+      last.count += 1;
+      last.at = ev.occurred_at;
+    } else {
+      rows.push({ id: ev.id, label, at: ev.occurred_at, count: 1, error });
+    }
+  }
+  return rows;
+}
+
+function personDetails(xray: VisitorXRay, summary: string): Array<[string, string]> {
+  const { attribution: from, offer, order, ai_result: brief } = xray;
+  const rows: Array<[string, string | null | undefined]> = [
+    ['Summary', summary],
+    ['Channel type', from.utm_medium],
+    ['Ad ID', from.ad_id],
+    ['Ad version', from.utm_content],
+    ['Referrer', from.referrer],
+    ['Odds of this discount', offer && fmtPct(offer.propensity_score)],
+    ['Pricing version', offer?.policy_version],
+    ['Quiz retakes', offer && fmtInt(offer.retake_count)],
+    ['Reminder opt-in', xray.reminder_opt_in ? 'Yes' : 'No'],
+    ['Brief written by', brief && `${brief.result_source} · ${brief.model_id}`],
+    ['Payment ref', order?.payment_ref],
+    ['Order ID', order?.order_id],
+    ['Offer ID', offer?.offer_id],
+    ['Person ID', xray.person_id],
+    ['Visitor ID', xray.visitor_id],
+  ];
+  return rows.filter((row): row is [string, string] => Boolean(row[1]));
 }
 
 function FakeBadge() {
-  return <span className="ci-pill ci-pill-amber" title="Synthetic visitor">FAKE</span>;
+  return <span className="ci-pill ci-pill-amber" title="Simulated person">FAKE</span>;
 }
 
 export function PeopleStudio({
@@ -411,7 +464,7 @@ export function PeopleStudio({
   const backButton = useRef<HTMLButtonElement>(null);
   const simulated = scope === 'synthetic';
   const trained: boolean = trainedModel(calibration);
-  const people = listMode === 'leads' ? hotLeads : visitorState === 'ready' ? visitors : [];
+  const people = listMode === 'leads' ? hotLeads : visitorState === 'error' ? [] : visitors;
   const xray =
     detail?.scope === scope && detail.is_synthetic === simulated && detail.email === selectedEmail?.toLowerCase()
       ? detail
@@ -427,7 +480,7 @@ export function PeopleStudio({
   }, [params, scope, setParams]);
 
   useEffect(() => {
-    if (listMode === 'all' && visitorState === 'loading') return;
+    if (listMode === 'all' && visitorState !== 'ready') return;
     if (!people.some((person) => person.email === selectedEmail)) {
       onSelectEmail(people[0]?.email ?? null);
     }
@@ -465,6 +518,10 @@ export function PeopleStudio({
   );
   const overrideState = xray ? (sentOverrides[xray.email] ?? null) : null;
   const leadRemState = selectedLead?.reminder_status ?? null;
+  const reminderState =
+    overrideState && overrideState !== 'failed'
+      ? overrideState
+      : xray?.email_jobs.find((j) => j.job_type === 'reminder_48h' && j.status !== 'failed')?.status;
   const reminderAlreadyHandled =
     hasReminderJob ||
     (overrideState !== null && overrideState !== 'failed') ||
@@ -480,6 +537,11 @@ export function PeopleStudio({
       !reminderAlreadyHandled
   );
 
+  const reminderDone = scope === 'real' && !xray?.order && !xray?.unsubscribed_at
+    ? reminderState === 'preview' ? 'Previewed, not sent' : reminderState === 'sent' ? 'Reminder sent' : null
+    : null;
+  const sending = Boolean(xray && sendingEmail === xray.email);
+
   const maxLatency = Math.max(
     1200,
     ...(xray?.exposures?.map((e) => e.latency_ms ?? 0) ?? [0])
@@ -493,7 +555,7 @@ export function PeopleStudio({
       onCopy={(event) => {
         if (!simulated) return;
         const text = window.getSelection()?.toString();
-        if (!text || text.includes('FAKE')) return;
+        if (!text || text.startsWith('FAKE')) return;
         if (event.target === searchInput.current && !text.includes('@')) return;
         event.clipboardData.setData('text/plain', `FAKE · ${text}`);
         event.preventDefault();
@@ -517,7 +579,7 @@ export function PeopleStudio({
               onClick={() => setListMode('all')}
             >
               {searchQ.trim() ? 'Matches' : 'All Claimants'}
-              {visitorState === 'ready' && <span className="ci-inline-badge">
+              {(visitorState === 'ready' || visitors.length > 0) && <span className="ci-inline-badge">
                 {visitors.length < visitorsTotal && `${fmtInt(visitors.length)} / `}
                 {fmtInt(visitorsTotal)}
               </span>}
@@ -554,30 +616,38 @@ export function PeopleStudio({
             </div>
           ) : (
             calibration && (
-              <div
-                className="ci-cal-strip"
-                title={
-                  trained
-                    ? `L2 CV5 (base) · ROC-AUC ${calibration.roc_auc.toFixed(3)} · Brier ${calibration.brier_score.toFixed(3)} · ECE ${calibration.ece.toFixed(3)}`
-                    : `Prior scoring (n=${calibration.sample_n}, trains at ≥30 mature holdout)`
-                }
-              >
-                <span>Buyer Score</span>
-                <span>
-                  {trained
-                    ? `Picks the buyer ${buyerPicks(calibration)} in 100`
-                    : calibration.sample_n < 30 ? `${TOO_EARLY} · ${30 - calibration.sample_n}+ more people` : TOO_EARLY}
-                </span>
+              <div className="ci-cal-strip">
+                <Details
+                  label={
+                    trained
+                      ? `Buyer Score · picks the buyer ${buyerPicks(calibration)} in 100`
+                      : `Buyer Score · ${TOO_EARLY.toLowerCase()}`
+                  }
+                  rows={
+                    trained
+                      ? [
+                          ['People scored', fmtInt(calibration.sample_n)],
+                          ['ROC-AUC', calibration.roc_auc.toFixed(3)],
+                          ['Brier', calibration.brier_score.toFixed(3)],
+                          ['ECE', calibration.ece.toFixed(3)],
+                        ]
+                      : [
+                          ['Random-discount results', fmtInt(calibration.sample_n)],
+                          ['Needed to start learning', '30'],
+                        ]
+                  }
+                  note="Expected profit subtracts the risk of an unsubscribe."
+                />
               </div>
             )
           )}
         </div>
 
-        <div className="ci-people-list">
+        <div className="ci-people-list" aria-busy={listMode === 'all' && visitorState === 'loading'}>
           {listMode === 'leads' ? (
             hotLeads.length === 0 ? (
               <div className="ci-empty-state">
-                <span>No 24h hot leads.</span>
+                <span>No hot leads right now.</span>
                 <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setListMode('all')}>
                   All Claimants →
                 </button>
@@ -607,8 +677,8 @@ export function PeopleStudio({
                       />
                     </div>
                     <div className="ci-person-meta mono">
-                      <span>{lead.source} · -{fmtUsd(lead.discount_cents)}</span>
-                      <span title="Expected profit after unsubscribe penalty">
+                      <span>{lead.source || 'direct'} · {fmtOff(lead.discount_cents)}</span>
+                      <span>
                         Expected profit {fmtUsd(lead.expected_test_margin_cents)}
                       </span>
                     </div>
@@ -625,11 +695,11 @@ export function PeopleStudio({
                 );
               })
             )
-          ) : visitorState === 'loading' ? (
+          ) : visitorState === 'loading' && visitors.length === 0 ? (
             <div className="ci-empty-state" role="status">Loading…</div>
           ) : visitorState === 'error' ? (
             <div className="ci-empty-state" role="alert">
-              Unable to load visitors
+              Could not load people
               <button type="button" className="ci-btn-silver" onClick={onRetryVisitors}>Retry</button>
             </div>
           ) : visitors.length === 0 ? (
@@ -650,7 +720,7 @@ export function PeopleStudio({
                   <strong className="ci-person-email">{v.email}</strong>
                   {(simulated || v.is_synthetic) && <FakeBadge />}
                   <span className={`ci-pill ${v.purchased ? 'ci-pill-green' : v.unsubscribed ? 'ci-pill-red' : 'ci-pill-neutral'}`}>
-                    {v.purchased ? 'Paid' : v.unsubscribed ? 'Unsub' : fmtUsd(-v.discount_cents)}
+                    {v.purchased ? 'Paid' : v.unsubscribed ? 'Unsub' : fmtOff(v.discount_cents)}
                   </span>
                 </div>
                 <div className="ci-person-meta mono">
@@ -669,24 +739,24 @@ export function PeopleStudio({
             ↑ Back to list
           </button>
         )}
-        {xrayLoading ? (
-          <div className="ci-card ci-empty-state">Loading X-Ray…</div>
+        {xrayLoading && !xray ? (
+          <div className="ci-card ci-empty-state" role="status">Loading…</div>
         ) : xrayError ? (
           <div className="ci-card ci-empty-state">
-            <span role="alert">X-Ray error: {xrayError}</span>
+            <span role="alert">Could not load this person. {xrayError}</span>
             <button type="button" className="ci-btn-silver ci-btn-xs" onClick={onRetryXray}>
               Retry
             </button>
           </div>
         ) : !xray ? (
-          <div className="ci-card ci-empty-state">Select a visitor</div>
+          <div className="ci-card ci-empty-state">{people.length > 0 ? 'Select a person' : 'No one to show'}</div>
         ) : (
           <>
             <article className="ci-card">
               <div className="ci-card-head">
-                <div style={{ minWidth: 0 }}>
+                <div className="ci-xray-who">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <h2 className="ci-card-title ci-xray-email" title={`${xray.visitor_id || 'n/a'} · ${xray.person_id}`}>{xray.email}</h2>
+                    <h2 className="ci-card-title ci-xray-email">{xray.email}</h2>
                     {simulated && <FakeBadge />}
                     {selectedLead && (
                       <span className="ci-pill ci-pill-blue mono">
@@ -706,31 +776,31 @@ export function PeopleStudio({
                   )}
                 </div>
 
-                {canSendReminder && (
+                {(canSendReminder || reminderDone) && (
                   <button
                     type="button"
-                    className="ci-btn-ink"
-                    disabled={sendingEmail === xray.email}
-                    onClick={() => onSendReminder(xray.email)}
+                    className={reminderDone ? 'ci-btn-silver' : 'ci-btn-ink'}
+                    aria-disabled={sending || Boolean(reminderDone)}
+                    onClick={() => {
+                      if (!sending && !reminderDone) onSendReminder(xray.email);
+                    }}
                   >
-                    {sendingEmail === xray.email ? 'Sending…' : 'Send 48h Reminder'}
+                    {reminderDone ?? (sending ? 'Sending…' : 'Send Reminder')}
                   </button>
                 )}
               </div>
 
-              <nav aria-label="Onboarding journey">
-                <ol className="ci-journey">
+              <ol className="ci-journey" aria-label="Journey">
                   {journeySteps.map((step) => (
-                    <li key={step.key} data-status={step.status} title={step.title}>
+                    <li key={step.key} data-status={step.status}>
                       <span role="img" aria-label={step.status}>{JOURNEY_GLYPHS[step.status]}</span>
                       {step.label}
                     </li>
                   ))}
-                </ol>
-              </nav>
+              </ol>
 
               {diagnosis && (
-                <div className="ci-diagnosis" role="status" aria-label="Visitor diagnosis" title={diagnosis.summary}>
+                <div className="ci-diagnosis">
                   <span className={DIAGNOSIS_PILLS[diagnosis.tone]}>{diagnosis.tag}</span>
                   <span>→ {diagnosis.nextMove}</span>
                 </div>
@@ -738,44 +808,43 @@ export function PeopleStudio({
 
               <div className="ci-kv-strip">
                 <div className="ci-kv-cell">
-                  <span className="ci-kv-label">Attribution</span>
-                  <span className="ci-kv-val mono">
-                    {xray.attribution.utm_source || 'direct'} · {xray.attribution.utm_campaign || 'n/a'} · {xray.attribution.ad_id || 'n/a'}
+                  <span className="ci-kv-label">Came from</span>
+                  <span className="ci-kv-val">
+                    {[xray.attribution.utm_source || 'direct', xray.attribution.utm_campaign].filter(Boolean).join(' · ')}
                   </span>
                 </div>
                 <div className="ci-kv-cell">
-                  <span className="ci-kv-label">Offer &amp; Pricing</span>
-                  <span
-                    className="ci-kv-val"
-                    title={
-                      xray.offer
-                        ? `Arm: ${xray.offer.arm} · Propensity: ${xray.offer.propensity_score.toFixed(2)} · Policy: ${xray.offer.policy_version}`
-                        : undefined
-                    }
-                  >
-                    {xray.offer
-                      ? `${xray.offer.code} (-${fmtUsd(xray.offer.discount_cents)}) · ${formatArmLabel(xray.offer.arm)}`
-                      : 'n/a'}
+                  <span className="ci-kv-label">Offer</span>
+                  <span className="ci-kv-val">
+                    {xray.offer ? (
+                      <>
+                        {fmtOff(xray.offer.discount_cents)} · <span className="mono ci-nowrap">{xray.offer.code}</span>
+                        <br />
+                        {formatArmLabel(xray.offer.arm)}
+                      </>
+                    ) : 'None yet'}
                   </span>
                 </div>
                 <div className="ci-kv-cell">
                   <span className="ci-kv-label">Order</span>
-                  <span className="ci-kv-val mono">
+                  <span className="ci-kv-val">
                     {xray.order
-                      ? `${formatPaymentMode(xray.order.payment_mode)} · ${xray.order.payment_ref || xray.order.order_id}`
-                      : 'Not redeemed'}
+                      ? `${fmtUsdCompact(xray.order.net_cents)} · ${formatPaymentMode(xray.order.payment_mode)}`
+                      : 'None yet'}
                   </span>
                 </div>
               </div>
+              <Details rows={personDetails(xray, diagnosis?.summary ?? '')} />
             </article>
 
             {xray.ai_result && (
               <details className="ci-card ci-brief-obsidian">
                 <summary>
-                  <span className="ci-obs-eyebrow" title={`${xray.ai_result.result_source} · ${xray.ai_result.model_id}`}>
+                  <span className="ci-obs-eyebrow">
                     SLEEP BRIEF · {formatResultSource(xray.ai_result.result_source)}
                   </span>
                   <strong className="ci-card-title">{xray.ai_result.headline}</strong>
+                  {simulated && <FakeBadge />}
                 </summary>
                 <p className="ci-obs-body">{xray.ai_result.pattern_summary}</p>
               </details>
@@ -783,9 +852,9 @@ export function PeopleStudio({
 
             <article className="ci-card">
               <div className="ci-card-head">
-                <h3 className="ci-card-title">Quiz Answers</h3>
+                <h3 className="ci-card-title">Quiz Answers {simulated && <FakeBadge />}</h3>
                 {xray.branch_key && (
-                  <span className="ci-pill ci-pill-blue" title={`Q2 branch: ${xray.branch_key}`}>
+                  <span className="ci-pill ci-pill-blue">
                     Focus: {formatBranchLabel(xray.branch_key)}
                   </span>
                 )}
@@ -794,9 +863,9 @@ export function PeopleStudio({
                 <table className="ci-table ci-quiz-table">
                   <thead>
                     <tr>
-                      <th>Step</th>
+                      <th>Question</th>
                       <th>Answer</th>
-                      <th className="ci-num">Latency</th>
+                      <th className="ci-num">Time</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -809,7 +878,7 @@ export function PeopleStudio({
                         const lat = exp?.latency_ms ?? 0;
                         return (
                           <tr key={step}>
-                            <td title={resolved.title}>
+                            <td>
                               <span className="ci-step-tag mono">Q{step + 1}</span> {stepLabel(step, xray.branch_key) || resolved.title}
                             </td>
                             <td style={{ fontWeight: 500, color: 'var(--color-ink)' }}>{resolved.answer}</td>
@@ -827,12 +896,19 @@ export function PeopleStudio({
                   </tbody>
                 </table>
               </div>
+              <Details
+                label="Full questions"
+                rows={Object.keys(xray.answers)
+                  .map(Number)
+                  .sort((a, b) => a - b)
+                  .map((step) => [`Q${step + 1}`, resolveAnswerLabel(step, xray.answers[step]!, xray.branch_key).title])}
+              />
             </article>
 
             <article className="ci-card">
               <div className="ci-card-head">
                 <h3 className="ci-card-title">Delivery &amp; Timeline {simulated && <FakeBadge />}</h3>
-                <span className="ci-pill ci-pill-neutral mono">{fmtInt(xray.events.length)} events</span>
+                <span className="ci-pill ci-pill-neutral mono">{fmtInt(xray.events.length)} {xray.events.length === 1 ? 'event' : 'events'}</span>
               </div>
               {xray.email_jobs.length > 0 && (
                 <div className="ci-table-wrap">
@@ -843,16 +919,16 @@ export function PeopleStudio({
                     <tbody>
                       {xray.email_jobs.map((j) => (
                         <tr key={j.id}>
-                          <td style={{ fontWeight: 500, color: 'var(--color-ink)' }} title={j.job_type}>
+                          <td style={{ fontWeight: 500, color: 'var(--color-ink)' }}>
                             {formatJobLabel(j.job_type)}
                           </td>
                           <td>
                             <span className={`ci-pill ${j.status === 'sent' ? 'ci-pill-green' : j.status === 'failed' ? 'ci-pill-red' : 'ci-pill-neutral'}`}>
-                              {j.status}
+                              {humanizeToken(MAIL_STATUS_LABELS, j.status)}
                             </span>
                             {j.last_error && <span className="ci-bad" style={{ marginLeft: 8, fontSize: 11 }}>{j.last_error}</span>}
                           </td>
-                          <td className="mono ci-muted"><span>Sent </span>{fmtTime(j.sent_at)}</td>
+                          <td className="mono ci-muted">{j.sent_at ? <><span>Sent </span>{fmtTime(j.sent_at)}</> : 'Not sent'}</td>
                           <td>
                             <div className="ci-marks">
                               {([['Opened', j.opened_at], ['Clicked', j.clicked_at]] as const).map(([label, at]) => (
@@ -869,20 +945,23 @@ export function PeopleStudio({
                 </div>
               )}
               <div className="ci-timeline">
-                {xray.events.map((ev) => {
-                  const detailText = formatEventDetail(ev.detail);
-                  return (
-                    <div key={ev.id} className="ci-timeline-row">
-                      <span className="ci-tl-dot" aria-hidden="true" />
-                      <span className="mono ci-muted">{fmtTime(ev.occurred_at)}</span>
-                      <span className="ci-tl-type" title={ev.event_type}>
-                        {formatEventLabel(ev.event_type)}
-                      </span>
-                      {detailText && <span className="ci-muted ci-tl-detail" title={detailText}>{detailText}</span>}
-                    </div>
-                  );
-                })}
+                {groupEvents(xray.events).map((ev) => (
+                  <div key={ev.id} className="ci-timeline-row">
+                    <span className="ci-tl-dot" aria-hidden="true" />
+                    <span className="mono ci-muted">{fmtTime(ev.at)}</span>
+                    <span className="ci-tl-type">
+                      {ev.label}{ev.count > 1 && ` ×${ev.count}`}
+                      {ev.error && <span className="ci-bad"> · {ev.error}</span>}
+                    </span>
+                  </div>
+                ))}
               </div>
+              {xray.events.length > 0 && (
+                <Details
+                  label="Event log"
+                  rows={xray.events.filter((ev) => ev.event_type !== 'question_answered').map((ev) => [ev.event_type, formatEventDetail(ev.detail) || fmtTime(ev.occurred_at)])}
+                />
+              )}
             </article>
             <button className="ci-btn-silver ci-people-back" type="button" onClick={backToList}>
               ↑ Back to list

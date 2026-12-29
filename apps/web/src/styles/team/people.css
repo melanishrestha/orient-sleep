@@ -45,16 +45,15 @@
 }
 
 .ci-cal-strip {
-  display: flex;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 2px 8px;
-  font-size: 11px;
-  color: var(--color-muted);
-  padding: 6px 10px;
+  padding: 0 10px;
   border-radius: var(--radius-lg);
   background: var(--color-chrome);
   border: var(--section-edge);
+}
+
+.ci-cal-strip .ci-more > summary {
+  width: 100%;
+  justify-content: space-between;
 }
 
 .ci-people-list {
@@ -96,7 +95,7 @@
 .ci-person-rank,
 .ci-person-meta {
   font-size: 11px;
-  color: var(--color-muted);
+  color: var(--color-nav);
 }
 
 .ci-person-meta {
@@ -145,6 +144,36 @@
   gap: 10px;
   overflow-wrap: anywhere;
   container-type: inline-size;
+}
+
+.ci-xray-who {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.ci-people-grid button[aria-disabled='true'] {
+  opacity: 0.75;
+  cursor: default;
+}
+
+.ci-people-grid .ci-more > dl > div {
+  flex-wrap: nowrap;
+}
+
+.ci-people-grid .ci-more dt {
+  flex: none;
+}
+
+.ci-people-grid .ci-more dd {
+  text-align: right;
+}
+
+.ci-xray-pane .ci-more {
+  border-top: var(--section-edge);
+}
+
+.ci-xray-pane .ci-card-title > .ci-pill {
+  margin-left: 4px;
 }
 
 .ci-journey {
@@ -229,6 +258,10 @@
   color: var(--delta-good);
 }
 
+.ci-xray-pane .ci-kv-strip {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .ci-kv-cell {
   padding: 10px 16px;
   display: flex;
@@ -302,6 +335,10 @@
   gap: 8px;
 }
 
+.ci-lat-cell > .mono {
+  min-width: 42px;
+}
+
 .ci-lat-bar {
   width: 56px;
 }
@@ -316,7 +353,7 @@
 
 .ci-timeline-row {
   display: grid;
-  grid-template-columns: 10px 132px 155px minmax(0, 1fr);
+  grid-template-columns: 10px 132px minmax(0, 1fr);
   align-items: center;
   gap: 10px;
   padding: 6px 0;
@@ -335,14 +372,8 @@
 }
 
 .ci-timeline-row > .mono,
-.ci-tl-detail {
+.ci-nowrap {
   white-space: nowrap;
-}
-
-.ci-tl-detail {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .ci-tl-type {
@@ -376,14 +407,26 @@
   .ci-people-search input {
     font-size: 16px;
   }
+}
+
+@container (max-width: 560px) {
+  .ci-xray-pane .ci-kv-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
 
   .ci-kv-cell + .ci-kv-cell {
     border-left: 0;
     border-top: var(--section-edge);
   }
-}
 
-@container (max-width: 560px) {
+  .ci-people-grid .ci-timeline + .ci-more > dl > div {
+    display: block;
+  }
+
+  .ci-people-grid .ci-timeline + .ci-more dd {
+    text-align: left;
+  }
+
   .ci-xray-pane .ci-table thead {
     position: absolute;
     clip-path: inset(50%);
@@ -426,9 +469,5 @@
   .ci-timeline-row {
     grid-template-columns: 6px 132px minmax(0, 1fr);
     gap: 4px 8px;
-  }
-
-  .ci-tl-detail {
-    grid-column: 2 / -1;
   }
 }
