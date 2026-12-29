@@ -2,7 +2,7 @@ import type { FunnelStage } from '../../api/types';
 import { fmtInt, fmtPct, mediaQuery } from '../../pages/team/shared';
 import { RankedBars } from './RankedBars';
 
-const useStacked = mediaQuery('(max-width: 640px)');
+export const useStacked = mediaQuery('(max-width: 640px)');
 const W = 600;
 const H = 100;
 
@@ -26,7 +26,12 @@ function funnelPath(heights: number[]) {
   return `${d} L${W},${heights.at(-1)} L${W},${H} L0,${H} Z`;
 }
 
-export function FunnelShape({ stages, leakLabel }: { stages: FunnelStage[]; leakLabel?: string }) {
+export function FunnelShape({ stages, leakLabel, picked, onPick }: {
+  stages: FunnelStage[];
+  leakLabel?: string;
+  picked?: number;
+  onPick?: (index: number) => void;
+}) {
   const stacked = useStacked();
   const first = stages[0]?.count ?? 0;
   const columns = stages.map((stage, i) => {
@@ -42,15 +47,18 @@ export function FunnelShape({ stages, leakLabel }: { stages: FunnelStage[]; leak
     return (
       <RankedBars
         label="Funnel"
+        picked={picked}
+        onPick={onPick}
         rows={columns.map((c) => ({ label: c.label, value: c.count, note: c.rate ?? undefined, hot: c.hot }))}
       />
     );
   }
   return (
-    <div className="ix-funnel">
+    <div className="ix-funnel" data-pick={onPick ? true : undefined}>
       <ol style={{ gridTemplateColumns: `repeat(${columns.length}, minmax(0, 1fr))` }}>
-        {columns.map((c) => (
+        {columns.map((c, i) => (
           <li key={c.stage_key} data-hot={c.hot || undefined}>
+            {onPick && <button type="button" aria-pressed={picked === i} aria-label={c.label} onClick={() => onPick(i)} />}
             <span className="ix-funnel-label">{c.label}</span>
             <span className="ix-tile-reading">
               <span className="ix-tile-value">{fmtInt(c.count)}</span>

@@ -12,7 +12,7 @@
   height: 44px;
   padding: 0 18px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--color-hairline);
+  border: 1px solid var(--field-line);
   background: var(--button-silver);
   color: var(--ink-primary);
   font-family: var(--font-sans);

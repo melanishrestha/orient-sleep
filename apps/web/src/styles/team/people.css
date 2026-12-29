@@ -81,7 +81,7 @@
 }
 
 .ci-person-row[aria-current='true'] {
-  background: var(--status-blue-bg);
+  background: color-mix(in srgb, var(--status-blue-bg) 80%, transparent);
   box-shadow: inset 3px 0 0 var(--color-ink);
 }
 
@@ -246,8 +246,6 @@
 }
 
 .ci-brief-obsidian {
-  background: var(--bg-obsidian);
-  color: var(--ink-on-dark);
   padding: 0 16px;
 }
 

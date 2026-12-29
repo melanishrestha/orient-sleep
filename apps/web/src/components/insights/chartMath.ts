@@ -67,12 +67,12 @@ export function pickNiceAxisStep(span: number, targetIntervals: number, integerO
 }
 
 /** Axis that always contains zero and ends on labeled gridlines, so shapes stay proportional. */
-export function buildAxis(values: readonly number[], unit: AxisUnit) {
-  const max = Math.max(0, ...values);
+export function buildAxis(values: readonly number[], unit: AxisUnit, cap?: number) {
+  const max = cap ?? Math.max(0, ...values);
   const min = Math.min(0, ...values);
-  const step = pickNiceAxisStep((max - min || 1) * 1.08, 4, unit === 'count');
+  const step = pickNiceAxisStep((max - min || 1) * (cap ? 1 : 1.08), 4, unit === 'count');
   const lo = Math.floor((min * 1.04) / step + 1e-9) * step;
-  const hi = Math.max(lo + step, Math.ceil((max * 1.04) / step - 1e-9) * step);
+  const hi = cap ?? Math.max(lo + step, Math.ceil((max * 1.04) / step - 1e-9) * step);
   const ticks = Array.from({ length: Math.round((hi - lo) / step) + 1 }, (_, i) => Number((lo + i * step).toPrecision(6)));
   return { ticks, step, yAt: (v: number, top: number, height: number) => top + (1 - (v - lo) / (hi - lo)) * height };
 }

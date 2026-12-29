@@ -1063,7 +1063,7 @@ export function QuizPage() {
             </h1>
           </div>
 
-          <ThermalCurveSvg profile={inferredProfile} theme="dark" animated />
+          <ThermalCurveSvg profile={inferredProfile} theme="light" animated />
 
           <ul className="os-status-list" aria-live="polite">
             {TRANSITION_LINES.map((line, idx) => {

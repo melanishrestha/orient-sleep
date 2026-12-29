@@ -28,14 +28,11 @@
 }
 
 .ci-net {
-  grid-template-columns: 1fr auto;
-  column-gap: 6px;
   min-width: 190px;
 }
 
 .ci-net-range {
   position: relative;
-  grid-column: 1 / -1;
   width: 100%;
   height: 10px;
   background: linear-gradient(var(--color-hairline-soft), var(--color-hairline-soft)) center / 100% 1px no-repeat;
@@ -61,6 +58,17 @@
   margin-left: -4px;
   background: var(--color-ink);
 }
+
+.ci-overlap {
+  margin: 0;
+  padding: 10px 16px;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.ci-pricing-table .ci-need { justify-items: end; }
+
+.ci-toast > .ci-more { flex-basis: 100%; }
 
 .ci-arm-head {
   display: flex;

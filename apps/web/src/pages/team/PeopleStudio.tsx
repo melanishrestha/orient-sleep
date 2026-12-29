@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { fmtInt, fmtLatency, fmtPct, fmtUsd, stepLabel, trainedModel } from './shared';
+import { buyerPicks, fmtInt, fmtLatency, fmtPct, fmtPoints, fmtUsd, RANDOM_GROUP, SMART_GROUP, stepLabel, TOO_EARLY, trainedModel } from './shared';
 import type {
   CalibrationMetrics,
   HotLeadRow,
@@ -166,10 +166,10 @@ function buildJourneySteps(xray: VisitorXRay): JourneyStep[] {
 }
 
 const ARM_LABELS: Record<string, string> = {
-  random_holdout: '30% Random Holdout',
-  bandit_exploit: 'Smart Pricing',
-  bandit: 'Smart Pricing',
-  bandit_explore: 'Smart Pricing (Explore)',
+  random_holdout: RANDOM_GROUP,
+  bandit_exploit: SMART_GROUP,
+  bandit: SMART_GROUP,
+  bandit_explore: `${SMART_GROUP} (trying options)`,
 };
 
 const FOCUS_LABELS: Record<string, string> = {
@@ -563,10 +563,10 @@ export function PeopleStudio({
                 }
               >
                 <span>Buyer Score</span>
-                <span className="mono">
+                <span>
                   {trained
-                    ? `Accuracy ${Math.round(calibration.roc_auc * 100)}%`
-                    : `Warming (n=${calibration.sample_n})`}
+                    ? `Picks the buyer ${buyerPicks(calibration)} in 100`
+                    : calibration.sample_n < 30 ? `${TOO_EARLY} · ${30 - calibration.sample_n}+ more people` : TOO_EARLY}
                 </span>
               </div>
             )
@@ -598,7 +598,7 @@ export function PeopleStudio({
                       <span className="ci-person-rank mono">#{idx + 1}</span>
                       <strong className="ci-person-email">{lead.email}</strong>
                       {(simulated || lead.is_synthetic) && <FakeBadge />}
-                      <span className="ci-prob-num mono">{!trained && 'Prior '}{fmtPct(lead.buy_probability, trained ? 1 : 0)}</span>
+                      <span className="ci-prob-num mono">{!trained && 'Guess '}{fmtPct(lead.buy_probability, trained ? 1 : 0)}</span>
                     </div>
                     <div className="ci-prob-track">
                       <div
@@ -608,15 +608,15 @@ export function PeopleStudio({
                     </div>
                     <div className="ci-person-meta mono">
                       <span>{lead.source} · -{fmtUsd(lead.discount_cents)}</span>
-                      <span title="Est. margin after unsubscribe penalty">
-                        Est. margin {fmtUsd(lead.expected_test_margin_cents)}
+                      <span title="Expected profit after unsubscribe penalty">
+                        Expected profit {fmtUsd(lead.expected_test_margin_cents)}
                       </span>
                     </div>
                     {lead.reasons[0] && (
                       <div className="ci-chips">
                         {lead.reasons.slice(0, 1).map((r) => (
                           <span key={r.label} className="ci-tag ci-tag-soft">
-                            +{r.delta_pp.toFixed(0)}pp {r.label}
+                            {fmtPoints(r.delta_pp)} points {r.label}
                           </span>
                         ))}
                       </div>
@@ -690,7 +690,7 @@ export function PeopleStudio({
                     {simulated && <FakeBadge />}
                     {selectedLead && (
                       <span className="ci-pill ci-pill-blue mono">
-                        {trained ? 'Buy Prob' : 'Prior'} {fmtPct(selectedLead.buy_probability, trained ? 1 : 0)}
+                        {trained ? 'Buy chance' : 'Early guess'} {fmtPct(selectedLead.buy_probability, trained ? 1 : 0)}
                       </span>
                     )}
                   </div>
@@ -699,7 +699,7 @@ export function PeopleStudio({
                     <div className="ci-chips" style={{ marginTop: 8 }}>
                       {selectedLead.reasons.map((r, idx) => (
                         <span key={`${r.label}-${idx}`} className="ci-tag ci-tag-soft">
-                          {r.delta_pp >= 0 ? `+${r.delta_pp.toFixed(0)}pp` : `${r.delta_pp.toFixed(0)}pp`} {r.label}
+                          {fmtPoints(r.delta_pp)} points {r.label}
                         </span>
                       ))}
                     </div>

@@ -1,13 +1,9 @@
 /* ── Insights tab: layout, tiles, chart and tooltip values from Cosene Insights ── */
 
-.ci-shell:has(.ix) {
-  background: var(--color-canvas);
-}
-
 .ix {
   --ease: 150ms var(--ease-serene);
-  --good: #00803b;
-  --bad: #dc0026;
+  --good: var(--delta-good);
+  --bad: var(--delta-bad);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 28px;
@@ -15,15 +11,12 @@
   font-family: var(--font-ui);
 }
 
-/* Metric tiles: one bordered card, no gaps or dividers */
+/* Metric tiles: one pane, no gaps or dividers */
 
 .ix-tiles {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
   grid-auto-rows: 1fr;
-  border: var(--section-edge);
-  border-radius: 7px;
-  overflow: hidden;
 }
 
 .ix-tile {
@@ -36,6 +29,7 @@
   min-height: 60px;
   padding: 10px;
   border: 0;
+  border-radius: 8px;
   background: transparent;
   color: var(--color-ink);
   font: inherit;
@@ -51,8 +45,8 @@
 .ix-tile[aria-pressed='true'] {
   background: linear-gradient(
     135deg,
-    color-mix(in srgb, var(--metric-color) 29%, white),
-    color-mix(in srgb, var(--metric-color) 9%, white)
+    color-mix(in srgb, var(--metric-color) 30%, transparent),
+    color-mix(in srgb, var(--metric-color) 10%, transparent)
   );
 }
 
@@ -66,7 +60,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  color: #52525b;
+  color: var(--color-muted);
   font-size: 12px;
   line-height: 16px;
 }
@@ -98,7 +92,7 @@
 }
 
 .ix-delta {
-  color: #565862;
+  color: var(--color-muted);
   font-size: 11px;
   font-weight: 500;
   line-height: 15px;
@@ -118,11 +112,6 @@
 
 .ix [data-tone='good'] { color: var(--good); }
 .ix [data-tone='bad'] { color: var(--bad); }
-
-.ix-tile[aria-pressed='true'] {
-  --good: #00672e;
-  --bad: #b70021;
-}
 
 /* Section heads and chart */
 
@@ -159,7 +148,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 4px 12px;
-  color: #5d606e;
+  color: var(--color-muted);
   font-size: 12px;
 }
 
@@ -183,7 +172,7 @@
   align-items: baseline;
   gap: 8px;
   margin-left: auto;
-  color: #5d606e;
+  color: var(--color-muted);
   font: 400 12px/20px var(--font-ui);
   font-variant-numeric: tabular-nums;
 }
@@ -207,7 +196,7 @@
 }
 
 .ix-plot text {
-  fill: #71717a;
+  fill: var(--color-muted);
   font: 400 11px var(--font-ui);
   font-variant-numeric: tabular-nums;
 }
@@ -217,6 +206,9 @@
   font-size: 13px;
   font-weight: 600;
 }
+
+/* Line labels carry an inline series colour that misses AA at 11px; each sits at the end of its own line */
+.ix-plot .ix-end-value + text { fill: var(--color-muted) !important; }
 
 .ix-fade { transition: opacity var(--ease); }
 
@@ -229,9 +221,7 @@
   min-width: 150px;
   padding: 8px 11px;
   border-radius: 10px;
-  background: linear-gradient(155deg, #535660 0%, #404248 24%, #36383e 62%, #303136 100%);
-  box-shadow: inset 0 1px 0 #ffffff40, inset 0 -1px 0 #17181b80, 0 0 0 1px #24262b, 0 8px 22px #17192130;
-  color: #fafafb;
+  color: var(--color-ink);
   font-size: 12px;
   line-height: 1.4;
   white-space: nowrap;
@@ -242,7 +232,7 @@
   display: flex;
   justify-content: space-between;
   gap: 14px;
-  color: #d9d9df;
+  color: var(--color-muted);
 }
 
 .ix-tip-head em { font-style: normal; }
@@ -315,7 +305,7 @@
 .ix-rank-value small {
   display: inline-block;
   min-width: 36px;
-  color: #565862;
+  color: var(--color-muted);
   font-size: 11px;
   font-weight: 500;
 }
@@ -340,7 +330,7 @@
 }
 
 .ix-funnel-label {
-  color: #52525b;
+  color: var(--color-muted);
   font-size: 12px;
   line-height: 16px;
 }
@@ -383,7 +373,7 @@
 .ix-signal-name small {
   margin-left: 6px;
   white-space: nowrap;
-  color: #71717a;
+  color: var(--color-muted);
   font-size: 11px;
   font-weight: 400;
 }
@@ -448,7 +438,7 @@
 .ix-signal-axis em {
   position: absolute;
   translate: -50%;
-  color: #71717a;
+  color: var(--color-muted);
   font: 400 11px/18px var(--font-ui);
 }
 
@@ -458,8 +448,6 @@
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 24px;
-  padding-top: 20px;
-  border-top: var(--section-edge);
 }
 
 .ix-moves article {
@@ -470,7 +458,7 @@
 }
 
 .ix-moves article > span {
-  color: #71717a;
+  color: var(--color-muted);
   font-size: 12px;
 }
 
@@ -503,7 +491,7 @@
   display: grid;
   place-content: center;
   min-height: 152px;
-  color: #63656d;
+  color: var(--color-muted);
   font-size: 13px;
 }
 

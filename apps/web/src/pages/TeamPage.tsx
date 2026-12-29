@@ -27,8 +27,9 @@ import { AcquisitionTab } from './team/AcquisitionTab';
 import { MethodTab } from './team/MethodTab';
 import { OverviewTab } from './team/OverviewTab';
 import { PeopleStudio } from './team/PeopleStudio';
+import { Details } from './team/Plain';
 import { PricingTab } from './team/PricingTab';
-import { collecting, fmtInt, fmtP, mediaQuery, srmSummary, useCompactHeader, type IntentSort } from './team/shared';
+import { fmtInt, fmtP, mediaQuery, needMore, SPLIT_LABELS, splitNeeds, srmSummary, useCompactHeader, type IntentSort } from './team/shared';
 import '../styles/team.css';
 
 const useShortSplitLabel = mediaQuery('(max-width: 1180px)');
@@ -47,10 +48,10 @@ const NAV_ITEMS: Array<{
   icon: typeof IconSpark;
 }> = [
   { id: 'overview', title: 'Insights', subtitle: 'Signals & profit lift', group: 'Analyze', icon: IconSpark },
-  { id: 'pricing', title: 'Pricing & Bandit', subtitle: 'Smart discounts', group: 'Analyze', icon: IconSliders },
-  { id: 'acquisition', title: 'Funnel & Ads', subtitle: 'Onboarding & UTM ROI', group: 'Analyze', icon: IconFunnel },
+  { id: 'pricing', title: 'Pricing', subtitle: 'Smart discounts', group: 'Analyze', icon: IconSliders },
+  { id: 'acquisition', title: 'Funnel & Ads', subtitle: 'Where people drop and which ads pay', group: 'Analyze', icon: IconFunnel },
   { id: 'people', title: 'People & X-Ray', subtitle: 'Hot leads & timelines', group: 'Operate', icon: IconUsers },
-  { id: 'method', title: 'Method & Health', subtitle: 'SRM & calibration', group: 'Operate', icon: IconShield },
+  { id: 'method', title: 'Method & Health', subtitle: 'Can we trust this?', group: 'Operate', icon: IconShield },
 ];
 
 function PageSubtitle({ text }: { text: string }) {
@@ -430,7 +431,7 @@ export function TeamPage() {
       if (epoch !== scopeEpoch.current) return;
       reportReqRef.current += 1;
       acceptReport(report);
-      setToast({ tone: 'ok', text: `Simulated +500 visitors (${fmtInt(report.kpis.total_visits)} total). Bandit refit complete.` });
+      setToast({ tone: 'ok', text: `Simulated +500 visitors (${fmtInt(report.kpis.total_visits)} total). Smart pricing updated.` });
     } catch (err) {
       if (epoch !== scopeEpoch.current) return;
       setToast({ tone: 'error', text: err instanceof Error ? err.message : 'Simulation failed.' });
@@ -464,11 +465,11 @@ export function TeamPage() {
       const refreshed = await loadReport();
       if (!refreshed || epoch !== scopeEpoch.current) return;
       if (data.srm_blocked) {
-        setToast({ tone: 'error', text: data.srm_reason || 'Policy promotion blocked by SRM gate.' });
+        setToast({ tone: 'error', text: data.srm_reason || 'Price updates paused. The visitor split is off.' });
       } else if (data.mature_observations === 0) {
-        setToast({ tone: 'ok', text: 'No mature observations yet.' });
+        setToast({ tone: 'ok', text: 'Not enough data yet.' });
       } else if (data.promoted && data.policy_version && data.mature_observations) {
-        setToast({ tone: 'ok', text: `Policy promoted (${data.policy_version}, ${data.mature_observations} mature offers).` });
+        setToast({ tone: 'ok', text: `Live pricing updated (${data.mature_observations} people).` });
       } else if (data.srm_reason) {
         setToast({ tone: 'ok', text: data.srm_reason });
       }
@@ -928,11 +929,8 @@ export function TeamPage() {
                     srmStatus.state === 'pass' ? 'ci-dot-green' : srmStatus.state === 'fail' ? 'ci-dot-red' : 'ci-dot-amber'
                   }`}
                 />
-                {srmStatus.state === 'pending' ? (
-                  shortSplitLabel
-                    ? <span>SRM n={srmStatus.n}{compact ? <br /> : ' · '}Collecting</span>
-                    : `Fair Split Check · n=${srmStatus.n} · Collecting`
-                ) : `${shortSplitLabel ? 'SRM' : 'Fair Split Check ·'} ${srmStatus.state === 'pass' ? 'OK' : 'ALERT'}`}
+                {srmStatus.state === 'pass' ? 'Fair split' : srmStatus.state === 'fail' ? 'Split is off'
+                  : shortSplitLabel ? 'Too early' : 'Fair split? Too early'}
               </button>
             )}
 
@@ -954,12 +952,9 @@ export function TeamPage() {
             </button>
 
             {tab !== 'method' && srmOpen && srmStatus && (
-              <div className="ci-popover" ref={popRef} role="dialog" aria-label="Fair Split Check (SRM)">
+              <div className="ci-popover" ref={popRef} role="dialog" aria-label="Are visitors split fairly?">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    <strong style={{ fontSize: 12.5 }}>Fair Split Check</strong>
-                    <span className="ci-pill ci-pill-neutral mono">SRM</span>
-                  </div>
+                  <strong style={{ fontSize: 12.5 }}>Are visitors split fairly?</strong>
                   <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => {
                     setSrmOpen(false);
                     srmButton.current?.focus();
@@ -967,19 +962,24 @@ export function TeamPage() {
                     Close
                   </button>
                 </div>
-                {srmStatus.splits.map(({ shortName, check: s, status, n, ran }) => (
-                    <div key={shortName}>
-                      <div className="ci-pop-row">
-                        <span>{shortName}</span>
-                        <span className={`ci-pill mono ${status === 'Collecting' ? 'ci-pill-neutral' : status === 'ALERT' ? 'ci-pill-red' : 'ci-pill-green'}`}>
-                          {status === 'Collecting' ? collecting(n) : fmtP(s.p_value)}
-                        </span>
-                      </div>
-                      <div className="ci-muted mono" style={{ fontSize: 11 }}>
-                        SRM{ran && ` · χ²=${s.chi_square.toFixed(2)}`} · obs [{s.observed.join(' / ')}]
-                      </div>
+                {srmStatus.splits.map((split, i) => {
+                  const { status } = split;
+                  const { counts, need } = splitNeeds(split);
+                  return (
+                    <div key={SPLIT_LABELS[i]} className="ci-pop-row">
+                      <span>{SPLIT_LABELS[i]}</span>
+                      <span className={`ci-pill ${status === 'Collecting' ? 'ci-pill-neutral' : status === 'ALERT' ? 'ci-pill-red' : 'ci-pill-green'}`}>
+                        {status === 'Collecting' ? needMore(counts, need) : status === 'ALERT' ? '✕ Off plan' : '✓ On plan'}
+                      </span>
                     </div>
-                ))}
+                  );
+                })}
+                <Details
+                  rows={srmStatus.splits.map(({ check: s, ran }, i) => [
+                    SPLIT_LABELS[i]!,
+                    `${s.observed.join(' / ')}${ran ? ` · SRM ${fmtP(s.p_value)}, χ²=${s.chi_square.toFixed(2)}` : ''}`,
+                  ])}
+                />
               </div>
             )}
           </div>

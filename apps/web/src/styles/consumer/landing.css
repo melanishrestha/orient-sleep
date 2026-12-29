@@ -2,7 +2,6 @@
 
 .cos-page {
   min-height: 100vh;
-  background: var(--color-canvas);
   color: var(--color-ink);
   font-family: var(--font-sans);
   display: flex;
@@ -14,10 +13,6 @@
   position: sticky;
   top: 0;
   z-index: 40;
-  background: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border-bottom: 1px solid var(--color-hairline);
 }
 
 .cos-header-inner {
@@ -116,9 +111,9 @@
   margin: 0 0 10px;
   padding: 4px 10px;
   border-radius: 999px;
-  background: #eef6ff;
-  border: 1px solid #cfe3fb;
-  color: #1565b8;
+  background: var(--glass-card);
+  border: 1px solid var(--glass-edge);
+  color: var(--status-blue-ink);
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 500;
@@ -214,9 +209,8 @@
 }
 
 .cos-stage-backdrop {
-  background: linear-gradient(120deg, #e9eaee, #929398 35%, #37383c 59%, #e5e6ea);
   padding: clamp(18px, 3vw, 42px);
-  border-radius: 2px;
+  border-radius: var(--radius-lg);
 }
 
 /* Editorial Sections */
@@ -238,7 +232,7 @@
   font-weight: 500;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  color: rgba(60, 60, 67, 0.74);
+  color: var(--color-muted);
 }
 
 .cos-eyebrow-sq {
@@ -273,7 +267,8 @@
 .cos-step-list {
   display: flex;
   flex-direction: column;
-  border-top: 1px solid var(--color-hairline-soft);
+  padding: 0 18px;
+  border-radius: var(--radius-lg);
 }
 
 .cos-step-row {
@@ -282,6 +277,11 @@
   gap: 16px;
   padding: 16px 0;
   border-bottom: 1px solid var(--color-hairline-soft);
+}
+
+.cos-step-row:last-child,
+.cos-faq-item:last-child {
+  border-bottom: 0;
 }
 
 .cos-step-idx {
@@ -312,8 +312,7 @@
   margin-top: 16px;
   width: 100%;
   overflow-x: auto;
-  border-top: 1px solid var(--color-hairline);
-  border-bottom: 1px solid var(--color-hairline);
+  border-radius: var(--radius-lg);
 }
 
 .cos-table {
@@ -363,7 +362,8 @@
 
 /* Hairline FAQ */
 .cos-faq-list {
-  border-top: 1px solid var(--color-hairline-soft);
+  padding: 0 18px;
+  border-radius: var(--radius-lg);
 }
 
 .cos-faq-item {
@@ -435,13 +435,7 @@
   width: 100%;
   max-width: 1440px;
   margin: 0 auto;
-  padding: 36px var(--gutter) 52px;
-  border-top: 1px solid var(--color-hairline-soft);
-}
-
-.cos-footer {
-  border-top: 1px solid var(--color-hairline);
-  background: var(--color-canvas);
+  padding: 12px var(--gutter) 52px;
 }
 
 .cos-footer-inner {
@@ -531,7 +525,11 @@
     padding-bottom: 40px;
   }
   .cos-closing {
-    padding: 28px var(--gutter) 40px;
+    padding: 8px var(--gutter) 40px;
+  }
+  .cos-step-list,
+  .cos-faq-list {
+    padding-inline: 14px;
   }
   .cos-table :is(th, td) {
     padding-inline: 8px;

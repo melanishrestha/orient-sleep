@@ -157,3 +157,45 @@ const STEP_LABELS = ['Sleep Pattern', '', 'Partner Bed', 'Frequency', 'Prior Sol
 /** Short question name shown next to its Q tag; the full wording goes in a title attribute. */
 export const stepLabel = (stepIndex: number, branchKey: string | null) =>
   (stepIndex === 1 ? BRANCH_LABELS[branchKey ?? ''] ?? branchKey : STEP_LABELS[stepIndex]) || '';
+
+/* ── Plain wording, shared by every tab. Exact statistics live in each card's Details. ── */
+
+export const SMART_GROUP = 'Smart pricing';
+export const RANDOM_GROUP = 'Random discount';
+export const SPLIT_LABELS = ['Random vs smart pricing', 'Random group: $3, $6 or $10 off'] as const;
+export const TOO_EARLY = 'Not enough data yet';
+
+export const fmtPeople = (n: number) => `${fmtInt(n)} ${n === 1 ? 'person' : 'people'}`;
+
+/** Fewest extra people that would bring every group up to `need`. */
+export const missingPeople = (counts: number[], need = MIN_SAMPLE) =>
+  counts.reduce((sum, n) => sum + Math.max(0, need - n), 0);
+
+export const needMore = (counts: number[], need = MIN_SAMPLE) => {
+  const missing = missingPeople(counts, need);
+  return missing > 0 ? `${TOO_EARLY} · ${missing}+ more ${missing === 1 ? 'person' : 'people'} needed` : TOO_EARLY;
+};
+
+/** Signed percentage points without the unit. Keeps a decimal below 1 so a small effect never reads as zero. */
+export const fmtPoints = (v: number) => {
+  const text = Math.abs(v) < 0.95 ? v.toFixed(1).replace(/^-?0\.0$/, '0') : v.toFixed(0);
+  return v > 0 && text !== '0' ? `+${text}` : text;
+};
+
+/** What a split still has to collect: raw offers before the check runs, 7-day results after. */
+export const splitNeeds = ({ ran, total, minN, mature }: ReturnType<typeof srmSummary>['splits'][number]) =>
+  ran ? { counts: mature, need: MIN_SAMPLE } : { counts: [total], need: minN };
+
+/** ROC-AUC read literally: times in 100 the score ranks a buyer above a non-buyer. */
+export const buyerPicks = (cal: CalibrationMetrics) => Math.round(cal.roc_auc * 100);
+
+/** Approximate 95% interval for ROC-AUC (Hanley-McNeil), so a lucky small sample is not called a working score. */
+export function aucRange({ roc_auc, positives, sample_n }: CalibrationMetrics): [low: number, high: number] {
+  const buyers = positives;
+  const others = sample_n - positives;
+  if (buyers < 1 || others < 1) return [0, 1];
+  const a = Math.min(0.95, Math.max(0.05, roc_auc));
+  const variance = (a * (1 - a) + (buyers - 1) * (a / (2 - a) - a * a) + (others - 1) * (2 * a * a / (1 + a) - a * a)) / (buyers * others);
+  const half = 1.96 * Math.sqrt(variance);
+  return [Math.max(0, roc_auc - half), Math.min(1, roc_auc + half)];
+}

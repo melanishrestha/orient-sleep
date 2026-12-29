@@ -1,5 +1,6 @@
 import type { PriceTierMetrics } from '../api/types';
-import { collecting, fmtInt, fmtPct, fmtUsd, hasSample } from '../pages/team/shared';
+import { Details, NeedMore } from '../pages/team/Plain';
+import { fmtInt, fmtPct, fmtPeople, fmtUsd, hasSample, RANDOM_GROUP } from '../pages/team/shared';
 
 interface Props {
   tiers: PriceTierMetrics[];
@@ -11,7 +12,7 @@ export function ElasticityCurve({ tiers }: Props) {
     .sort((a, b) => b.final_price_cents - a.final_price_cents);
 
   if (!ordered.length) {
-    return <div className="ci-empty-chart">{collecting(tiers.reduce((sum, t) => sum + t.random_mature_offers, 0))}</div>;
+    return <div className="ci-empty-chart"><NeedMore counts={[Math.max(0, ...tiers.map((t) => t.random_mature_offers))]} /></div>;
   }
 
   const peak = Math.max(...ordered.map((t) => t.expected_net_contribution_cents));
@@ -24,17 +25,18 @@ export function ElasticityCurve({ tiers }: Props) {
   const x = (i: number) => `${((i + 0.5) / ordered.length) * 100}%`;
   const y = (v: number) => `${(1 - v / maxConv) * 100}%`;
   const summary = ordered.map((t) =>
-    `${fmtUsd(t.final_price_cents)}, n=${fmtInt(t.random_mature_offers)}, 7d conversion ${fmtPct(t.deconfounded_conv_rate)}, 95% CI ${fmtPct(t.ci_low)} to ${fmtPct(t.ci_high)}, net ${fmtUsd(t.expected_net_contribution_cents)}/offer`
+    `${fmtUsd(t.final_price_cents)}, ${fmtPeople(t.random_mature_offers)}, ${fmtPct(t.deconfounded_conv_rate)} bought in 7 days, likely range ${fmtPct(t.ci_low)} to ${fmtPct(t.ci_high)}, net profit ${fmtUsd(t.expected_net_contribution_cents)} per offer`
   ).join('. ');
 
   return (
     <div className="ci-chart-wrap">
       <div className="ci-chart-legend">
-        <span><i className="ci-swatch" style={{ background: 'var(--color-hairline-soft)' }} />Net / offer</span>
-        <span><i className="ci-line-swatch solid" />7d conv · 95% CI</span>
+        <span><i className="ci-swatch" style={{ background: 'var(--color-hairline-soft)' }} />Net profit / offer</span>
+        {best && <span><i className="ci-swatch" style={{ background: 'var(--status-green-bg)', boxShadow: 'inset 0 0 0 1px var(--delta-good)' }} />Best so far</span>}
+        <span><i className="ci-line-swatch solid" />Bought in 7 days, likely range</span>
       </div>
       <div className="ci-chart-plot">
-        <svg className="ci-chart-svg" role="img" aria-label={`Random holdout. ${summary}`}>
+        <svg className="ci-chart-svg" role="img" aria-label={`${RANDOM_GROUP} group. ${summary}`}>
           {[0, 0.5, 1].map((f) => (
             <g key={f} className="ci-axis-label">
               <line x2="100%" y1={y(f * maxConv)} y2={y(f * maxConv)} stroke="var(--color-hairline-soft)" />
@@ -77,18 +79,23 @@ export function ElasticityCurve({ tiers }: Props) {
           ))}
         </svg>
         <div className="ci-tier-readout mono">
-          <div className="ci-muted"><span>Price</span><span>n</span><span>Conv</span><span>CI</span><span>Net</span></div>
+          <div className="ci-muted"><span>Price</span><span>Bought</span><span>Profit</span></div>
           {ordered.map((t) => (
             <div key={t.discount_cents}>
               <strong>{fmtUsd(t.final_price_cents)}</strong>
-              <span className="ci-muted">{fmtInt(t.random_mature_offers)}</span>
               <span>{fmtPct(t.deconfounded_conv_rate)}</span>
-              <span className="ci-muted">{(t.ci_low * 100).toFixed(1)}–{(t.ci_high * 100).toFixed(1)}%</span>
               <span className={t === best ? 'ci-val-good' : undefined}>{fmtUsd(t.expected_net_contribution_cents)}</span>
             </div>
           ))}
         </div>
       </div>
+      <Details
+        rows={ordered.map((t) => [
+          fmtUsd(t.final_price_cents),
+          `${fmtPct(t.deconfounded_conv_rate)}, 95% CI ${fmtPct(t.ci_low)} to ${fmtPct(t.ci_high)} · n=${fmtInt(t.random_mature_offers)}`,
+        ])}
+        note={`${RANDOM_GROUP} group only, so prices are compared fairly.`}
+      />
     </div>
   );
 }

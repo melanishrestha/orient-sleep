@@ -7,22 +7,26 @@ import { buildMetrics } from '../../components/insights/metrics';
 import { MetricTiles } from '../../components/insights/MetricTiles';
 import { RankedBars, type RankedRow } from '../../components/insights/RankedBars';
 import { SignalBars, signalKey } from '../../components/insights/SignalBars';
+import { Details, NeedMore } from './Plain';
 import {
   adIsZeroCac,
   adReadable,
   adVerdict,
   BRANCH_LABELS,
-  collecting,
   displayTag,
   fmtInt,
   fmtLatency,
   fmtP,
   fmtPct,
+  fmtPeople,
+  fmtPoints,
   fmtRate,
   fmtUsd,
   hasSample,
   liftReadable,
   onboardingFindings,
+  RANDOM_GROUP,
+  TOO_EARLY,
   type IntentSort,
 } from './shared';
 
@@ -114,20 +118,20 @@ export function OverviewTab({
   const topAd = rankedAds[0];
   const zeroCacAd = rankedAds.find(adIsZeroCac);
   const pauseAd = rep.ad_attribution.find((a) => adVerdict(rep, a) === 'pause');
-  const perVisit = (a: AdAttributionRow) => `${fmtUsd(a.max_cac_cents ?? NaN)}/vis`;
+  const perVisit = (a: AdAttributionRow) => `${fmtUsd(a.max_cac_cents ?? NaN)}/visit`;
 
   const workingHeadline = topSig
-    ? `“${topSig.short_tag}” (+${topSig.lift_pp.toFixed(1)}pp)`
+    ? `“${topSig.short_tag}” buys more often (${fmtPoints(topSig.lift_pp)} points)`
     : kpis.total_orders > 0
       ? `${fmtInt(kpis.total_orders)} ${scope === 'real' ? 'live' : 'simulated'} ${kpis.total_orders === 1 ? 'order' : 'orders'} (${fmtUsd(kpis.total_net_revenue_cents)})`
-      : scope === 'real' ? 'Collecting live signals' : 'Collecting';
+      : TOO_EARLY;
   const channelNote = zeroCacAd
-    ? `${displayTag(zeroCacAd.source)} drives $0-CAC traffic at ${perVisit(zeroCacAd)}.`
+    ? `${displayTag(zeroCacAd.source)} brings free traffic at ${perVisit(zeroCacAd)}.`
     : topAd
       ? `${displayTag(topAd.source)} leads channels at ${perVisit(topAd)}.`
       : 'Share a link to rank channel value.';
   const workingDetail = topSig
-    ? `${topSig.fdr_significant ? 'Top proven buyer answer after price adjustment' : 'Directional lift after price adjustment, not proven'}${topSig.step_index === 1 ? ' (within-branch)' : ''}, and ${channelNote}`
+    ? `${topSig.fdr_significant ? 'Strongest buying answer with price held fair' : 'Leans toward buying, could be luck'}${topSig.step_index === 1 ? ' (within the same sleep type)' : ''}, and ${channelNote}`
     : `${fmtInt(kpis.total_offers)} ${kpis.total_offers === 1 ? 'offer' : 'offers'} claimed so far; ${channelNote}`;
 
   const stepLeak = drop && `${dropName} (${fmtPct(drop.dropoff_rate)} drop)`;
@@ -136,7 +140,7 @@ export function OverviewTab({
     : stepLeak
       ?? (slow
         ? `${slowName} (${fmtLatency(slow.median_latency_ms)} wait)`
-        : hasSample(kpis.total_visits) ? 'No drop-off leak yet' : 'Collecting');
+        : hasSample(kpis.total_visits) ? 'No drop-off leak yet' : TOO_EARLY);
   const leakDetail = leak && stepLeak
     ? `Biggest stage drop is ${leak.label} (${leak.dropPct.toFixed(1)}% lost); top quiz-step drop is ${stepLeak}.`
     : found.headline
@@ -157,16 +161,16 @@ export function OverviewTab({
     : lowName
       ? `Simplify ${lowName}`
       : !highName
-        ? 'Collect 7-day purchase maturity'
+        ? 'Wait for 7-day results'
         : hasLift && liftCents > 0
           ? 'Keep smart pricing live'
           : hasLift && liftCents < 0
-            ? 'Hold discounts & collect sample'
-            : 'Grow $0-CAC partner referrals';
+            ? 'Hold discounts, gather more data'
+            : 'Grow free partner referrals';
   const nextDetail = !highName
     ? pauseAd
-      ? `Cut low-yield ${pauseSource} spend and grow ${zeroCacAd ? 'free referral shares' : 'top ads'}; waiting for 7-day purchase maturity to rank question signal.`
-      : 'Waiting for 7-day purchase maturity to rank question signal.'
+      ? `Cut low-yield ${pauseSource} spend and grow ${zeroCacAd ? 'free referral shares' : 'top ads'}; waiting for 7-day results to rank the questions.`
+      : 'Waiting for 7-day results to rank the questions.'
     : pauseAd
       ? `Cut low-yield ${pauseSource} spend, shift focus to ${zeroCacAd ? 'free referral shares' : 'top ads'}${lowName ? `, and trim ${lowName}` : ''}; ${pricingSummary}.`
       : lowName
@@ -200,20 +204,20 @@ export function OverviewTab({
           <FunnelShape stages={stages} leakLabel={leak?.label} />
         </section>
       ) : (
-        <div className="ix-empty" role="status">{scope === 'real' ? 'Collecting live signals' : 'Collecting'}</div>
+        <div className="ix-empty" role="status">{scope === 'real' ? 'No live visits yet' : 'No visits yet'}</div>
       )}
 
       {hasVisits && (
         <section className="ix-section ci-signals">
           <div className="ix-head">
-            <h2>Quiz Signals</h2>
+            <h2>Quiz Answers vs Buying</h2>
             {topSignals.length > 0 && !expanded && (
               <span className="ix-legend">
-                <span><i data-tone="good" /><i data-tone="bad" />Proven</span>
-                <span><i />Not proven</span>
+                <span><i data-tone="good" /><i data-tone="bad" />Strong evidence</span>
+                <span><i />Could be luck</span>
               </span>
             )}
-            <span className="ix-reading">Lift (95% CI)</span>
+            <span className="ix-reading">Points vs other answers</span>
           </div>
           <div id="ci-quiz-signals">
             {expanded ? (
@@ -236,19 +240,19 @@ export function OverviewTab({
                     aria-label="Sort signals"
                     onChange={(e) => setIntentSort(e.target.value as IntentSort)}
                   >
-                    <option value="lift">Sort: Lift (pp)</option>
-                    <option value="deconf">Sort: True Rate</option>
-                    <option value="n">Sort: Sample n</option>
+                    <option value="lift">Sort: Points vs others</option>
+                    <option value="deconf">Sort: Buying rate</option>
+                    <option value="n">Sort: Most people</option>
                   </select>
                   <button
                     type="button"
                     className="ci-btn-silver"
                     data-active={onlyMisleading}
                     aria-pressed={onlyMisleading}
-                    title="Show only answers where raw conversion is confounded by personalized discounts"
+                    title="Show only answers whose buying rate is skewed by the discount people got"
                     onClick={() => setOnlyMisleading((v) => !v)}
                   >
-                    Discount effect ({misleadingRows.length})
+                    Skewed by discount ({misleadingRows.length})
                   </button>
                 </div>
                 <div className="ci-table-wrap">
@@ -259,10 +263,10 @@ export function OverviewTab({
                       <thead>
                         <tr>
                           <th>Answer</th>
-                          <th className="ci-num" title="Raw unadjusted conversion rate (naive)">Raw</th>
-                          <th className="ci-num" title="Price-deconfounded conversion rate on 30% random holdout">Price-Adjusted</th>
-                          <th>Lift (95% CI)</th>
-                          <th>Status</th>
+                          <th className="ci-num" >Everyone</th>
+                          <th className="ci-num" >{RANDOM_GROUP}</th>
+                          <th>Points vs other answers</th>
+                          <th>Evidence</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -272,19 +276,19 @@ export function OverviewTab({
                               <div style={{ fontWeight: 500, color: 'var(--color-ink)' }}>{row.short_tag}</div>
                               <div className="ci-muted" style={{ fontSize: 11.5 }}>
                                 {row.step_index === 1
-                                  ? `Q2 · ${BRANCH_LABELS[row.branch_key] ?? row.branch_key} (within-branch)`
+                                  ? `Q2 · ${BRANCH_LABELS[row.branch_key] ?? row.branch_key} only`
                                   : `Q${row.step_index + 1}`}
                               </div>
                             </td>
-                            <td className="ci-num ci-muted" data-label="Raw">
+                            <td className="ci-num ci-muted" data-label="Everyone">
                               {fmtRate(row.naive_rate, row.sample_n)}
-                              <div className="ci-sample">n={fmtInt(row.sample_n)}</div>
+                              <div className="ci-sample">{fmtPeople(row.sample_n)}</div>
                             </td>
-                            <td className="ci-num" data-label="Price-Adjusted">
+                            <td className="ci-num" data-label={RANDOM_GROUP}>
                               <strong>{fmtRate(row.deconfounded_rate, row.mature_random_n)}</strong>
-                              <div className="ci-sample">Holdout n={fmtInt(row.mature_random_n)}</div>
+                              <div className="ci-sample">{fmtPeople(row.mature_random_n)}</div>
                             </td>
-                            <td className="ci-signal-lift" data-label="Lift (95% CI)">
+                            <td className="ci-signal-lift" data-label="Points vs other answers">
                               {canCompare(row) ? (
                                 <ConfidenceWhisker significant={row.fdr_significant} liftPp={row.lift_pp} lowPp={row.ci_low_pp} highPp={row.ci_high_pp} />
                               ) : 'n/a'}
@@ -292,19 +296,19 @@ export function OverviewTab({
                             <td className="ci-signal-status">
                               <div className="ci-chips">
                                 {!canCompare(row) ? (
-                                  <span className="ci-pill ci-pill-neutral">Collecting</span>
+                                  <span className="ci-pill ci-pill-neutral">{TOO_EARLY}</span>
                                 ) : row.fdr_significant ? (
-                                  <span className="ci-pill ci-pill-green mono" title={`BH-FDR ${fmtP(row.fdr_q_value, 'q')}`}>
-                                    Proven
+                                  <span className="ci-pill ci-pill-green" title={`BH-FDR ${fmtP(row.fdr_q_value, 'q')}`}>
+                                    Strong evidence
                                   </span>
                                 ) : (
                                   <span className="ci-pill ci-pill-neutral" title={`Not statistically significant (BH-FDR ${fmtP(row.fdr_q_value, 'q')})`}>
-                                    Not proven
+                                    Could be luck
                                   </span>
                                 )}
                                 {canCompare(row) && row.naive_misleading && (
                                   <span className="ci-pill ci-pill-amber" title={row.misleading_reason ?? 'Confounded by personalized discounts'}>
-                                    Discount effect
+                                    Skewed by discount
                                   </span>
                                 )}
                               </div>
@@ -319,9 +323,20 @@ export function OverviewTab({
             ) : topSignals.length > 0 ? (
               <SignalBars rows={topSignals} />
             ) : (
-              <div className="ix-empty">{collecting(holdout.mature_offers)}</div>
+              <div className="ix-empty"><NeedMore counts={[holdout.mature_offers]} /></div>
             )}
           </div>
+          {(expanded ? filteredIntent : topSignals).length > 0 && (
+            <Details
+              rows={(expanded ? filteredIntent : topSignals).map((row) => [
+                `Q${row.step_index + 1} ${row.short_tag}`,
+                canCompare(row)
+                  ? `${row.lift_pp.toFixed(1)} pp, 95% CI ${row.ci_low_pp.toFixed(1)} to ${row.ci_high_pp.toFixed(1)} · BH-FDR ${fmtP(row.fdr_q_value, 'q')} · n=${fmtInt(row.mature_random_n)}`
+                  : `n=${fmtInt(row.mature_random_n)}`,
+              ])}
+              note={`${RANDOM_GROUP} group only, discounts weighted equally. Strong evidence means q ≤ 0.05. This predicts buying; it does not show the answer causes it.`}
+            />
+          )}
           <div className="ci-signals-footer">
             <button
               type="button"
@@ -338,7 +353,7 @@ export function OverviewTab({
 
       <section className="ix-moves" aria-label="Executive Decision Summary">
         <article title={workingDetail}>
-          <span>What’s Working{topSig && !topSig.fdr_significant && ' · Not proven'}</span>
+          <span>What’s Working{topSig && !topSig.fdr_significant && ' · Could be luck'}</span>
           <strong>{workingHeadline}</strong>
           {topSig && (
             <ConfidenceWhisker significant={topSig.fdr_significant} liftPp={topSig.lift_pp} lowPp={topSig.ci_low_pp} highPp={topSig.ci_high_pp} />
@@ -377,7 +392,7 @@ export function OverviewTab({
           >
             {scope === 'synthetic'
               ? busyAction ? 'Simulating…' : '+ Simulate 500'
-              : busyAction ? 'Refitting…' : 'Refit Live Policy'}
+              : busyAction ? 'Updating…' : 'Update Live Pricing'}
           </button>
           <button
             type="button"
