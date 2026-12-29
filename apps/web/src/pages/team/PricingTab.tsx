@@ -1,6 +1,7 @@
-import type { Scope, TeamReport } from '../../api/types';
+import type { OffPolicyEstimate, Scope, TeamReport } from '../../api/types';
 import { ElasticityCurve } from '../../components/ElasticityCurve';
 import { PolicyEvolutionChart } from '../../components/PolicyEvolutionChart';
+import { Meter } from './Meter';
 import { collecting, fmtInt, fmtPct, fmtRate, fmtUsd, hasSample, srmGate } from './shared';
 
 interface Props {
@@ -13,7 +14,7 @@ interface Props {
 }
 
 function DiscountMix({ shares }: { shares: number[] }) {
-  const labels = shares.map((share, i) => `$${[3, 6, 10][i]}: ${fmtPct(share, 0)}`);
+  const labels = shares.map((share, i) => `$${[3, 6, 10][i]} ${fmtPct(share, 0)}`);
   return (
     <div className="ci-discount-mix">
       <div className="ci-split-bar" aria-hidden="true">
@@ -26,6 +27,17 @@ function DiscountMix({ shares }: { shares: number[] }) {
   );
 }
 
+function NetRange({ policy, low, high }: { policy: OffPolicyEstimate; low: number; high: number }) {
+  const x = (cents: number) => (high > low ? (cents - low) / (high - low) * 100 : 50);
+  const start = x(policy.dr_ci_low_cents);
+  return (
+    <div className="ci-net-range" aria-hidden="true">
+      <i style={{ left: `${start}%`, width: `${x(policy.dr_ci_high_cents) - start}%` }} />
+      <b style={{ left: `${x(policy.dr_ev_cents)}%` }} />
+    </div>
+  );
+}
+
 export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateStep, handleManualRefit }: Props) {
   const { bandit, random_holdout, price_tiers, elasticity_segments, off_policy_eval } =
     rep.bandit_comparison;
@@ -33,16 +45,23 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
   const simulated = scope === 'synthetic';
   const hasSegments = elasticity_segments.some((s) => s.mature_random_offers || s.mature_bandit_offers);
   const { policies, mature_observations } = off_policy_eval;
-  const canCompare = policies.every((p) => hasSample(p.matched_observations));
+  const readable = policies.filter((p) => hasSample(p.matched_observations));
+  const canCompare = readable.length === policies.length;
+  const netLow = Math.min(...readable.map((p) => p.dr_ci_low_cents));
+  const netHigh = Math.max(...readable.map((p) => p.dr_ci_high_cents));
+  const maxNet = hasSample(bandit.mature_offers, random_holdout.mature_offers)
+    ? Math.max(bandit.net_contribution_per_claimant_cents, random_holdout.net_contribution_per_claimant_cents)
+    : null;
+  const maxConv = Math.max(...elasticity_segments.flatMap((s) => [s.conv_300, s.conv_600, s.conv_1000]));
 
   return (
     <>
-      <section className="ci-grid-2">
+      <section className="ci-card ci-grid-2 ci-arms">
         {[
-          { title: '70% Smart Pricing (Bandit)', m: bandit, accent: true },
-          { title: '30% Fair Random Holdout', m: random_holdout, accent: false },
+          { title: '70% Smart Pricing', m: bandit, accent: true },
+          { title: '30% Random Holdout', m: random_holdout, accent: false },
         ].map(({ title, m, accent }) => (
-          <article key={title} className="ci-card ci-arm-card">
+          <article key={title} className="ci-arm-card">
             <div className="ci-arm-head">
               <h3 className="ci-card-title">{title}</h3>
               <span className={`ci-pill mono ${accent && hasSample(m.mature_offers) ? 'ci-pill-blue' : 'ci-pill-neutral'}`}>
@@ -57,6 +76,9 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
                   <div>
                     <div className="ci-kv-label">Net Profit / Offer</div>
                     <div className="ci-kpi-val">{fmtUsd(m.net_contribution_per_claimant_cents)}</div>
+                    {maxNet != null && (
+                      <Meter value={m.net_contribution_per_claimant_cents} max={maxNet} tone={accent ? '' : 'muted'} />
+                    )}
                   </div>
                   <div>
                     <div className="ci-kv-label">7d Conversion</div>
@@ -77,7 +99,7 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
       <section className="ci-grid-2">
         <article className="ci-card">
           <div className="ci-card-head">
-            <h3 className="ci-card-title">Price Elasticity Curve (Random Holdout)</h3>
+            <h3 className="ci-card-title">Price Elasticity (Random Holdout)</h3>
           </div>
           <ElasticityCurve tiers={price_tiers} />
         </article>
@@ -102,14 +124,14 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
 
       {gate && srmGate(rep) === 'Frozen' && (
         <div className="ci-toast" data-tone="error">
-          <span><strong>Fair Split Check Gate Active (SRM):</strong> {gate.srm_reason}</span>
+          <span><strong>SRM Frozen:</strong> {gate.srm_reason}</span>
         </div>
       )}
 
       <section className="ci-card">
         <div className="ci-card-head">
-          <h3 className="ci-card-title">Commercial Segment Allocation</h3>
-          <span className="ci-pill ci-pill-green mono">Q3·Q5·Q6·Q7 only · 16,384-path exclusion</span>
+          <h3 className="ci-card-title">Commercial Segments</h3>
+          <span className="ci-pill ci-pill-green mono" title="Clinical Q1/Q2/Q4 excluded across 16,384 paths">Q3·Q5·Q6·Q7 only</span>
         </div>
         {!hasSegments ? (
           <div className="ci-empty-state">{collecting(random_holdout.mature_offers)}</div>
@@ -117,7 +139,7 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
           <table className="ci-table ci-pricing-table">
             <thead>
               <tr>
-                <th>Commercial Segment</th>
+                <th>Segment</th>
                 <th className="ci-num">$22 (-$3)</th>
                 <th className="ci-num">$19 (-$6)</th>
                 <th className="ci-num">$15 (-$10)</th>
@@ -131,13 +153,19 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
                 const ready = seg.recommended_discount_cents > 0 && hasSample(...seg.random_tier_offers);
                 return (
                   <tr key={seg.segment}>
-                    <td>
-                      <strong>{seg.segment_label}</strong>
-                      <div className="ci-muted">{seg.archetype}</div>
-                    </td>
-                    <td className="ci-num" data-label="$22 (-$3)">{fmtRate(seg.conv_300, n300)}</td>
-                    <td className="ci-num" data-label="$19 (-$6)">{fmtRate(seg.conv_600, n600)}</td>
-                    <td className="ci-num" data-label="$15 (-$10)">{fmtRate(seg.conv_1000, n1000)}</td>
+                    <td title={seg.archetype}><strong>{seg.segment_label}</strong></td>
+                    {([
+                      ['$22 (-$3)', seg.conv_300, n300],
+                      ['$19 (-$6)', seg.conv_600, n600],
+                      ['$15 (-$10)', seg.conv_1000, n1000],
+                    ] as const).map(([label, rate, n]) => (
+                      <td key={label} className="ci-num" data-label={label} title={`n=${fmtInt(n)}`}>
+                        <div className="ci-rate">
+                          {fmtRate(rate, n)}
+                          <Meter value={n > 0 ? rate : 0} max={maxConv} tone={hasSample(n) ? '' : 'muted'} />
+                        </div>
+                      </td>
+                    ))}
                     <td data-label="Bandit Mix">
                       {hasSample(seg.mature_bandit_offers) ? (
                         <DiscountMix shares={[seg.bandit_share_300, seg.bandit_share_600, seg.bandit_share_1000]} />
@@ -161,15 +189,12 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
       <section className="ci-card">
         <div className="ci-card-head">
           <h3 className="ci-card-title">What If We Changed Discounts?</h3>
-          <div className="ci-controls">
-            <span
-              className="ci-pill ci-pill-blue mono"
-              title="Doubly Robust (DR / AIPW) & Inverse Propensity Weighting (IPW) off-policy evaluation"
-            >
-              What-If Est.
-            </span>
-            <span className="ci-pill ci-pill-neutral mono">n={fmtInt(mature_observations)}</span>
-          </div>
+          <span
+            className="ci-pill ci-pill-neutral mono"
+            title="Doubly Robust (DR / AIPW) & Inverse Propensity Weighting (IPW) off-policy evaluation"
+          >
+            Est. · n={fmtInt(mature_observations)}
+          </span>
         </div>
         {!hasSample(mature_observations) || !policies.length ? (
           <div className="ci-empty-state">Collecting</div>
@@ -179,9 +204,8 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
               <tr>
                 <th>Policy</th>
                 <th className="ci-num" title="Doubly Robust (DR / AIPW) expected net contribution with 95% confidence interval">Expected Net (95% CI)</th>
-                <th className="ci-num" title="Self-Normalized Inverse Propensity Scoring (SNIPS) estimate">Weighted Est.</th>
                 <th className="ci-num" title="Kish Effective Sample Size (ESS)">Effective n</th>
-                <th className="ci-num" title="Lift vs best static fixed-discount policy">vs Fixed Discount</th>
+                <th className="ci-num" title="Lift vs best static fixed-discount policy">vs Fixed</th>
               </tr>
             </thead>
             <tbody>
@@ -189,20 +213,20 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
                 <tr key={p.policy_key}>
                   <td>{p.policy_key === 'current_bandit' ? <strong>{p.label}</strong> : p.label}</td>
                   {!hasSample(p.matched_observations) ? (
-                    <td className="ci-num" colSpan={4}>
+                    <td className="ci-num" colSpan={3}>
                       <span className="ci-pill ci-pill-neutral">{collecting(p.matched_observations)}</span>
                     </td>
                   ) : (
                     <>
-                      <td className="ci-num" data-label="Expected Net (95% CI)">
-                        <div>
+                      <td className="ci-num" data-label="Expected Net (95% CI)" title={`Weighted est. (SNIPS) ${fmtUsd(p.snips_ev_cents)}`}>
+                        <div className="ci-net">
                           <strong>{fmtUsd(p.dr_ev_cents)}</strong>{' '}
                           <span className="ci-muted">[{fmtUsd(p.dr_ci_low_cents)}, {fmtUsd(p.dr_ci_high_cents)}]</span>
+                          <NetRange policy={p} low={netLow} high={netHigh} />
                         </div>
                       </td>
-                      <td className="ci-num" data-label="Weighted Est.">{fmtUsd(p.snips_ev_cents)}</td>
                       <td className="ci-num" data-label="Effective n">{fmtInt(p.effective_sample_size)}</td>
-                      <td className="ci-num" data-label="vs Fixed Discount">
+                      <td className="ci-num" data-label="vs Fixed">
                         {canCompare ? fmtUsd(p.lift_vs_best_static_cents, true) : 'Collecting'}
                       </td>
                     </>

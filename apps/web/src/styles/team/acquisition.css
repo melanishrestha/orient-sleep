@@ -27,7 +27,7 @@
 .ci-waterfall {
   padding: 14px 16px;
   display: grid;
-  grid-template-columns: max-content minmax(0, 1fr) max-content max-content;
+  grid-template-columns: max-content minmax(0, 1fr) repeat(3, max-content);
   gap: 9px 16px;
   font-size: 12px;
   text-align: right;
@@ -62,6 +62,19 @@
   background: var(--button-ink-nav);
 }
 
+.ci-wf-track {
+  display: flex;
+}
+
+.ci-wf-lost {
+  background: var(--color-hairline);
+}
+
+.ci-wf-lost.bad {
+  background: var(--delta-bad);
+  opacity: 0.45;
+}
+
 .ci-drop-rate {
   display: flex;
   align-items: center;
@@ -69,16 +82,29 @@
 }
 
 .ci-bar-track {
+  display: block;
+  flex: none;
   width: 88px;
+  max-width: 100%;
   height: 6px;
 }
 
 .ci-bar-fill {
+  display: block;
   background: var(--report-blue);
 }
 
 .ci-bar-fill.bad {
   background: var(--delta-bad);
+}
+
+.ci-bar-fill.muted {
+  background: var(--ink-on-dark-muted);
+}
+
+.ci-ad-stats .ci-bar-track {
+  width: 100%;
+  margin-top: 4px;
 }
 
 .ci-acquisition-table {
@@ -108,6 +134,16 @@
 }
 
 @container (max-width: 860px) {
+  .ci-steps :is(td, th) {
+    padding-inline: 6px;
+    font-size: 11px;
+  }
+  .ci-acquisition-table .ci-bar-track {
+    width: 40px;
+  }
+}
+
+@container (max-width: 700px) {
   .ci-acquisition-table thead {
     position: absolute;
     clip-path: inset(50%);
@@ -145,15 +181,15 @@
     font: 500 11px/1.4 var(--font-sans);
   }
   .ci-ads td:last-child {
-    grid-column: span 2;
-    justify-self: end;
     align-self: end;
   }
   .ci-steps tr {
     grid-template-columns: 1.5fr 1fr 1fr;
   }
-  .ci-bar-track {
-    display: none;
+  .ci-drop-rate {
+    flex-direction: column-reverse;
+    align-items: flex-start;
+    gap: 5px;
   }
 }
 
@@ -237,17 +273,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.ci-pulse-headline {
-  margin: 0;
-  padding: 9px 14px;
-  border-top: 1px solid #eaeaea;
-  background: #fafafa;
-  font-size: 12px;
-  line-height: 1.45;
-  color: #3f3f46;
-  overflow-wrap: break-word;
-}
-
 .ci-friction-pill {
   display: inline-flex;
   align-items: center;
@@ -326,8 +351,5 @@
   .ci-pulse-item:last-child {
     grid-column: auto;
     border-bottom: none;
-  }
-  .ci-pulse-headline {
-    padding: 8px 12px;
   }
 }

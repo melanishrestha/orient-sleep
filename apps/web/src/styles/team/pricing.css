@@ -3,6 +3,65 @@
   gap: 10px;
 }
 
+.ci-arms {
+  gap: 0;
+}
+
+.ci-arm-card + .ci-arm-card {
+  border-left: var(--section-edge);
+}
+
+.ci-arm-metrics .ci-bar-track {
+  width: 100%;
+  margin-top: 6px;
+}
+
+.ci-rate,
+.ci-net {
+  display: inline-grid;
+  justify-items: end;
+  gap: 4px;
+}
+
+.ci-rate .ci-bar-track {
+  width: 64px;
+}
+
+.ci-net {
+  grid-template-columns: 1fr auto;
+  column-gap: 6px;
+  min-width: 190px;
+}
+
+.ci-net-range {
+  position: relative;
+  grid-column: 1 / -1;
+  width: 100%;
+  height: 10px;
+  background: linear-gradient(var(--color-hairline-soft), var(--color-hairline-soft)) center / 100% 1px no-repeat;
+}
+
+.ci-net-range i,
+.ci-net-range b {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  border-radius: var(--radius-pill);
+}
+
+.ci-net-range i {
+  height: 4px;
+  background: var(--report-blue);
+  opacity: 0.35;
+}
+
+.ci-net-range b {
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  background: var(--color-ink);
+}
+
 .ci-arm-head {
   display: flex;
   justify-content: space-between;
@@ -16,7 +75,7 @@
 
 .ci-arm-metrics {
   display: grid;
-  align-items: end;
+  align-items: start;
   grid-template-columns: 1.25fr 1fr 1fr;
   gap: 8px;
 }
@@ -116,6 +175,13 @@
 
 @media (max-width: 660px), (min-width: 821px) and (max-width: 920px) {
   .ci-pricing-table tr { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 1080px) {
+  .ci-arm-card + .ci-arm-card {
+    border-left: 0;
+    border-top: var(--section-edge);
+  }
 }
 
 @media (max-width: 640px) {

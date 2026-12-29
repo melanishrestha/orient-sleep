@@ -151,3 +151,9 @@ export const BRANCH_LABELS: Record<string, string> = {
   sleep_onset: 'Slow Onset',
   morning_fog: 'Morning Fog',
 };
+
+const STEP_LABELS = ['Sleep Pattern', '', 'Partner Bed', 'Frequency', 'Prior Solutions', '$25 Barrier', 'Timeline'];
+
+/** Short question name shown next to its Q tag; the full wording goes in a title attribute. */
+export const stepLabel = (stepIndex: number, branchKey: string | null) =>
+  (stepIndex === 1 ? BRANCH_LABELS[branchKey ?? ''] ?? branchKey : STEP_LABELS[stepIndex]) || '';

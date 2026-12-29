@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { AdAttributionRow, TeamReport } from '../../api/types';
+import { Meter } from './Meter';
 import {
   adIsZeroCac,
   adReadable,
   adVerdict,
-  BRANCH_LABELS,
   displayTag,
   fmtInt,
   fmtLatency,
@@ -15,6 +15,7 @@ import {
   hasSample,
   onboardingFindings,
   stepHoldoutN,
+  stepLabel,
 } from './shared';
 
 interface Props {
@@ -67,11 +68,6 @@ const frictionSlug = (label: string) => {
   return 'healthy';
 };
 
-const infoGainMeta = (bits: number) =>
-  bits >= 0.015 ? { label: 'Strong', cls: 'ci-pill-green' }
-    : bits >= 0.004 ? { label: 'Moderate', cls: 'ci-pill-blue' }
-      : { label: 'Weak', cls: 'ci-pill-neutral' };
-
 const ACTIONS = {
   scale: { label: 'Scale', cls: 'ci-pill-blue' },
   hold: { label: 'Hold', cls: 'ci-pill-neutral' },
@@ -92,6 +88,9 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
 
   const { stages, steps, onboarding_summary: ob } = rep.funnel_dropoff;
   const found = onboardingFindings(rep);
+  const holdoutBits = (s: (typeof steps)[number]) => hasSample(stepHoldoutN(rep, s)) ? s.info_gain_bits ?? 0 : 0;
+  const maxBits = Math.max(...steps.map(holdoutBits));
+  const maxDrop = Math.max(0.2, ...steps.map((s) => s.dropoff_rate));
   const claimLift = ob?.heatmap_claim_lift_pp ?? 0;
 
   const ads = rep.ad_attribution;
@@ -109,6 +108,7 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
   const pauseAds = eligible.filter((a) => a.channel_action === 'pause');
   const pauseVisits = pauseAds.reduce((sum, a) => sum + a.visits, 0);
   const canJudgePause = paidAds.length > 0 && eligible.length === paidAds.length;
+  const maxCac = Math.max(...ads.map((a) => a.max_cac_cents ?? 0));
   const paidVisits = totalAdVisits - unpaidVisits;
 
   return (
@@ -134,8 +134,10 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
                 )}
               </div>
               <div className="ci-pulse-item">
-                <span className="ci-pulse-label">Top Signal Question</span>
-                <strong className="ci-pulse-val">{found.highName ?? 'Waiting for 7d maturity'}</strong>
+                <span className="ci-pulse-label">Top Signal</span>
+                <strong className="ci-pulse-val" title={found.highName ? undefined : 'Waiting for 7d maturity'}>
+                  {found.highName ?? 'Collecting'}
+                </strong>
                 {found.high && (
                   <span className="ci-pulse-sub mono">{(found.high.info_gain_bits ?? 0).toFixed(3)} bits</span>
                 )}
@@ -158,7 +160,6 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
                 )}
               </div>
             </div>
-            {found.headline && <p className="ci-pulse-headline">{found.headline}</p>}
           </div>
         )}
         <div className={`ci-card-head ${ob ? 'ci-card-head-mid' : ''}`}>
@@ -178,28 +179,27 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
                     className="ci-wf-fill"
                     style={{ width: `${st.count > 0 ? Math.min(100, st.pct_of_visits) : 0}%` }}
                   />
-                </div>
-                <strong className="mono">{fmtInt(st.count)}</strong>
-                <div className="ci-muted mono">
-                  {fmtRate(st.pct_of_visits / 100, rep.kpis.total_visits)}
-                  {(i === 0 ? st.count > 0 : entered > 0) && (
+                  {entered > st.count && (
                     <div
-                      className={leaking ? 'ci-bad' : undefined}
-                      style={{ fontSize: 11 }}
-                      title={i === 0
-                        ? 'Entry stage (100%)'
-                        : `Stage-to-stage: ${passPct.toFixed(1)}% passed, ${dropPct.toFixed(1)}% dropped`}
-                    >
-                      {i === 0 ? '100% entry' : `${passPct.toFixed(0)}% pass · -${dropPct.toFixed(0)}%`}
-                    </div>
+                      className={`ci-wf-lost ${leaking ? 'bad' : ''}`}
+                      style={{ width: `${Math.max(0, Math.min(100, stages[i - 1]!.pct_of_visits) - st.pct_of_visits)}%` }}
+                    />
                   )}
                 </div>
+                <strong className="mono">{fmtInt(st.count)}</strong>
+                <span className="ci-muted mono">{fmtRate(st.pct_of_visits / 100, rep.kpis.total_visits)}</span>
+                <span
+                  className={`mono ${leaking ? 'ci-bad' : 'ci-muted'}`}
+                  title={entered > 0 ? `Stage-to-stage: ${passPct.toFixed(1)}% passed, ${dropPct.toFixed(1)}% dropped` : undefined}
+                >
+                  {entered > 0 && `-${dropPct.toFixed(0)}%`}
+                </span>
               </div>
             );
           })}
         </div>
         <div className="ci-card-head ci-card-head-mid">
-          <h3 className="ci-card-title">Step-by-Step Drop-Off</h3>
+          <h3 className="ci-card-title">Quiz Drop-Off</h3>
         </div>
         <div className="ci-table-wrap ci-acquisition-table">
           <table className="ci-table ci-steps">
@@ -208,8 +208,8 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
                 <th>Question</th>
                 <th className="ci-num">Shown → Answered</th>
                 <th>Drop-Off</th>
-                <th className="ci-num">Median Time</th>
-                <th className="ci-num">Info Gain</th>
+                <th className="ci-num" title="Median Time">Time</th>
+                <th>Info Gain</th>
                 <th>Signal / Friction</th>
               </tr>
             </thead>
@@ -217,18 +217,15 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
               {steps.map((s) => {
                 const resolved = s.answered + s.dropped;
                 const highDrop = hasSample(resolved) && s.dropoff_rate > 0.15;
-                const bits = hasSample(stepHoldoutN(rep, s)) ? s.info_gain_bits ?? 0 : 0;
-                const gain = bits > 0 ? infoGainMeta(bits) : null;
+                const bits = holdoutBits(s);
                 const engineLabel = s === found.drop ? 'Top drop-off' : s.friction_label?.trim() || 'Healthy';
                 const slug = frictionSlug(engineLabel);
                 const labelReady = hasSample(slug === 'high' || slug === 'low' ? stepHoldoutN(rep, s) : resolved);
                 return (
                   <tr key={`${s.step_index}-${s.branch_key}`}>
-                    <td>
-                      <span className="ci-step-tag mono">
-                        {s.step_index === 1 ? `Q2 · ${BRANCH_LABELS[s.branch_key] ?? s.branch_key}` : `Q${s.step_index + 1}`}
-                      </span>{' '}
-                      <span style={{ fontWeight: 500 }}>{s.title}</span>
+                    <td title={s.title}>
+                      <span className="ci-step-tag mono">Q{s.step_index + 1}</span>{' '}
+                      <span style={{ fontWeight: 500 }}>{stepLabel(s.step_index, s.branch_key) || s.title}</span>
                     </td>
                     <td className="ci-num" data-label="Shown → Answered">
                       {fmtInt(s.shown)} → <strong>{fmtInt(s.answered)}</strong>
@@ -236,26 +233,24 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
                     </td>
                     <td data-label="Drop-Off">
                       <div className="ci-drop-rate">
-                        <div className="ci-bar-track">
-                          <div
-                            className={`ci-bar-fill ${highDrop ? 'bad' : ''}`}
-                            style={{ width: `${Math.min(100, s.dropoff_rate * 100)}%` }}
-                          />
-                        </div>
+                        <Meter
+                          value={s.dropoff_rate}
+                          max={maxDrop}
+                          tone={!hasSample(resolved) ? 'muted' : highDrop ? 'bad' : ''}
+                        />
                         <span className={`mono ${highDrop ? 'ci-bad' : ''}`}>{fmtRate(s.dropoff_rate, resolved)}</span>
                       </div>
                     </td>
-                    <td className="ci-num ci-muted" data-label="Median Time">{fmtLatency(s.median_latency_ms)}</td>
+                    <td className="ci-num ci-muted" data-label="Time">{fmtLatency(s.median_latency_ms)}</td>
                     <td
-                      className="ci-num"
                       data-label="Info Gain"
-                      title={gain ? `Shannon information gain: ${bits.toFixed(3)} bits` : 'No mature holdout signal yet'}
+                      title={bits > 0 ? `Shannon information gain: ${bits.toFixed(3)} bits` : 'No mature holdout signal yet'}
                     >
-                      {gain ? (
-                        <>
-                          <span className={`ci-pill ${gain.cls}`}>{gain.label}</span>
-                          <div className="ci-muted" style={{ fontSize: 11 }}>{bits.toFixed(3)} bits</div>
-                        </>
+                      {bits > 0 ? (
+                        <div className="ci-drop-rate">
+                          <Meter value={bits} max={maxBits} />
+                          <span className="mono">{bits.toFixed(3)} bits</span>
+                        </div>
                       ) : <span className="ci-muted">n/a</span>}
                     </td>
                     <td data-label="Signal / Friction">
@@ -273,7 +268,7 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
 
       <section className="ci-card">
         <div className="ci-card-head">
-          <h3 className="ci-card-title">Ad Link Attribution</h3>
+          <h3 className="ci-card-title">Ad Links</h3>
           <select className="ci-select ci-ad-sort" value={adSort} onChange={(e) => setAdSort(e.target.value as keyof AdAttributionRow)} aria-label="Sort ads">
             <option value="max_cac_cents">Sort: Max Cost / Visit</option>
             <option value="intent_index">Sort: Intent Index</option>
@@ -283,19 +278,20 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
         </div>
         <div className="ci-ad-stats">
           <div>
-            <span className="ci-kpi-label">Direct / Organic / Referral Share</span>
+            <span className="ci-kpi-label">Direct / Organic / Referral</span>
             <span className="ci-kpi-val">
               {fmtRate(unpaidVisits / totalAdVisits, totalAdVisits)}
             </span>
             <span className="ci-kpi-sub">
               {totalAdVisits > 0
-                ? `${fmtInt(unpaidVisits)}/${fmtInt(totalAdVisits)} visits · ${fmtInt(unpaidOrders)} ${unpaidOrders === 1 ? 'order' : 'orders'} from direct / organic / referral`
-                : `${fmtInt(totalAdVisits)} direct / organic / referral visits`}
+                ? `${fmtInt(unpaidVisits)}/${fmtInt(totalAdVisits)} visits · ${fmtInt(unpaidOrders)} ${unpaidOrders === 1 ? 'order' : 'orders'}`
+                : `${fmtInt(totalAdVisits)} visits`}
             </span>
+            <Meter value={unpaidVisits} max={totalAdVisits} />
           </div>
 
           <div>
-            <span className="ci-kpi-label">Top Paid Break-Even Cost / Visit</span>
+            <span className="ci-kpi-label">Top Paid Max Cost / Visit</span>
             <span className="ci-kpi-val">
               {topPaidAd?.max_cac_cents == null ? 'n/a' : adReadable(rep, topPaidAd) ? fmtUsd(topPaidAd.max_cac_cents) : 'Collecting'}
             </span>
@@ -310,7 +306,7 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
           </div>
 
           <div>
-            <span className="ci-kpi-label">Channels Flagged to Pause</span>
+            <span className="ci-kpi-label">Channels to Pause</span>
             <div className="ci-kpi-row">
               {pauseAds.length > 0 || canJudgePause ? (
                 <span className={`ci-kpi-val ${pauseAds.length ? 'bad' : 'good'}`}>{fmtInt(pauseAds.length)}</span>
@@ -318,9 +314,9 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
             </div>
             <span className="ci-kpi-sub">
               {pauseAds.length > 0
-                ? `${fmtInt(pauseVisits)} low-yield paid visits (<$0.50/vis, n≥40)`
+                ? `${fmtInt(pauseVisits)} visits · <$0.50/visit, n≥40`
                 : canJudgePause
-                  ? 'No paid channels below $0.50/vis (n≥40)'
+                  ? '<$0.50/visit, n≥40'
                   : `${fmtInt(paidVisits)} paid visits · ${fmtInt(paidAds.length)} paid ${paidAds.length === 1 ? 'channel' : 'channels'}`}
             </span>
           </div>
@@ -331,12 +327,8 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
               <tr>
                 <th>Source · Campaign · Ad</th>
                 <th className="ci-num">Visits</th>
-                <th className="ci-num" title="Share of visitors who started the quiz (landing pass rate)">Start %</th>
-                <th className="ci-num" title="Share of visitors who finished all 7 quiz questions">Quiz %</th>
-                <th className="ci-num">Offers</th>
                 <th className="ci-num">Orders</th>
-                <th className="ci-num">Net Rev</th>
-                <th className="ci-num">Max / Vis</th>
+                <th title="Max Cost / Visit">Max / Visit</th>
                 <th className="ci-num">Intent Index</th>
                 <th>Action</th>
                 <th>Link</th>
@@ -344,7 +336,7 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
             </thead>
             <tbody>
               {sortedAds.length === 0 ? (
-                <tr><td colSpan={11}><div className="ci-empty-state">No attributed ad links recorded yet.</div></td></tr>
+                <tr><td colSpan={7}><div className="ci-empty-state">No ad links yet.</div></td></tr>
               ) : (
                 sortedAds.map((a) => {
                   const mature = adReadable(rep, a);
@@ -358,28 +350,27 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
                         <strong><bdi>{displayTag(a.source)}</bdi></strong>
                         <span className="ci-muted mono"> · <bdi>{displayTag(a.campaign)}</bdi> · <bdi>{displayTag(a.ad_id)}</bdi></span>
                       </td>
-                      <td data-label="Visits" className="ci-num">{fmtInt(a.visits)}</td>
                       <td
-                        data-label="Start %"
-                        className="ci-num ci-muted"
-                        title={a.quiz_started == null
-                          ? 'Quiz start count pending'
-                          : `${fmtInt(a.quiz_started)} of ${fmtInt(a.visits)} started quiz`}
-                      >
-                        {a.quiz_started == null ? 'n/a' : fmtRate(a.quiz_started / a.visits, a.visits)}
-                      </td>
-                      <td
-                        data-label="Quiz %"
+                        data-label="Visits"
                         className="ci-num"
-                        title={`${fmtInt(a.quiz_completed)} of ${fmtInt(a.visits)} completed quiz`}
+                        title={`Quiz started ${a.quiz_started == null ? 'n/a' : fmtRate(a.quiz_started / a.visits, a.visits)} · completed ${fmtRate(a.quiz_completed / a.visits, a.visits)}`}
                       >
-                        {fmtRate(a.quiz_completed / a.visits, a.visits)}
+                        {fmtInt(a.visits)}
                       </td>
-                      <td data-label="Offers" className="ci-num">{fmtInt(a.offers)}</td>
-                      <td data-label="Orders" className="ci-num"><strong>{fmtInt(a.orders)}</strong></td>
-                      <td data-label="Net Rev" className="ci-num">{fmtUsd(a.net_revenue_cents)}</td>
-                      <td data-label="Max / Vis" className="ci-num">
-                        {a.visits && a.max_cac_cents != null ? fmtUsd(a.max_cac_cents) : 'n/a'}
+                      <td
+                        data-label="Orders"
+                        className="ci-num"
+                        title={`${fmtInt(a.offers)} offers · Net Rev ${fmtUsd(a.net_revenue_cents)}`}
+                      >
+                        <strong>{fmtInt(a.orders)}</strong>
+                      </td>
+                      <td data-label="Max / Visit">
+                        {a.visits && a.max_cac_cents != null ? (
+                          <div className="ci-drop-rate">
+                            <Meter value={a.max_cac_cents} max={maxCac} tone={mature ? '' : 'muted'} />
+                            <span className="mono">{fmtUsd(a.max_cac_cents)}</span>
+                          </div>
+                        ) : 'n/a'}
                       </td>
                       <td data-label="Intent Index" className="ci-num">
                         <span className={`ci-pill mono ci-pill-${intentTone}`}>
