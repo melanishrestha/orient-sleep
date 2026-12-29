@@ -9,7 +9,7 @@ import {
   type Scope,
   type TeamAiMemoResponse,
   type TeamReport,
-  type TeamTab,
+  type TeamTab as ReportTab,
   type VisitorListMatch,
   type VisitorXRay,
 } from '../api/types';
@@ -33,10 +33,13 @@ import { OverviewTab } from './team/OverviewTab';
 import { PeopleStudio } from './team/PeopleStudio';
 import { Details } from './team/Plain';
 import { PricingTab } from './team/PricingTab';
+import { ProofTab } from './team/ProofTab';
 import { fmtInt, fmtP, mediaQuery, needMore, SPLIT_LABELS, splitNeeds, srmSummary, useCompactHeader, type IntentSort } from './team/shared';
 import '../styles/team.css';
 
 const useShortSplitLabel = mediaQuery('(max-width: 1180px)');
+
+type TeamTab = ReportTab | 'proof';
 
 type LoadState =
   | { kind: 'auth' }
@@ -55,6 +58,7 @@ const NAV_ITEMS: Array<{
   { id: 'pricing', title: 'Pricing', subtitle: 'Smart discounts', group: 'Analyze', icon: IconSliders },
   { id: 'acquisition', title: 'Funnel & Ads', subtitle: 'Where people drop and which ads pay', group: 'Analyze', icon: IconFunnel },
   { id: 'onboarding', title: 'Onboarding', subtitle: 'Where the quiz wins and loses people', group: 'Analyze', icon: IconSteps },
+  { id: 'proof', title: 'Proof', subtitle: 'Which answers predict buying', group: 'Analyze', icon: IconShield },
   { id: 'people', title: 'People & X-Ray', subtitle: 'Hot leads & timelines', group: 'Operate', icon: IconUsers },
   { id: 'method', title: 'Method & Health', subtitle: 'Can we trust this?', group: 'Operate', icon: IconShield },
 ];
@@ -91,7 +95,7 @@ export function TeamPage() {
   const tabParam = searchParams.get('tab');
   const scopeParam = searchParams.get('scope');
   const validTab = (v: string | null): v is TeamTab =>
-    v === 'overview' || v === 'pricing' || v === 'acquisition' || v === 'onboarding' || v === 'people' || v === 'method';
+    v === 'overview' || v === 'pricing' || v === 'acquisition' || v === 'onboarding' || v === 'proof' || v === 'people' || v === 'method';
 
   const scope: Scope =
     scopeParam === 'real' ? 'real' : scopeParam === 'synthetic' ? 'synthetic' : linkedEmail ? 'real' : 'synthetic';
@@ -761,6 +765,9 @@ export function TeamPage() {
 
           case 'onboarding':
             return <OnboardingTab rep={rep} />;
+
+          case 'proof':
+            return <ProofTab rep={rep} />;
 
           case 'people':
             return (
