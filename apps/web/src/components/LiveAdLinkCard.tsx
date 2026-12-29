@@ -1,187 +1,111 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 
-interface AdPreset {
-  readonly label: string;
-  readonly source: string;
-  readonly medium: string;
-  readonly campaign: string;
-  readonly ad: string;
-}
+const PRODUCTION_ORIGIN = 'https://orientsleep.com';
+const fields = [
+  ['utm_source', 'google'],
+  ['utm_medium', 'partner_share'],
+  ['utm_campaign', 'sleep-disruption-test'],
+  ['ad_id', 'search-hsat-01'],
+] as const;
 
-const PRESETS: readonly AdPreset[] = [
-  { label: 'Google Search', source: 'google', medium: '', campaign: 'sleep-disruption-test', ad: 'search-hsat-01' },
-  { label: 'IG Cooler Nights', source: 'instagram', medium: '', campaign: 'cooler-nights', ad: 'reel-04' },
-  { label: 'IG Menopause', source: 'instagram', medium: '', campaign: 'menopause-relief', ad: 'carousel-02' },
-  { label: 'TikTok 3 AM', source: 'tiktok', medium: '', campaign: '3am-wakeup', ad: 'creator-03' },
-  { label: 'YouTube Review', source: 'youtube', medium: '', campaign: 'wearable-vs-patch', ad: 'review-01' },
-  {
-    label: 'Partner Referral ($0 CAC)',
-    source: 'referral',
-    medium: 'partner_share',
-    campaign: 'partner_invite',
-    ad: 'share_rem_3am',
-  },
-];
+type Tags = Record<(typeof fields)[number][0], string>;
+type AdPreset = { label: string; tags: Tags };
 
-export function LiveAdLinkCard({ origin }: { origin?: string }) {
-  const [source, setSource] = useState('google');
-  const [medium, setMedium] = useState('');
-  const [campaign, setCampaign] = useState('sleep-disruption-test');
-  const [adId, setAdId] = useState('search-hsat-01');
-  const [copied, setCopied] = useState(false);
-  const copyTimerRef = useRef<number | null>(null);
+const PRESETS = [
+  { label: 'Google Search', tags: { utm_source: 'google', utm_medium: '', utm_campaign: 'sleep-disruption-test', ad_id: 'search-hsat-01' } },
+  { label: 'IG Cooler Nights', tags: { utm_source: 'instagram', utm_medium: '', utm_campaign: 'cooler-nights', ad_id: 'reel-04' } },
+  { label: 'IG Menopause', tags: { utm_source: 'instagram', utm_medium: '', utm_campaign: 'menopause-relief', ad_id: 'carousel-02' } },
+  { label: 'TikTok 3 AM', tags: { utm_source: 'tiktok', utm_medium: '', utm_campaign: '3am-wakeup', ad_id: 'creator-03' } },
+  { label: 'YouTube Review', tags: { utm_source: 'youtube', utm_medium: '', utm_campaign: 'wearable-vs-patch', ad_id: 'review-01' } },
+  { label: 'Partner Referral', tags: { utm_source: 'referral', utm_medium: 'partner_share', utm_campaign: 'partner_invite', ad_id: 'share_rem_3am' } },
+] as const satisfies readonly AdPreset[];
 
-  const builtUrl = useMemo(() => {
-    const base = (
-      origin || (typeof window !== 'undefined' ? window.location.origin : 'https://orientsleep.com')
-    ).replace(/\/+$/, '');
-    const p = new URLSearchParams();
-    if (source.trim()) p.set('utm_source', source.trim());
-    if (medium.trim()) p.set('utm_medium', medium.trim());
-    if (campaign.trim()) p.set('utm_campaign', campaign.trim());
-    if (adId.trim()) p.set('ad_id', adId.trim());
-    const qs = p.toString();
-    return qs ? `${base}/?${qs}` : `${base}/`;
-  }, [origin, source, medium, campaign, adId]);
-
-  useEffect(() => {
-    setCopied(false);
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = null;
-    }
-  }, [builtUrl]);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-    };
-  }, []);
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(builtUrl);
-      setCopied(true);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = window.setTimeout(() => {
-        setCopied(false);
-        copyTimerRef.current = null;
-      }, 1800);
-    } catch {
-      // ignore clipboard restrictions
-    }
-  };
+export function LiveAdLinkCard() {
+  const [tags, setTags] = useState<Tags>(PRESETS[0].tags);
+  const url = new URL(PRODUCTION_ORIGIN);
+  for (const [name] of fields) {
+    const value = tags[name].trim();
+    if (value) url.searchParams.set(name, value);
+  }
 
   return (
-    <section className="ci-panel">
-      <div className="ci-panel-head">
+    <section className="ci-card ci-ad-builder">
+      <div className="ci-card-head">
         <div>
-          <h3 className="ci-panel-title">Ad Link Builder</h3>
-          <p className="ci-panel-sub">
-            Build a tagged link to test attribution from landing through the $25 checkout.
-          </p>
+          <h3 className="ci-card-title">Ad Link Builder</h3>
+          <p className="ci-card-sub">Production link · {PRODUCTION_ORIGIN}</p>
         </div>
         <div className="ci-preset-row">
-          {PRESETS.map((p) => {
-            const active =
-              source.trim() === p.source &&
-              medium.trim() === p.medium &&
-              campaign.trim() === p.campaign &&
-              adId.trim() === p.ad;
+          {PRESETS.map((preset) => {
+            const active = fields.every(([name]) => tags[name].trim() === preset.tags[name]);
             return (
               <button
-                key={`${p.source}:${p.ad}`}
+                key={preset.label}
                 type="button"
                 className="ci-btn-silver ci-btn-xs"
                 data-active={active}
                 aria-pressed={active}
-                onClick={() => {
-                  setSource(p.source);
-                  setMedium(p.medium);
-                  setCampaign(p.campaign);
-                  setAdId(p.ad);
-                }}
+                onClick={() => setTags(preset.tags)}
               >
-                {p.label}
+                {preset.label}
               </button>
             );
           })}
         </div>
       </div>
-      <div
-        className="ci-ad-inputs"
-        style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(165px, 100%), 1fr))' }}
-      >
-        <label className="ci-field">
-          <span className="mono">utm_source</span>
-          <input
-            className="ci-input"
-            value={source}
-            placeholder="google"
-            autoComplete="off"
-            autoCapitalize="none"
-            spellCheck={false}
-            onChange={(e) => setSource(e.target.value)}
-          />
-        </label>
-        <label className="ci-field">
-          <span className="mono">utm_medium</span>
-          <input
-            className="ci-input"
-            value={medium}
-            placeholder="partner_share"
-            autoComplete="off"
-            autoCapitalize="none"
-            spellCheck={false}
-            onChange={(e) => setMedium(e.target.value)}
-          />
-        </label>
-        <label className="ci-field">
-          <span className="mono">utm_campaign</span>
-          <input
-            className="ci-input"
-            value={campaign}
-            placeholder="sleep-disruption-test"
-            autoComplete="off"
-            autoCapitalize="none"
-            spellCheck={false}
-            onChange={(e) => setCampaign(e.target.value)}
-          />
-        </label>
-        <label className="ci-field">
-          <span className="mono">ad_id</span>
-          <input
-            className="ci-input"
-            value={adId}
-            placeholder="search-hsat-01"
-            autoComplete="off"
-            autoCapitalize="none"
-            spellCheck={false}
-            onChange={(e) => setAdId(e.target.value)}
-          />
-        </label>
+      <div className="ci-ad-inputs">
+        {fields.map(([name, placeholder]) => (
+          <label key={name} className="ci-field">
+            <span className="mono">{name}</span>
+            <input
+              className="ci-input"
+              name={name}
+              value={tags[name]}
+              placeholder={placeholder}
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              onChange={(e) => setTags({ ...tags, [name]: e.target.value })}
+            />
+          </label>
+        ))}
       </div>
-      <div className="ci-ad-output">
-        <code className="mono">{builtUrl}</code>
-        <div className="ci-ad-actions">
-          <button type="button" className="ci-btn-silver" onClick={() => void copy()}>
-            {copied ? 'Copied' : 'Copy Link'}
-          </button>
-          <a
-            href={builtUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="ci-btn-ink"
-          >
-            Open Link ↗
-          </a>
-        </div>
-      </div>
+      <AdLinkOutput key={url.href} href={url.href} />
     </section>
+  );
+}
+
+function AdLinkOutput({ href }: { href: string }) {
+  const [status, setStatus] = useState('');
+
+  useEffect(() => {
+    if (!status || status === 'Copying…') return;
+    const timer = window.setTimeout(() => setStatus(''), status === 'Copied' ? 1800 : 4000);
+    return () => window.clearTimeout(timer);
+  }, [status]);
+
+  async function copy() {
+    setStatus('Copying…');
+    try {
+      await navigator.clipboard.writeText(href);
+      setStatus('Copied');
+    } catch {
+      setStatus('Copy failed');
+    }
+  }
+
+  return (
+    <div className="ci-ad-output">
+      <code className="mono">{href}</code>
+      <div className="ci-ad-actions">
+        <button type="button" className="ci-btn-silver" onClick={copy} disabled={status === 'Copying…'}>
+          <span aria-live="polite">{status || 'Copy Link'}</span>
+        </button>
+        <a href={href} target="_blank" rel="noopener noreferrer" className="ci-btn-ink">
+          Open Link ↗
+        </a>
+      </div>
+    </div>
   );
 }
 
