@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="robots" content="noindex,nofollow">
+<title>Orient Sleep · Orion storefront demo</title>
+<link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script>
+</head>
+<body>
+<div class="ribbon"><span>Orient Sleep · Independent demo</span><button data-do="quiz">Take the free quiz for up to $6 off a sleep test</button><a href="/team.html" data-track="insights">Team insights</a></div>
+<header>
+<a class="logo" href="/" aria-label="Orion demo home"><img alt="Orion" src="/media/wordmark.svg"></a>
+<nav><a href="#system">Sleep System</a><a href="#test">Sleep Test</a><button class="dark" data-do="quiz">Take the quiz</button><button data-do="menu" class="menu" aria-label="Open navigation" aria-expanded="false"><span></span><span></span></button></nav>
+<div id="links" hidden><a href="#system">How the system works</a><a href="#test">At-home test</a><a href="#faq">Questions</a><a href="/team.html" data-track="insights">Team insights</a><button data-do="privacy">Privacy &amp; demo details</button></div>
+</header>
+<main>
+<section class="hero">
+<div class="intro">
+<h1>The Orion<br>Sleep System</h1>
+<p>Orion cools or heats each side of your bed, 50°F to 113°F. Fits over the mattress you already own.</p>
+<div class="cta"><button class="dark" data-do="shop">Shop Now</button><a href="#system">See how it works</a></div>
+<div class="trust"><span>Free shipping</span><span>30-night trial</span><span>2-year warranty</span></div>
+</div>
+<div class="scene"><img fetchpriority="high" src="/media/hero.webp" alt="Orion Sleep System bedding from the original storefront">
+<aside class="invitation" id="invitation"><button class="x" aria-label="Dismiss sleep quiz" data-do="dismiss">×</button>
+<div class="kicker">FREE SLEEP QUIZ &nbsp; / &nbsp; 1 MIN</div>
+<h2>What’s interrupting your sleep?</h2>
+<p>Get a personal sleep profile and save $2–$6 on an at-home test.</p>
+<button class="dark" data-do="quiz">Find my sleep profile</button>
+</aside></div>
+</section>
+<section id="system" class="split">
+<img src="/media/system.webp" loading="lazy" alt="Orion Sleep System">
+<div><div class="kicker">THE SLEEP SYSTEM</div><h2>Two sides. Two temperatures.</h2>
+<p>A cover sits over your mattress. A bedside tower circulates water through each side, so you and your partner can set different temperatures and schedules.</p>
+<a class="dark" href="#test">Explore the sleep test</a></div>
+</section>
+<section class="split reverse" id="test"><img src="/media/test.jpg" loading="lazy" alt="Orion at-home sleep test kit">
+<div><div class="kicker">AT-HOME SLEEP REPORT &nbsp; / &nbsp; $25</div><h2>Start with one night.</h2><p>Wear a temperature patch overnight, review your report, then talk it through with a sleep advisor. Try the six-question quiz to see what you could learn.</p>
+<button class="dark" data-do="quiz">Take the free quiz</button></div></section>
+<section id="faq"><h2>Before you start</h2>
+<details><summary>Is the quiz free?</summary><p>Yes. See your result without an account or email. You only need an email to request a one-use test discount.</p></details>
+<details><summary>How is my discount chosen?</summary><p>We’re comparing two approaches. Some participants get a random amount. Others get a discount based on purchase timing and shopping concerns. Your sleep symptoms never set your price.</p></details>
+<details><summary>Can I order a real test here?</summary><p>No. This independent prototype uses a simulated checkout. It takes no payment, ships nothing and provides no medical diagnosis.</p></details>
+<details><summary>Who sees my answers?</summary><p>With your consent, the demo team can review your answers, activity and test order for up to 30 days. Please use fictional sleep answers and only an email you control.</p></details>
+</section>
+</main>
+<footer><span>Orient Sleep · Independent prototype for Orion</span><button data-do="privacy">Demo privacy</button><a href="/team.html" data-track="insights">Team insights</a></footer>
+<dialog id="panel" aria-labelledby="title"><div class="sheet"><div class="toolbar"><button data-do="back" id="back" hidden>Back</button><span>Orient Sleep &nbsp; / &nbsp; Demo</span><button data-do="close" class="x" aria-label="Close">×</button></div><div id="stage"></div><div id="msg" role="alert"></div></div></dialog>
+<noscript>Enable JavaScript to try the sleep quiz.</noscript>
+</body></html>

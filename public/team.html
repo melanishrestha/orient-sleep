@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Team insights · Orient Sleep</title>
+  <link rel="stylesheet" href="/team.css">
+  <script type="module" src="/team.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="/" aria-label="Orient Sleep home">Orient <span>Sleep</span></a>
+      <a href="/?quiz=1">Take the quiz</a>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="row top">
+      <div>
+        <h1>Team insights</h1>
+        <p id="range"></p>
+      </div>
+      <div class="toggle" role="group" aria-label="Data source">
+        <button data-mode="sample" aria-pressed="true">Simulated</button>
+        <button data-mode="trial" aria-pressed="false">Test visits</button>
+      </div>
+    </div>
+    <div id="notice" role="status"></div>
+    <div id="summary"></div>
+    <nav aria-label="Reports" id="reports"></nav>
+    <section id="panel"></section>
+    <noscript>Enable JavaScript to view the reports.</noscript>
+  </main>
+</body>
+</html>

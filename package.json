@@ -1,0 +1,1 @@
+{"name":"orion-funnel","private":true,"type":"module","engines":{"node":">=24"},"scripts":{"test":"node --test tests/*.test.mjs","test:bulk":"ORION_BULK=1 node --test tests/*.test.mjs","dev":"node tools/local.mjs","build":"node tools/build.mjs"}}
