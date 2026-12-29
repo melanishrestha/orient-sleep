@@ -1,0 +1,9 @@
+[package]
+name = "orion-stats"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+orion-core = { path = "../orion-core" }
+rand.workspace = true
+serde.workspace = true
