@@ -26,8 +26,10 @@
   transition: border-color 0.15s ease;
 }
 
-.os-apply-btn:hover:not([aria-disabled='true']) {
-  border-color: var(--ink-primary);
+@media (hover: hover) {
+  .os-apply-btn:hover:not([aria-disabled='true']) {
+    border-color: var(--ink-primary);
+  }
 }
 
 .os-apply-btn.is-applied {

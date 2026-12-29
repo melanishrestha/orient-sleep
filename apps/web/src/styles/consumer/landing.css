@@ -69,8 +69,10 @@
   transition: color 150ms ease;
 }
 
-.cos-nav a:hover {
-  color: var(--color-ink);
+@media (hover: hover) {
+  .cos-nav a:hover {
+    color: var(--color-ink);
+  }
 }
 
 .cos-header-actions {
@@ -105,8 +107,10 @@
   box-shadow: var(--shadow-btn-light);
 }
 
-.cos-btn-silver:hover {
-  filter: brightness(0.97);
+@media (hover: hover) {
+  .cos-btn-silver:hover {
+    filter: brightness(0.97);
+  }
 }
 
 .cos-btn-ink-nav {
@@ -115,8 +119,10 @@
   color: #ffffff;
 }
 
-.cos-btn-ink-nav:hover:not(:disabled) {
-  opacity: 0.85;
+@media (hover: hover) {
+  .cos-btn-ink-nav:hover:not(:disabled) {
+    opacity: 0.85;
+  }
 }
 
 .cos-btn-ink-nav:disabled {
@@ -212,8 +218,10 @@
   box-shadow: var(--shadow-btn-dark);
 }
 
-.cos-btn-dark:hover:not(:disabled) {
-  filter: brightness(1.25);
+@media (hover: hover) {
+  .cos-btn-dark:hover:not(:disabled) {
+    filter: brightness(1.25);
+  }
 }
 
 .cos-btn-dark:disabled {
@@ -227,8 +235,10 @@
   box-shadow: var(--shadow-btn-light);
 }
 
-.cos-btn-silver-lg:hover {
-  filter: brightness(0.97);
+@media (hover: hover) {
+  .cos-btn-silver-lg:hover {
+    filter: brightness(0.97);
+  }
 }
 
 /* Pinned, so it shows whichever quiz button was pressed */
@@ -246,6 +256,7 @@
   border-radius: var(--radius-lg);
   background: var(--glass-pop);
   box-shadow: var(--glass-shadow-pop);
+  -webkit-backdrop-filter: blur(24px) saturate(1.6);
   backdrop-filter: var(--glass-blur);
   font-size: 14px;
   color: var(--delta-bad);
@@ -525,8 +536,10 @@
   transition: color 140ms ease;
 }
 
-.cos-footer-links a:hover {
-  color: var(--color-ink);
+@media (hover: hover) {
+  .cos-footer-links a:hover {
+    color: var(--color-ink);
+  }
 }
 
 @media (max-width: 960px) {

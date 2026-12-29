@@ -60,6 +60,7 @@
   font-weight: 600;
   letter-spacing: 0.08em;
   color: var(--ink-primary);
+  -webkit-user-select: all;
   user-select: all;
 }
 
@@ -77,6 +78,7 @@
 .os-share-link {
   min-width: 0;
   overflow-wrap: anywhere;
+  -webkit-user-select: all;
   user-select: all;
 }
 

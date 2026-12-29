@@ -88,10 +88,12 @@
   transition: background 0.15s ease, color 0.15s ease;
 }
 
-.os-team-link:hover,
-.os-btn-ghost:hover {
-  background: var(--color-chrome);
-  color: var(--ink-primary);
+@media (hover: hover) {
+  .os-team-link:hover,
+  .os-btn-ghost:hover {
+    background: var(--color-chrome);
+    color: var(--ink-primary);
+  }
 }
 
 /* ── Typography ────────────────────────────────────────────────────────────── */
@@ -164,8 +166,10 @@
   transition: filter 0.15s ease, opacity 0.15s ease;
 }
 
-.os-btn-primary:hover:not(:disabled) {
-  filter: brightness(1.25);
+@media (hover: hover) {
+  .os-btn-primary:hover:not(:disabled) {
+    filter: brightness(1.25);
+  }
 }
 
 .os-btn-primary:disabled {
@@ -183,8 +187,10 @@
   transition: filter 0.15s ease;
 }
 
-.os-btn-secondary:hover:not(:disabled) {
-  filter: brightness(0.97);
+@media (hover: hover) {
+  .os-btn-secondary:hover:not(:disabled) {
+    filter: brightness(0.97);
+  }
 }
 
 .os-btn-ghost {
@@ -360,7 +366,7 @@
 
 /* ── Responsive Mobile Rules ───────────────────────────────────────────────── */
 
-@media (max-width: 720px) {
+@media (max-width: 720px), (pointer: coarse) {
   .os-page input {
     font-size: 16px;
   }
@@ -402,22 +408,20 @@
 
 .cos-page :is(a, button, summary):focus-visible,
 :is(.os-page, .os-quiz-page, .os-transition-screen) :focus-visible,
-.os-checkbox-row:has(:focus-visible) {
+:is(.os-checkbox-row:has(:focus-visible)) {
   outline: 2px solid var(--color-ink);
   outline-offset: 2px;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  #root > :is(.cos-page, .os-page, .os-quiz-page, .os-transition-screen) {
-    *,
-    ::before,
-    ::after {
-      animation: none;
-      transition: none;
-    }
+  #root > :is(.cos-page, .os-page, .os-quiz-page, .os-transition-screen) *,
+  #root > :is(.cos-page, .os-page, .os-quiz-page, .os-transition-screen) ::before,
+  #root > :is(.cos-page, .os-page, .os-quiz-page, .os-transition-screen) ::after {
+    animation: none;
+    transition: none;
+  }
 
-    .os-curve-path-animated {
-      stroke-dashoffset: 0;
-    }
+  #root > :is(.cos-page, .os-page, .os-quiz-page, .os-transition-screen) .os-curve-path-animated {
+    stroke-dashoffset: 0;
   }
 }
