@@ -208,6 +208,14 @@ function readOptionalString(body: Record<string, unknown>, key: string): string 
   return val;
 }
 
+/** One rule for every team route: a missing scope means Simulated, and anything unrecognised is refused. */
+function readTeamScope(raw: string | null | undefined): "real" | "synthetic" {
+  const scope = (raw ?? "").trim().toLowerCase();
+  if (scope === "real") return "real";
+  if (scope === "" || scope === "synthetic") return "synthetic";
+  throw new HttpError(400, "Scope must be 'real' or 'synthetic'.", "bad_request");
+}
+
 function readRequiredString(body: Record<string, unknown>, key: string): string {
   const val = body[key];
   if (typeof val !== "string" || !val.trim()) {
@@ -1072,7 +1080,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
 
   if (path === "/api/team/report" && method === "GET") {
     await verifyTeamAccess(request, env, clientIp);
-    const scope = url.searchParams.get("scope") === "real" ? "real" : "synthetic";
+    const scope = readTeamScope(url.searchParams.get("scope"));
     if (scope === "real") return jsonResponse(await buildRealReport(env.DB));
     return jsonResponse(getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB)));
   }
@@ -1080,7 +1088,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   if (path === "/api/team/visitors" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
     const body = await readJsonObject(request);
-    const scope = readOptionalString(body, "scope") === "real" ? "real" : "synthetic";
+    const scope = readTeamScope(readOptionalString(body, "scope"));
     const q = readOptionalString(body, "q");
     if (scope === "real") return jsonResponse(await searchRealVisitors(env.DB, q));
     const extraBatches = await getSyntheticExtraBatches(env.DB);
@@ -1092,7 +1100,8 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     await verifyTeamAccess(request, env, clientIp);
     const body = await readJsonObject(request);
     const email = readRequiredString(body, "email");
-    const scope = readOptionalString(body, "scope") === "synthetic" ? "synthetic" : "real";
+    // The one team route that needs a scope: a person lookup must never guess which data to search.
+    const scope = readTeamScope(readRequiredString(body, "scope"));
     if (scope === "synthetic") {
       const extraBatches = await getSyntheticExtraBatches(env.DB);
       const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
@@ -1103,19 +1112,20 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
 
   if (path === "/api/team/simulate-step" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
+    await readJsonObject(request);
     return jsonResponse(getCachedSyntheticReport(await incrementSyntheticExtraBatches(env.DB)));
   }
 
   if (path === "/api/team/refit" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
+    await readJsonObject(request);
     return jsonResponse(await refitAndPersistRealPolicy(env.DB, true));
   }
 
   if (path === "/api/team/ai-memo" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
     const body = await readJsonObject(request);
-    const rawScope = readOptionalString(body, "scope").trim().toLowerCase();
-    const scope: "real" | "synthetic" = rawScope === "real" ? "real" : "synthetic";
+    const scope = readTeamScope(readOptionalString(body, "scope"));
     const report: Record<string, unknown> =
       scope === "real"
         ? await buildRealReport(env.DB)
@@ -1128,7 +1138,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   if (path === "/api/team/verdict" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
     const body = await readJsonObject(request);
-    const scope = readOptionalString(body, "scope").trim().toLowerCase() === "real" ? "real" : "synthetic";
+    const scope = readTeamScope(readOptionalString(body, "scope"));
     const report =
       scope === "real"
         ? await buildRealReport(env.DB)
@@ -1139,13 +1149,14 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   if (path === "/api/team/trigger-reminder" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
     const body = await readJsonObject(request);
-    const email = readOptionalString(body, "email").trim();
-    return jsonResponse(await sendDueReminders(env.DB, env, publicOrigin, email || null));
+    // One named person per request. Only the scheduled job reminds everyone who is due.
+    const email = readRequiredString(body, "email").trim();
+    return jsonResponse(await sendDueReminders(env.DB, env, publicOrigin, email));
   }
 
   if (path === "/api/team/export" && method === "GET") {
     await verifyTeamAccess(request, env, clientIp);
-    const scope = url.searchParams.get("scope") === "real" ? "real" : "synthetic";
+    const scope = readTeamScope(url.searchParams.get("scope"));
     const dataset = url.searchParams.get("dataset") === "visitors" ? "visitors" : "intent";
     const format = url.searchParams.get("format") === "json" ? "json" : "csv";
 

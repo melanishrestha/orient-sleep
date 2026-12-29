@@ -496,6 +496,33 @@ try {
   assert.equal(await optIn(), 0, "a later opt-in never overrides an earlier answer");
   pass("declining reminders on a retake stops them, and a retake cannot switch them back on");
 
+  // Team controls refuse what they cannot read instead of acting on a guess.
+  const jobs = async () => (await one("SELECT COUNT(*) AS n FROM v2_email_jobs WHERE job_type = 'reminder_48h'")).n;
+  await db.prepare("UPDATE v2_offers SET issued_at = issued_at - ?").bind(3 * DAY).run();
+  const jobsBefore = await jobs();
+  for (const body of [{}, { email: "" }, { email: "   " }, { email: null }]) {
+    await team("POST", "/api/team/trigger-reminder", body, { status: 400 });
+  }
+  assert.equal(await jobs(), jobsBefore, "a reminder with no named person reaches nobody");
+  pass("a reminder request with a blank address is refused instead of reaching everyone who is due");
+
+  const simulated = async () => (await team("GET", "/api/team/report?scope=synthetic")).kpis.total_visits;
+  const policies = async () => (await one("SELECT COUNT(*) AS n FROM v2_policy_snapshots")).n;
+  const [visitsBefore, policiesBefore] = [await simulated(), await policies()];
+  await team("POST", "/api/team/simulate-step", "{", { status: 400 });
+  await team("POST", "/api/team/refit", "{", { status: 400 });
+  assert.deepEqual([await simulated(), await policies()], [visitsBefore, policiesBefore]);
+  pass("an unreadable request body changes neither the simulation nor live pricing");
+
+  await team("GET", "/api/team/report?scope=invalid", undefined, { status: 400 });
+  await team("GET", "/api/team/export?scope=invalid&dataset=intent&format=csv", undefined, { status: 400 });
+  for (const path of ["/api/team/visitors", "/api/team/ai-memo", "/api/team/verdict"]) {
+    await team("POST", path, { scope: "invalid" }, { status: 400 });
+  }
+  await team("POST", "/api/team/visitor", { email: "moving@example.invalid", scope: "invalid" }, { status: 400 });
+  await team("POST", "/api/team/visitor", { email: "moving@example.invalid" }, { status: 400 });
+  pass("an unknown scope is refused on every team route, and a person lookup must name one");
+
   console.log(`ALL ${passed} FUNNEL RULE CHECKS PASSED`);
 } finally {
   await mf.dispose();
