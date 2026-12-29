@@ -18,11 +18,7 @@ export function PolicyEvolutionChart({ points }: PolicyEvolutionChartProps) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   if (points.length === 0) {
-    return (
-      <div className="ci-empty-chart">
-        No policy snapshots yet. Snapshots record automatically once 7-day outcomes mature.
-      </div>
-    );
+    return <div className="ci-empty-chart">No snapshots yet.</div>;
   }
 
   const W = 720;
@@ -83,23 +79,23 @@ export function PolicyEvolutionChart({ points }: PolicyEvolutionChartProps) {
         <div className="ci-legend-group" style={{ gap: '6px 12px' }}>
           <span style={{ display: 'inline-flex', alignItems: 'center', whiteSpace: 'nowrap' }}>
             <i className="ci-swatch" style={{ background: '#c7ddf5', flexShrink: 0 }} aria-hidden="true" />
-            $3 off
+            $3
           </span>
           <span style={{ display: 'inline-flex', alignItems: 'center', whiteSpace: 'nowrap' }}>
             <i className="ci-swatch" style={{ background: '#c9e9e5', flexShrink: 0 }} aria-hidden="true" />
-            $6 off
+            $6
           </span>
           <span style={{ display: 'inline-flex', alignItems: 'center', whiteSpace: 'nowrap' }}>
             <i className="ci-swatch" style={{ background: '#f5d6d0', flexShrink: 0 }} aria-hidden="true" />
-            $10 off
+            $10
           </span>
           <span style={{ display: 'inline-flex', alignItems: 'center', whiteSpace: 'nowrap' }}>
             <i className="ci-line-swatch solid" style={{ flexShrink: 0 }} aria-hidden="true" />
-            Bandit net / offer
+            Bandit net
           </span>
           <span style={{ display: 'inline-flex', alignItems: 'center', whiteSpace: 'nowrap' }}>
             <i className="ci-line-swatch dashed" style={{ flexShrink: 0 }} aria-hidden="true" />
-            Random holdout
+            Random net
           </span>
         </div>
       </div>
@@ -114,7 +110,7 @@ export function PolicyEvolutionChart({ points }: PolicyEvolutionChartProps) {
             alignItems: 'center',
             justifyContent: 'space-between',
             gap: '4px 12px',
-            padding: '6px 10px',
+            padding: '5px 10px',
             borderRadius: 7,
             background: '#f7f7f9',
             border: '1px solid rgba(15, 23, 42, 0.055)',
@@ -131,10 +127,10 @@ export function PolicyEvolutionChart({ points }: PolicyEvolutionChartProps) {
           </span>
           <span style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '2px 10px' }}>
             <span style={{ whiteSpace: 'nowrap', color: 'var(--color-ink)', fontWeight: 600 }}>
-              Bandit {fmtUsd(active.bCents)}
+              Bandit net {fmtUsd(active.bCents)}
             </span>
             <span style={{ whiteSpace: 'nowrap' }}>
-              Random {fmtUsd(active.rCents)}
+              Random net {fmtUsd(active.rCents)}
             </span>
           </span>
         </div>

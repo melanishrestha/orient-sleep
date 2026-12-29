@@ -4,6 +4,7 @@ use crate::bandit::{
 };
 use crate::hot_leads::{score_hot_leads, train_hot_lead_model};
 use crate::{erfc_approx, srm_chi_square, wilson_95, SrmCheck};
+use causal_engine::{rank_probes_by_info_gain, ProbeCandidate, ProbeOptionDist};
 use orion_core::{
     all_branch_keys, branch_key_for_q1, q2_for_branch, question_for_step, BANDIT_EXPLORE_FLOOR,
     DISCOUNT_TIERS_CENTS, ESTIMATED_COGS_CENTS, RANDOM_HOLDOUT_PROB, TEST_PRICE_CENTS,
@@ -280,9 +281,26 @@ pub struct PolicyPoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnboardingSummary {
+    pub median_quiz_seconds: f64,
+    pub biggest_drop_step: String,
+    pub biggest_drop_rate: f64,
+    pub slowest_step: String,
+    pub slowest_step_seconds: f64,
+    pub highest_signal_question: String,
+    pub highest_signal_bits: f64,
+    pub lowest_signal_question: String,
+    pub lowest_signal_bits: f64,
+    pub partner_shares_count: usize,
+    pub heatmap_interactions_count: usize,
+    pub plain_english_headline: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunnelDropoff {
     pub stages: Vec<StageCount>,
     pub steps: Vec<StepDropoffRow>,
+    pub onboarding_summary: OnboardingSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +326,8 @@ pub struct StepDropoffRow {
     pub completion_rate: f64,
     pub dropoff_rate: f64,
     pub median_latency_ms: i64,
+    pub info_gain_bits: f64,
+    pub friction_label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,8 +445,21 @@ pub fn compute_team_report(
     // 3. De-confounded Intent Leaderboard across all 7 questions & all 4 Q2 adaptive branches
     let intent_leaderboard = compute_intent_leaderboard(offers, &is_mature, &converted_7d);
 
-    // 4. Branch-aware Funnel Drop-off
-    let funnel_dropoff = compute_funnel_dropoff(now_ms, visits, exposures, offers, orders, events);
+    // 4. Branch-aware Funnel Drop-off, Shannon question info-gain audit, and Onboarding Summary
+    let mature_random_offers: Vec<(&RecordOffer, bool)> = offers
+        .iter()
+        .filter(|o| o.arm == "random_holdout" && is_mature(o))
+        .map(|o| (o, converted_7d(o).is_some()))
+        .collect();
+    let funnel_dropoff = compute_funnel_dropoff(
+        now_ms,
+        visits,
+        exposures,
+        offers,
+        orders,
+        events,
+        &mature_random_offers,
+    );
 
     // 5. Train calibrated hot-lead propensity model from mature randomized cohort
     let hot_lead_model = train_hot_lead_model(now_ms, visits, offers, orders);
@@ -1589,6 +1622,29 @@ fn count_completed_attempts(exposures: &[RecordExposure]) -> usize {
     completed.len()
 }
 
+struct AttemptTiming {
+    min_shown: i64,
+    max_answered: i64,
+    sum_latency_ms: i64,
+    completed: bool,
+}
+
+fn step_display_label(step: &StepDropoffRow) -> String {
+    match step.question_key.as_str() {
+        "q1_disruption" => "Q1 · Sleep Pattern".to_string(),
+        "q2_heat_trap" => "Q2 · Waking Hot".to_string(),
+        "q2_wake_3am" => "Q2 · Night Wake-Ups".to_string(),
+        "q2_sleep_onset" => "Q2 · Slow Onset".to_string(),
+        "q2_morning_fog" => "Q2 · Morning Fatigue".to_string(),
+        "q3_partner" => "Q3 · Partner Bed".to_string(),
+        "q4_frequency" => "Q4 · Frequency".to_string(),
+        "q5_tried" => "Q5 · Prior Solutions".to_string(),
+        "q6_barrier" => "Q6 · $25 Barrier".to_string(),
+        "q7_readiness" => "Q7 · Timeline".to_string(),
+        _ => format!("Q{} · {}", step.step_index + 1, step.question_key),
+    }
+}
+
 fn compute_funnel_dropoff(
     now_ms: i64,
     visits: &[RecordVisit],
@@ -1596,6 +1652,7 @@ fn compute_funnel_dropoff(
     offers: &[RecordOffer],
     orders: &[RecordOrder],
     events: &[RecordEvent],
+    mature_random_offers: &[(&RecordOffer, bool)],
 ) -> FunnelDropoff {
     // Stage counts
     let total_visits = visits.len();
@@ -1700,6 +1757,64 @@ fn compute_funnel_dropoff(
         }
     }
 
+    // Shannon information gain (bits) per (step_index, branch_key) on mature randomized holdout
+    let mut probe_candidates: Vec<ProbeCandidate> = Vec::with_capacity(descriptors.len());
+    let mut step_holdout_counts: Vec<usize> = Vec::with_capacity(descriptors.len());
+    for q in &descriptors {
+        let mut opt_counts = vec![(0_usize, 0_usize); q.options.len()];
+        let mut total_holdout = 0_usize;
+        for &(o, conv) in mature_random_offers {
+            if q.step_index == 1 {
+                let Some(&q1_ans) = o.answers.get(&0) else {
+                    continue;
+                };
+                if branch_key_for_q1(q1_ans) != q.branch_key {
+                    continue;
+                }
+            }
+            let Some(&ans) = o.answers.get(&q.step_index) else {
+                continue;
+            };
+            let opt_pos = if q.options.get(ans).is_some_and(|opt| opt.index == ans) {
+                Some(ans)
+            } else {
+                q.options.iter().position(|opt| opt.index == ans)
+            };
+            if let Some(pos) = opt_pos {
+                opt_counts[pos].1 += 1;
+                if conv {
+                    opt_counts[pos].0 += 1;
+                }
+                total_holdout += 1;
+            }
+        }
+        let options: Vec<ProbeOptionDist> = opt_counts
+            .into_iter()
+            .filter(|&(_, n)| n > 0)
+            .map(|(k, n)| ProbeOptionDist {
+                option_prob: n as f64,
+                positive_rate: k as f64 / n as f64,
+            })
+            .collect();
+        step_holdout_counts.push(total_holdout);
+        probe_candidates.push(ProbeCandidate {
+            key: format!("{}:{}", q.step_index, q.branch_key),
+            options,
+        });
+    }
+    let probe_rankings = rank_probes_by_info_gain(&probe_candidates);
+    let info_gain_by_key: HashMap<&str, f64> = probe_rankings
+        .iter()
+        .map(|r| {
+            let bits = if r.info_gain_bits.is_finite() {
+                r.info_gain_bits.max(0.0)
+            } else {
+                0.0
+            };
+            (r.key.as_str(), bits)
+        })
+        .collect();
+
     // Group exposures by (step_index, branch_key)
     let mut grouped: HashMap<(usize, &str), Vec<&RecordExposure>> = HashMap::new();
     for e in exposures {
@@ -1754,6 +1869,8 @@ fn compute_funnel_dropoff(
             0.0
         };
         let median_latency_ms = median_i64(&mut latencies);
+        let probe_key = format!("{}:{}", q.step_index, q.branch_key);
+        let info_gain_bits = *info_gain_by_key.get(probe_key.as_str()).unwrap_or(&0.0);
 
         steps.push(StepDropoffRow {
             step_index: q.step_index,
@@ -1768,10 +1885,219 @@ fn compute_funnel_dropoff(
             completion_rate,
             dropoff_rate,
             median_latency_ms,
+            info_gain_bits,
+            friction_label: String::new(),
         });
     }
 
-    FunnelDropoff { stages, steps }
+    let mut biggest_drop_idx: Option<usize> = None;
+    let mut slowest_idx: Option<usize> = None;
+    let mut highest_signal_idx: Option<usize> = None;
+    let mut lowest_signal_idx: Option<usize> = None;
+
+    for (idx, step) in steps.iter().enumerate() {
+        if step.dropped > 0 {
+            let better = match biggest_drop_idx {
+                None => true,
+                Some(best) => {
+                    let b = &steps[best];
+                    step.dropoff_rate
+                        .total_cmp(&b.dropoff_rate)
+                        .then_with(|| step.dropped.cmp(&b.dropped))
+                        .is_gt()
+                }
+            };
+            if better {
+                biggest_drop_idx = Some(idx);
+            }
+        }
+        if step.median_latency_ms > 0 {
+            let better = match slowest_idx {
+                None => true,
+                Some(best) => {
+                    let b = &steps[best];
+                    step.median_latency_ms
+                        .cmp(&b.median_latency_ms)
+                        .then_with(|| step.answered.cmp(&b.answered))
+                        .is_gt()
+                }
+            };
+            if better {
+                slowest_idx = Some(idx);
+            }
+        }
+        if step_holdout_counts.get(idx).copied().unwrap_or(0) > 0 {
+            if step.info_gain_bits > 0.0 {
+                let higher = match highest_signal_idx {
+                    None => true,
+                    Some(best) => {
+                        let b = &steps[best];
+                        step.info_gain_bits
+                            .total_cmp(&b.info_gain_bits)
+                            .then_with(|| b.question_key.cmp(&step.question_key))
+                            .is_gt()
+                    }
+                };
+                if higher {
+                    highest_signal_idx = Some(idx);
+                }
+            }
+            let lower = match lowest_signal_idx {
+                None => true,
+                Some(best) => {
+                    let b = &steps[best];
+                    step.info_gain_bits
+                        .total_cmp(&b.info_gain_bits)
+                        .then_with(|| step.question_key.cmp(&b.question_key))
+                        .is_lt()
+                }
+            };
+            if lower {
+                lowest_signal_idx = Some(idx);
+            }
+        }
+    }
+    if highest_signal_idx.is_none() {
+        lowest_signal_idx = None;
+    }
+
+    let has_mature_holdout = !mature_random_offers.is_empty();
+    for (idx, step) in steps.iter_mut().enumerate() {
+        step.friction_label = if biggest_drop_idx == Some(idx) {
+            "Top drop-off"
+        } else if step.median_latency_ms >= 6_500 {
+            "Slow hesitation"
+        } else if step.info_gain_bits >= 0.015 {
+            "High signal"
+        } else if has_mature_holdout && step.info_gain_bits < 0.002 && step.answered >= 40 {
+            "Low signal"
+        } else {
+            "Healthy"
+        }
+        .to_string();
+    }
+
+    // Per-attempt quiz duration (ms) for median_quiz_seconds
+    let mut attempt_timings: HashMap<&str, AttemptTiming> = HashMap::new();
+    for e in exposures {
+        let Some(ans_ts) = e.answered_at else {
+            continue;
+        };
+        let lat = e
+            .latency_ms
+            .unwrap_or_else(|| ans_ts.saturating_sub(e.shown_at).max(0))
+            .max(0);
+        let is_final = e.step_index == TOTAL_QUIZ_STEPS - 1;
+        attempt_timings
+            .entry(e.attempt_id.as_str())
+            .and_modify(|t| {
+                t.min_shown = t.min_shown.min(e.shown_at);
+                t.max_answered = t.max_answered.max(ans_ts);
+                t.sum_latency_ms = t.sum_latency_ms.saturating_add(lat);
+                if is_final {
+                    t.completed = true;
+                }
+            })
+            .or_insert(AttemptTiming {
+                min_shown: e.shown_at,
+                max_answered: ans_ts,
+                sum_latency_ms: lat,
+                completed: is_final,
+            });
+    }
+    let attempt_duration_ms = |t: &AttemptTiming| -> i64 {
+        let wall_ms = t.max_answered.saturating_sub(t.min_shown).max(0);
+        if wall_ms > 0 && wall_ms <= DROP_IDLE_MS {
+            wall_ms
+        } else {
+            t.sum_latency_ms.min(DROP_IDLE_MS)
+        }
+    };
+    let mut completed_durations_ms: Vec<i64> = attempt_timings
+        .values()
+        .filter(|t| t.completed)
+        .map(attempt_duration_ms)
+        .collect();
+    let median_quiz_ms = if !completed_durations_ms.is_empty() {
+        median_i64(&mut completed_durations_ms)
+    } else {
+        let mut any_ms: Vec<i64> = attempt_timings.values().map(attempt_duration_ms).collect();
+        median_i64(&mut any_ms)
+    };
+    let median_quiz_seconds = (median_quiz_ms as f64 / 100.0).round() / 10.0;
+
+    let (biggest_drop_step, biggest_drop_rate) = match biggest_drop_idx {
+        Some(idx) => (step_display_label(&steps[idx]), steps[idx].dropoff_rate),
+        None => ("None yet".to_string(), 0.0),
+    };
+    let (slowest_step, slowest_step_seconds) = match slowest_idx {
+        Some(idx) => (
+            step_display_label(&steps[idx]),
+            (steps[idx].median_latency_ms as f64 / 100.0).round() / 10.0,
+        ),
+        None => ("None yet".to_string(), 0.0),
+    };
+    let (highest_signal_question, highest_signal_bits) = match highest_signal_idx {
+        Some(idx) => (step_display_label(&steps[idx]), steps[idx].info_gain_bits),
+        None => ("Pending 7d maturity".to_string(), 0.0),
+    };
+    let (lowest_signal_question, lowest_signal_bits) = match lowest_signal_idx {
+        Some(idx) => (step_display_label(&steps[idx]), steps[idx].info_gain_bits),
+        None => ("Pending 7d maturity".to_string(), 0.0),
+    };
+    let partner_shares_count = events
+        .iter()
+        .filter(|ev| ev.event_type == "partner_link_shared")
+        .count();
+    let heatmap_interactions_count = events
+        .iter()
+        .filter(|ev| ev.event_type == "result_heatmap_tapped")
+        .count();
+    let drop_pct = biggest_drop_rate * 100.0;
+    let plain_english_headline = if biggest_drop_idx.is_some() && highest_signal_idx.is_some() {
+        if biggest_drop_idx == slowest_idx {
+            format!(
+                "Quiz takes {median_quiz_seconds:.0}s median; {biggest_drop_step} leads drop-off ({drop_pct:.1}%) and hesitation ({slowest_step_seconds:.1}s), while {highest_signal_question} predicts buyers best ({highest_signal_bits:.3} bits)."
+            )
+        } else {
+            format!(
+                "Quiz takes {median_quiz_seconds:.0}s median; {biggest_drop_step} leads drop-off ({drop_pct:.1}%), {slowest_step} takes longest ({slowest_step_seconds:.1}s), and {highest_signal_question} predicts buyers best ({highest_signal_bits:.3} bits)."
+            )
+        }
+    } else if biggest_drop_idx.is_some() {
+        format!(
+            "Quiz takes {median_quiz_seconds:.0}s median across {quiz_started} attempts; {biggest_drop_step} leads drop-off ({drop_pct:.1}%) while 7-day buyer signal matures."
+        )
+    } else if slowest_idx.is_some() {
+        format!(
+            "Quiz takes {median_quiz_seconds:.0}s median across {quiz_started} attempts with zero idle drop-offs; slowest step is {slowest_step} ({slowest_step_seconds:.1}s)."
+        )
+    } else if quiz_started > 0 {
+        format!("{quiz_started} attempts started; timing, drop-off, and signal populate soon.")
+    } else {
+        "No quiz attempts yet; timing, drop-off, and signal populate after Q1.".to_string()
+    };
+
+    let onboarding_summary = OnboardingSummary {
+        median_quiz_seconds,
+        biggest_drop_step,
+        biggest_drop_rate,
+        slowest_step,
+        slowest_step_seconds,
+        highest_signal_question,
+        highest_signal_bits,
+        lowest_signal_question,
+        lowest_signal_bits,
+        partner_shares_count,
+        heatmap_interactions_count,
+        plain_english_headline,
+    };
+
+    FunnelDropoff {
+        stages,
+        steps,
+        onboarding_summary,
+    }
 }
 
 fn median_i64(values: &mut [i64]) -> i64 {

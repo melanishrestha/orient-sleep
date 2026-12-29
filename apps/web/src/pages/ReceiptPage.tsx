@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { trackOnboardingEvent } from '../api/track';
+import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
 
 interface StoredReceipt {
@@ -399,6 +401,7 @@ export function ReceiptPage() {
 
   async function handleSharePartnerLink(): Promise<void> {
     if (!activeReceipt) return;
+    trackOnboardingEvent('partner_link_shared', { surface: 'receipt' });
     const shortOrder = formatShortOrder(activeReceipt.order_id);
     const shareUrl = `${window.location.origin}/?utm_source=referral&utm_medium=buyer_share&utm_campaign=post_order&ad_id=buyer_${shortOrder}`;
     try {
@@ -436,10 +439,7 @@ export function ReceiptPage() {
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
           <Link to="/" className="os-brand-mark">
-            <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
-              <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
-              <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
-            </svg>
+            <OrientMark size={18} />
             <span className="cos-wordmark">orient</span>
             <span className="os-brand-sep"> · </span>
             <span className="os-brand-sub">Receipt</span>
@@ -457,7 +457,7 @@ export function ReceiptPage() {
             role="status"
             aria-live="polite"
             aria-busy="true"
-            style={{ marginTop: 0, gap: 16 }}
+            style={{ marginTop: 0, gap: 14 }}
           >
             <div
               style={{
@@ -486,42 +486,30 @@ export function ReceiptPage() {
                   }}
                 />
                 {loadingAttempt > 1 || loadingPaymentStatus
-                  ? `Finalizing payment · Check ${loadingAttempt} of ${MAX_STRIPE_POLL_ATTEMPTS}`
+                  ? `Check ${loadingAttempt}/${MAX_STRIPE_POLL_ATTEMPTS}${loadingPaymentStatus ? ` · ${loadingPaymentStatus}` : ''}`
                   : 'Verifying Stripe test session'}
               </span>
             </div>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <p className="os-eyebrow">CONFIRMING TEST ORDER</p>
               <h1 className="os-serif-md">
                 {loadingPaymentStatus
-                  ? 'Finalizing your Stripe test payment…'
-                  : 'Confirming your Stripe test order…'}
+                  ? 'Finalizing test payment…'
+                  : 'Confirming test order…'}
               </h1>
-              <p
-                style={{
-                  margin: 0,
-                  color: 'var(--ink-secondary)',
-                  fontSize: 14.5,
-                  lineHeight: 1.58,
-                }}
-              >
-                {loadingPaymentStatus
-                  ? `Stripe reports "${loadingPaymentStatus}" — checking again automatically.`
-                  : 'Checking your Stripe test payment and recording your single-use code.'}
-              </p>
             </div>
           </section>
         ) : stripeError ? (
           <section
             className="os-surface-card"
-            style={{ marginTop: 0, gap: 16 }}
+            style={{ marginTop: 0, gap: 14 }}
           >
             <p className="os-eyebrow">STRIPE VERIFICATION</p>
             <h1 className="os-serif-md">
               {stripeError.isPendingTimeout
-                ? 'Still waiting on Stripe test confirmation.'
-                : 'Could not confirm your Stripe test order.'}
+                ? 'Waiting on Stripe confirmation.'
+                : 'Order confirmation failed.'}
             </h1>
             <div
               className={
@@ -533,19 +521,6 @@ export function ReceiptPage() {
             >
               {stripeError.message}
             </div>
-            {stripeError.canRetry && (
-              <p
-                style={{
-                  margin: 0,
-                  color: 'var(--ink-secondary)',
-                  fontSize: 13.5,
-                  lineHeight: 1.55,
-                }}
-              >
-                If your test payment went through, retrying loads your receipt
-                without charging you again.
-              </p>
-            )}
             <div className="os-actions-stack">
               {stripeError.canRetry && (
                 <button
@@ -570,12 +545,9 @@ export function ReceiptPage() {
             </div>
           </section>
         ) : !activeReceipt ? (
-          <section className="os-surface-card" style={{ marginTop: 0 }}>
+          <section className="os-surface-card" style={{ marginTop: 0, gap: 14 }}>
             <p className="os-eyebrow">RECEIPT</p>
             <h1 className="os-serif-md">No test order in this session.</h1>
-            <p style={{ margin: 0, color: 'var(--ink-secondary)', fontSize: 14 }}>
-              Finish the 45-second quiz to unlock a $25 kit test checkout.
-            </p>
             <button
               type="button"
               className="os-btn-primary"
@@ -783,9 +755,9 @@ export function ReceiptPage() {
                 <Link
                   to={teamHref}
                   className="os-btn-primary"
-                  style={{ flex: '1 1 220px' }}
+                  style={{ flex: '1 1 170px' }}
                 >
-                  Inspect Live Trace in /team →
+                  Inspect in /team →
                 </Link>
                 <button
                   type="button"
@@ -795,7 +767,7 @@ export function ReceiptPage() {
                   }}
                   aria-live="polite"
                   style={{
-                    flex: '1 1 200px',
+                    flex: '1 1 170px',
                     minHeight: 46,
                     ...(shareCopied
                       ? {
@@ -807,9 +779,7 @@ export function ReceiptPage() {
                       : {}),
                   }}
                 >
-                  {shareCopied
-                    ? 'Partner Link Copied ✓'
-                    : 'Share Partner Link ($0 CAC)'}
+                  {shareCopied ? 'Copied ✓' : 'Share with a partner'}
                 </button>
               </div>
               <button

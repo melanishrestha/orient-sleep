@@ -2,7 +2,6 @@ import { randomHex, randomSeedPair } from "./crypto";
 import {
   emailSubject,
   IntegrationSecrets,
-  isEmailLive,
   processTestPayment,
   renderEmailPlainText,
   renderEmailPreviewHtml,
@@ -214,6 +213,89 @@ export async function startVisit(
     is_returning_visitor: isReturning,
     first_question: schema.q1,
   };
+}
+
+export async function recordOnboardingEvent(
+  db: D1Database,
+  input: {
+    visitorId: string | null;
+    attemptId: string | null;
+    eventType: string;
+    meta: Record<string, string | number | boolean> | null;
+  }
+): Promise<{ ok: boolean; recorded: boolean }> {
+  const eventType = cleanStr(input.eventType);
+  const cleanAttemptId = nonEmptyOrNull(input.attemptId);
+  const cleanVisitorId = nonEmptyOrNull(input.visitorId);
+  if (!eventType || (!cleanAttemptId && !cleanVisitorId)) {
+    return { ok: true, recorded: false };
+  }
+
+  let resolvedVisitorId: string | null = null;
+  let resolvedPersonId: string | null = null;
+  let resolvedAttemptId: string | null = null;
+
+  if (cleanAttemptId) {
+    const attempt = await db
+      .prepare(
+        `SELECT a.id,
+                a.visitor_id,
+                COALESCE(
+                  a.person_id,
+                  (SELECT p.id
+                   FROM v2_people p
+                   WHERE p.first_visitor_id = a.visitor_id AND p.is_synthetic = 0
+                   ORDER BY p.created_at DESC
+                   LIMIT 1)
+                ) AS person_id
+         FROM v2_quiz_attempts a
+         WHERE a.id = ?1 AND a.is_synthetic = 0`
+      )
+      .bind(cleanAttemptId)
+      .first<{ id: string; visitor_id: string; person_id: string | null }>();
+    if (attempt) {
+      resolvedVisitorId = attempt.visitor_id;
+      resolvedPersonId = attempt.person_id;
+      resolvedAttemptId = attempt.id;
+    }
+  }
+
+  if (!resolvedVisitorId && cleanVisitorId) {
+    const visitor = await db
+      .prepare(
+        `SELECT v.id,
+                (SELECT p.id
+                 FROM v2_people p
+                 WHERE p.first_visitor_id = v.id AND p.is_synthetic = 0
+                 ORDER BY p.created_at DESC
+                 LIMIT 1) AS person_id
+         FROM v2_visitors v
+         WHERE v.id = ?1 AND v.is_synthetic = 0`
+      )
+      .bind(cleanVisitorId)
+      .first<{ id: string; person_id: string | null }>();
+    if (visitor) {
+      resolvedVisitorId = visitor.id;
+      resolvedPersonId = visitor.person_id;
+    }
+  }
+
+  if (!resolvedVisitorId) {
+    return { ok: true, recorded: false };
+  }
+
+  const detail: Record<string, unknown> = input.meta ? { ...input.meta } : {};
+  await eventStmt(
+    db,
+    resolvedVisitorId,
+    resolvedPersonId,
+    resolvedAttemptId,
+    eventType,
+    detail,
+    nowMs()
+  ).run();
+
+  return { ok: true, recorded: true };
 }
 
 export async function recordAnswer(
@@ -640,7 +722,7 @@ export async function claimOffer(
       is_reminder: false,
     };
 
-    const redactRetakeSecrets = isEmailLive(env) && isGenuineRetake;
+    const redactRetakeSecrets = isGenuineRetake;
     return {
       offer_id: existing.id,
       code: existing.code,

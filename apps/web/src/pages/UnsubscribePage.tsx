@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
 
 interface UnsubscribeResponse {
@@ -154,56 +155,34 @@ export function UnsubscribePage() {
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
           <Link to="/" className="os-brand-mark">
-            <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
-              <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
-              <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
-            </svg>
+            <OrientMark size={18} />
             <span className="cos-wordmark">orient</span>
             <span className="os-brand-sep"> · </span>
-            <span className="os-brand-sub">Email Preferences</span>
+            <span className="os-brand-sub">Preferences</span>
           </Link>
         </div>
       </header>
 
       <main className="os-container-brief">
-        <section className="os-surface-card" style={{ marginTop: 24, gap: 18 }}>
+        <section className="os-surface-card" style={{ marginTop: 24, gap: 16 }}>
           {status === 'loading' && (
             <>
               <p className="os-eyebrow">EMAIL PREFERENCES</p>
-              <h1 className="os-serif-md">
-                Checking your email preferences…
-              </h1>
+              <h1 className="os-serif-md">Checking link…</h1>
             </>
           )}
 
           {status === 'confirm' && (
             <>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <p className="os-eyebrow">EMAIL PREFERENCES</p>
-                <h1 className="os-serif-lg">
-                  Unsubscribe from 48-hour reminders?
-                </h1>
-                <p
-                  style={{
-                    margin: 0,
-                    fontSize: 14.5,
-                    color: 'var(--ink-secondary)',
-                    lineHeight: 1.6,
-                  }}
-                >
-                  {email ? (
-                    <>
-                      Confirm below to stop the 48-hour reminder for{' '}
-                      <span className="mono" style={{ overflowWrap: 'anywhere' }}>
-                        {email}
-                      </span>
-                      . Your Sleep Brief and single-use code still work if you
-                      come back later.
-                    </>
-                  ) : (
-                    'Confirm below to stop 48-hour reminders. Your Sleep Brief and single-use code still work if you come back later.'
-                  )}
-                </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <p className="os-eyebrow">48H REMINDERS</p>
+                <h1 className="os-serif-lg">Stop 48h code reminders?</h1>
+                {email && (
+                  <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ink-secondary)' }}>
+                    <span className="mono" style={{ overflowWrap: 'anywhere' }}>{email}</span>
+                    {' · '}Your single-use code stays valid.
+                  </p>
+                )}
               </div>
 
               {submitError && (
@@ -212,14 +191,7 @@ export function UnsubscribePage() {
                 </div>
               )}
 
-              <div
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                  gap: 12,
-                }}
-              >
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
                 <button
                   type="button"
                   className="os-btn-primary"
@@ -252,34 +224,22 @@ export function UnsubscribePage() {
                 </svg>
               </span>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <p className="os-eyebrow">
                   {alreadyUnsubscribed ? 'ALREADY UNSUBSCRIBED' : 'UNSUBSCRIBED'}
                 </p>
                 <h1 className="os-serif-lg">
-                  {alreadyUnsubscribed
-                    ? 'You’re already unsubscribed.'
-                    : 'You’re unsubscribed from reminders.'}
+                  {alreadyUnsubscribed ? 'Already unsubscribed.' : 'Unsubscribed.'}
                 </h1>
-                <p
-                  style={{
-                    margin: 0,
-                    fontSize: 14.5,
-                    color: 'var(--ink-secondary)',
-                    lineHeight: 1.6,
-                  }}
-                >
+                <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ink-secondary)' }}>
                   {email ? (
                     <>
-                      We won’t send a 48-hour reminder to{' '}
-                      <span className="mono" style={{ overflowWrap: 'anywhere' }}>
-                        {email}
-                      </span>
-                      . Your Sleep Brief and single-use code still work if you
-                      come back later.
+                      No 48h reminders to{' '}
+                      <span className="mono" style={{ overflowWrap: 'anywhere' }}>{email}</span>.
+                      Code still valid.
                     </>
                   ) : (
-                    'We won’t send 48-hour reminders. Your Sleep Brief and single-use code still work if you come back later.'
+                    'No 48h reminders will be sent. Your code stays valid.'
                   )}
                 </p>
               </div>

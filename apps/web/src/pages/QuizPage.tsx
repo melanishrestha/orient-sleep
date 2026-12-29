@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import type { QuizQuestion, QuizSchemaResponse, SleepBrief } from '../api/types';
+import { OrientMark } from '../components/OrientMark';
 import { ThermalCurveSvg } from '../components/ThermalCurveSvg';
 import type { ThermalCurveProfile } from '../components/ThermalCurveSvg';
 import '../styles/consumer.css';
@@ -46,7 +47,7 @@ const RETARGET_CONFIRM_MS = 120;
 const TRANSITION_LINES = [
   'Reading your 7 answers…',
   'Mapping your overnight heat window…',
-  'Writing your personal brief with Claude…',
+  'Preparing your sleep summary…',
 ];
 
 function branchKeyForQ1(q1Answer: number | undefined): string {
@@ -590,7 +591,7 @@ export function QuizPage() {
         setResultError(
           err instanceof Error
             ? err.message
-            : 'Something interrupted your Sleep Brief generation.'
+            : 'Could not build your sleep profile.'
         );
       } finally {
         resultInFlightRef.current = false;
@@ -814,10 +815,7 @@ export function QuizPage() {
             }}
           >
             <span className="cos-brand" style={{ color: 'var(--ink-on-dark)' }}>
-              <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
-                <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="currentColor" strokeWidth="2.2" />
-                <circle cx="11" cy="7.5" r="2" fill="currentColor" />
-              </svg>
+              <OrientMark size={18} />
               <span className="cos-wordmark" style={{ color: 'var(--ink-on-dark)' }}>
                 orient
               </span>
@@ -832,18 +830,8 @@ export function QuizPage() {
               className="os-serif-lg"
               style={{ color: 'var(--ink-on-dark)' }}
             >
-              Mapping your sleep profile.
+              Building your sleep profile.
             </h1>
-            <p
-              style={{
-                margin: '10px 0 0',
-                fontSize: 14.5,
-                lineHeight: 1.55,
-                color: 'var(--ink-on-dark-muted)',
-              }}
-            >
-              Your personal graph and $25 kit code load next.
-            </p>
           </div>
 
           <ThermalCurveSvg profile={inferredProfile} theme="dark" animated />
@@ -906,16 +894,13 @@ export function QuizPage() {
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
           <Link to="/" className="os-brand-mark" aria-label="Orient Sleep home">
-            <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
-              <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
-              <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
-            </svg>
+            <OrientMark size={18} />
             <span className="cos-wordmark">orient</span>
             <span className="os-brand-sep" aria-hidden="true"> · </span>
-            <span className="os-brand-sub">45s Sleep Quiz</span>
+            <span className="os-brand-sub">45s Quiz</span>
           </Link>
           <div className="os-step-meta">
-            <span className="os-step-eta tabular">~{remainingSec}s left</span>
+            <span className="os-step-eta tabular">~{remainingSec}s</span>
             <span className="os-step-counter tabular">{stepCounter}</span>
           </div>
         </div>
@@ -960,7 +945,7 @@ export function QuizPage() {
         >
           ← Back
         </button>
-        <span className="os-eyebrow">SUMMARY + $25 KIT CODE</span>
+        <span className="os-eyebrow">$25 KIT CODE</span>
       </div>
 
       <main className="os-quiz-main">

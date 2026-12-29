@@ -1,7 +1,12 @@
 //! Pure-Rust domain-agnostic causal inference, contextual profit bandit, and SRM promotion engine.
 
+pub mod heavy_ranker;
 pub mod logistic;
 
+pub use heavy_ranker::{
+    binary_entropy_bits, rank_probes_by_info_gain, ActionProbs, ActionWeights, HeavyRankerScorer,
+    ProbeCandidate, ProbeOptionDist, ProbeRanking, RankedScore,
+};
 pub use logistic::{
     compute_roc_auc, cross_validate_logistic, evaluate_predictions, logit, sigmoid,
     CalibrationMetrics, LogisticModel, SparseExample,

@@ -5,14 +5,16 @@ interface Props {
   tiers: PriceTierMetrics[];
 }
 
-const fmtUsd = (cents: number) => `$${(cents / 100).toFixed(2)}`;
+const fmtUsd = (cents: number) => `${cents < 0 ? '-' : ''}$${(Math.abs(cents) / 100).toFixed(2)}`;
 const fmtPct = (v: number) => `${(v * 100).toFixed(1)}%`;
+const fmtOff = (cents: number) =>
+  cents % 100 === 0 ? `-$${cents / 100}` : `-$${(cents / 100).toFixed(2)}`;
 
 export function ElasticityCurve({ tiers }: Props) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   if (tiers.length === 0) {
-    return <div className="ci-empty-chart">Collecting randomized holdout price observations…</div>;
+    return <div className="ci-empty-chart">No holdout price data.</div>;
   }
 
   const ordered = [...tiers].sort((a, b) => b.final_price_cents - a.final_price_cents);
@@ -48,12 +50,12 @@ export function ElasticityCurve({ tiers }: Props) {
     <div className="ci-chart-wrap">
       <div className="ci-chart-legend">
         <div className="ci-legend-group">
-          <span><i className="ci-swatch" style={{ background: '#e4e7ec' }} />Net Contribution / Offer (bar)</span>
-          <span><i className="ci-swatch" style={{ background: '#0a0a0a' }} />7d Conversion &amp; 95% CI (line)</span>
+          <span><i className="ci-swatch" style={{ background: '#e4e7ec' }} aria-hidden="true" />Net / offer</span>
+          <span><i className="ci-line-swatch solid" aria-hidden="true" />7d conv · 95% CI</span>
         </div>
         {active && (
           <span className="mono ci-muted" style={{ fontSize: 11.5 }}>
-            {fmtUsd(active.final_price_cents)} · Conv {fmtPct(active.deconfounded_conv_rate)} · Net {fmtUsd(active.expected_net_contribution_cents)}/offer
+            {fmtUsd(active.final_price_cents)} · {fmtPct(active.deconfounded_conv_rate)} [{(active.ci_low * 100).toFixed(1)}–{(active.ci_high * 100).toFixed(1)}%] · Net {fmtUsd(active.expected_net_contribution_cents)}
           </span>
         )}
       </div>
@@ -64,11 +66,11 @@ export function ElasticityCurve({ tiers }: Props) {
           return (
             <g key={f}>
               <line x1={pad.l} x2={W - pad.r} y1={y} y2={y} stroke="rgba(15,23,42,0.06)" />
-              <text x={pad.l - 8} y={y + 3} textAnchor="end" fontSize="10" fill="#818181">
+              <text x={pad.l - 8} y={y + 3} textAnchor="end" className="ci-axis-label">
                 {Math.round(f * maxConv * 100)}%
               </text>
-              <text x={W - pad.r + 8} y={y + 3} textAnchor="start" fontSize="10" fill="#818181">
-                ${((f * maxEv) / 100).toFixed(2)}
+              <text x={W - pad.r + 8} y={y + 3} textAnchor="start" className="ci-axis-label">
+                {fmtUsd(f * maxEv)}
               </text>
             </g>
           );
@@ -122,8 +124,8 @@ export function ElasticityCurve({ tiers }: Props) {
               <text x={cx} y={H - 22} textAnchor="middle" fontSize="11.5" fontWeight="600" fill="#0a0a0a">
                 {fmtUsd(t.final_price_cents)}
               </text>
-              <text x={cx} y={H - 8} textAnchor="middle" fontSize="10" fill="#818181">
-                -${t.discount_cents / 100} off · n={t.random_mature_offers}
+              <text x={cx} y={H - 8} textAnchor="middle" className="ci-axis-label">
+                {fmtOff(t.discount_cents)} · n={t.random_mature_offers}
               </text>
             </g>
           );

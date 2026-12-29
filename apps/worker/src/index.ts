@@ -20,6 +20,7 @@ import {
   QUIZ_VERSION,
   realVisitorXRay,
   recordAnswer,
+  recordOnboardingEvent,
   recordStripeTestOrder,
   refitAndPersistRealPolicy,
   searchRealVisitors,
@@ -62,6 +63,15 @@ const SECURITY_HEADERS: Record<string, string> = {
   "X-Frame-Options": "DENY",
   "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 };
+
+const ALLOWED_ONBOARDING_EVENTS = new Set<string>([
+  "preview_pattern_tapped",
+  "result_heatmap_tapped",
+  "result_details_toggled",
+  "partner_link_shared",
+  "offer_code_copied",
+  "checkout_page_viewed",
+]);
 
 // Bounded 2-entry isolate cache for deterministic synthetic WASM reports (5-min bucket, zero PII).
 const SYNTHETIC_CACHE = new Map<string, Record<string, unknown>>();
@@ -465,12 +475,11 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   const checkoutMode = effectiveCheckoutMode(env);
 
   if (path === "/api/health" && (method === "GET" || method === "HEAD")) {
-    let dbOk = false;
+    let dbPromise: Promise<{ ok: number } | null> | null = null;
     try {
-      const row = await env.DB.prepare("SELECT 1 AS ok").first<{ ok: number }>();
-      dbOk = row?.ok === 1;
+      dbPromise = env.DB.prepare("SELECT 1 AS ok").first<{ ok: number }>();
     } catch {
-      dbOk = false;
+      dbPromise = null;
     }
     let wasmOk = false;
     try {
@@ -478,6 +487,15 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       wasmOk = typeof constants.total_steps === "number" && constants.total_steps > 0;
     } catch {
       wasmOk = false;
+    }
+    let dbOk = false;
+    if (dbPromise) {
+      try {
+        const row = await dbPromise;
+        dbOk = row?.ok === 1;
+      } catch {
+        dbOk = false;
+      }
     }
     const ok = dbOk && wasmOk;
     return jsonResponse(
@@ -550,6 +568,65 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       };
     }
     return jsonResponse(await startVisit(env.DB, { visitor_id: visitorId, attribution }));
+  }
+
+  if (path === "/api/event" && method === "POST") {
+    const body = await readJsonObject(request, 4_096);
+    const eventType = readRequiredString(body, "event_type").trim();
+    if (!ALLOWED_ONBOARDING_EVENTS.has(eventType)) {
+      throw new HttpError(400, "Unsupported onboarding event_type.", "bad_request");
+    }
+    const rawVisitorId = readOptionalNullableString(body, "visitor_id");
+    const rawAttemptId = readOptionalNullableString(body, "attempt_id");
+    const visitorId = rawVisitorId && rawVisitorId.trim() ? rawVisitorId.trim() : null;
+    const attemptId = rawAttemptId && rawAttemptId.trim() ? rawAttemptId.trim() : null;
+    if (visitorId && visitorId.length > 128) {
+      throw new HttpError(400, "Field 'visitor_id' is too long.", "bad_request");
+    }
+    if (attemptId && attemptId.length > 128) {
+      throw new HttpError(400, "Field 'attempt_id' is too long.", "bad_request");
+    }
+    const rawMeta = body["meta"];
+    let meta: Record<string, string | number | boolean> | null = null;
+    if (rawMeta !== undefined && rawMeta !== null) {
+      if (!isRecord(rawMeta)) {
+        throw new HttpError(400, "Field 'meta' must be an object.", "bad_request");
+      }
+      const entries = Object.entries(rawMeta);
+      if (entries.length > 8) {
+        throw new HttpError(400, "Field 'meta' may contain at most 8 keys.", "bad_request");
+      }
+      const sanitized: Record<string, string | number | boolean> = {};
+      for (const [k, v] of entries) {
+        if (!k || k.length > 48 || k === "__proto__" || k === "constructor" || k === "prototype") {
+          throw new HttpError(400, "Invalid key in field 'meta'.", "bad_request");
+        }
+        if (typeof v === "string") {
+          if (v.length > 120) {
+            throw new HttpError(400, "Field 'meta' string values must be at most 120 characters.", "bad_request");
+          }
+          sanitized[k] = v;
+        } else if (typeof v === "number") {
+          if (!Number.isFinite(v)) {
+            throw new HttpError(400, "Field 'meta' numeric values must be finite.", "bad_request");
+          }
+          sanitized[k] = v;
+        } else if (typeof v === "boolean") {
+          sanitized[k] = v;
+        } else {
+          throw new HttpError(400, "Field 'meta' values must be string, number, or boolean.", "bad_request");
+        }
+      }
+      meta = entries.length > 0 ? sanitized : null;
+    }
+    return jsonResponse(
+      await recordOnboardingEvent(env.DB, {
+        visitorId,
+        attemptId,
+        eventType,
+        meta,
+      })
+    );
   }
 
   if (path === "/api/quiz/answer" && method === "POST") {

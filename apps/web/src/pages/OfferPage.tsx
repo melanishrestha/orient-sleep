@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import type { OfferSummary, SleepBrief } from '../api/types';
+import { trackOnboardingEvent } from '../api/track';
+import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
 
 interface StoredOffer extends OfferSummary {
@@ -207,6 +209,7 @@ export function OfferPage() {
 
   async function handleCopyCode() {
     if (!offer?.code) return;
+    trackOnboardingEvent('offer_code_copied');
     try {
       await navigator.clipboard.writeText(offer.code);
       setCopied(true);
@@ -229,6 +232,7 @@ export function OfferPage() {
 
   async function handleCopyShareLink() {
     const shareUrl = `${window.location.origin}/?utm_source=referral&utm_medium=offer_share&utm_campaign=partner_invite&ad_id=offer_share`;
+    trackOnboardingEvent('partner_link_shared', { surface: 'offer' });
     try {
       await navigator.clipboard.writeText(shareUrl);
       setShareCopied(true);
@@ -285,16 +289,13 @@ export function OfferPage() {
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
           <Link to="/" className="os-brand-mark" aria-label="Orient Sleep home">
-            <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
-              <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
-              <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
-            </svg>
+            <OrientMark size={18} />
             <span className="cos-wordmark">orient</span>
             <span className="os-brand-sep"> · </span>
-            <span className="os-brand-sub">Your Code</span>
+            <span className="os-brand-sub">Code</span>
           </Link>
           <Link to="/result" className="os-team-link">
-            ← Sleep Brief
+            ← Profile
           </Link>
         </div>
       </header>
@@ -302,17 +303,17 @@ export function OfferPage() {
       <main className="os-container-brief">
         {hydrating && (
           <div className="os-surface-card" style={{ textAlign: 'center' }}>
-            <p className="os-eyebrow">LOADING YOUR CODE…</p>
+            <p className="os-eyebrow">LOADING CODE…</p>
           </div>
         )}
 
         {!hydrating && !offer && (
           <div className="os-surface-card">
-            <p className="os-eyebrow">SINGLE-USE KIT CODE</p>
+            <p className="os-eyebrow">SINGLE-USE CODE</p>
             <h1 className="os-serif-md">
               {lookupError
-                ? 'Could not load that code.'
-                : 'Take the 45-second quiz for your $25 kit code.'}
+                ? 'Could not load code.'
+                : 'Take the 45-second quiz for your code.'}
             </h1>
             {lookupError && (
               <div className="os-banner os-banner-error" role="alert">
@@ -320,7 +321,7 @@ export function OfferPage() {
               </div>
             )}
             <Link to="/quiz" className="os-btn-primary">
-              Start the 45-Second Quiz →
+              Start Quiz →
             </Link>
           </div>
         )}
@@ -330,13 +331,11 @@ export function OfferPage() {
             {offer.is_retake_return && (
               <div className="os-banner os-banner-info" role="status">
                 <span>
-                  Welcome back — your original code and price stay locked to
-                  this email.
+                  Same email — original code &amp; price stay locked.
                 </span>
               </div>
             )}
 
-            {/* Code Vault Card */}
             <section
               className="os-code-vault"
               aria-label="Single-use discount code"
@@ -362,7 +361,7 @@ export function OfferPage() {
                       color: '#9ee8c4',
                     }}
                   >
-                    Already redeemed
+                    Redeemed
                   </span>
                 )}
               </div>
@@ -385,7 +384,7 @@ export function OfferPage() {
                   className={`os-copy-btn ${copied ? 'is-copied' : ''}`}
                   onClick={handleCopyCode}
                 >
-                  {copied ? 'Copied ✓' : 'Copy code'}
+                  {copied ? 'Copied ✓' : 'Copy'}
                 </button>
               </div>
 
@@ -397,8 +396,8 @@ export function OfferPage() {
                 }}
               >
                 {offer.redeemed
-                  ? 'This single-use Night Audit credit has already been redeemed on a completed order and cannot be applied again.'
-                  : 'Auto-applied at checkout — or copy to save for later.'}
+                  ? 'Already redeemed on a completed order.'
+                  : 'Auto-applied at checkout.'}
               </p>
 
               <div
@@ -418,7 +417,7 @@ export function OfferPage() {
                     color: 'var(--ink-on-dark-muted)',
                   }}
                 >
-                  Know someone waking up hot? Share the 45s check
+                  Share 45s check with a partner
                 </span>
                 <button
                   type="button"
@@ -431,53 +430,50 @@ export function OfferPage() {
               </div>
             </section>
 
-            {/* Transparent Pricing Math & Checkout CTA */}
             <section
               className="os-surface-card"
               style={{ marginTop: 0, padding: '20px 22px', gap: 14 }}
             >
               {offer.redeemed ? (
                 <>
-                  <p className="os-eyebrow">CREDIT STATUS</p>
+                  <p className="os-eyebrow">CODE STATUS</p>
                   <div className="os-banner os-banner-warn" role="status">
-                    Code <strong className="mono">{offer.code}</strong> has already
-                    been redeemed. Single-use Night Audit credits can only be applied
-                    once.
+                    Code <strong className="mono">{offer.code}</strong> is single-use
+                    and already redeemed.
                   </div>
                   <div className="os-price-rows">
                     <div className="os-price-row">
-                      <span>Orient Sleep Disruption Test (1-night patch + advisor)</span>
+                      <span>$25 Sleep Test Kit</span>
                       <span className="mono">
                         {formatDollars(offer.list_price_cents)}
                       </span>
                     </div>
                     <div className="os-price-row">
                       <span>
-                        Personal Night Audit credit{' '}
-                        <span className="mono">({offer.code})</span>
+                        Code <span className="mono">({offer.code})</span>
                       </span>
                       <span style={{ color: 'var(--ink-muted)', fontWeight: 500 }}>
-                        Code already redeemed
+                        Already redeemed
                       </span>
                     </div>
                   </div>
                   {hasStoredReceiptForCode(offer.code) ? (
                     <Link to="/receipt" className="os-btn-primary">
-                      View Order Receipt →
+                      View Receipt →
                     </Link>
                   ) : (
                     <Link to="/" className="os-btn-secondary">
-                      Back to Orient Sleep →
+                      Back to Orient →
                     </Link>
                   )}
                 </>
               ) : (
                 <>
-                  <p className="os-eyebrow">ORDER BREAKDOWN</p>
+                  <p className="os-eyebrow">ORDER</p>
 
                   <div className="os-price-rows">
                     <div className="os-price-row">
-                      <span>Sleep Test kit (1-night patch + 30-min advisor)</span>
+                      <span>$25 kit</span>
                       <span className="mono">
                         {formatDollars(offer.list_price_cents)}
                       </span>
@@ -492,7 +488,7 @@ export function OfferPage() {
                     </div>
                     <div className="os-price-divider" />
                     <div className="os-price-row os-price-row-total">
-                      <span>Total due</span>
+                      <span>Total</span>
                       <span className="mono">
                         {formatDollars(offer.final_price_cents)}
                       </span>
@@ -504,7 +500,7 @@ export function OfferPage() {
                     className="os-btn-primary"
                     onClick={handleProceedToCheckout}
                   >
-                    Continue to Test Checkout ({formatDollars(offer.final_price_cents)}) →
+                    Checkout ({formatDollars(offer.final_price_cents)}) →
                   </button>
 
                   <p
@@ -515,8 +511,7 @@ export function OfferPage() {
                       color: 'var(--ink-muted)',
                     }}
                   >
-                    Stripe test mode — no real charge. Canceling or declining
-                    keeps your code active.
+                    Stripe test mode · No charge
                   </p>
                 </>
               )}
@@ -549,10 +544,10 @@ export function OfferPage() {
                     {isEmailSent
                       ? `Sent to ${email || 'your email'}`
                       : isLocalPreview
-                      ? `Email Preview${email ? ` (${email})` : ''}`
+                      ? `Email preview${email ? ` · ${email}` : ''}`
                       : isEmailFailed
                       ? `Email delivery failed${email ? ` (${email})` : ''}`
-                      : `Email status: ${offer.email_status}`}
+                      : `Email: ${offer.email_status}`}
                   </span>
                 </div>
 
@@ -563,7 +558,7 @@ export function OfferPage() {
                     style={{ minHeight: 34, padding: '6px 12px', fontSize: 12.5 }}
                     onClick={() => setShowPreview((prev) => !prev)}
                   >
-                    {showPreview ? 'Hide Email Copy' : 'View Email Copy'}
+                    {showPreview ? 'Hide Email' : 'Preview Email'}
                   </button>
                 )}
               </div>
@@ -633,14 +628,14 @@ export function OfferPage() {
                       />
                       <div className="os-email-preview-foot">
                         <span>
-                          Resume link:{' '}
+                          Resume:{' '}
                           <Link to={resumeHref} className="mono">
                             {resumeHref}
                           </Link>
                         </span>
                         {offer.unsubscribe_token && (
                           <Link to={`/unsubscribe/${offer.unsubscribe_token}`}>
-                            One-click unsubscribe
+                            Unsubscribe
                           </Link>
                         )}
                       </div>
@@ -662,7 +657,7 @@ export function OfferPage() {
                       ) : (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                           <p style={{ margin: 0, fontWeight: 500 }}>
-                            {brief?.headline || 'Your Sleep Brief & code'}
+                            {brief?.headline || 'Sleep Brief & code'}
                           </p>
                           <p style={{ margin: 0, color: 'var(--ink-secondary)' }}>
                             {offer.redeemed ? (
@@ -673,11 +668,9 @@ export function OfferPage() {
                               </>
                             ) : (
                               <>
-                                Code{' '}
-                                <strong className="mono">{offer.code}</strong>{' '}
-                                takes{' '}
+                                <strong className="mono">{offer.code}</strong>:{' '}
                                 <strong>{formatDollars(offer.discount_cents)}</strong>{' '}
-                                off the $25 kit (
+                                off $25 kit (
                                 <strong>
                                   {formatDollars(offer.final_price_cents)}
                                 </strong>{' '}
@@ -686,16 +679,15 @@ export function OfferPage() {
                             )}
                           </p>
                           <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ink-muted)' }}>
-                            Resume link:{' '}
+                            Resume:{' '}
                             <Link to={resumeHref} className="mono">
                               {resumeHref}
                             </Link>
                           </p>
                           {offer.unsubscribe_token && (
                             <p style={{ margin: 0, fontSize: 12, color: 'var(--ink-muted)' }}>
-                              No 48-hour reminder?{' '}
                               <Link to={`/unsubscribe/${offer.unsubscribe_token}`}>
-                                One-click unsubscribe
+                                Unsubscribe from 48h reminder
                               </Link>
                             </p>
                           )}

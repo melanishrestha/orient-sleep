@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import type { SleepBrief } from '../api/types';
+import { trackOnboardingEvent } from '../api/track';
 import '../styles/result-visual.css';
 
 export interface PersonalSleepProfileChartProps {
@@ -917,7 +918,10 @@ export function PersonalSleepProfileChart({
                   aria-label={`${slot.timeRange}, ${slot.stageLabel}, ${slot.loadLabel}. ${slot.explanation}`}
                   onMouseEnter={() => setActiveSlotIdx(slot.index)}
                   onFocus={() => setActiveSlotIdx(slot.index)}
-                  onClick={() => setActiveSlotIdx(slot.index)}
+                  onClick={() => {
+                    setActiveSlotIdx(slot.index);
+                    trackOnboardingEvent('result_heatmap_tapped', { slot: slot.index });
+                  }}
                   onKeyDown={(e) => handleCellKeyDown(e, slot.index)}
                 >
                   {isPeak && (
@@ -976,16 +980,19 @@ export function PersonalSleepProfileChart({
         ))}
       </div>
 
-      {/* Band 4: Zero-PII Partner / Friend Viral Share Bar */}
       <div className="rp-share-bar">
         <div className="rp-share-copy">
-          <strong>Share with a partner or hot sleeper</strong>
-          <span>Send this 45s sleep check — no personal info included.</span>
+          <strong>Share 45s check with a partner</strong>
+          <span>Zero personal info · Free 45s check</span>
         </div>
         <button
           type="button"
           className={`rp-share-btn${shareStatus !== 'idle' ? ' is-copied' : ''}`}
           onClick={() => {
+            trackOnboardingEvent('partner_link_shared', {
+              surface: 'result',
+              profile: profile.profileKey,
+            });
             void handleSharePartnerLink();
           }}
           aria-live="polite"

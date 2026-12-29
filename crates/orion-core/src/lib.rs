@@ -479,7 +479,7 @@ pub fn q1_question() -> QuizQuestion {
         branch_key: "core".into(),
         eyebrow: "SLEEP PATTERN".into(),
         title: "What is disrupting your sleep most right now?".into(),
-        subtitle: Some("Your answer selects the next follow-up question.".into()),
+        subtitle: Some("Sets your follow-up question.".into()),
         options: vec![
             opt(0, "Waking up hot or sweating", "Waking hot"),
             opt(1, "Waking up during the night", "Night wake-ups"),
@@ -758,37 +758,37 @@ pub fn deterministic_sleep_brief(answers: &BTreeMap<usize, usize>) -> SleepBrief
             "Trapped mattress heat breaks deep sleep",
             "heat_spike",
             if q2 == 3 {
-                "Deep sleep needs an 87–95°F skin zone; sudden heat waves break it during REM. If night sweats keep happening, share your pattern with a clinician."
+                "Deep sleep needs an 87–95°F skin zone; sudden heat waves break REM. If night sweats persist, share patterns with a clinician."
             } else {
-                "Deep sleep needs an 87–95°F skin zone. When mattress layers trap body heat during late REM, your brain wakes you up to dump excess heat."
+                "Deep sleep needs an 87–95°F skin zone. Trapped mattress heat during late REM forces a wake-up to dump heat."
             },
-            "Drop your bedroom 2°F an hour before bed and note the hour you first kick covers off.",
-            "Does my core temperature climb right before the hour I kick covers off?",
+            "Drop bedroom temp 2°F before bed and note when you kick covers off.",
+            "Does my core temperature climb right before I kick the covers off?",
         ),
         1 => (
-            "Bed heat is waking you around 3 AM",
+            "Bed heat wakes you around 3 AM",
             "rem_3am",
-            "Your core hits its nightly low 2–3 hours before waking during long REM cycles. Because sweating pauses in REM, even slight bed warmth snaps you awake.",
-            "Keep a lighter sheet within reach tonight and notice if the bed feels warm on waking.",
-            "Do my 2–4 AM wake-ups line up with a temperature rebound during REM?",
+            "Core temperature bottoms 2–3 hours before waking during long REM. Sweating pauses in REM, so slight bed warmth snaps you awake.",
+            "Keep a light sheet nearby tonight and check if the bed feels warm.",
+            "Do my 2–4 AM wake-ups match a temperature rebound during REM?",
         ),
         2 => (
             "Slow core cooling delays falling asleep",
             "delayed_onset",
-            "Falling asleep takes a ~1°C core drop, fueled by heat leaving through warm hands and feet. A stuffy bed or cold feet stalls that drop.",
+            "Sleep onset needs a ~1°C core drop via warm hands and feet. A stuffy bed or cold feet stalls that cooling.",
             if q2 == 1 {
-                "Warm your feet 10 minutes before bed in a cool room so core heat drops faster."
+                "Warm your feet 10 minutes before bed while keeping your bedroom cool."
             } else {
-                "Fold your duvet back 20 minutes before bed so trapped daytime heat escapes before lights out."
+                "Fold your duvet back 20 minutes before bed so trapped daytime heat escapes."
             },
-            "How fast did my core temperature drop during my first hour in bed?",
+            "How fast did my core drop during my first hour in bed?",
         ),
         _ => (
             "Shallow cooling is draining your mornings",
             "flat_recovery",
-            "Silent heat swings can break deep sleep and dull morning alertness without full wake-ups. If persistent fatigue continues, share your sleep data with a clinician.",
-            "Rate your wake-up and 2 PM energy tomorrow alongside how warm your bed felt overnight.",
-            "Did silent overnight heat swings break my deep sleep even when I stayed asleep?",
+            "Silent heat swings can fragment deep sleep without full wake-ups. If fatigue persists, share your sleep data with a clinician.",
+            "Rate morning and 2 PM energy tomorrow alongside how warm your bed felt.",
+            "Did silent overnight heat swings break my deep sleep without waking me?",
         ),
     };
 
@@ -798,9 +798,9 @@ pub fn deterministic_sleep_brief(answers: &BTreeMap<usize, usize>) -> SleepBrief
         (0, 2) => "pre-wake overheating",
         (0, 3) => "sudden night sweats",
         (0, _) => "overnight overheating",
-        (1, 0) => "warm-bed night wake-ups",
-        (1, 1) => "night wake-ups with a racing mind",
-        (1, 2) => "night wake-ups from partner heat",
+        (1, 0) => "warm-bed wake-ups",
+        (1, 1) => "wake-ups with a racing mind",
+        (1, 2) => "wake-ups from partner heat",
         (1, 3) => "unexplained night wake-ups",
         (1, _) => "night wake-ups",
         (2, 0) => "slow onset in a warm bed",
@@ -816,14 +816,14 @@ pub fn deterministic_sleep_brief(answers: &BTreeMap<usize, usize>) -> SleepBrief
     };
 
     let context_tail = match (q5, q3) {
-        (0, 1) => " despite cooling sheets, plus clashing bed temps",
-        (0, 2) => " despite cooling sheets, disrupting a shared bed",
-        (0, _) => " despite cooling sheets, fans, or lower AC",
-        (1, 1) => ", beyond wearable data, plus clashing bed temps",
-        (1, 2) => ", beyond wearable data, disrupting a shared bed",
+        (0, 1) => " despite cooling sheets, plus clashing temps",
+        (0, 2) => " despite cooling sheets, disrupting shared sleep",
+        (0, _) => " despite cooling sheets, fans, or AC",
+        (1, 1) => ", beyond wearables, plus clashing bed temps",
+        (1, 2) => ", beyond wearables, disrupting shared sleep",
         (1, _) => ", beyond wrist or ring tracker data",
-        (2, 1) => " despite mattress upgrades, plus clashing bed temps",
-        (2, 2) => " despite mattress upgrades, disrupting a shared bed",
+        (2, 1) => " despite mattress upgrades, plus clashing temps",
+        (2, 2) => " despite mattress upgrades, disrupting shared sleep",
         (2, _) => " despite mattress or topper changes",
         (_, 1) => ", plus clashing bed temps",
         (_, 2) => ", disrupting a shared bed",
@@ -831,13 +831,13 @@ pub fn deterministic_sleep_brief(answers: &BTreeMap<usize, usize>) -> SleepBrief
     };
 
     let patch_value = match q5 {
-        1 => "Unlike wrist or ring guesses skewed by blankets, Orient's $25 underarm patch logs core-proxy temperature overnight, with a 30-minute advisor call.",
-        _ => "Wrist and ring wearables guess from noisy hands; Orient's $25 underarm patch logs core-proxy temperature overnight, with a 30-minute advisor call.",
+        1 => "Unlike wrist or ring guesses, Orient's $25 underarm patch logs core-proxy temperature plus a 30-minute advisor call.",
+        _ => "Wrist and ring trackers guess; Orient's $25 underarm patch logs core-proxy temperature plus a 30-minute advisor call.",
     };
 
     SleepBrief {
         headline: headline.to_string(),
-        pattern_summary: format!("Non-diagnostic pattern shows {core_pattern}{context_tail}."),
+        pattern_summary: format!("Non-diagnostic: {core_pattern}{context_tail}."),
         physiology_insight: physiology.to_string(),
         patch_value: patch_value.to_string(),
         tonight_experiment: tonight.to_string(),

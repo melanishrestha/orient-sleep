@@ -231,6 +231,31 @@ export interface StepDropoffRow {
   completion_rate: number;
   dropoff_rate: number;
   median_latency_ms: number;
+  info_gain_bits?: number;
+  friction_label?: string;
+}
+
+export type FunnelStepRow = StepDropoffRow;
+
+export interface OnboardingSummary {
+  median_quiz_seconds: number;
+  biggest_drop_step: string;
+  biggest_drop_rate: number;
+  slowest_step: string;
+  slowest_step_seconds: number;
+  highest_signal_question: string;
+  highest_signal_bits: number;
+  lowest_signal_question: string;
+  lowest_signal_bits: number;
+  partner_shares_count: number;
+  heatmap_interactions_count: number;
+  plain_english_headline: string;
+}
+
+export interface FunnelDropoffReport {
+  stages: FunnelStage[];
+  steps: StepDropoffRow[];
+  onboarding_summary?: OnboardingSummary;
 }
 
 export interface AdAttributionRow {
@@ -308,7 +333,7 @@ export interface TeamReport {
     };
   };
   policy_summary: PolicySegmentAllocation[];
-  funnel_dropoff: { stages: FunnelStage[]; steps: StepDropoffRow[] };
+  funnel_dropoff: FunnelDropoffReport;
   ad_attribution: AdAttributionRow[];
   hot_leads: HotLeadRow[];
   telemetry?: LiveTelemetry;

@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { trackOnboardingEvent } from '../api/track';
 import type { OfferSummary } from '../api/types';
+import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
 
 interface StoredOffer extends OfferSummary {
@@ -290,6 +292,13 @@ export function CheckoutPage() {
   const [checkoutMode, setCheckoutMode] = useState<
     'loading' | 'stripe-test' | 'test_builtin'
   >('loading');
+  const checkoutViewedRef = useRef(false);
+
+  useEffect(() => {
+    if (checkoutViewedRef.current) return;
+    checkoutViewedRef.current = true;
+    trackOnboardingEvent('checkout_page_viewed');
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -515,10 +524,7 @@ export function CheckoutPage() {
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
           <Link to="/" className="os-brand-mark" aria-label="Orient Sleep home">
-            <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
-              <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
-              <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
-            </svg>
+            <OrientMark size={18} />
             <span className="cos-wordmark">orient</span>
             <span className="os-brand-sep" aria-hidden="true">·</span>
             <span className="os-brand-sub">Checkout</span>
@@ -535,22 +541,12 @@ export function CheckoutPage() {
       </header>
 
       <main className="os-container-brief">
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div>
-            <p className="os-eyebrow">ORIENT $25 SLEEP TEST</p>
-            <h1 className="os-serif-lg" style={{ marginTop: 8 }}>
-              Test checkout.
+            <p className="os-eyebrow">$25 SLEEP TEST</p>
+            <h1 className="os-serif-lg" style={{ marginTop: 6 }}>
+              Test checkout
             </h1>
-            <p
-              style={{
-                margin: '8px 0 0',
-                fontSize: 14,
-                lineHeight: 1.5,
-                color: 'var(--ink-secondary)',
-              }}
-            >
-              Single-use code redeems only on payment.
-            </p>
           </div>
 
           {/* Order Summary */}
@@ -560,7 +556,7 @@ export function CheckoutPage() {
                 Orient $25 Sleep Test Kit
               </strong>
               <span style={{ fontSize: 13.5, color: 'var(--ink-secondary)' }}>
-                1-night patch · Thermal curve · 30-min advisor call
+                1-night patch + curve + 30m call
               </span>
             </div>
 
@@ -568,7 +564,7 @@ export function CheckoutPage() {
 
             <div className="os-price-rows">
               <div className="os-price-row">
-                <span>Test kit (one-time)</span>
+                <span>$25 kit (one-time)</span>
                 <span className="mono">{formatDollars(listPriceCents)}</span>
               </div>
               {discountCents > 0 && appliedCode && (
@@ -579,14 +575,14 @@ export function CheckoutPage() {
                   }`.trim()}
                 >
                   <span>
-                    Discount <span className="mono">({appliedCode})</span>
+                    Code <span className="mono">({appliedCode})</span>
                   </span>
                   <span className="mono">-{formatDollars(discountCents)}</span>
                 </div>
               )}
               <div className="os-price-divider" />
               <div className="os-price-row os-price-row-total">
-                <span>Total (test mode)</span>
+                <span>Total (test)</span>
                 <span className="mono">{formatDollars(finalPriceCents)}</span>
               </div>
             </div>
@@ -706,25 +702,24 @@ export function CheckoutPage() {
                 {checkoutMode === 'loading'
                   ? 'LOADING'
                   : checkoutMode === 'stripe-test'
-                    ? 'STRIPE TEST CHECKOUT'
-                    : 'TEST CARD SIMULATOR'}
+                    ? 'STRIPE TEST'
+                    : 'TEST CARD'}
               </p>
               <span className="os-pill-neutral">No real charge</span>
             </div>
 
             {checkoutMode === 'loading' ? (
               <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ink-muted)' }}>
-                Loading checkout…
+                Loading…
               </p>
             ) : checkoutMode === 'stripe-test' ? (
               <form
                 onSubmit={handleCompleteCheckout}
                 style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
               >
-                <p style={{ margin: 0, fontSize: 14, lineHeight: 1.55, color: 'var(--ink-secondary)' }}>
-                  Use test card <strong className="mono">4242 4242 4242 4242</strong>{' '}
-                  (any future expiry &amp; CVC). No real card charged. Nothing ships.
-                  Canceling keeps your code unused.
+                <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.5, color: 'var(--ink-secondary)' }}>
+                  Test card <strong className="mono">4242 4242 4242 4242</strong> (any
+                  future exp &amp; CVC) · No real charge · Nothing ships.
                 </p>
 
                 {paymentError && (
@@ -740,7 +735,7 @@ export function CheckoutPage() {
                 >
                   {paying
                     ? 'Opening Stripe…'
-                    : `Continue to Stripe Test (${formatDollars(finalPriceCents)}) →`}
+                    : `Pay ${formatDollars(finalPriceCents)} (Test) →`}
                 </button>
               </form>
             ) : (
@@ -768,7 +763,7 @@ export function CheckoutPage() {
                     </span>
                     <span className="os-card-chip-num">{CARD_SUCCESS}</span>
                     <span className="os-card-chip-note">
-                      Approves &amp; redeems code
+                      Approves &amp; redeems
                     </span>
                   </button>
 
@@ -794,7 +789,7 @@ export function CheckoutPage() {
                     </span>
                     <span className="os-card-chip-num">{CARD_DECLINE}</span>
                     <span className="os-card-chip-note">
-                      Declines · code stays unused
+                      Declines · keeps code
                     </span>
                   </button>
                 </div>
@@ -853,10 +848,10 @@ export function CheckoutPage() {
                     <div className="os-decline-shield" role="alert">
                       <div className="os-decline-shield-head">
                         <span className="os-decline-shield-title">
-                          Card declined — {declinedPreserved.reason}
+                          Declined — {declinedPreserved.reason}
                         </span>
                         <span className="os-pill-emerald">
-                          ✓ Code {declinedPreserved.code} still valid
+                          ✓ {declinedPreserved.code} still valid
                         </span>
                       </div>
                       <p className="os-decline-shield-body">
@@ -864,8 +859,7 @@ export function CheckoutPage() {
                         {discountCents > 0 ? (
                           <> (<strong>-{formatDollars(discountCents)}</strong>)</>
                         ) : null}{' '}
-                        was <strong>not redeemed</strong>. Switch to{' '}
-                        <strong className="mono">4242</strong> to finish.
+                        not redeemed. Use <strong className="mono">4242</strong> to pay.
                       </p>
                       <button
                         type="button"
@@ -875,7 +869,7 @@ export function CheckoutPage() {
                           setDeclinedPreserved(null);
                         }}
                       >
-                        Use 4242 · Approve →
+                        Use 4242 →
                       </button>
                     </div>
                   )}
@@ -894,8 +888,8 @@ export function CheckoutPage() {
                     {paying
                       ? 'Processing…'
                       : isDeclineChip
-                        ? `Test decline (${formatDollars(finalPriceCents)} · code stays valid) →`
-                        : `Pay ${formatDollars(finalPriceCents)} (test mode) →`}
+                        ? `Test decline (${formatDollars(finalPriceCents)}) →`
+                        : `Pay ${formatDollars(finalPriceCents)} (Test) →`}
                   </button>
                 </form>
               </>

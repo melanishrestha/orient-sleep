@@ -61,42 +61,42 @@ const TEAM_MEMO_TIMEOUT_MS = 10000;
 const TEST_PRICE_CENTS = 2500;
 const DEFAULT_PUBLIC_ORIGIN = "https://orientsleep.com";
 
-const ORIENT_SYSTEM_PROMPT = `You write ultra-short, blunt, zero-fluff Sleep Briefs for Orient Sleep (Cosene editorial voice).
-Use ALL 7 quiz answers directly: their exact wake pattern, timing/trigger, bed/partner setup, weekly frequency, wearable or prior fixes, hesitation, and testing timeline. Never write generic sleep copy.
+const ORIENT_SYSTEM_PROMPT = `Write an ultra-short, blunt, zero-fluff Sleep Brief for Orient Sleep (Cosene voice).
+Ground every field directly in ALL 7 quiz answers: exact wake pattern, timing/trigger, bed/partner setup, weekly frequency, wearable or prior fixes, hesitation, and timeline. Zero generic copy, zero filler.
 
-Grounded facts (never invent stats; never mention mattress pads, Dual-Zone, 50°F, or subscriptions):
-- Sleep onset needs a ~1°C core drop (~40 min before sleep) via warm hands/feet heat release.
-- Deep sleep relies on an 87–95°F skin microclimate inside a cool room.
-- Around 2–4 AM, longer REM pauses active sweating and shivering, so trapped duvet/bed heat snaps people awake.
-- Orient's $25 one-night wire-free underarm adhesive patch tracks a continuous core-proxy temperature curve—beating noisy wrist/ring wearables (skewed by blanket position) and guesswork with sheets or AC—plus a 30-min 1:1 Orient Sleep Advisor review.
+Facts (never invent stats; $25 one-night patch + 30-min advisor call only — never mention bed coolers, cooling pads, or subscriptions):
+- Sleep onset needs a ~1°C core drop (~40 min pre-sleep) via warm hands/feet heat release.
+- Deep sleep needs an 87–95°F skin microclimate in a cool room.
+- Around 2–4 AM, longer REM pauses sweating/shivering, so trapped bed heat triggers wake-ups.
+- Orient's $25 1-night wire-free underarm patch tracks continuous core-proxy temperature—beating blanket-skewed wrist/ring wearables and bedding guesswork—plus a 30-min 1:1 advisor review.
 
 Guardrails:
-- Strictly non-diagnostic. If persistent all-day fatigue or sudden night sweats appear, note calmly that sharing overnight data with a clinician is wise.
-- NEVER output these forbidden phrases: "you have sleep apnea", "you have insomnia", "diagnosed with", "diagnosis:", "we diagnose", "prescribe", "medical advice", "cure your", "treats sleep apnea", "hipaa", "fda-cleared", "fda approved", "medical-grade".
-- Plain English, blunt, zero exclamation marks, zero AI clichés ("delve", "unlock", "game-changer", "journey", "tapestry", "dive in", "transform").
+- Strictly non-diagnostic. If persistent all-day fatigue or sudden sweats appear, calmly suggest sharing data with a clinician.
+- NEVER output: "you have sleep apnea", "you have insomnia", "diagnosed with", "diagnosis:", "we diagnose", "prescribe", "medical advice", "cure your", "treats sleep apnea", "hipaa", "fda-cleared", "fda approved", "medical-grade".
+- Plain English, zero exclamation marks, zero AI clichés ("delve", "unlock", "game-changer", "journey", "tapestry", "dive in", "transform").
 
-Output ONLY one valid JSON object (no markdown fences, no commentary) with these exact string keys and strict caps:
-- "headline": 5–8 words max, blunt and specific to their exact answers
-- "pattern_summary": 1 sharp sentence (max 18 words) tying their exact answers together (pattern, timing/frequency, bed/partner, timeline)
-- "physiology_insight": 1–2 short sentences (max 28 words), plain English
-- "patch_value": 1 short sentence (max 24 words) explaining why the $25 underarm patch beats what they currently track/tried
-- "tonight_experiment": 1 concrete zero-cost step tonight (max 18 words)
-- "advisor_question": 1 sharp question for their 30-min call (max 16 words)
+Output ONLY one valid JSON object (no markdown fences, no commentary) with exact string keys and strict caps:
+- "headline": 4–7 words max, blunt and specific to their answers
+- "pattern_summary": <=14 words, 1 sharp sentence tying their 7 answers together
+- "physiology_insight": <=22 words, plain English thermoregulation link
+- "patch_value": <=18 words, why the $25 underarm patch beats what they track/tried
+- "tonight_experiment": <=14 words, 1 concrete zero-cost step tonight
+- "advisor_question": <=13 words, 1 sharp question for their 30-min call
 - "curve_profile": exactly one of "heat_spike", "rem_3am", "delayed_onset", "flat_recovery"`;
 
-const TEAM_MEMO_SYSTEM_PROMPT = `You write blunt, zero-fluff executive funnel & CAC readouts for Orient Sleep's growth team (Cosene voice).
-Product: $25 one-night underarm thermal sleep test + 30-min advisor call, with bandit-assigned $3/$6/$10 single-use discount codes and a 30% random holdout.
+const TEAM_MEMO_SYSTEM_PROMPT = `Write a blunt, numbers-first executive funnel & CAC readout for Orient Sleep (Cosene voice).
+Product: $25 1-night underarm thermal test + 30-min advisor call, bandit $3/$6/$10 single-use codes, 30% random holdout.
 
 Rules:
-- Cite ONLY numbers present in the JSON payload. Never invent metrics.
-- Whenever ad/CAC fields are present, explicitly name which paid channel to PAUSE (worst_ad / wasted CAC), which channel to SCALE (best_ad / highest break-even Max CPA), and how referral/organic share (zero_cac_share_pct) drives blended CAC toward $0.
-- Distinguish FDR-significant signals from directional ones. If srm_passed is false, lead with the SRM failure and warn against trusting lift or promoting policy.
-- Plain English, crisp operator tone, zero exclamation marks, zero AI clichés.
+- Cite ONLY numbers in the JSON payload. Lead with exact numbers and channel names.
+- When ad/CAC fields exist, explicitly name worst_ad to PAUSE (wasted CAC), best_ad to SCALE (highest break-even Max CPA), and zero_cac_share_pct pulling blended CAC toward $0.
+- Separate FDR-significant signals from directional ones. If srm_passed is false, lead with SRM failure and block policy trust.
+- Zero filler, zero exclamation marks, zero AI clichés.
 
-Output ONLY one valid JSON object (no markdown fences, no commentary) with these exact keys:
-- "headline": 5–10 words max, blunt executive verdict
-- "bullets": JSON array of EXACTLY 3 concise strings (max 24 words each): (1) funnel volume, conversion, net revenue, and bandit lift vs. random holdout + SRM status, (2) strongest deconfounded answer signal vs. biggest quiz drop-off leak, (3) CAC-to-Zero readout naming worst_ad to PAUSE, best_ad to SCALE (with break-even Max CPA), and zero_cac_share_pct pulling blended CAC toward $0
-- "next_action": 1 concrete highest-leverage move (max 24 words)`;
+Output ONLY one valid JSON object (no markdown fences, no commentary) with exact keys:
+- "headline": 4–8 words max, numbers-first verdict
+- "bullets": JSON array of EXACTLY 3 strings (<=14 words each, numbers first): (1) funnel volume, conv%, net rev, bandit lift & SRM status, (2) top deconfounded signal (+pp/FDR) vs. worst drop step, (3) PAUSE worst_ad, SCALE best_ad (Max CPA), zero_cac_share_pct toward $0 CAC
+- "next_action": <=16 words, 1 concrete move naming exact channel or step`;
 
 function formatUsd(cents: number): string {
   const dollars = Math.floor(Math.max(0, cents) / 100);
@@ -154,10 +154,10 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
     ? "ORIENT SLEEP &middot; REMINDER"
     : "ORIENT SLEEP &middot; SLEEP BRIEF";
   const leadCopy = email.is_reminder
-    ? "Your single-use code is still open. One night with the underarm patch + a 30-min advisor review of your overnight curve."
+    ? `Code ${htmlEscape(email.code)} is still active: 1-night thermal patch + 30-min advisor call (${finalPrice}).`
     : email.brief_summary
       ? htmlEscape(email.brief_summary)
-      : "Your single-use code for the one-night underarm thermal test and 30-min Orient Sleep Advisor review.";
+      : "Single-use code for the $25 1-night thermal patch + 30-min advisor call.";
   const ctaLabel = email.is_reminder
     ? `Claim Your ${finalPrice} Sleep Test`
     : `Apply Credit at Checkout &mdash; ${finalPrice}`;
@@ -244,8 +244,8 @@ export function renderEmailPlainText(email: OutboundEmail, publicOrigin: string)
   const partnerShareUrl = `${origin}/?utm_source=referral&utm_medium=email_forward&utm_campaign=partner_invite&ad_id=email_share`;
   const listPrice = formatUsd(email.list_price_cents ?? TEST_PRICE_CENTS);
   const intro = email.is_reminder
-    ? "Your single-use Orient Sleep Test code is still open."
-    : email.brief_summary || "Your Orient Sleep Brief and single-use code for the $25 one-night test.";
+    ? `Code ${email.code} is still active: 1-night patch + 30-min advisor call (${formatUsd(email.final_price_cents)}).`
+    : email.brief_summary || "Single-use code for the $25 1-night thermal patch + 30-min advisor call.";
   const extras = !email.is_reminder
     ? [
         email.brief_insight ? `Why it happens: ${email.brief_insight}` : "",
@@ -681,19 +681,17 @@ function buildTeamMemoFallback(input: TeamExecutiveMemoInput): TeamExecutiveMemo
   const hasCacData = zeroCacPct !== null || bestAd !== null || worstAd !== null;
 
   const banditSummary = !input.srm_passed
-    ? `SRM FAILED — do not trust ${liftStr}/claimant lift`
-    : liftRounded > 0
-      ? `bandit ${liftStr}/claimant vs holdout (SRM passed)`
-      : liftRounded < 0
-        ? `bandit ${liftStr}/claimant vs holdout (SRM passed)`
-        : `bandit flat (${liftStr}/claimant) vs holdout (SRM passed)`;
+    ? `SRM FAILED (${liftStr}/claimant untrusted)`
+    : liftRounded !== 0
+      ? `bandit ${liftStr}/claimant (SRM ok)`
+      : `bandit flat (SRM ok)`;
 
   const bullet1 =
     visits > 0
       ? hasCacData
-        ? `${scopeLabel} funnel: ${visits} visits, ${quizCompleted} finishes (${quizPct}%), ${orders} orders (${convPct}% conv, ${formatUsd(netRevCents)} net rev); ${banditSummary}.`
-        : `${scopeLabel} funnel: ${visits} visits, ${quizCompleted} quiz finishes (${quizPct}%), ${offers} codes, ${orders} orders (${convPct}% conv, ${formatUsd(netRevCents)} net rev).`
-      : `${scopeLabel} funnel has 0 recorded visits so far; run a live quiz pass or inspect Synthetic Replay.`;
+        ? `${visits} visits, ${orders} orders (${convPct}%, ${formatUsd(netRevCents)} rev); ${banditSummary}.`
+        : `${visits} visits, ${quizCompleted} finishes (${quizPct}%), ${orders} orders (${convPct}%, ${formatUsd(netRevCents)} rev).`
+      : `0 ${scopeLabel.toLowerCase()} visits yet; run a quiz pass or inspect Synthetic Replay.`;
 
   const signals = Array.isArray(input.top_signals) ? [...input.top_signals] : [];
   signals.sort((a, b) => {
@@ -707,10 +705,10 @@ function buildTeamMemoFallback(input: TeamExecutiveMemoInput): TeamExecutiveMemo
   if (topSignal && topSignal.label.trim()) {
     const safeLiftPp = Number.isFinite(topSignal.lift_pp) ? topSignal.lift_pp : 0;
     const sign = safeLiftPp >= 0 ? "+" : "";
-    const sigTag = topSignal.significant ? "FDR-significant" : "directional";
-    bullet2 = `Top signal: "${topSignal.label.trim()}" (${sign}${safeLiftPp.toFixed(1)}pp, ${sigTag}); biggest drop-off at ${dropStep}.`;
+    const sigTag = topSignal.significant ? "FDR" : "directional";
+    bullet2 = `${sign}${safeLiftPp.toFixed(1)}pp lift on "${topSignal.label.trim()}" (${sigTag}); worst drop: ${dropStep}.`;
   } else {
-    bullet2 = `No mature deconfounded answer signals yet; biggest observed funnel leak is at ${dropStep}.`;
+    bullet2 = `0 mature answer signals yet; worst drop-off: ${dropStep}.`;
   }
 
   let bullet3: string;
@@ -718,49 +716,47 @@ function buildTeamMemoFallback(input: TeamExecutiveMemoInput): TeamExecutiveMemo
     const cacParts: string[] = [];
     if (worstAd) {
       const verb = worstAd.action === "pause" ? "PAUSE" : "Trim";
-      cacParts.push(
-        `${verb} "${worstAd.label}" (${formatMaxCpa(worstAd.maxCacCents)} break-even Max CPA — wasted CAC)`
-      );
+      cacParts.push(`${verb} ${worstAd.label} (${formatMaxCpa(worstAd.maxCacCents)} Max CPA)`);
     }
     if (bestAd) {
-      const verb = bestAd.action === "organic" ? "Expand $0-CAC" : "SCALE";
-      cacParts.push(`${verb} "${bestAd.label}" (${formatMaxCpa(bestAd.maxCacCents)} Max CPA)`);
+      const verb = bestAd.action === "organic" ? "$0-CAC" : "SCALE";
+      cacParts.push(`${verb} ${bestAd.label} (${formatMaxCpa(bestAd.maxCacCents)})`);
     }
     if (zeroCacPct !== null) {
-      cacParts.push(`${zeroCacPct.toFixed(1)}% zero-CAC referral/organic share drives blended CAC toward $0`);
+      cacParts.push(`${zeroCacPct.toFixed(1)}% $0-CAC share`);
     }
-    bullet3 = `${cacParts.join("; ")}.`;
+    bullet3 = `${cacParts.join(" · ")}.`;
   } else {
     bullet3 = !input.srm_passed
-      ? `SRM check FAILED — traffic split drift blocks policy promotion; do not trust ${liftStr}/claimant bandit lift yet.`
+      ? `SRM FAILED — split drift blocks policy promotion (${liftStr}/claimant untrusted).`
       : liftRounded > 0
-        ? `SRM passed; contextual bandit beats random holdout by ${liftStr}/claimant while holding the $25 kit margin floor.`
+        ? `SRM ok: bandit ${liftStr}/claimant vs holdout above $25 margin floor.`
         : liftRounded < 0
-          ? `SRM passed; bandit trails random holdout by ${liftStr}/claimant — keep holdout exploration running until outcomes mature.`
-          : `SRM passed; bandit and random holdout are flat (${liftStr}/claimant) pending more mature 7-day outcomes.`;
+          ? `SRM ok: bandit ${liftStr}/claimant vs holdout; keep holdout exploring.`
+          : `SRM ok: bandit flat (${liftStr}/claimant) pending mature 7d orders.`;
   }
 
   const headline = !input.srm_passed
     ? `SRM alert blocks ${scopeLabel.toLowerCase()} policy promotion`
     : visits === 0
-      ? `${scopeLabel} funnel awaiting initial quiz traffic`
+      ? `0 ${scopeLabel.toLowerCase()} visits recorded yet`
       : worstAd && worstAd.action === "pause"
-        ? `Pause ${worstAd.label} CAC waste; push $0-CAC referrals`
+        ? `Pause ${worstAd.label}; push $0-CAC referrals`
         : liftRounded > 0
-          ? `Bandit adds ${liftStr}/claimant; plug ${dropStep}`
-          : `Tighten ${dropStep} while outcomes mature`;
+          ? `Bandit ${liftStr}/claimant; fix ${dropStep}`
+          : `Fix ${dropStep} while outcomes mature`;
 
   const next_action = !input.srm_passed
-    ? "Audit holdout assignment and event logging before refitting or promoting any discount policy."
+    ? "Audit holdout split and event logging before promoting any discount policy."
     : worstAd && worstAd.action === "pause" && bestAd
-      ? `Pause "${worstAd.label}" (${formatMaxCpa(worstAd.maxCacCents)} Max CPA), shift spend to "${bestAd.label}" (${formatMaxCpa(bestAd.maxCacCents)} Max CPA), and grow partner referrals toward $0 CAC.`
+      ? `Pause ${worstAd.label} (${formatMaxCpa(worstAd.maxCacCents)} Max CPA), shift spend to ${bestAd.label}, grow $0-CAC referrals.`
       : worstAd && worstAd.action === "pause"
-        ? `Pause "${worstAd.label}" (${formatMaxCpa(worstAd.maxCacCents)} break-even Max CPA) to cut wasted CAC and tighten ${dropStep}.`
+        ? `Pause ${worstAd.label} (${formatMaxCpa(worstAd.maxCacCents)} Max CPA) to cut wasted CAC; fix ${dropStep}.`
         : bestAd
-          ? `Scale "${bestAd.label}" (${formatMaxCpa(bestAd.maxCacCents)} break-even Max CPA), grow $0-CAC partner referrals, and tighten ${dropStep}.`
+          ? `Scale ${bestAd.label} (${formatMaxCpa(bestAd.maxCacCents)} Max CPA) and push $0-CAC referrals.`
           : input.top_drop_step.trim()
-            ? `Cut friction at ${dropStep} first, then re-check 7-day conversion and FDR-significant answer signals.`
-            : "Collect more mature 7-day holdout outcomes before tightening bandit discount tiers.";
+            ? `Cut friction at ${dropStep}, then re-check 7d conversion and FDR signals.`
+            : "Collect mature 7d holdout orders before tightening bandit discount tiers.";
 
   return {
     source: "fallback",

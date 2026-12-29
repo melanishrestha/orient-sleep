@@ -15,6 +15,7 @@ import {
 import { ConfidenceWhisker } from '../components/ConfidenceWhisker';
 import { ElasticityCurve } from '../components/ElasticityCurve';
 import { LiveAdLinkCard } from '../components/LiveAdLinkCard';
+import { OrientMark } from '../components/OrientMark';
 import { PolicyEvolutionChart } from '../components/PolicyEvolutionChart';
 import {
   IconArrowUpRight,
@@ -49,6 +50,12 @@ const fmtUsd = (cents: number, signed = false) => {
 const fmtP = (p: number) => (p < 0.001 ? '<0.001' : p.toFixed(3));
 const fmtLatency = (ms: number | null | undefined) =>
   ms == null || ms <= 0 ? '—' : ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
+const fmtSeconds = (sec: number | null | undefined): string =>
+  sec == null || !Number.isFinite(sec) || sec <= 0
+    ? '—'
+    : sec < 10
+      ? `${sec.toFixed(1)}s`
+      : `${Math.round(sec)}s`;
 const srmTotalN = (s: SrmCheck) => s.total_n ?? s.observed.reduce((a, b) => a + b, 0);
 const srmIsAlert = (s: SrmCheck) => {
   const totalN = srmTotalN(s);
@@ -92,6 +99,19 @@ const CHANNEL_ACTION_META: Record<ChannelAction, { label: string; cls: string }>
   pause: { label: 'PAUSE', cls: 'is-pause' },
 };
 
+type FrictionSlug = 'drop' | 'slow' | 'high' | 'low' | 'healthy';
+
+const frictionMeta = (label: string | undefined): { label: string; slug: FrictionSlug } => {
+  const clean = (label ?? '').trim();
+  if (!clean) return { label: 'Healthy', slug: 'healthy' };
+  const lower = clean.toLowerCase();
+  if (lower.includes('drop')) return { label: clean, slug: 'drop' };
+  if (lower.includes('slow') || lower.includes('hesit')) return { label: clean, slug: 'slow' };
+  if (lower.includes('high')) return { label: clean, slug: 'high' };
+  if (lower.includes('low')) return { label: clean, slug: 'low' };
+  return { label: clean, slug: 'healthy' };
+};
+
 const BRANCH_LABELS: Record<string, string> = {
   heat_trap: 'Heat Trap',
   wake_3am: '3 AM Wake',
@@ -106,11 +126,11 @@ const NAV_ITEMS: Array<{
   group: 'Analyze' | 'Operate';
   icon: typeof IconSpark;
 }> = [
-  { id: 'overview', title: 'Insights', subtitle: 'Executive verdict, price-deconfounded buying signals & profit lift', group: 'Analyze', icon: IconSpark },
-  { id: 'pricing', title: 'Pricing & Bandit', subtitle: 'Thompson Sampling elasticity, segment mix & counterfactual AIPW', group: 'Analyze', icon: IconSliders },
-  { id: 'acquisition', title: 'Funnel & Ads', subtitle: 'Drop-off waterfall, adaptive Q2 branches & ad link ROI', group: 'Analyze', icon: IconFunnel },
-  { id: 'people', title: 'People & X-Ray', subtitle: 'L2-ranked hot leads & end-to-end visitor timelines', group: 'Operate', icon: IconUsers },
-  { id: 'method', title: 'Method & Health', subtitle: 'SRM audit, 5-fold CV calibration & 30-day learning plan', group: 'Operate', icon: IconShield },
+  { id: 'overview', title: 'Insights', subtitle: 'Plain-English verdict, price-adjusted signals & profit lift', group: 'Analyze', icon: IconSpark },
+  { id: 'pricing', title: 'Pricing & Bandit', subtitle: 'Smart discounts & what-if value (IPW / DR)', group: 'Analyze', icon: IconSliders },
+  { id: 'acquisition', title: 'Funnel & Ads', subtitle: 'Onboarding pulse, CAC-to-Zero & UTM ROI', group: 'Analyze', icon: IconFunnel },
+  { id: 'people', title: 'People & X-Ray', subtitle: 'Ranked hot leads & visitor timelines', group: 'Operate', icon: IconUsers },
+  { id: 'method', title: 'Method & Health', subtitle: 'Fair Split Check (SRM), calibration & caveats', group: 'Operate', icon: IconShield },
 ];
 
 export function TeamPage() {
@@ -650,19 +670,14 @@ export function TeamPage() {
         <div className="ci-auth-card">
           <div className="ci-auth-top">
             <span className="ci-brand-link">
-              <span className="ci-brand-mark">O</span>
+              <span className="ci-brand-mark"><OrientMark size={13} /></span>
               <span>Orient Insights</span>
             </span>
             <Link to="/" className="ci-rail-back">
               Storefront <IconArrowUpRight width={12} height={12} />
             </Link>
           </div>
-          <div>
-            <h1 className="ci-auth-title">Workspace Access</h1>
-            <p className="ci-card-sub" style={{ marginTop: 6 }}>
-              Enter your team key to open causal funnel analytics, bandit controls, and Visitor X-Ray.
-            </p>
-          </div>
+          <h1 className="ci-auth-title">Workspace Access</h1>
           {authError && (
             <div className="ci-toast" data-tone="error" role="alert">
               <span>{authError}</span>
@@ -742,6 +757,77 @@ export function TeamPage() {
               );
 
             const activeAiMemo = aiMemo && aiMemo.scope === scope ? aiMemo : null;
+            const obSummary = rep.funnel_dropoff.onboarding_summary;
+            const zeroCacAd = rep.ad_attribution.find((a) => adIsZeroCac(a) && a.visits > 0) ?? null;
+            const winningAd =
+              [...rep.ad_attribution]
+                .filter((a) => a.visits > 0)
+                .sort((a, b) => adMaxCacCents(b) - adMaxCacCents(a))[0] ??
+              topAd ??
+              null;
+            const pauseAd = rep.ad_attribution.find((a) => adChannelAction(a) === 'pause') ?? null;
+            const fallbackDropStep =
+              [...rep.funnel_dropoff.steps]
+                .filter((s) => s.shown > 0 && s.dropped > 0)
+                .sort((a, b) => b.dropoff_rate - a.dropoff_rate)[0] ?? null;
+            const fallbackSlowStep =
+              [...rep.funnel_dropoff.steps]
+                .filter((s) => s.median_latency_ms > 0)
+                .sort((a, b) => b.median_latency_ms - a.median_latency_ms)[0] ?? null;
+
+            const workingHeadline =
+              hasMature && verifiedTop
+                ? `“${verifiedTop.short_tag}” (+${verifiedTop.lift_pp.toFixed(1)}pp)`
+                : hasMature && topSig
+                  ? `“${topSig.short_tag}” (${topSig.lift_pp >= 0 ? '+' : ''}${topSig.lift_pp.toFixed(1)}pp)`
+                  : rep.kpis.total_orders > 0
+                    ? `${fmtInt(rep.kpis.total_orders)} live ${rep.kpis.total_orders === 1 ? 'order' : 'orders'} (${fmtUsd(rep.kpis.total_net_revenue_cents)})`
+                    : 'Collecting live signals';
+            const workingChannelNote = zeroCacAd
+              ? `${zeroCacAd.source} drives $0-CAC traffic at ${fmtUsd(adMaxCacCents(zeroCacAd))}/vis.`
+              : winningAd
+                ? `${winningAd.source} leads channels at ${fmtUsd(adMaxCacCents(winningAd))}/vis.`
+                : 'Share a link to rank channel value.';
+            const workingDetail =
+              hasMature && (verifiedTop || topSig)
+                ? `Top proven buyer answer after price adjustment, and ${workingChannelNote}`
+                : `${fmtInt(rep.kpis.total_offers)} offers claimed so far; ${workingChannelNote}`;
+
+            const leakHeadline =
+              obSummary && obSummary.biggest_drop_step && obSummary.biggest_drop_rate > 0
+                ? `${obSummary.biggest_drop_step} (${fmtPct(obSummary.biggest_drop_rate)} drop)`
+                : obSummary && obSummary.slowest_step && obSummary.slowest_step_seconds > 0
+                  ? `${obSummary.slowest_step} (${fmtSeconds(obSummary.slowest_step_seconds)} wait)`
+                  : fallbackDropStep
+                    ? `Q${fallbackDropStep.step_index + 1} (${fmtPct(fallbackDropStep.dropoff_rate)} drop)`
+                    : fallbackSlowStep
+                      ? `Q${fallbackSlowStep.step_index + 1} (${fmtLatency(fallbackSlowStep.median_latency_ms)} wait)`
+                      : 'No drop-off leak yet';
+            const leakDetail = obSummary?.plain_english_headline
+              ? obSummary.plain_english_headline
+              : fallbackDropStep
+                ? `${fmtInt(fallbackDropStep.dropped)} of ${fmtInt(fallbackDropStep.shown)} people left on this question.`
+                : 'Drop-off and hesitation alerts populate as visitors answer the quiz.';
+
+            const pricingSummary = hasMature
+              ? liftCents >= 0
+                ? `smart pricing adds ${fmtUsd(liftCents, true)}/offer`
+                : `smart pricing trails by ${fmtUsd(Math.abs(liftCents))}/offer`
+              : '7-day outcomes keep building';
+            const nextHeadline = pauseAd
+              ? `Pause ${pauseAd.source} (${pauseAd.campaign})`
+              : obSummary?.lowest_signal_question
+                ? `Simplify ${obSummary.lowest_signal_question}`
+                : hasMature && liftCents > 0
+                  ? 'Keep smart pricing live'
+                  : hasMature && liftCents < 0
+                    ? 'Hold discounts & collect sample'
+                    : 'Grow $0-CAC partner referrals';
+            const nextDetail = pauseAd
+              ? `Cut low-yield ${pauseAd.source} spend, shift focus to ${zeroCacAd ? 'free referral shares' : 'top ads'}${obSummary?.lowest_signal_question ? `, and trim ${obSummary.lowest_signal_question}` : ''}; ${pricingSummary}.`
+              : obSummary?.highest_signal_question && obSummary?.lowest_signal_question
+                ? `Keep ${obSummary.highest_signal_question}, tighten weak ${obSummary.lowest_signal_question}, and grow ${zeroCacAd ? 'free partner shares' : 'top ads'} while ${pricingSummary}.`
+                : `Grow ${zeroCacAd ? 'free partner shares' : 'top-converting ads'} to lower acquisition cost while ${pricingSummary}.`;
 
             return (
               <>
@@ -801,40 +887,61 @@ export function TeamPage() {
                   </section>
                 )}
 
+                {/* 3 Plain-English Executive Decision Cards */}
+                <div className="ci-plain-grid" aria-label="Executive Decision Summary">
+                  <article className="ci-plain-card">
+                    <span className="ci-plain-kicker">What&rsquo;s Working</span>
+                    <strong className="ci-plain-headline">{workingHeadline}</strong>
+                    <p className="ci-plain-detail">{workingDetail}</p>
+                  </article>
+
+                  <article className="ci-plain-card">
+                    <span className="ci-plain-kicker">Biggest Onboarding Leak</span>
+                    <strong className="ci-plain-headline">{leakHeadline}</strong>
+                    <p className="ci-plain-detail">{leakDetail}</p>
+                  </article>
+
+                  <article className="ci-plain-card">
+                    <span className="ci-plain-kicker">What To Do Next</span>
+                    <strong className="ci-plain-headline">{nextHeadline}</strong>
+                    <p className="ci-plain-detail">{nextDetail}</p>
+                  </article>
+                </div>
+
                 {/* Executive Obsidian Verdict Card */}
                 <section className="ci-verdict">
                   <div className="ci-verdict-top">
                     <span className="ci-obs-eyebrow">
                       {scope === 'synthetic'
-                        ? '30-DAY CAUSAL BRIEF · SIMULATED COHORT (FAKE DATA)'
-                        : 'LIVE FUNNEL BRIEF · REAL TRAFFIC'}
+                        ? '30-DAY SUMMARY · SIMULATED COHORT (FAKE DATA)'
+                        : 'LIVE FUNNEL SUMMARY · REAL TRAFFIC'}
                     </span>
                     <span className="ci-obs-mono">
                       {srmStatus.state === 'pending'
-                        ? `SRM warming (n=${srmTotalN(rep.srm.arm_split)})`
+                        ? `Fair Split Check · SRM n=${srmTotalN(rep.srm.arm_split)}`
                         : srmStatus.state === 'pass'
-                          ? `SRM verified (p=${fmtP(srmStatus.minP)})`
-                          : `SRM ALERT (p=${fmtP(srmStatus.minP)})`}
+                          ? `Fair Split Check · SRM p=${fmtP(srmStatus.minP)}`
+                          : `Fair Split Check · SRM ALERT p=${fmtP(srmStatus.minP)}`}
                     </span>
                   </div>
                   <h2 className="ci-verdict-headline">
                     {hasMature && verifiedTop ? (
                       <>
                         &ldquo;{verifiedTop.short_tag}&rdquo; (+{verifiedTop.lift_pp.toFixed(1)}pp, q={fmtP(verifiedTop.fdr_q_value)}
-                        {verifiedTop.step_index === 1 ? ', within-branch' : ''}) is the strongest BH-FDR verified
-                        price-deconfounded buying signal, while Thompson Sampling {banditVerdictClause}.
+                        {verifiedTop.step_index === 1 ? ', within-branch' : ''}) is the strongest proven
+                        price-adjusted buying signal, while smart pricing {banditVerdictClause}.
                       </>
                     ) : hasMature && topSig ? (
                       <>
                         &ldquo;{topSig.short_tag}&rdquo; ({topSig.lift_pp >= 0 ? '+' : ''}{topSig.lift_pp.toFixed(1)}pp, n={fmtInt(topSig.mature_random_n)}
-                        {topSig.step_index === 1 ? ', within-branch' : ''}) leads directional price-deconfounded
-                        holdout lift while Thompson Sampling {banditVerdictClause}.
+                        {topSig.step_index === 1 ? ', within-branch' : ''}) leads directional price-adjusted
+                        holdout lift while smart pricing {banditVerdictClause}.
                       </>
                     ) : (
                       <>
                         Live funnel captured {fmtInt(rep.kpis.total_offers)} offers and{' '}
                         {fmtInt(rep.kpis.total_orders)} Stripe test {rep.kpis.total_orders === 1 ? 'order' : 'orders'}{' '}
-                        ({fmtUsd(rep.kpis.total_net_revenue_cents)} net). Causal rankings mature after 7 days.
+                        ({fmtUsd(rep.kpis.total_net_revenue_cents)} net). Signal rankings mature after 7 days.
                       </>
                     )}
                   </h2>
@@ -885,7 +992,7 @@ export function TeamPage() {
                   </article>
 
                   <article className="ci-kpi">
-                    <span className="ci-kpi-label">Bandit Lift vs Random</span>
+                    <span className="ci-kpi-label">Smart Pricing Lift</span>
                     <div className="ci-kpi-row">
                       <span
                         className={`ci-kpi-val ${
@@ -898,7 +1005,7 @@ export function TeamPage() {
                         <span className="ci-pill ci-pill-green mono">AUC {rep.model_calibration.roc_auc.toFixed(2)}</span>
                       )}
                     </div>
-                    <span className="ci-kpi-sub">70% Thompson Sampling vs 30% holdout</span>
+                    <span className="ci-kpi-sub">70% smart pricing vs 30% random holdout</span>
                   </article>
                 </section>
 
@@ -906,15 +1013,13 @@ export function TeamPage() {
                 <section className="ci-grid-2">
                   <article className="ci-card">
                     <div className="ci-card-head">
-                      <div>
-                        <h3 className="ci-card-title">Strongest Buying Signals</h3>
-                        <p className="ci-card-sub">
-                          Price-deconfounded lift on the 30% random holdout ({fdrSig} BH-FDR significant; Q2 rows compare within-branch).
-                        </p>
+                      <h3 className="ci-card-title">Proven Signals</h3>
+                      <div className="ci-controls">
+                        <span className="ci-pill ci-pill-green mono">{fdrSig} BH-FDR</span>
+                        {misleadingCount > 0 && (
+                          <span className="ci-pill ci-pill-amber">{misleadingCount} price-skewed</span>
+                        )}
                       </div>
-                      {misleadingCount > 0 && (
-                        <span className="ci-pill ci-pill-amber">{misleadingCount} naive-confounded</span>
-                      )}
                     </div>
                     <div className="ci-spotlight-list">
                       {topSignals.length === 0 ? (
@@ -943,10 +1048,7 @@ export function TeamPage() {
 
                   <article className="ci-card">
                     <div className="ci-card-head">
-                      <div>
-                        <h3 className="ci-card-title">Bandit Learning Trajectory</h3>
-                        <p className="ci-card-sub">Discount mix adaptation vs uniform random profit baseline.</p>
-                      </div>
+                      <h3 className="ci-card-title">Bandit Learning Trajectory</h3>
                       <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setTab('pricing')}>
                         Open Pricing Studio →
                       </button>
@@ -958,12 +1060,7 @@ export function TeamPage() {
                 {/* Full 40-Signal Causal Explorer */}
                 <section className="ci-card">
                   <div className="ci-card-head">
-                    <div>
-                      <h3 className="ci-card-title">All Quiz Signals ({filteredIntent.length})</h3>
-                      <p className="ci-card-sub">
-                        Compare naive conversion (distorted by personalized discounts) against price-deconfounded holdout lift (Q2 rows compare within-branch).
-                      </p>
-                    </div>
+                    <h3 className="ci-card-title">All Quiz Signals ({filteredIntent.length})</h3>
                     <div className="ci-controls">
                       <select className="ci-select" value={qFilter} onChange={(e) => setQFilter(e.target.value)} aria-label="Filter by question">
                         <option value="all">All Questions (40)</option>
@@ -992,7 +1089,7 @@ export function TeamPage() {
                         <tr>
                           <th>Answer</th>
                           <th className="ci-num">Naive</th>
-                          <th className="ci-num">Price-Deconfounded</th>
+                          <th className="ci-num">Price-Adjusted</th>
                           <th>Lift (95% CI)</th>
                           <th className="ci-num">Holdout n</th>
                           <th>Status</th>
@@ -1048,8 +1145,8 @@ export function TeamPage() {
               <>
                 <section className="ci-grid-2">
                   {[
-                    { title: '70% Thompson Sampling Bandit', m: bandit, accent: true },
-                    { title: '30% Uniform Random Holdout', m: random_holdout, accent: false },
+                    { title: '70% Smart Pricing (Bandit)', m: bandit, accent: true },
+                    { title: '30% Fair Random Holdout', m: random_holdout, accent: false },
                   ].map(({ title, m, accent }) => (
                     <article key={title} className="ci-card ci-arm-card">
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
@@ -1093,20 +1190,14 @@ export function TeamPage() {
                 <section className="ci-grid-2">
                   <article className="ci-card">
                     <div className="ci-card-head">
-                      <div>
-                        <h3 className="ci-card-title">Price Elasticity Curve (Random Holdout)</h3>
-                        <p className="ci-card-sub">Unbiased 7d conversion vs net contribution across $22, $19, and $15.</p>
-                      </div>
+                      <h3 className="ci-card-title">Price Elasticity Curve (Random Holdout)</h3>
                     </div>
                     <ElasticityCurve tiers={price_tiers} />
                   </article>
 
                   <article className="ci-card">
                     <div className="ci-card-head">
-                      <div>
-                        <h3 className="ci-card-title">Policy Evolution</h3>
-                        <p className="ci-card-sub">Daily learned share and net profit vs random baseline.</p>
-                      </div>
+                      <h3 className="ci-card-title">Policy Evolution</h3>
                       {scope === 'synthetic' ? (
                         <button type="button" className="ci-btn-ink" disabled={busyAction} onClick={() => void handleSimulateStep()}>
                           {busyAction ? 'Simulating…' : '+ Simulate 500'}
@@ -1123,19 +1214,14 @@ export function TeamPage() {
 
                 {scope === 'real' && gate?.srm_blocked && (
                   <div className="ci-toast" data-tone="error">
-                    <span><strong>SRM Promotion Gate Active:</strong> {gate.srm_reason}</span>
+                    <span><strong>Fair Split Check Gate Active (SRM):</strong> {gate.srm_reason}</span>
                   </div>
                 )}
 
                 <section className="ci-card">
                   <div className="ci-card-head">
-                    <div>
-                      <h3 className="ci-card-title">Commercial Segment Allocation</h3>
-                      <p className="ci-card-sub">
-                        Derived from Q3, Q5, Q6, Q7 — clinical answers (Q1, Q2, Q4) never enter pricing logic (direct feature exclusion).
-                      </p>
-                    </div>
-                    <span className="ci-pill ci-pill-green mono">16,384-path direct feature exclusion</span>
+                    <h3 className="ci-card-title">Commercial Segment Allocation</h3>
+                    <span className="ci-pill ci-pill-green mono">Q3·Q5·Q6·Q7 only · 16,384-path exclusion</span>
                   </div>
                   <div className="ci-table-wrap">
                     <table className="ci-table">
@@ -1182,21 +1268,18 @@ export function TeamPage() {
 
                 <section className="ci-card">
                   <div className="ci-card-head">
-                    <div>
-                      <h3 className="ci-card-title">Counterfactual Policy Value (Doubly Robust AIPW)</h3>
-                      <p className="ci-card-sub">
-                        {off_policy_eval.estimator_note ||
-                          'Off-policy estimate of net contribution per claimant across static vs learned policies.'}
-                      </p>
+                    <h3 className="ci-card-title">What If We Changed Discounts?</h3>
+                    <div className="ci-controls">
+                      <span className="ci-pill ci-pill-blue mono">IPW / DR</span>
+                      <span className="ci-pill ci-pill-neutral mono">n={fmtInt(off_policy_eval.mature_observations)}</span>
                     </div>
-                    <span className="ci-pill ci-pill-neutral mono">n={fmtInt(off_policy_eval.mature_observations)}</span>
                   </div>
                   <div className="ci-table-wrap">
                     <table className="ci-table">
                       <thead>
                         <tr>
                           <th>Policy</th>
-                          <th className="ci-num">DR AIPW Est. (95% CI)</th>
+                          <th className="ci-num">DR Est. (95% CI)</th>
                           <th className="ci-num">SNIPS</th>
                           <th className="ci-num">Kish ESS</th>
                           <th className="ci-num">vs Best Static</th>
@@ -1245,6 +1328,7 @@ export function TeamPage() {
             const pauseAds = ads.filter((a) => adChannelAction(a) === 'pause');
             const pauseVisits = pauseAds.reduce((sum, a) => sum + (Number.isFinite(a.visits) ? a.visits : 0), 0);
             const scaleCount = ads.filter((a) => adChannelAction(a) === 'scale').length;
+            const ob = rep.funnel_dropoff.onboarding_summary;
 
             return (
               <>
@@ -1300,12 +1384,45 @@ export function TeamPage() {
                   </article>
                 </section>
 
+                {ob && (
+                  <section className="ci-card ci-pulse-wrap" aria-label="Onboarding Pulse">
+                    <div className="ci-pulse-strip">
+                      <div className="ci-pulse-item">
+                        <span className="ci-pulse-label">Median Quiz Time</span>
+                        <strong className="ci-pulse-val mono">{fmtSeconds(ob.median_quiz_seconds)}</strong>
+                      </div>
+                      <div className="ci-pulse-item">
+                        <span className="ci-pulse-label">Top Drop-off</span>
+                        <strong className="ci-pulse-val">{ob.biggest_drop_step || 'None'}</strong>
+                        {ob.biggest_drop_rate > 0 && (
+                          <span className="ci-pulse-sub mono">{fmtPct(ob.biggest_drop_rate)} drop</span>
+                        )}
+                      </div>
+                      <div className="ci-pulse-item">
+                        <span className="ci-pulse-label">Top Signal Question</span>
+                        <strong className="ci-pulse-val">{ob.highest_signal_question || 'Collecting'}</strong>
+                        {ob.highest_signal_bits > 0 && (
+                          <span className="ci-pulse-sub mono">{ob.highest_signal_bits.toFixed(3)} bits</span>
+                        )}
+                      </div>
+                      <div className="ci-pulse-item">
+                        <span className="ci-pulse-label">Partner Shares</span>
+                        <strong className="ci-pulse-val mono">{fmtInt(ob.partner_shares_count)}</strong>
+                      </div>
+                      <div className="ci-pulse-item">
+                        <span className="ci-pulse-label">Heatmap Taps</span>
+                        <strong className="ci-pulse-val mono">{fmtInt(ob.heatmap_interactions_count)}</strong>
+                      </div>
+                    </div>
+                    {ob.plain_english_headline && (
+                      <p className="ci-pulse-headline">{ob.plain_english_headline}</p>
+                    )}
+                  </section>
+                )}
+
                 <section className="ci-card">
                   <div className="ci-card-head">
-                    <div>
-                      <h3 className="ci-card-title">Conversion Waterfall</h3>
-                      <p className="ci-card-sub">End-to-end progression from landing visit to redeemed order.</p>
-                    </div>
+                    <h3 className="ci-card-title">Conversion Waterfall</h3>
                   </div>
                   <div className="ci-waterfall">
                     {rep.funnel_dropoff.stages.map((st) => (
@@ -1358,10 +1475,7 @@ export function TeamPage() {
 
                 <section className="ci-card">
                   <div className="ci-card-head">
-                    <div>
-                      <h3 className="ci-card-title">Step-by-Step Drop-Off</h3>
-                      <p className="ci-card-sub">Branch-isolated exposure counts so skipped Q2 paths never inflate drop-off.</p>
-                    </div>
+                    <h3 className="ci-card-title">Step-by-Step Drop-Off</h3>
                   </div>
                   <div className="ci-table-wrap">
                     <table className="ci-table">
@@ -1371,34 +1485,47 @@ export function TeamPage() {
                           <th className="ci-num">Shown → Answered</th>
                           <th>Drop-Off</th>
                           <th className="ci-num">Median Time</th>
+                          <th className="ci-num">Info Gain</th>
+                          <th>Signal / Friction</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {rep.funnel_dropoff.steps.map((s) => (
-                          <tr key={`${s.step_index}-${s.branch_key}`}>
-                            <td>
-                              <span className="ci-step-tag mono">
-                                {s.step_index === 1 ? `Q2 · ${BRANCH_LABELS[s.branch_key] ?? s.branch_key}` : `Q${s.step_index + 1}`}
-                              </span>{' '}
-                              <span style={{ fontWeight: 500 }}>{s.title}</span>
-                            </td>
-                            <td className="ci-num">
-                              {fmtInt(s.shown)} → <strong>{fmtInt(s.answered)}</strong>
-                            </td>
-                            <td style={{ width: 170 }}>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                                <div className="ci-bar-track" style={{ width: 88 }}>
-                                  <div
-                                    className={`ci-bar-fill ${s.dropoff_rate > 0.15 ? 'bad' : ''}`}
-                                    style={{ width: `${Math.min(100, s.dropoff_rate * 100)}%` }}
-                                  />
+                        {rep.funnel_dropoff.steps.map((s) => {
+                          const fm = frictionMeta(s.friction_label);
+                          return (
+                            <tr key={`${s.step_index}-${s.branch_key}`}>
+                              <td>
+                                <span className="ci-step-tag mono">
+                                  {s.step_index === 1 ? `Q2 · ${BRANCH_LABELS[s.branch_key] ?? s.branch_key}` : `Q${s.step_index + 1}`}
+                                </span>{' '}
+                                <span style={{ fontWeight: 500 }}>{s.title}</span>
+                              </td>
+                              <td className="ci-num">
+                                {fmtInt(s.shown)} → <strong>{fmtInt(s.answered)}</strong>
+                              </td>
+                              <td style={{ width: 170 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                  <div className="ci-bar-track" style={{ width: 88 }}>
+                                    <div
+                                      className={`ci-bar-fill ${s.dropoff_rate > 0.15 ? 'bad' : ''}`}
+                                      style={{ width: `${Math.min(100, s.dropoff_rate * 100)}%` }}
+                                    />
+                                  </div>
+                                  <span className={`mono ${s.dropoff_rate > 0.15 ? 'ci-bad' : ''}`}>{fmtPct(s.dropoff_rate)}</span>
                                 </div>
-                                <span className={`mono ${s.dropoff_rate > 0.15 ? 'ci-bad' : ''}`}>{fmtPct(s.dropoff_rate)}</span>
-                              </div>
-                            </td>
-                            <td className="ci-num ci-muted">{fmtLatency(s.median_latency_ms)}</td>
-                          </tr>
-                        ))}
+                              </td>
+                              <td className="ci-num ci-muted">{fmtLatency(s.median_latency_ms)}</td>
+                              <td className="ci-num mono">
+                                {s.info_gain_bits != null && Number.isFinite(s.info_gain_bits)
+                                  ? `${s.info_gain_bits.toFixed(3)} bits`
+                                  : '—'}
+                              </td>
+                              <td>
+                                <span className={`ci-friction-pill ci-friction-${fm.slug}`}>{fm.label}</span>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -1406,10 +1533,7 @@ export function TeamPage() {
 
                 <section className="ci-card">
                   <div className="ci-card-head">
-                    <div>
-                      <h3 className="ci-card-title">Ad Link Attribution</h3>
-                      <p className="ci-card-sub">First-touch UTM source, campaign &amp; ad ID carried intact through checkout.</p>
-                    </div>
+                    <h3 className="ci-card-title">Ad Link Attribution</h3>
                     <select className="ci-select" value={adSort} onChange={(e) => setAdSort(e.target.value as keyof AdAttributionRow)} aria-label="Sort ads">
                       <option value="net_rev_per_visitor_cents">Sort: Net Rev / Visitor</option>
                       <option value="max_cac_cents">Sort: Max CPA</option>
@@ -1509,7 +1633,7 @@ export function TeamPage() {
               <>
                 <section className="ci-kpi-grid">
                   <article className="ci-kpi">
-                    <span className="ci-kpi-label">30/70 Arm SRM</span>
+                    <span className="ci-kpi-label">Fair Split Check (30/70)</span>
                     <div className="ci-kpi-row">
                       <span className={`ci-kpi-val ${armTotalN < 20 ? '' : armAlert ? 'bad' : 'good'}`}>
                         {armTotalN < 20 ? `n=${armTotalN}` : `p=${fmtP(armSrm.p_value)}`}
@@ -1519,12 +1643,12 @@ export function TeamPage() {
                       </span>
                     </div>
                     <span className="ci-kpi-sub mono">
-                      χ²={armSrm.chi_square.toFixed(2)} · obs [{armSrm.observed.join(' / ')}]
+                      SRM · χ²={armSrm.chi_square.toFixed(2)} · obs [{armSrm.observed.join(' / ')}]
                     </span>
                   </article>
 
                   <article className="ci-kpi">
-                    <span className="ci-kpi-label">Holdout Tier SRM</span>
+                    <span className="ci-kpi-label">Fair Split Check ($3/$6/$10)</span>
                     <div className="ci-kpi-row">
                       <span className={`ci-kpi-val ${priceTotalN < 20 ? '' : priceAlert ? 'bad' : 'good'}`}>
                         {priceTotalN < 20 ? `n=${priceTotalN}` : `p=${fmtP(priceSrm.p_value)}`}
@@ -1534,18 +1658,18 @@ export function TeamPage() {
                       </span>
                     </div>
                     <span className="ci-kpi-sub mono">
-                      $3/$6/$10 obs [{priceSrm.observed.join(' / ')}]
+                      SRM · χ²={priceSrm.chi_square.toFixed(2)} · obs [{priceSrm.observed.join(' / ')}]
                     </span>
                   </article>
 
                   <article className="ci-kpi">
-                    <span className="ci-kpi-label">L2 Logistic 5-Fold CV</span>
+                    <span className="ci-kpi-label">Buyer Score Accuracy</span>
                     <div className="ci-kpi-row">
                       <span className="ci-kpi-val">
                         {cal?.method === 'l2_logistic_cv5' ? cal.roc_auc.toFixed(3) : 'Prior'}
                       </span>
                       <span className="ci-pill ci-pill-blue mono">
-                        {cal?.method === 'l2_logistic_cv5' ? 'ROC-AUC' : `n=${cal?.sample_n ?? 0}`}
+                        {cal?.method === 'l2_logistic_cv5' ? 'ROC-AUC · 5-fold' : `n=${cal?.sample_n ?? 0}`}
                       </span>
                     </div>
                     <span className="ci-kpi-sub mono">
@@ -1556,56 +1680,56 @@ export function TeamPage() {
                   </article>
 
                   <article className="ci-kpi">
-                    <span className="ci-kpi-label">SRM Promotion Gate</span>
+                    <span className="ci-kpi-label">Auto-Safety Gate</span>
                     <div className="ci-kpi-row">
                       <span className={`ci-kpi-val ${gate?.srm_blocked ? 'bad' : 'good'}`}>
                         {gate?.srm_blocked ? 'Frozen' : 'Armed'}
                       </span>
                       <span className="ci-pill ci-pill-neutral mono">{rep.telemetry?.policy_version ?? 'v1-prior'}</span>
                     </div>
-                    <span className="ci-kpi-sub">
-                      {gate?.srm_reason ?? 'Auto-blocks bandit promotion if SRM p < 0.01'}
+                    <span className="ci-kpi-sub mono">
+                      {gate?.srm_reason ?? 'Blocks pricing updates if SRM p < 0.01'}
                     </span>
                   </article>
                 </section>
 
                 <section className="ci-plan-grid">
                   <article className="ci-card ci-plan-card">
-                    <h3 className="ci-card-title">1. How Discounts Are Assigned</h3>
+                    <h3 className="ci-card-title">1. Discount Assignment</h3>
                     <ul>
-                      <li><strong>30% Uniform Random Holdout:</strong> Equal probability ($3, $6, or $10 off $25; exact propensity 1/3). Keeps buying-intent rankings price-deconfounded.</li>
-                      <li><strong>70% Contextual Thompson Sampling:</strong> Optimizes net profit per claimant ($25 − $11 COGS − credit) with a 10% exploration floor and SRM promotion gate.</li>
-                      <li><strong>Direct Feature Exclusion:</strong> Clinical answers (Q1, Q2, Q4) never enter pricing logic — only commercial context (Q3, Q5, Q6, Q7) enters the bandit, verified across all 16,384 answer paths.</li>
-                      <li><strong>Immutable First-Claim Lock:</strong> One code per normalized email; retakes always return the original offer.</li>
+                      <li><strong>30% Random Holdout:</strong> Uniform $3/$6/$10 off $25 (propensity 1/3); price-adjusted intent.</li>
+                      <li><strong>70% Smart Pricing:</strong> Profit-optimal ($25 − $11 − credit), 10% exploration, SRM-gated.</li>
+                      <li><strong>Direct Exclusion:</strong> Q3/Q5/Q6/Q7 only; clinical Q1/Q2/Q4 excluded across 16,384 paths.</li>
+                      <li><strong>First-Claim Lock:</strong> One immutable code per normalized email across retakes.</li>
                     </ul>
                   </article>
 
                   <article className="ci-card ci-plan-card">
-                    <h3 className="ci-card-title">2. What We Record</h3>
+                    <h3 className="ci-card-title">2. Data Logged</h3>
                     <ul>
-                      <li>First-touch UTM attribution (<code className="mono">utm_source</code>, <code className="mono">utm_campaign</code>, <code className="mono">ad_id</code>) carried through Stripe Test checkout.</li>
-                      <li>Branch-aware question exposures &amp; tap latencies across all 7 steps + 4 isolated Q2 branches.</li>
-                      <li>Zero-PII Sleep Briefs, offer arm, policy version, propensity score, email delivery/unsubscribes, and single-use order records.</li>
-                      <li>Hard <code className="mono">is_synthetic</code> isolation between seeded simulation and real traffic.</li>
+                      <li>First-touch UTM (<code className="mono">utm_source</code>, <code className="mono">utm_campaign</code>, <code className="mono">ad_id</code>) through Stripe Test checkout.</li>
+                      <li>Branch-isolated exposures &amp; tap latencies across 7 steps, 4 Q2 branches.</li>
+                      <li>Zero-PII briefs, arm, policy version, propensity, email status, single-use orders.</li>
+                      <li>Hard <code className="mono">is_synthetic</code> separation between seeded simulation and live traffic.</li>
                     </ul>
                   </article>
 
                   <article className="ci-card ci-plan-card">
-                    <h3 className="ci-card-title">3. What We CAN Conclude After 30 Days</h3>
+                    <h3 className="ci-card-title">3. Valid After 30 Days</h3>
                     <ul>
-                      <li>Which quiz answers genuinely predict buying (price-stratified holdout + BH-FDR control across all 40 options).</li>
-                      <li>Price elasticity across $22, $19, and $15, plus counterfactual policy value via 2-fold cross-fitted Doubly Robust AIPW &amp; SNIPS.</li>
-                      <li>Whether adaptive discounts outperform uniform random on net contribution per claimant, audited by chi-square SRM.</li>
-                      <li>Exact question/branch drop-off bottlenecks and net revenue per visitor by ad link.</li>
+                      <li>Price-adjusted buying signals across 40 answers (holdout + BH-FDR).</li>
+                      <li>Elasticity across $22/$19/$15 and what-if policy value (IPW / DR, SNIPS).</li>
+                      <li>Smart pricing vs random net profit lift, verified by Fair Split Check (SRM).</li>
+                      <li>Question drop-off bottlenecks, break-even Max CPA, and ad-channel verdicts.</li>
                     </ul>
                   </article>
 
                   <article className="ci-card ci-plan-card">
-                    <h3 className="ci-card-title">4. What We CANNOT Conclude Yet</h3>
+                    <h3 className="ci-card-title">4. Out of Scope (Month 1)</h3>
                     <ul>
-                      <li><strong>Predictive ≠ Causal Copy Lift:</strong> Seeing an answer predict purchase doesn&rsquo;t prove changing copy creates demand (requires randomized quiz A/B).</li>
-                      <li><strong>No $0 Full-Price / No-Quiz Cell:</strong> Active offers carry $3/$6/$10 credits, measuring relative discount lift rather than absolute quiz incrementality.</li>
-                      <li><strong>Sparse High-Order Slices:</strong> 3- and 4-way ad × branch × price slices remain exploratory until Month 2 volume.</li>
+                      <li><strong>Predictive ≠ Causal Copy:</strong> Quiz copy lift requires randomized A/B tests.</li>
+                      <li><strong>No $0 / No-Quiz Cell:</strong> Measures relative $3/$6/$10 discount lift only.</li>
+                      <li><strong>Sparse Slices:</strong> Multi-way ad × branch × price needs Month 2 volume.</li>
                     </ul>
                   </article>
                 </section>
@@ -1627,7 +1751,7 @@ export function TeamPage() {
       <aside className="ci-rail">
         <div className="ci-rail-brand">
           <Link to="/" className="ci-brand-link">
-            <span className="ci-brand-mark">O</span>
+            <span className="ci-brand-mark"><OrientMark size={13} /></span>
             <span>Orient Insights</span>
           </Link>
           <Link to="/" className="ci-rail-back" title="Open consumer storefront">
@@ -1744,7 +1868,9 @@ export function TeamPage() {
                   srmStatus.state === 'pass' ? 'ci-dot-green' : srmStatus.state === 'fail' ? 'ci-dot-red' : 'ci-dot-amber'
                 }`}
               />
-              {srmStatus.state === 'pending' ? 'SRM n<20' : `SRM ${srmStatus.state === 'pass' ? 'OK' : 'ALERT'}`}
+              {srmStatus.state === 'pending'
+                ? 'Fair Split Check · n<20'
+                : `Fair Split Check · ${srmStatus.state === 'pass' ? 'OK' : 'ALERT'}`}
             </button>
 
             <button type="button" className="ci-btn-icon" title="Export CSV" aria-label="Export CSV" onClick={() => void handleExportCsv()}>
@@ -1781,9 +1907,12 @@ export function TeamPage() {
             )}
 
             {srmOpen && report && (
-              <div className="ci-popover" role="dialog" aria-label="SRM audit">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <strong style={{ fontSize: 12.5 }}>Randomization Integrity (SRM)</strong>
+              <div className="ci-popover" role="dialog" aria-label="Fair Split Check (SRM)">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <strong style={{ fontSize: 12.5 }}>Fair Split Check</strong>
+                    <span className="ci-pill ci-pill-neutral mono">SRM</span>
+                  </div>
                   <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setSrmOpen(false)}>
                     Close
                   </button>
@@ -1803,7 +1932,7 @@ export function TeamPage() {
                         </span>
                       </div>
                       <div className="ci-muted mono" style={{ fontSize: 11 }}>
-                        obs [{s.observed.join(' / ')}] · χ²={s.chi_square.toFixed(2)}
+                        SRM · χ²={s.chi_square.toFixed(2)} · obs [{s.observed.join(' / ')}]
                       </div>
                     </div>
                   );

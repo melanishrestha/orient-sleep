@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { trackOnboardingEvent } from '../api/track';
 import type { OfferSummary, QuizResultResponse, SleepBrief } from '../api/types';
+import { OrientMark } from '../components/OrientMark';
 import { PersonalSleepProfileChart } from '../components/PersonalSleepProfileChart';
 import '../styles/consumer.css';
 import '../styles/result-visual.css';
@@ -392,10 +394,7 @@ export function ResultPage() {
       <header className="os-microbar os-microbar-narrow">
         <div className="os-microbar-inner">
           <Link to="/" className="os-brand-mark">
-            <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
-              <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
-              <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
-            </svg>
+            <OrientMark size={18} />
             <span className="cos-wordmark">orient</span>
             <span className="os-brand-sep" aria-hidden="true"> · </span>
             <span className="os-brand-sub">Sleep Summary</span>
@@ -409,7 +408,7 @@ export function ResultPage() {
       <main className="os-container-brief">
         {loadingBrief && (
           <div className="os-surface-card" style={{ textAlign: 'center' }}>
-            <p className="os-eyebrow">LOADING YOUR SUMMARY…</p>
+            <p className="os-eyebrow">LOADING SUMMARY…</p>
           </div>
         )}
 
@@ -417,7 +416,7 @@ export function ResultPage() {
           <div className="os-surface-card">
             <p className="os-eyebrow">QUIZ REQUIRED</p>
             <h1 className="os-serif-md">
-              Take the 45-second quiz to see your sleep summary.
+              Take the 45-second quiz first.
             </h1>
             {briefError && (
               <div className="os-banner os-banner-error" role="alert">
@@ -425,18 +424,17 @@ export function ResultPage() {
               </div>
             )}
             <Link to="/quiz" className="os-btn-primary">
-              Start the 45-Second Quiz →
+              Start Quiz →
             </Link>
           </div>
         )}
 
         {brief && (
           <>
-            {/* Top half: Pure-white Cosene Diagnostic Sheet */}
             <article className="rp-sheet">
               <div className="rp-top-bar">
                 <span className="rp-eyebrow">
-                  YOUR SLEEP PROFILE · NON-DIAGNOSTIC
+                  SLEEP PROFILE · NON-DIAGNOSTIC
                 </span>
                 <span
                   className={`rp-ai-pill ${
@@ -468,14 +466,21 @@ export function ResultPage() {
                 </div>
 
                 <div className="rp-action-card is-accent">
-                  <span className="rp-action-label">ASK YOUR ADVISOR</span>
+                  <span className="rp-action-label">ASK ADVISOR</span>
                   <p className="rp-action-text">“{brief.advisor_question}”</p>
                 </div>
               </div>
 
-              <details className="rp-details">
+              <details
+                className="rp-details"
+                onToggle={(e) =>
+                  trackOnboardingEvent('result_details_toggled', {
+                    open: e.currentTarget.open,
+                  })
+                }
+              >
                 <summary className="rp-details-summary">
-                  Why this happens &amp; what the $25 patch measures
+                  How the $25 patch works
                 </summary>
                 <div className="rp-details-body">
                   <div className="rp-detail-block">
@@ -483,31 +488,19 @@ export function ResultPage() {
                     <p>{brief.physiology_insight}</p>
                   </div>
                   <div className="rp-detail-block">
-                    <h3>What the $25 patch measures</h3>
+                    <h3>What the patch measures</h3>
                     <p>{brief.patch_value}</p>
                   </div>
                 </div>
               </details>
             </article>
 
-            {/* Bottom half: Clean Email Gate Card */}
             <section className="os-surface-card" aria-labelledby="unlock-heading">
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <p className="os-eyebrow">YOUR QUIZ CODE</p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <p className="os-eyebrow">SINGLE-USE CODE · $25 KIT</p>
                 <h2 id="unlock-heading" className="os-serif-md">
-                  Get your code toward the $25 kit
+                  Get your $25 kit code
                 </h2>
-                <p
-                  style={{
-                    margin: 0,
-                    fontSize: 14.5,
-                    color: 'var(--ink-secondary)',
-                    lineHeight: 1.58,
-                  }}
-                >
-                  Enter your email to unlock your single-use code right away and
-                  get a copy of your summary by email.
-                </p>
               </div>
 
               <form
@@ -517,7 +510,7 @@ export function ResultPage() {
               >
                 <div className="os-field">
                   <label htmlFor="os-claim-email" className="os-label">
-                    Email address
+                    Email
                   </label>
                   <div className="os-input-wrap">
                     <input
@@ -556,8 +549,7 @@ export function ResultPage() {
                     onChange={(e) => setReminderOptIn(e.target.checked)}
                   />
                   <span>
-                    Send one reminder in 48 hours if I don’t use my code.
-                    Unsubscribe in one click.
+                    1 reminder in 48h if unused · 1-click opt-out
                   </span>
                 </label>
 

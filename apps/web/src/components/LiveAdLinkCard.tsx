@@ -81,9 +81,6 @@ export function LiveAdLinkCard({ origin }: { origin?: string }) {
       <div className="ci-panel-head">
         <div>
           <h3 className="ci-panel-title">Ad Link Builder</h3>
-          <p className="ci-panel-sub">
-            Build a tagged link to test attribution from landing through the $25 checkout.
-          </p>
         </div>
         <div className="ci-preset-row">
           {PRESETS.map((p) => {
