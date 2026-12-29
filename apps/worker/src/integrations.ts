@@ -397,3 +397,126 @@ export function processTestPayment(cardInput: string): PaymentChargeResult {
     decline_reason: null,
   };
 }
+
+export interface StripeTestSessionResult {
+  id: string;
+  url: string | null;
+  payment_status: string;
+  livemode: boolean;
+  amount_total: number | null;
+  customer_email: string | null;
+  metadata: Record<string, string>;
+}
+
+/**
+ * Strictly requires a Stripe test-mode secret key (`sk_test_...`).
+ * Never reads or accepts `STRIPE_LIVE_SECRET_KEY` (`sk_live_...`).
+ */
+export function assertStripeTestKey(rawKey: string | undefined): string {
+  const key = (rawKey || "").trim();
+  if (!key || !key.startsWith("sk_test_")) {
+    throw new Error("Stripe test-mode key (sk_test_...) is required for stripe-test checkout.");
+  }
+  return key;
+}
+
+export async function createStripeTestCheckoutSession(
+  stripeTestKey: string,
+  params: {
+    publicOrigin: string;
+    offerId: string;
+    attemptId: string;
+    code: string;
+    email: string;
+    netCents: number;
+    discountCents: number;
+  }
+): Promise<StripeTestSessionResult> {
+  const key = assertStripeTestKey(stripeTestKey);
+  const origin = params.publicOrigin.trim().replace(/\/+$/, "");
+  const form = new URLSearchParams();
+  form.set("mode", "payment");
+  form.set("customer_email", params.email);
+  form.set("client_reference_id", params.offerId);
+  form.set("success_url", `${origin}/receipt?session_id={CHECKOUT_SESSION_ID}`);
+  form.set("cancel_url", `${origin}/checkout?code=${encodeURIComponent(params.code)}&canceled=1`);
+  form.set("line_items[0][quantity]", "1");
+  form.set("line_items[0][price_data][currency]", "usd");
+  form.set("line_items[0][price_data][unit_amount]", String(Math.max(50, params.netCents)));
+  form.set(
+    "line_items[0][price_data][product_data][name]",
+    `Orient Sleep Overnight Thermal Test (${params.code} applied)`
+  );
+  form.set(
+    "line_items[0][price_data][product_data][description]",
+    `One-night underarm thermal patch + 30-min Sleep Advisor call (Test Mode · -$${(params.discountCents / 100).toFixed(2)} credit applied)`
+  );
+  form.set("metadata[offer_id]", params.offerId);
+  form.set("metadata[attempt_id]", params.attemptId);
+  form.set("metadata[code]", params.code);
+  form.set("metadata[checkout_mode]", "stripe-test");
+
+  const res = await fetch("https://api.stripe.com/v1/checkout/sessions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${key}`,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: form.toString(),
+    signal: AbortSignal.timeout(8000),
+  });
+  const data = (await res.json()) as Partial<StripeTestSessionResult> & {
+    error?: { message?: string };
+  };
+  if (!res.ok || !data.id || !data.url) {
+    throw new Error(data.error?.message || `Stripe test session failed (HTTP ${res.status})`);
+  }
+  if (data.livemode !== false || !data.id.startsWith("cs_test_")) {
+    throw new Error("Refusing non-test Stripe Checkout session.");
+  }
+  return {
+    id: data.id,
+    url: data.url,
+    payment_status: data.payment_status || "unpaid",
+    livemode: false,
+    amount_total: data.amount_total ?? params.netCents,
+    customer_email: data.customer_email ?? params.email,
+    metadata: data.metadata ?? {},
+  };
+}
+
+export async function fetchStripeTestCheckoutSession(
+  stripeTestKey: string,
+  sessionId: string
+): Promise<StripeTestSessionResult> {
+  const key = assertStripeTestKey(stripeTestKey);
+  if (!sessionId.startsWith("cs_test_")) {
+    throw new Error("Only Stripe test sessions (cs_test_...) are permitted.");
+  }
+  const res = await fetch(
+    `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
+    {
+      method: "GET",
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(8000),
+    }
+  );
+  const data = (await res.json()) as Partial<StripeTestSessionResult> & {
+    error?: { message?: string };
+  };
+  if (!res.ok || !data.id) {
+    throw new Error(data.error?.message || `Stripe session lookup failed (HTTP ${res.status})`);
+  }
+  if (data.livemode !== false || !data.id.startsWith("cs_test_")) {
+    throw new Error("Refusing non-test Stripe session.");
+  }
+  return {
+    id: data.id,
+    url: data.url ?? null,
+    payment_status: data.payment_status || "unpaid",
+    livemode: false,
+    amount_total: data.amount_total ?? null,
+    customer_email: data.customer_email ?? null,
+    metadata: data.metadata ?? {},
+  };
+}

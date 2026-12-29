@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import '../styles/consumer.css';
 
 interface StoredReceipt {
@@ -48,7 +48,26 @@ function loadStoredReceipt(): StoredReceipt | null {
 
 export function ReceiptPage() {
   const navigate = useNavigate();
-  const [receipt] = useState<StoredReceipt | null>(() => loadStoredReceipt());
+  const [searchParams] = useSearchParams();
+  const [receipt, setReceipt] = useState<StoredReceipt | null>(() => loadStoredReceipt());
+
+  useEffect(() => {
+    const sid = searchParams.get('session_id')?.trim();
+    if (!sid || !sid.startsWith('cs_test_')) return;
+    let cancelled = false;
+    fetch(`/api/checkout/stripe-status?session_id=${encodeURIComponent(sid)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { ok?: boolean; receipt?: StoredReceipt } | null) => {
+        if (!cancelled && data?.ok && data.receipt) {
+          sessionStorage.setItem('orient_sleep_receipt', JSON.stringify(data.receipt));
+          setReceipt(data.receipt);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [searchParams]);
 
   function handleStartNewVisit() {
     for (const key of SESSION_KEYS) {

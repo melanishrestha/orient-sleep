@@ -1384,16 +1384,41 @@ export function TeamPage() {
     return () => document.removeEventListener('mousedown', onDocClick);
   }, [srmOpen]);
 
+  // Team Key Auth State (enforced whenever backend TEAM_KEY secret is configured)
+  const [teamKey, setTeamKey] = useState<string>(() => sessionStorage.getItem('orient_team_key') || '');
+  const [teamKeyDraft, setTeamKeyDraft] = useState<string>('');
+  const [authRequired, setAuthRequired] = useState<boolean>(false);
+
+  const teamHeaders = useCallback(
+    (extra?: Record<string, string>): Record<string, string> => {
+      const headers: Record<string, string> = { ...(extra ?? {}) };
+      if (teamKey.trim()) {
+        headers['Authorization'] = `Bearer ${teamKey.trim()}`;
+      }
+      return headers;
+    },
+    [teamKey]
+  );
+
   // Fetch Main Report
   const fetchReport = useCallback(async (targetScope: Scope) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/team/report?scope=${targetScope}`, { cache: 'no-store' });
+      const res = await fetch(`/api/team/report?scope=${targetScope}`, {
+        cache: 'no-store',
+        headers: teamHeaders(),
+      });
+      if (res.status === 401) {
+        setAuthRequired(true);
+        setLoading(false);
+        return;
+      }
       if (!res.ok) {
         const msg = await res.text();
         throw new Error(msg || `Report failed with HTTP ${res.status}`);
       }
+      setAuthRequired(false);
       const json: unknown = await res.json();
       setReport(normalizeReport(json, targetScope));
       setLastUpdated(Date.now());
@@ -1402,7 +1427,7 @@ export function TeamPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [teamHeaders]);
 
   useEffect(() => {
     if (prevScopeRef.current !== scope) {
@@ -1420,7 +1445,14 @@ export function TeamPage() {
     try {
       const params = new URLSearchParams({ scope: targetScope });
       if (query.trim()) params.set('q', query.trim());
-      const res = await fetch(`/api/team/visitors?${params.toString()}`, { cache: 'no-store' });
+      const res = await fetch(`/api/team/visitors?${params.toString()}`, {
+        cache: 'no-store',
+        headers: teamHeaders(),
+      });
+      if (res.status === 401) {
+        setAuthRequired(true);
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json: unknown = await res.json();
       const list = normalizeVisitorsList(json, targetScope);
@@ -1438,7 +1470,7 @@ export function TeamPage() {
     } finally {
       setVisitorsLoading(false);
     }
-  }, []);
+  }, [teamHeaders]);
 
   useEffect(() => {
     if (activeTab !== 'xray') return;
@@ -1455,8 +1487,12 @@ export function TeamPage() {
     try {
       const res = await fetch(
         `/api/team/visitor/${encodeURIComponent(email)}?scope=${targetScope}`,
-        { cache: 'no-store' }
+        { cache: 'no-store', headers: teamHeaders() }
       );
+      if (res.status === 401) {
+        setAuthRequired(true);
+        return;
+      }
       if (!res.ok) {
         const msg = await res.text();
         throw new Error(msg || `Could not load visitor (${res.status})`);
@@ -1469,7 +1505,7 @@ export function TeamPage() {
     } finally {
       setDetailLoading(false);
     }
-  }, []);
+  }, [teamHeaders]);
 
   useEffect(() => {
     if (activeTab === 'xray' && selectedEmail) {
@@ -1485,8 +1521,12 @@ export function TeamPage() {
     try {
       const res = await fetch('/api/team/simulate-step', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: teamHeaders({ 'Content-Type': 'application/json' }),
       });
+      if (res.status === 401) {
+        setAuthRequired(true);
+        return;
+      }
       if (!res.ok) {
         const msg = await res.text();
         throw new Error(msg || `Simulation step failed (${res.status})`);
@@ -1516,9 +1556,13 @@ export function TeamPage() {
     try {
       const res = await fetch('/api/team/trigger-reminder', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: teamHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ email }),
       });
+      if (res.status === 401) {
+        setAuthRequired(true);
+        return;
+      }
       if (!res.ok) {
         const msg = await res.text();
         throw new Error(msg || `Reminder failed (${res.status})`);
@@ -1712,6 +1756,91 @@ export function TeamPage() {
   // Render
   // ============================================================================
 
+  if (authRequired) {
+    return (
+      <div className="tm-shell" data-scope={scope}>
+        <header className="tm-header">
+          <div className="tm-header-inner">
+            <div className="tm-brand-group">
+              <Link to="/" className="tm-back-link">
+                ← Storefront
+              </Link>
+              <span className="tm-divider-v" aria-hidden="true" />
+              <div className="tm-title-stack">
+                <span className="tm-eyebrow">ORIENT SLEEP · /TEAM</span>
+                <h1 className="tm-title">Team Access Required</h1>
+              </div>
+            </div>
+          </div>
+        </header>
+        <main style={{ maxWidth: 460, margin: '64px auto', padding: '0 20px' }}>
+          <section className="tm-card" style={{ padding: 28 }}>
+            <p className="tm-eyebrow" style={{ marginBottom: 8 }}>
+              PROTECTED ANALYTICS
+            </p>
+            <h2 style={{ margin: '0 0 10px', fontSize: 22, fontWeight: 600 }}>
+              Enter Team Key
+            </h2>
+            <p style={{ margin: '0 0 20px', fontSize: 14, color: 'var(--tm-ink-2)', lineHeight: 1.5 }}>
+              This dashboard is protected by the workspace <code className="mono">TEAM_KEY</code>.
+              Enter the key to view funnel analytics, hot leads, and Visitor X-Ray.
+            </p>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const cleaned = teamKeyDraft.trim();
+                if (!cleaned) return;
+                try {
+                  sessionStorage.setItem('orient_team_key', cleaned);
+                } catch {
+                  // ignore storage restrictions
+                }
+                setTeamKey(cleaned);
+                setTeamKeyDraft('');
+                setAuthRequired(false);
+              }}
+              style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+            >
+              <label htmlFor="tm-team-key" style={{ fontSize: 13, fontWeight: 500 }}>
+                Team Key
+              </label>
+              <input
+                id="tm-team-key"
+                type="password"
+                autoComplete="off"
+                placeholder="Paste TEAM_KEY"
+                value={teamKeyDraft}
+                onChange={(e) => setTeamKeyDraft(e.target.value)}
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  border: '1px solid var(--tm-border)',
+                  background: 'var(--tm-bg)',
+                  color: 'var(--tm-ink)',
+                  fontSize: 14,
+                }}
+                required
+              />
+              {error && (
+                <p role="alert" style={{ margin: 0, fontSize: 13, color: '#ef4444' }}>
+                  {error}
+                </p>
+              )}
+              <button
+                type="submit"
+                className="tm-scope-btn"
+                data-active="true"
+                style={{ justifyContent: 'center', padding: '11px 16px', marginTop: 4 }}
+              >
+                Unlock /team Dashboard →
+              </button>
+            </form>
+          </section>
+        </main>
+      </div>
+    );
+  }
+
   return (
     <div className="tm-shell" data-scope={scope}>
       {/* Sticky Top Firewall Header */}
@@ -1780,6 +1909,25 @@ export function TeamPage() {
             >
               {loading ? 'Loading…' : '↻ Refresh'}
             </button>
+
+            {teamKey && (
+              <button
+                type="button"
+                className="tm-icon-btn"
+                onClick={() => {
+                  try {
+                    sessionStorage.removeItem('orient_team_key');
+                  } catch {
+                    // ignore
+                  }
+                  setTeamKey('');
+                  setReport(null);
+                  setAuthRequired(true);
+                }}
+              >
+                Lock
+              </button>
+            )}
 
             {srmOpen && report && (
               <div className="tm-srm-popover" role="dialog" aria-label="Sample Ratio Mismatch Audit">

@@ -1955,3 +1955,286 @@ export async function refitAndPersistRealPolicy(db: D1Database): Promise<void> {
     .bind(version, JSON.stringify(refit.snapshot), refit.snapshot.mature_observations, ts)
     .run();
 }
+
+export async function prepareStripeCheckoutOffer(db: D1Database, rawCode: string) {
+  const code = rawCode.trim().toUpperCase();
+  const offer = await db
+    .prepare(
+      `SELECT id, person_id, email_normalized, first_attempt_id, first_visitor_id,
+              code, list_price_cents, discount_cents
+       FROM v2_offers WHERE UPPER(code) = ?1 AND is_synthetic = 0`
+    )
+    .bind(code)
+    .first<{
+      id: string;
+      person_id: string;
+      email_normalized: string;
+      first_attempt_id: string;
+      first_visitor_id: string;
+      code: string;
+      list_price_cents: number;
+      discount_cents: number;
+    }>();
+  if (!offer) {
+    throw new HttpError(404, "Discount code not found.", "not_found");
+  }
+  const existing = await db
+    .prepare("SELECT id FROM v2_orders WHERE offer_id = ?1 OR email_normalized = ?2")
+    .bind(offer.id, offer.email_normalized)
+    .first<{ id: string }>();
+  if (existing) {
+    throw new HttpError(409, "This discount code has already been redeemed.", "conflict");
+  }
+  return {
+    ...offer,
+    net_cents: Math.max(0, offer.list_price_cents - offer.discount_cents),
+  };
+}
+
+export async function bumpStripeWebhookHealth(db: D1Database, outcome: string): Promise<void> {
+  try {
+    await db
+      .prepare(
+        `INSERT INTO stripe_webhook_health (outcome, observed_at, count)
+         VALUES (?1, ?2, 1)
+         ON CONFLICT(outcome) DO UPDATE SET observed_at = excluded.observed_at, count = count + 1`
+      )
+      .bind(outcome, nowMs())
+      .run();
+  } catch {
+    // Table may not exist in clean standalone local DBs.
+  }
+}
+
+export async function recordStripeTestOrder(
+  db: D1Database,
+  params: { offerId: string; attemptId?: string | null; stripeSessionId: string }
+) {
+  const offer = await db
+    .prepare(
+      `SELECT o.id, o.person_id, o.email_normalized, o.first_attempt_id, o.first_visitor_id,
+              o.code, o.list_price_cents, o.discount_cents,
+              v.utm_source, v.utm_medium, v.utm_campaign, v.utm_content, v.ad_id
+       FROM v2_offers o
+       JOIN v2_visitors v ON v.id = o.first_visitor_id
+       WHERE o.id = ?1 AND o.is_synthetic = 0`
+    )
+    .bind(params.offerId)
+    .first<{
+      id: string;
+      person_id: string;
+      email_normalized: string;
+      first_attempt_id: string;
+      first_visitor_id: string;
+      code: string;
+      list_price_cents: number;
+      discount_cents: number;
+      utm_source: string;
+      utm_medium: string;
+      utm_campaign: string;
+      utm_content: string;
+      ad_id: string;
+    }>();
+
+  if (!offer) {
+    throw new HttpError(404, "Offer not found for Stripe session.", "not_found");
+  }
+
+  const existing = await db
+    .prepare(
+      `SELECT id, gross_cents, discount_cents, net_cents, payment_mode, payment_ref, purchased_at
+       FROM v2_orders WHERE offer_id = ?1 OR email_normalized = ?2`
+    )
+    .bind(offer.id, offer.email_normalized)
+    .first<{
+      id: string;
+      gross_cents: number;
+      discount_cents: number;
+      net_cents: number;
+      payment_mode: string;
+      payment_ref: string;
+      purchased_at: number;
+    }>();
+
+  if (existing) {
+    return {
+      created: false,
+      order_id: existing.id,
+      gross_cents: existing.gross_cents,
+      discount_cents: existing.discount_cents,
+      net_cents: existing.net_cents,
+      code: offer.code,
+      email: offer.email_normalized,
+      payment_mode: existing.payment_mode,
+      payment_ref: existing.payment_ref,
+      purchased_at: existing.purchased_at,
+      attribution: {
+        utm_source: offer.utm_source,
+        utm_medium: offer.utm_medium,
+        utm_campaign: offer.utm_campaign,
+        utm_content: offer.utm_content,
+        ad_id: offer.ad_id,
+      },
+    };
+  }
+
+  const ts = nowMs();
+  const netCents = Math.max(0, offer.list_price_cents - offer.discount_cents);
+  const orderId = `ord_${randomHex(16)}`;
+  const attemptId = params.attemptId || offer.first_attempt_id;
+
+  try {
+    await db
+      .prepare(
+        `INSERT INTO v2_orders
+         (id, offer_id, person_id, email_normalized, attempt_id, first_visitor_id,
+          gross_cents, discount_cents, net_cents, cogs_cents, payment_mode, payment_ref, purchased_at, is_synthetic)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'stripe_test', ?11, ?12, 0)`
+      )
+      .bind(
+        orderId,
+        offer.id,
+        offer.person_id,
+        offer.email_normalized,
+        attemptId,
+        offer.first_visitor_id,
+        offer.list_price_cents,
+        offer.discount_cents,
+        netCents,
+        ESTIMATED_COGS_CENTS,
+        params.stripeSessionId,
+        ts
+      )
+      .run();
+  } catch (err) {
+    if (isUniqueConstraintError(err)) {
+      const raced = await db
+        .prepare(
+          `SELECT id, gross_cents, discount_cents, net_cents, payment_mode, payment_ref, purchased_at
+           FROM v2_orders WHERE offer_id = ?1 OR email_normalized = ?2`
+        )
+        .bind(offer.id, offer.email_normalized)
+        .first<{
+          id: string;
+          gross_cents: number;
+          discount_cents: number;
+          net_cents: number;
+          payment_mode: string;
+          payment_ref: string;
+          purchased_at: number;
+        }>();
+      if (raced) {
+        return {
+          created: false,
+          order_id: raced.id,
+          gross_cents: raced.gross_cents,
+          discount_cents: raced.discount_cents,
+          net_cents: raced.net_cents,
+          code: offer.code,
+          email: offer.email_normalized,
+          payment_mode: raced.payment_mode,
+          payment_ref: raced.payment_ref,
+          purchased_at: raced.purchased_at,
+          attribution: {
+            utm_source: offer.utm_source,
+            utm_medium: offer.utm_medium,
+            utm_campaign: offer.utm_campaign,
+            utm_content: offer.utm_content,
+            ad_id: offer.ad_id,
+          },
+        };
+      }
+    }
+    throw err;
+  }
+
+  await logEvent(
+    db,
+    offer.first_visitor_id,
+    offer.person_id,
+    attemptId,
+    "purchase_completed",
+    {
+      order_id: orderId,
+      code: offer.code,
+      gross_cents: offer.list_price_cents,
+      discount_cents: offer.discount_cents,
+      net_cents: netCents,
+      cogs_cents: ESTIMATED_COGS_CENTS,
+      net_contribution_cents: netCents - ESTIMATED_COGS_CENTS,
+      payment_mode: "stripe_test",
+      stripe_session_id: params.stripeSessionId,
+    },
+    ts
+  );
+
+  return {
+    created: true,
+    order_id: orderId,
+    gross_cents: offer.list_price_cents,
+    discount_cents: offer.discount_cents,
+    net_cents: netCents,
+    code: offer.code,
+    email: offer.email_normalized,
+    payment_mode: "stripe_test",
+    payment_ref: params.stripeSessionId,
+    purchased_at: ts,
+    attribution: {
+      utm_source: offer.utm_source,
+      utm_medium: offer.utm_medium,
+      utm_campaign: offer.utm_campaign,
+      utm_content: offer.utm_content,
+      ad_id: offer.ad_id,
+    },
+  };
+}
+
+export async function getOrderReceiptByStripeSession(db: D1Database, stripeSessionId: string) {
+  const row = await db
+    .prepare(
+      `SELECT ord.id AS order_id, ord.gross_cents, ord.discount_cents, ord.net_cents,
+              ord.payment_mode, ord.payment_ref, ord.purchased_at,
+              o.code, o.email_normalized,
+              v.utm_source, v.utm_medium, v.utm_campaign, v.utm_content, v.ad_id
+       FROM v2_orders ord
+       JOIN v2_offers o ON o.id = ord.offer_id
+       JOIN v2_visitors v ON v.id = ord.first_visitor_id
+       WHERE ord.payment_ref = ?1 AND ord.is_synthetic = 0`
+    )
+    .bind(stripeSessionId)
+    .first<{
+      order_id: string;
+      gross_cents: number;
+      discount_cents: number;
+      net_cents: number;
+      payment_mode: string;
+      payment_ref: string;
+      purchased_at: number;
+      code: string;
+      email_normalized: string;
+      utm_source: string;
+      utm_medium: string;
+      utm_campaign: string;
+      utm_content: string;
+      ad_id: string;
+    }>();
+  if (!row) return null;
+  return {
+    order_id: row.order_id,
+    gross_cents: row.gross_cents,
+    discount_cents: row.discount_cents,
+    net_cents: row.net_cents,
+    code: row.code,
+    email: row.email_normalized,
+    payment_mode: row.payment_mode,
+    payment_ref: row.payment_ref,
+    purchased_at: row.purchased_at,
+    attribution: {
+      utm_source: row.utm_source,
+      utm_medium: row.utm_medium,
+      utm_campaign: row.utm_campaign,
+      utm_content: row.utm_content,
+      ad_id: row.ad_id,
+    },
+  };
+}

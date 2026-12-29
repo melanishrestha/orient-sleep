@@ -1,17 +1,25 @@
-import { timingSafeEqualStr, verifySvixSignature } from "./crypto";
+import {
+  timingSafeEqualStr,
+  verifyStripeWebhookSignature,
+  verifySvixSignature,
+} from "./crypto";
 import {
   applyCode,
   buildRealReport,
+  bumpStripeWebhookHealth,
   claimOffer,
   completeCheckout,
   generateOrGetResult,
+  getOrderReceiptByStripeSession,
   getSyntheticExtraBatches,
   handleResendWebhook,
   HttpError,
   incrementSyntheticExtraBatches,
+  prepareStripeCheckoutOffer,
   QUIZ_VERSION,
   realVisitorXRay,
   recordAnswer,
+  recordStripeTestOrder,
   refitAndPersistRealPolicy,
   searchRealVisitors,
   sendDueReminders,
@@ -19,7 +27,12 @@ import {
   TEST_PRICE_CENTS,
   unsubscribeByToken,
 } from "./db";
-import { isAiLive, isEmailLive } from "./integrations";
+import {
+  createStripeTestCheckoutSession,
+  fetchStripeTestCheckoutSession,
+  isAiLive,
+  isEmailLive,
+} from "./integrations";
 import { callWasm, WasmDispatchError } from "./wasm";
 
 interface SecretBindings {
@@ -27,12 +40,22 @@ interface SecretBindings {
   ANTHROPIC_API_KEY?: string;
   ANTHROPIC_MODEL?: string;
   RESEND_WEBHOOK_SECRET?: string;
+  STRIPE_TEST_SECRET_KEY?: string;
+  STRIPE_TEST_WEBHOOK_SECRET?: string;
   TEAM_KEY?: string;
   INVITE?: string;
   RELEASE_ID?: string;
 }
 
 type WorkerEnv = Env & SecretBindings;
+
+function effectiveCheckoutMode(env: WorkerEnv): "stripe-test" | "test_builtin" {
+  const configured = String(env.CHECKOUT_MODE || "stripe-test").trim().toLowerCase();
+  if (configured === "stripe-test" && env.STRIPE_TEST_SECRET_KEY?.trim().startsWith("sk_test_")) {
+    return "stripe-test";
+  }
+  return "test_builtin";
+}
 
 const SECURITY_HEADERS: Record<string, string> = {
   "X-Robots-Tag": "noindex, nofollow, noarchive",
@@ -87,7 +110,6 @@ async function readJsonBody<T>(request: Request, maxBytes = 65_536): Promise<T> 
 }
 
 async function verifyTeamAccess(request: Request, env: WorkerEnv): Promise<void> {
-  if (String(env.REQUIRE_TEAM_KEY || "false").toLowerCase() !== "true") return;
   const expected = env.TEAM_KEY?.trim();
   if (!expected) return;
   const auth = request.headers.get("Authorization") || "";
@@ -131,6 +153,7 @@ async function handleApi(
   const method = request.method.toUpperCase();
   const publicOrigin = (env.PUBLIC_ORIGIN || url.origin).trim().replace(/\/+$/, "");
   const clientIp = request.headers.get("CF-Connecting-IP") || "local";
+  const checkoutMode = effectiveCheckoutMode(env);
 
   if (path === "/api/health" && (method === "GET" || method === "HEAD")) {
     let dbOk = false;
@@ -153,7 +176,8 @@ async function handleApi(
         ok,
         service: "orient-sleep-cf-wasm",
         mode: "test",
-        checkout: "test_builtin",
+        checkout: checkoutMode,
+        team_protected: Boolean(env.TEAM_KEY?.trim()),
         db_connected: dbOk,
         wasm_ready: wasmOk,
         release: env.RELEASE_ID || "cf-wasm-v2",
@@ -169,7 +193,8 @@ async function handleApi(
       discount_tiers_cents: [300, 600, 1000],
       email_live: isEmailLive(env),
       ai_live: isAiLive(env),
-      checkout_mode: "test_builtin",
+      checkout_mode: checkoutMode,
+      team_key_required: Boolean(env.TEAM_KEY?.trim()),
     });
   }
 
@@ -178,7 +203,7 @@ async function handleApi(
   }
 
   // Rate limit API mutations in production when Cloudflare RateLimit bindings are active.
-  if (method === "POST" && path !== "/api/webhooks/resend") {
+  if (method === "POST" && path !== "/api/webhooks/resend" && path !== "/api/stripe/webhook") {
     await checkRateLimit(
       env.REQUESTS,
       clientIp,
@@ -242,6 +267,13 @@ async function handleApi(
   }
 
   if (path === "/api/checkout/complete" && method === "POST") {
+    if (checkoutMode === "stripe-test") {
+      throw new HttpError(
+        400,
+        "Stripe Test Checkout is active; use /api/checkout/stripe-session.",
+        "stripe_test_required"
+      );
+    }
     const body = await readJsonBody<{
       attempt_id?: string | null;
       code: string;
@@ -252,6 +284,117 @@ async function handleApi(
       cardholder_name?: string;
     }>(request);
     return jsonResponse(await completeCheckout(env.DB, body));
+  }
+
+  if (path === "/api/checkout/stripe-session" && method === "POST") {
+    if (checkoutMode !== "stripe-test") {
+      throw new HttpError(400, "Stripe Test Checkout is not enabled in this environment.", "bad_request");
+    }
+    const body = await readJsonBody<{ attempt_id?: string | null; code: string }>(request);
+    const offer = await prepareStripeCheckoutOffer(env.DB, body.code || "");
+    const session = await createStripeTestCheckoutSession(env.STRIPE_TEST_SECRET_KEY!, {
+      publicOrigin,
+      offerId: offer.id,
+      attemptId: body.attempt_id || offer.first_attempt_id,
+      code: offer.code,
+      email: offer.email_normalized,
+      netCents: offer.net_cents,
+      discountCents: offer.discount_cents,
+    });
+    return jsonResponse({
+      ok: true,
+      mode: "stripe-test",
+      session_id: session.id,
+      url: session.url,
+      offer_id: offer.id,
+      code: offer.code,
+      net_cents: offer.net_cents,
+    });
+  }
+
+  if (path === "/api/checkout/stripe-status" && method === "GET") {
+    const sessionId = (url.searchParams.get("session_id") || "").trim();
+    if (!sessionId.startsWith("cs_test_")) {
+      throw new HttpError(400, "Valid Stripe test session_id (cs_test_...) is required.", "bad_request");
+    }
+    const existing = await getOrderReceiptByStripeSession(env.DB, sessionId);
+    if (existing) {
+      return jsonResponse({ ok: true, status: "paid", receipt: existing });
+    }
+    if (checkoutMode !== "stripe-test") {
+      throw new HttpError(404, "Order receipt not found.", "not_found");
+    }
+    const session = await fetchStripeTestCheckoutSession(env.STRIPE_TEST_SECRET_KEY!, sessionId);
+    if (session.payment_status !== "paid") {
+      return jsonResponse({ ok: false, status: session.payment_status, receipt: null }, 202);
+    }
+    const offerId = session.metadata.offer_id || "";
+    if (!offerId) {
+      throw new HttpError(400, "Stripe test session missing offer metadata.", "bad_request");
+    }
+    const receipt = await recordStripeTestOrder(env.DB, {
+      offerId,
+      attemptId: session.metadata.attempt_id || null,
+      stripeSessionId: session.id,
+    });
+    return jsonResponse({ ok: true, status: "paid", receipt });
+  }
+
+  if (path === "/api/stripe/webhook") {
+    if (method !== "POST") {
+      return jsonResponse({ error: "Method not allowed. Use POST.", code: "method_not_allowed" }, 405);
+    }
+    const rawBody = await request.text();
+    const secret = env.STRIPE_TEST_WEBHOOK_SECRET?.trim();
+    if (!secret) {
+      await bumpStripeWebhookHealth(env.DB, "missing_secret");
+      throw new HttpError(
+        401,
+        "STRIPE_TEST_WEBHOOK_SECRET must be configured.",
+        "unauthorized"
+      );
+    }
+    const sig = request.headers.get("stripe-signature") || "";
+    if (!(await verifyStripeWebhookSignature(secret, sig, rawBody))) {
+      await bumpStripeWebhookHealth(env.DB, "invalid_signature");
+      throw new HttpError(401, "Invalid or expired Stripe webhook signature.", "unauthorized");
+    }
+    let evt: {
+      type?: string;
+      livemode?: boolean;
+      data?: {
+        object?: {
+          id?: string;
+          payment_status?: string;
+          livemode?: boolean;
+          metadata?: Record<string, string>;
+        };
+      };
+    };
+    try {
+      evt = JSON.parse(rawBody);
+    } catch {
+      throw new HttpError(400, "Invalid Stripe webhook JSON.", "bad_request");
+    }
+    if (evt.livemode === true || evt.data?.object?.livemode === true) {
+      await bumpStripeWebhookHealth(env.DB, "rejected_livemode");
+      throw new HttpError(403, "Live-mode Stripe events are forbidden on this test-only funnel.", "forbidden");
+    }
+    if (evt.type === "checkout.session.completed") {
+      const obj = evt.data?.object;
+      const offerId = obj?.metadata?.offer_id || "";
+      if (obj?.id?.startsWith("cs_test_") && obj.payment_status === "paid" && offerId) {
+        const res = await recordStripeTestOrder(env.DB, {
+          offerId,
+          attemptId: obj.metadata?.attempt_id || null,
+          stripeSessionId: obj.id,
+        });
+        await bumpStripeWebhookHealth(env.DB, res.created ? "fulfilled_v2" : "duplicate_ignored");
+        return jsonResponse({ ok: true, received: true, order_id: res.order_id, created: res.created });
+      }
+    }
+    await bumpStripeWebhookHealth(env.DB, "ignored_event");
+    return jsonResponse({ ok: true, received: true });
   }
 
   if (path.startsWith("/api/unsubscribe/") && (method === "GET" || method === "POST")) {
@@ -362,7 +505,8 @@ export default {
         return jsonResponse({
           ok: true,
           mode: "test",
-          checkout: "test_builtin",
+          checkout: effectiveCheckoutMode(env),
+          team_protected: Boolean(env.TEAM_KEY?.trim()),
           service: "orient-sleep-cf-wasm",
           release: env.RELEASE_ID || "cf-wasm-v2",
         });
@@ -434,6 +578,16 @@ export default {
       );
       return jsonResponse({ error: "Internal server error.", code: "internal_error" }, 500);
     }
+  },
+
+  async email(message: ForwardableEmailMessage): Promise<void> {
+    console.log(
+      JSON.stringify({
+        event: "inbound_noreply_rejected",
+        to: message.to,
+      })
+    );
+    message.setReject("This address does not accept replies.");
   },
 
   async scheduled(_controller: ScheduledController, env: WorkerEnv, ctx: ExecutionContext): Promise<void> {

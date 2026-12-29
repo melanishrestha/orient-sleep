@@ -285,9 +285,25 @@ export function CheckoutPage() {
     }
   }, [listPriceCents]);
 
+  const [checkoutMode, setCheckoutMode] = useState<'stripe-test' | 'test_builtin'>('test_builtin');
+
+  useEffect(() => {
+    fetch('/api/config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((cfg: { checkout_mode?: string } | null) => {
+        if (cfg?.checkout_mode === 'stripe-test') {
+          setCheckoutMode('stripe-test');
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     if (initialCode) {
       void applyCode(initialCode);
+    }
+    if (searchParams.get('canceled') === '1') {
+      setPaymentError('Stripe test checkout was canceled — your single-use code was NOT used.');
     }
     // Run once on mount for prefilled code
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -302,20 +318,51 @@ export function CheckoutPage() {
     e.preventDefault();
     if (paying) return;
 
-    const digits = cardNumber.replace(/\D/g, '');
-    if (digits.length < 4) {
-      setPaymentError('Choose one of the simulated test cards above.');
-      return;
-    }
-
     const activeCode = (appliedCode || codeInput).replace(/\s+/g, '').toUpperCase();
     if (!activeCode) {
       setPaymentError('Please apply your personal discount code before checking out.');
       return;
     }
 
-    const last4 = digits.slice(-4);
     const attemptId = sessionStorage.getItem(STORAGE_KEYS.attemptId) || '';
+
+    if (checkoutMode === 'stripe-test') {
+      setPaying(true);
+      setPaymentError(null);
+      setDeclinedPreserved(null);
+      try {
+        const res = await fetch('/api/checkout/stripe-session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ attempt_id: attemptId, code: activeCode }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          url?: string;
+          error?: string;
+        };
+        if (!res.ok || !data.url) {
+          setPaymentError(data.error || `Unable to start Stripe Test Checkout (${res.status}).`);
+          return;
+        }
+        window.location.assign(data.url);
+        return;
+      } catch (err) {
+        setPaymentError(
+          err instanceof Error ? err.message : 'Unable to connect to Stripe Test Checkout.'
+        );
+      } finally {
+        setPaying(false);
+      }
+      return;
+    }
+
+    const digits = cardNumber.replace(/\D/g, '');
+    if (digits.length < 4) {
+      setPaymentError('Choose one of the simulated test cards above.');
+      return;
+    }
+
+    const last4 = digits.slice(-4);
 
     setPaying(true);
     setPaymentError(null);
@@ -552,7 +599,7 @@ export function CheckoutPage() {
             )}
           </section>
 
-          {/* Simulated Test Card */}
+          {/* Payment Section: Official Stripe Test Checkout or Built-in Simulator */}
           <section className="os-surface-card" style={{ marginTop: 0 }}>
             <div
               style={{
@@ -563,162 +610,192 @@ export function CheckoutPage() {
                 flexWrap: 'wrap',
               }}
             >
-              <p className="os-eyebrow">SIMULATED TEST CARD</p>
-              <span className="os-pill-neutral">No real charge</span>
+              <p className="os-eyebrow">
+                {checkoutMode === 'stripe-test' ? 'STRIPE TEST CHECKOUT' : 'SIMULATED TEST CARD'}
+              </p>
+              <span className="os-pill-neutral">Test mode · No real charge</span>
             </div>
 
-            <div className="os-card-chips" role="group" aria-label="1-tap test card presets">
-              <button
-                type="button"
-                aria-pressed={isSuccessChip}
-                className={`os-card-chip os-card-chip-approve ${isSuccessChip ? 'is-active' : ''}`}
-                onClick={() => {
-                  setCardNumber(CARD_SUCCESS);
-                  setPaymentError(null);
-                  setDeclinedPreserved(null);
-                }}
+            {checkoutMode === 'stripe-test' ? (
+              <form
+                onSubmit={handleCompleteCheckout}
+                style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 12 }}
               >
-                <span className="os-card-chip-top">
-                  <span className="os-card-chip-pill os-card-chip-pill-approve">
-                    4242 · Approve
-                  </span>
-                  {isSuccessChip && (
-                    <span className="os-card-chip-check" style={{ color: 'var(--accent-emerald)' }}>
-                      ✓ Selected
-                    </span>
-                  )}
-                </span>
-                <span className="os-card-chip-num">{CARD_SUCCESS}</span>
-                <span className="os-card-chip-note">
-                  Approves payment &amp; redeems code once
-                </span>
-              </button>
+                <p style={{ margin: 0, fontSize: 14, lineHeight: 1.55, color: 'var(--ink-muted)' }}>
+                  You&rsquo;ll be redirected to Stripe&rsquo;s official <strong>Test-Mode</strong>{' '}
+                  Checkout with your single-use credit pre-applied. Use Stripe test card{' '}
+                  <strong className="mono">4242 4242 4242 4242</strong> — no real money is charged
+                  and no kit is shipped. If you cancel or decline, your code stays valid.
+                </p>
 
-              <button
-                type="button"
-                aria-pressed={isDeclineChip}
-                className={`os-card-chip os-card-chip-decline ${isDeclineChip ? 'is-active' : ''}`}
-                onClick={() => {
-                  setCardNumber(CARD_DECLINE);
-                  setPaymentError(null);
-                  setDeclinedPreserved(null);
-                }}
-              >
-                <span className="os-card-chip-top">
-                  <span className="os-card-chip-pill os-card-chip-pill-decline">
-                    4000 · Decline
-                  </span>
-                  {isDeclineChip && (
-                    <span className="os-card-chip-check" style={{ color: 'var(--accent-ember)' }}>
-                      ✓ Selected
-                    </span>
-                  )}
-                </span>
-                <span className="os-card-chip-num">{CARD_DECLINE}</span>
-                <span className="os-card-chip-note">
-                  Declines card without burning your code
-                </span>
-              </button>
-            </div>
-
-            <form
-              onSubmit={handleCompleteCheckout}
-              style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
-            >
-              <div className="os-field">
-                <label htmlFor="os-card-number" className="os-label">
-                  Card number
-                </label>
-                <input
-                  id="os-card-number"
-                  type="text"
-                  inputMode="numeric"
-                  className="os-input os-input-mono"
-                  value={cardNumber}
-                  onChange={(e) => {
-                    setCardNumber(formatCardDisplay(e.target.value));
-                    if (paymentError) setPaymentError(null);
-                    if (declinedPreserved) setDeclinedPreserved(null);
-                  }}
-                  maxLength={19}
-                />
-              </div>
-
-              <div className="os-card-split">
-                <div className="os-field">
-                  <label htmlFor="os-card-exp" className="os-label">
-                    Expiry
-                  </label>
-                  <input
-                    id="os-card-exp"
-                    type="text"
-                    className="os-input os-input-mono"
-                    defaultValue="12 / 28"
-                    readOnly
-                  />
-                </div>
-                <div className="os-field">
-                  <label htmlFor="os-card-cvc" className="os-label">
-                    CVC
-                  </label>
-                  <input
-                    id="os-card-cvc"
-                    type="text"
-                    className="os-input os-input-mono"
-                    defaultValue="424"
-                    readOnly
-                  />
-                </div>
-              </div>
-
-              {declinedPreserved && (
-                <div className="os-decline-shield" role="alert">
-                  <div className="os-decline-shield-head">
-                    <span className="os-decline-shield-title">
-                      Card declined — {declinedPreserved.reason}
-                    </span>
-                    <span className="os-pill-emerald">
-                      ✓ Code {declinedPreserved.code} Preserved
-                    </span>
+                {paymentError && (
+                  <div className="os-banner os-banner-error" role="alert">
+                    {paymentError}
                   </div>
-                  <p className="os-decline-shield-body">
-                    Your discount code <strong className="mono">{declinedPreserved.code}</strong>{' '}
-                    was <strong>not burned</strong> and your{' '}
-                    <strong>{formatDollars(discountCents)}</strong> credit is still active.
-                    Switch to the <strong className="mono">4242</strong> approve card to complete
-                    test checkout.
-                  </p>
+                )}
+
+                <button type="submit" className="os-btn-primary" disabled={paying}>
+                  {paying
+                    ? 'Creating Stripe Test Session…'
+                    : `Continue to Stripe Test Checkout (${formatDollars(finalPriceCents)}) →`}
+                </button>
+              </form>
+            ) : (
+              <>
+                <div className="os-card-chips" role="group" aria-label="1-tap test card presets">
                   <button
                     type="button"
-                    className="os-decline-shield-cta"
+                    aria-pressed={isSuccessChip}
+                    className={`os-card-chip os-card-chip-approve ${isSuccessChip ? 'is-active' : ''}`}
                     onClick={() => {
                       setCardNumber(CARD_SUCCESS);
+                      setPaymentError(null);
                       setDeclinedPreserved(null);
                     }}
                   >
-                    Switch to 4242 · Approve Card →
+                    <span className="os-card-chip-top">
+                      <span className="os-card-chip-pill os-card-chip-pill-approve">
+                        4242 · Approve
+                      </span>
+                      {isSuccessChip && (
+                        <span className="os-card-chip-check" style={{ color: 'var(--accent-emerald)' }}>
+                          ✓ Selected
+                        </span>
+                      )}
+                    </span>
+                    <span className="os-card-chip-num">{CARD_SUCCESS}</span>
+                    <span className="os-card-chip-note">
+                      Approves payment &amp; redeems code once
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    aria-pressed={isDeclineChip}
+                    className={`os-card-chip os-card-chip-decline ${isDeclineChip ? 'is-active' : ''}`}
+                    onClick={() => {
+                      setCardNumber(CARD_DECLINE);
+                      setPaymentError(null);
+                      setDeclinedPreserved(null);
+                    }}
+                  >
+                    <span className="os-card-chip-top">
+                      <span className="os-card-chip-pill os-card-chip-pill-decline">
+                        4000 · Decline
+                      </span>
+                      {isDeclineChip && (
+                        <span className="os-card-chip-check" style={{ color: 'var(--accent-ember)' }}>
+                          ✓ Selected
+                        </span>
+                      )}
+                    </span>
+                    <span className="os-card-chip-num">{CARD_DECLINE}</span>
+                    <span className="os-card-chip-note">
+                      Declines card without burning your code
+                    </span>
                   </button>
                 </div>
-              )}
 
-              {paymentError && (
-                <div className="os-banner os-banner-error" role="alert">
-                  {paymentError}
-                </div>
-              )}
+                <form
+                  onSubmit={handleCompleteCheckout}
+                  style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
+                >
+                  <div className="os-field">
+                    <label htmlFor="os-card-number" className="os-label">
+                      Card number
+                    </label>
+                    <input
+                      id="os-card-number"
+                      type="text"
+                      inputMode="numeric"
+                      className="os-input os-input-mono"
+                      value={cardNumber}
+                      onChange={(e) => {
+                        setCardNumber(formatCardDisplay(e.target.value));
+                        if (paymentError) setPaymentError(null);
+                        if (declinedPreserved) setDeclinedPreserved(null);
+                      }}
+                      maxLength={19}
+                    />
+                  </div>
 
-              <button
-                type="submit"
-                className="os-btn-primary"
-                disabled={paying}
-              >
-                {paying
-                  ? 'Processing test payment…'
-                  : isDeclineChip
-                    ? `Test Decline (${formatDollars(finalPriceCents)} · Code Preserved) →`
-                    : `Pay ${formatDollars(finalPriceCents)} (Test Mode) →`}
-              </button>
-            </form>
+                  <div className="os-card-split">
+                    <div className="os-field">
+                      <label htmlFor="os-card-exp" className="os-label">
+                        Expiry
+                      </label>
+                      <input
+                        id="os-card-exp"
+                        type="text"
+                        className="os-input os-input-mono"
+                        defaultValue="12 / 28"
+                        readOnly
+                      />
+                    </div>
+                    <div className="os-field">
+                      <label htmlFor="os-card-cvc" className="os-label">
+                        CVC
+                      </label>
+                      <input
+                        id="os-card-cvc"
+                        type="text"
+                        className="os-input os-input-mono"
+                        defaultValue="424"
+                        readOnly
+                      />
+                    </div>
+                  </div>
+
+                  {declinedPreserved && (
+                    <div className="os-decline-shield" role="alert">
+                      <div className="os-decline-shield-head">
+                        <span className="os-decline-shield-title">
+                          Card declined — {declinedPreserved.reason}
+                        </span>
+                        <span className="os-pill-emerald">
+                          ✓ Code {declinedPreserved.code} Preserved
+                        </span>
+                      </div>
+                      <p className="os-decline-shield-body">
+                        Your discount code <strong className="mono">{declinedPreserved.code}</strong>{' '}
+                        was <strong>not burned</strong> and your{' '}
+                        <strong>{formatDollars(discountCents)}</strong> credit is still active.
+                        Switch to the <strong className="mono">4242</strong> approve card to complete
+                        test checkout.
+                      </p>
+                      <button
+                        type="button"
+                        className="os-decline-shield-cta"
+                        onClick={() => {
+                          setCardNumber(CARD_SUCCESS);
+                          setDeclinedPreserved(null);
+                        }}
+                      >
+                        Switch to 4242 · Approve Card →
+                      </button>
+                    </div>
+                  )}
+
+                  {paymentError && (
+                    <div className="os-banner os-banner-error" role="alert">
+                      {paymentError}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    className="os-btn-primary"
+                    disabled={paying}
+                  >
+                    {paying
+                      ? 'Processing test payment…'
+                      : isDeclineChip
+                        ? `Test Decline (${formatDollars(finalPriceCents)} · Code Preserved) →`
+                        : `Pay ${formatDollars(finalPriceCents)} (Test Mode) →`}
+                  </button>
+                </form>
+              </>
+            )}
           </section>
         </div>
       </main>

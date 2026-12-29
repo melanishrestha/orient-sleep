@@ -97,3 +97,41 @@ export async function verifySvixSignature(
   }
   return false;
 }
+
+export async function verifyStripeWebhookSignature(
+  secret: string,
+  sigHeader: string,
+  rawBody: string,
+  nowSecs: number = Math.floor(Date.now() / 1000)
+): Promise<boolean> {
+  if (!secret || !sigHeader) return false;
+  let timestamp = "";
+  const v1Sigs: string[] = [];
+  for (const part of sigHeader.split(",")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (k === "t" && !timestamp) timestamp = v;
+    else if (k === "v1" && v) v1Sigs.push(v);
+  }
+  const ts = Number.parseInt(timestamp, 10);
+  if (!Number.isFinite(ts) || Math.abs(nowSecs - ts) > SVIX_REPLAY_WINDOW_SECS || v1Sigs.length === 0) {
+    return false;
+  }
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret.trim()),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const macBuf = await crypto.subtle.sign("HMAC", cryptoKey, encoder.encode(`${timestamp}.${rawBody}`));
+  const expectedHex = Array.from(new Uint8Array(macBuf), (b) => b.toString(16).padStart(2, "0")).join("");
+  for (const candidate of v1Sigs) {
+    if (await timingSafeEqualStr(candidate.toLowerCase(), expectedHex)) {
+      return true;
+    }
+  }
+  return false;
+}
