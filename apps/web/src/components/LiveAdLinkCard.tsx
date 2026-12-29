@@ -108,5 +108,3 @@ function AdLinkOutput({ href }: { href: string }) {
     </div>
   );
 }
-
-export default LiveAdLinkCard;

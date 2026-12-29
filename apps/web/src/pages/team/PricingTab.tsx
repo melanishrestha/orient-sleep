@@ -1,17 +1,16 @@
 import type { Scope, TeamReport } from '../../api/types';
 import { ElasticityCurve } from '../../components/ElasticityCurve';
 import { PolicyEvolutionChart } from '../../components/PolicyEvolutionChart';
-import { fmtInt, fmtPct, fmtUsd } from './shared';
+import { collecting, fmtInt, fmtPct, fmtUsd, hasSample, srmGate, subsetReadable } from './shared';
 
 interface Props {
   rep: TeamReport;
   scope: Scope;
   busyAction: boolean;
+  refreshing: boolean;
   handleSimulateStep: () => Promise<void>;
   handleManualRefit: () => Promise<void>;
 }
-
-const minSample = 20;
 
 function DiscountMix({ shares }: { shares: number[] }) {
   const labels = shares.map((share, i) => `$${[3, 6, 10][i]}: ${fmtPct(share, 0)}`);
@@ -27,14 +26,14 @@ function DiscountMix({ shares }: { shares: number[] }) {
   );
 }
 
-export function PricingTab({ rep, scope, busyAction, handleSimulateStep, handleManualRefit }: Props) {
-  const { bandit, random_holdout, price_tiers, elasticity_segments, policy_history, off_policy_eval } =
+export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateStep, handleManualRefit }: Props) {
+  const { bandit, random_holdout, price_tiers, elasticity_segments, off_policy_eval } =
     rep.bandit_comparison;
   const gate = rep.telemetry?.refit_gate;
   const simulated = scope === 'synthetic';
   const hasSegments = elasticity_segments.some((s) => s.mature_random_offers || s.mature_bandit_offers);
   const { policies, mature_observations } = off_policy_eval;
-  const canCompare = policies.every((p) => p.matched_observations >= minSample);
+  const canCompare = policies.every((p) => hasSample(p.matched_observations));
 
   return (
     <>
@@ -46,11 +45,11 @@ export function PricingTab({ rep, scope, busyAction, handleSimulateStep, handleM
           <article key={title} className="ci-card ci-arm-card">
             <div className="ci-arm-head">
               <h3 className="ci-card-title">{title}</h3>
-              <span className={`ci-pill mono ${accent && m.mature_offers >= minSample ? 'ci-pill-blue' : 'ci-pill-neutral'}`}>
+              <span className={`ci-pill mono ${accent && hasSample(m.mature_offers) ? 'ci-pill-blue' : 'ci-pill-neutral'}`}>
                 {fmtInt(m.mature_offers)} mature
               </span>
             </div>
-            {m.mature_offers < minSample ? (
+            {!hasSample(m.mature_offers) ? (
               <span className="ci-pill ci-pill-neutral">Collecting</span>
             ) : (
               <>
@@ -94,8 +93,8 @@ export function PricingTab({ rep, scope, busyAction, handleSimulateStep, handleM
             </div>
             <button
               type="button"
-              className="ci-btn-ink ci-policy-action"
-              disabled={busyAction}
+              className="ci-btn-ink"
+              disabled={busyAction || refreshing}
               onClick={simulated ? handleSimulateStep : handleManualRefit}
             >
               {simulated
@@ -103,11 +102,11 @@ export function PricingTab({ rep, scope, busyAction, handleSimulateStep, handleM
                 : busyAction ? 'Refitting…' : 'Refit Live Policy'}
             </button>
           </div>
-          <PolicyEvolutionChart points={policy_history} />
+          <PolicyEvolutionChart rep={rep} />
         </article>
       </section>
 
-      {scope === 'real' && gate?.srm_blocked && (
+      {gate && srmGate(rep) === 'Frozen' && (
         <div className="ci-toast" data-tone="error">
           <span><strong>SRM Promotion Gate Active:</strong> {gate.srm_reason}</span>
         </div>
@@ -123,7 +122,7 @@ export function PricingTab({ rep, scope, busyAction, handleSimulateStep, handleM
           </div>
         </div>
         {!hasSegments ? (
-          <div className="ci-empty-state">Collecting · n={fmtInt(random_holdout.mature_offers)}</div>
+          <div className="ci-empty-state">{collecting(random_holdout.mature_offers)}</div>
         ) : (
           <table className="ci-table ci-pricing-table">
             <thead>
@@ -138,26 +137,29 @@ export function PricingTab({ rep, scope, busyAction, handleSimulateStep, handleM
             </thead>
             <tbody>
               {elasticity_segments.map((seg) => {
-                const ready = seg.mature_random_offers >= minSample && seg.recommended_discount_cents > 0;
+                const observed = seg.recommended_discount_cents > 0;
+                const ready = observed && price_tiers.length === 3 && subsetReadable(
+                  seg.mature_random_offers, ...price_tiers.map(tier => tier.random_mature_offers)
+                );
                 return (
                   <tr key={seg.segment}>
                     <td>
                       <strong>{seg.segment_label}</strong>
                       <div className="ci-muted">{seg.archetype}</div>
                     </td>
-                    <td className="ci-num" data-label="$22 (-$3)">{ready ? fmtPct(seg.conv_300) : 'n/a'}</td>
-                    <td className="ci-num" data-label="$19 (-$6)">{ready ? fmtPct(seg.conv_600) : 'n/a'}</td>
-                    <td className="ci-num" data-label="$15 (-$10)">{ready ? fmtPct(seg.conv_1000) : 'n/a'}</td>
+                    <td className="ci-num" data-label="$22 (-$3)">{observed ? fmtPct(seg.conv_300) : 'n/a'}</td>
+                    <td className="ci-num" data-label="$19 (-$6)">{observed ? fmtPct(seg.conv_600) : 'n/a'}</td>
+                    <td className="ci-num" data-label="$15 (-$10)">{observed ? fmtPct(seg.conv_1000) : 'n/a'}</td>
                     <td data-label="Bandit Mix">
-                      {seg.mature_bandit_offers > 0 ? (
+                      {hasSample(seg.mature_bandit_offers) ? (
                         <DiscountMix shares={[seg.bandit_share_300, seg.bandit_share_600, seg.bandit_share_1000]} />
                       ) : 'n/a'}
                     </td>
                     <td className="ci-num" data-label="Optimal Tier">
                       {ready ? (
-                        <span className="ci-pill ci-pill-blue">-${seg.recommended_discount_cents / 100}</span>
+                        <span className="ci-pill ci-pill-blue">{fmtUsd(-seg.recommended_discount_cents)}</span>
                       ) : (
-                        <span className="ci-pill ci-pill-neutral">Collecting · n={fmtInt(seg.mature_random_offers)}</span>
+                        <span className="ci-pill ci-pill-neutral">{collecting(seg.mature_random_offers)}</span>
                       )}
                     </td>
                   </tr>
@@ -179,7 +181,7 @@ export function PricingTab({ rep, scope, busyAction, handleSimulateStep, handleM
           </div>
           <span className="ci-pill ci-pill-neutral mono">n={fmtInt(mature_observations)}</span>
         </div>
-        {mature_observations < minSample || !policies.length ? (
+        {!hasSample(mature_observations) || !policies.length ? (
           <div className="ci-empty-state">Collecting</div>
         ) : (
           <table className="ci-table ci-pricing-table">
@@ -196,9 +198,9 @@ export function PricingTab({ rep, scope, busyAction, handleSimulateStep, handleM
               {policies.map((p) => (
                 <tr key={p.policy_key}>
                   <td>{p.policy_key === 'current_bandit' ? <strong>{p.label}</strong> : p.label}</td>
-                  {p.matched_observations < minSample ? (
+                  {!hasSample(p.matched_observations) ? (
                     <td className="ci-num" colSpan={4}>
-                      <span className="ci-pill ci-pill-neutral">Collecting · n={fmtInt(p.matched_observations)}</span>
+                      <span className="ci-pill ci-pill-neutral">{collecting(p.matched_observations)}</span>
                     </td>
                   ) : (
                     <>

@@ -27,7 +27,7 @@ import { MethodTab } from './team/MethodTab';
 import { OverviewTab } from './team/OverviewTab';
 import { PeopleStudio } from './team/PeopleStudio';
 import { PricingTab } from './team/PricingTab';
-import { fmtInt, fmtP, srmIsAlert, srmSummary, srmTotalN, type IntentSort } from './team/shared';
+import { collecting, fmtInt, fmtP, srmSummary, useCompactHeader, type IntentSort } from './team/shared';
 import '../styles/team.css';
 
 type LoadState =
@@ -73,8 +73,14 @@ function PageSubtitle({ text }: { text: string }) {
   );
 }
 
+async function responseError(res: Response) {
+  const body = await res.json().catch(() => null);
+  return new Error(typeof body?.error === 'string' && body.error.trim() ? body.error : `HTTP ${res.status}`);
+}
+
 export function TeamPage() {
-  const [searchParams] = useSearchParams();
+  const compact = useCompactHeader();
+  const [searchParams, setSearchParams] = useSearchParams();
   const emailParam = (searchParams.get('email') || '').trim();
   const tabParam = searchParams.get('tab');
   const scopeParam = searchParams.get('scope');
@@ -84,9 +90,7 @@ export function TeamPage() {
   const [scope, setScope] = useState<Scope>(() =>
     scopeParam === 'real' ? 'real' : scopeParam === 'synthetic' ? 'synthetic' : emailParam ? 'real' : 'synthetic'
   );
-  const [tab, setTab] = useState<TeamTab>(() =>
-    validTab(tabParam) ? tabParam : emailParam ? 'people' : 'overview'
-  );
+  const tab = validTab(tabParam) ? tabParam : emailParam ? 'people' : 'overview';
   const [teamKey, setTeamKey] = useState<string>(() => {
     try {
       return sessionStorage.getItem('orient_team_key') || '';
@@ -96,6 +100,7 @@ export function TeamPage() {
   });
   const [keyDraft, setKeyDraft] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [authChecking, setAuthChecking] = useState(false);
   const [state, setState] = useState<LoadState>({ kind: teamKey ? 'loading' : 'auth' });
   const [schema, setSchema] = useState<QuizSchemaResponse | null>(null);
@@ -109,7 +114,7 @@ export function TeamPage() {
   const [intentSort, setIntentSort] = useState<IntentSort>('lift');
 
   // Attribution sort
-  const [adSort, setAdSort] = useState<keyof AdAttributionRow>('net_rev_per_visitor_cents');
+  const [adSort, setAdSort] = useState<keyof AdAttributionRow>('max_cac_cents');
 
   // Claude 3-bullet analyst readout state
   const [aiMemo, setAiMemo] = useState<TeamAiMemoResponse | null>(null);
@@ -121,6 +126,7 @@ export function TeamPage() {
   const [sentOverrides, setSentOverrides] = useState<Record<string, string>>({});
   const [searchQ, setSearchQ] = useState(emailParam);
   const [visitors, setVisitors] = useState<VisitorListMatch[]>([]);
+  const [visitorState, setVisitorState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [visitorsTotal, setVisitorsTotal] = useState(0);
   const [selectedEmail, setSelectedEmail] = useState<string | null>(emailParam || null);
   const [xray, setXray] = useState<VisitorXRay | null>(null);
@@ -136,12 +142,17 @@ export function TeamPage() {
   const aiMemoReqRef = useRef(0);
   const navRef = useRef<HTMLElement>(null);
 
+  const report = state.kind === 'ready' && state.report.scope === scope ? state.report : null;
+
   useEffect(() => {
     const nav = navRef.current;
     const active = nav?.querySelector<HTMLElement>('[aria-current="page"]');
     if (nav && active && nav.scrollWidth > nav.clientWidth) {
       nav.scrollLeft = active.offsetLeft - (nav.clientWidth - active.offsetWidth) / 2;
     }
+  }, [tab, teamKey, compact, report?.hot_leads.length]);
+
+  useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, [tab, teamKey]);
 
@@ -169,13 +180,25 @@ export function TeamPage() {
     setSelectedEmail(null);
     setVisitors([]);
     setVisitorsTotal(0);
+    setVisitorState('loading');
+    setRefreshing(false);
   }, [handleDismissAiMemo]);
+
+  const navigate = (nextTab: TeamTab, nextScope = scope) => {
+    setSrmOpen(false);
+    const params = new URLSearchParams(searchParams);
+    params.delete('email');
+    params.set('tab', nextTab);
+    params.set('scope', nextScope);
+    setSearchParams(params, { replace: true });
+  };
 
   const handleScopeChange = (nextScope: Scope) => {
     if (nextScope === scope) return;
     resetScope();
     setState({ kind: 'loading' });
     setScope(nextScope);
+    navigate(tab, nextScope);
   };
 
   const headers = useCallback(
@@ -208,6 +231,8 @@ export function TeamPage() {
 
   const loadReport = useCallback(
     async (unlockKey?: string) => {
+      setRefreshing(true);
+      setToast(null);
       const reqId = ++reportReqRef.current;
       handleDismissAiMemo();
       try {
@@ -240,13 +265,17 @@ export function TeamPage() {
         if (reqId !== reportReqRef.current) return;
         const message = err instanceof Error ? err.message : 'Unable to load insights.';
         if (unlockKey) setAuthError(message);
+        else if (state.kind === 'ready') setToast({ tone: 'error', text: message });
         else setState({ kind: 'error', message });
         return;
       } finally {
-        if (unlockKey && reqId === reportReqRef.current) setAuthChecking(false);
+        if (reqId === reportReqRef.current) {
+          setRefreshing(false);
+          if (unlockKey) setAuthChecking(false);
+        }
       }
     },
-    [scope, teamKey, handleUnauthorized, handleDismissAiMemo, acceptReport]
+    [scope, teamKey, state.kind, handleUnauthorized, handleDismissAiMemo, acceptReport]
   );
 
   useEffect(() => {
@@ -302,6 +331,7 @@ export function TeamPage() {
   const loadVisitors = useCallback(
     async (targetScope: Scope, q: string) => {
       const reqId = ++visitorsReqRef.current;
+      setVisitorState('loading');
       try {
         const res = await fetch(`/api/team/visitors?scope=${targetScope}&q=${encodeURIComponent(q)}`, {
           cache: 'no-store',
@@ -312,17 +342,14 @@ export function TeamPage() {
           handleUnauthorized(true);
           return;
         }
-        if (!res.ok) return;
+        if (!res.ok) throw await responseError(res);
         const data = (await res.json()) as { total: number; matches: VisitorListMatch[] };
         if (reqId !== visitorsReqRef.current) return;
         setVisitors(data.matches);
         setVisitorsTotal(data.total);
-        setSelectedEmail((cur) => {
-          if (cur && data.matches.some((m) => m.email === cur)) return cur;
-          return data.matches[0]?.email ?? null;
-        });
+        setVisitorState('ready');
       } catch {
-        // non-blocking
+        if (reqId === visitorsReqRef.current) setVisitorState('error');
       }
     },
     [headers, handleUnauthorized]
@@ -330,14 +357,13 @@ export function TeamPage() {
 
   useEffect(() => {
     if (tab !== 'people' || state.kind !== 'ready') return;
+    setVisitorState('loading');
     const t = window.setTimeout(() => void loadVisitors(scope, searchQ), 140);
-    return () => window.clearTimeout(t);
+    return () => {
+      window.clearTimeout(t);
+      visitorsReqRef.current += 1;
+    };
   }, [tab, scope, searchQ, loadVisitors, state.kind]);
-
-  useEffect(() => {
-    if (tab !== 'people' || state.kind !== 'ready' || state.report.scope !== scope) return;
-    setSelectedEmail((cur) => cur ?? state.report.hot_leads[0]?.email ?? null);
-  }, [tab, state, scope]);
 
   useEffect(() => {
     if (!selectedEmail) {
@@ -361,10 +387,7 @@ export function TeamPage() {
           if (current()) handleUnauthorized(true);
           return null;
         }
-        if (!r.ok) {
-          const msg = await r.text().catch(() => '');
-          throw new Error(msg || `HTTP ${r.status}`);
-        }
+        if (!r.ok) throw await responseError(r);
         return (await r.json()) as VisitorXRay;
       })
       .then((data) => {
@@ -396,7 +419,7 @@ export function TeamPage() {
         handleUnauthorized(true);
         return;
       }
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) throw await responseError(res);
       const report = (await res.json()) as TeamReport;
       if (epoch !== scopeEpoch.current) return;
       reportReqRef.current += 1;
@@ -544,18 +567,7 @@ export function TeamPage() {
         handleUnauthorized(true);
         return;
       }
-      if (!res.ok) {
-        const raw = await res.text().catch(() => '');
-        if (reqId !== aiMemoReqRef.current) return;
-        let msg = raw;
-        try {
-          const parsed = JSON.parse(raw) as { error?: unknown };
-          if (typeof parsed.error === 'string' && parsed.error.trim()) msg = parsed.error;
-        } catch {
-          // keep plain text
-        }
-        throw new Error(msg || `HTTP ${res.status}`);
-      }
+      if (!res.ok) throw await responseError(res);
       const data = (await res.json()) as TeamAiMemoResponse;
       if (reqId !== aiMemoReqRef.current) return;
       if (data.scope !== targetScope || !data.ok || !Array.isArray(data.bullets)) {
@@ -572,7 +584,6 @@ export function TeamPage() {
     }
   }, [scope, headers, handleUnauthorized]);
 
-  const report = state.kind === 'ready' && state.report.scope === scope ? state.report : null;
   const activeNav = NAV_ITEMS.find((n) => n.id === tab) ?? NAV_ITEMS[0]!;
 
   const srmStatus = report ? srmSummary(report) : null;
@@ -605,6 +616,7 @@ export function TeamPage() {
             <label htmlFor="team-key">Team key</label>
             <input
               id="team-key"
+              autoFocus
               aria-describedby={authError ? 'team-key-error' : undefined}
               type="password"
               className="ci-input ci-input-lg"
@@ -631,19 +643,19 @@ export function TeamPage() {
   const renderMain = () => {
     switch (state.kind) {
       case 'loading':
-        return <div className="ci-card ci-empty-state">Loading Orient Insights…</div>;
+        return <div className="ci-card ci-empty-state" role="status">Loading Orient Insights…</div>;
       case 'error':
         return (
-          <div className="ci-toast" data-tone="error">
+          <div className="ci-toast" data-tone="error" role="alert">
             <span>{state.message}</span>
-            <button type="button" className="ci-btn-silver" onClick={() => void loadReport()}>
+            <button type="button" className="ci-btn-silver" disabled={refreshing} onClick={() => void loadReport()}>
               Retry
             </button>
           </div>
         );
       case 'ready': {
         const rep = state.report;
-        if (!srmStatus || rep.scope !== scope) return <div className="ci-card ci-empty-state">Loading Orient Insights…</div>;
+        if (!srmStatus || rep.scope !== scope) return <div className="ci-card ci-empty-state" role="status">Loading Orient Insights…</div>;
         switch (tab) {
           case 'overview': {
             const activeAiMemo = aiMemo && aiMemo.scope === scope ? aiMemo : null;
@@ -709,8 +721,7 @@ export function TeamPage() {
                 <OverviewTab
                   rep={rep}
                   scope={scope}
-                  srmStatus={srmStatus}
-                  setTab={setTab}
+                  setTab={navigate}
                   qFilter={qFilter}
                   setQFilter={setQFilter}
                   onlyMisleading={onlyMisleading}
@@ -728,6 +739,7 @@ export function TeamPage() {
                 rep={rep}
                 scope={scope}
                 busyAction={busyAction}
+                refreshing={refreshing}
                 handleSimulateStep={handleSimulateStep}
                 handleManualRefit={handleManualRefit}
               />
@@ -744,6 +756,8 @@ export function TeamPage() {
                 calibration={rep.model_calibration}
                 visitors={visitors}
                 visitorsTotal={visitorsTotal}
+                visitorState={visitorState}
+                onRetryVisitors={() => void loadVisitors(scope, searchQ)}
                 searchQ={searchQ}
                 onSearchChange={setSearchQ}
                 selectedEmail={selectedEmail}
@@ -771,6 +785,31 @@ export function TeamPage() {
     }
   };
 
+  const readout = tab === 'overview' && report && (
+    <button
+      type="button"
+      className="ci-ai-btn"
+      disabled={aiMemoLoading || refreshing || busyAction}
+      aria-label="Claude 3-Bullet Readout"
+      aria-busy={aiMemoLoading}
+      onClick={() => void handleGenerateAiMemo()}
+    >
+      <IconSpark width={13} height={13} />
+      <span>{compact ? 'Readout' : aiMemoLoading ? 'Reading funnel…' : 'Claude 3-Bullet Readout'}</span>
+    </button>
+  );
+  const lock = (
+    <button
+      type="button"
+      className="ci-btn-icon"
+      title="Lock workspace"
+      aria-label="Lock workspace"
+      onClick={() => handleUnauthorized(false)}
+    >
+      <IconLock />
+    </button>
+  );
+
   return (
     <div className="ci-shell">
       <aside className="ci-rail">
@@ -783,6 +822,8 @@ export function TeamPage() {
             <Link to="/" className="ci-rail-back" title="Open consumer storefront">
               Site <IconArrowUpRight width={12} height={12} />
             </Link>
+            {compact && readout}
+            {compact && lock}
           </div>
 
           <nav className="ci-nav" aria-label="Workspace" ref={navRef}>
@@ -797,7 +838,7 @@ export function TeamPage() {
                       type="button"
                       className="ci-nav-btn"
                       aria-current={tab === item.id ? 'page' : undefined}
-                      onClick={() => setTab(item.id)}
+                      onClick={() => navigate(item.id)}
                     >
                       <span className="ci-nav-btn-left">
                         <Icon />
@@ -841,18 +882,7 @@ export function TeamPage() {
         <header className="ci-topbar">
           <div className="ci-topbar-left">
             <h1 className="ci-page-title">{activeNav.title}</h1>
-            {tab === 'overview' && report && (
-              <button
-                type="button"
-                className="ci-ai-btn"
-                disabled={aiMemoLoading}
-                aria-busy={aiMemoLoading}
-                onClick={() => void handleGenerateAiMemo()}
-              >
-                <IconSpark width={13} height={13} />
-                <span>{aiMemoLoading ? 'Reading funnel…' : 'Claude 3-Bullet Readout'}</span>
-              </button>
-            )}
+            {!compact && readout}
             <PageSubtitle text={activeNav.subtitle} />
           </div>
 
@@ -878,7 +908,7 @@ export function TeamPage() {
               </button>
             </div>
 
-            {srmStatus && (
+            {tab !== 'method' && srmStatus && (
               <button
                 type="button"
                 className="ci-btn-silver ci-srm-btn"
@@ -892,7 +922,9 @@ export function TeamPage() {
                     srmStatus.state === 'pass' ? 'ci-dot-green' : srmStatus.state === 'fail' ? 'ci-dot-red' : 'ci-dot-amber'
                   }`}
                 />
-                {srmStatus.state === 'pending' ? `SRM n=${srmStatus.n}` : `SRM ${srmStatus.state === 'pass' ? 'OK' : 'ALERT'}`}
+                {srmStatus.state === 'pending' ? (
+                  <span>SRM n={srmStatus.n}{compact ? <br /> : ' · '}Collecting</span>
+                ) : `SRM ${srmStatus.state === 'pass' ? 'OK' : 'ALERT'}`}
               </button>
             )}
 
@@ -901,11 +933,19 @@ export function TeamPage() {
                 <IconDownload />
               </button>
             )}
-            <button type="button" className="ci-btn-icon" title="Refresh" aria-label="Refresh" onClick={() => void loadReport()}>
+            <button
+              type="button"
+              className="ci-btn-icon"
+              title="Refresh"
+              aria-label="Refresh"
+              aria-busy={refreshing}
+              disabled={refreshing || busyAction}
+              onClick={() => void loadReport()}
+            >
               <IconRefresh />
             </button>
 
-            {srmOpen && srmStatus && (
+            {tab !== 'method' && srmOpen && srmStatus && (
               <div className="ci-popover" ref={popRef} role="dialog" aria-label="SRM audit">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <strong style={{ fontSize: 12.5 }}>Randomization Integrity (SRM)</strong>
@@ -916,41 +956,28 @@ export function TeamPage() {
                     Close
                   </button>
                 </div>
-                {srmStatus.splits.map(({ name, check: s, mature }) => {
-                  const totalN = srmTotalN(s);
-                  const isAlert = srmIsAlert(s);
-                  const collecting = !isAlert && (mature === null || mature < 20);
-                  return (
+                {srmStatus.splits.map(({ name, check: s, status, n, ran }) => (
                     <div key={name}>
                       <div className="ci-pop-row">
                         <span>{name}</span>
-                        <span className={`ci-pill mono ${totalN < 20 || collecting ? 'ci-pill-neutral' : isAlert ? 'ci-pill-red' : 'ci-pill-green'}`}>
-                          {totalN < 20 ? `n=${totalN}` : collecting ? `mature n=${mature ?? 'n/a'}` : `p=${fmtP(s.p_value)}`}
+                        <span className={`ci-pill mono ${status === 'Collecting' ? 'ci-pill-neutral' : status === 'ALERT' ? 'ci-pill-red' : 'ci-pill-green'}`}>
+                          {status === 'Collecting' ? collecting(n) : fmtP(s.p_value)}
                         </span>
                       </div>
                       <div className="ci-muted mono" style={{ fontSize: 11 }}>
-                        obs [{s.observed.join(' / ')}]{totalN >= 20 && ` · χ²=${s.chi_square.toFixed(2)}`}
+                        obs [{s.observed.join(' / ')}]{ran && ` · χ²=${s.chi_square.toFixed(2)}`}
                       </div>
                     </div>
-                  );
-                })}
+                ))}
               </div>
             )}
           </div>
-          <button
-            type="button"
-            className="ci-btn-icon ci-lock-btn"
-            title="Lock workspace"
-            aria-label="Lock workspace"
-            onClick={() => handleUnauthorized(false)}
-          >
-            <IconLock />
-          </button>
+          {!compact && lock}
         </header>
 
         <main className="ci-main">
           {toast && (
-            <div className="ci-toast" data-tone={toast.tone} role="status">
+            <div className="ci-toast ci-toast-float" data-tone={toast.tone} role={toast.tone === 'error' ? 'alert' : 'status'}>
               <span>{toast.text}</span>
               <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setToast(null)}>
                 Dismiss

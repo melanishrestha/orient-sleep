@@ -2,21 +2,13 @@ import { useState, type Dispatch, type SetStateAction } from 'react';
 import type { IntentSignalRow, Scope, TeamReport, TeamTab } from '../../api/types';
 import { ConfidenceWhisker } from '../../components/ConfidenceWhisker';
 import { PolicyEvolutionChart } from '../../components/PolicyEvolutionChart';
-import { BRANCH_LABELS, fmtInt, fmtP, fmtPct, fmtUsd, type IntentSort, type SrmStatus } from './shared';
+import { adReadable, BRANCH_LABELS, fmtInt, fmtP, fmtRate, fmtUsd, hasSample, liftReadable, trainedModel, type IntentSort } from './shared';
 
-const MIN_MATURE = 20;
 const PREVIEW_ROWS = 10;
 const questionKey = (row: IntentSignalRow) => `${row.question_key}:${row.branch_key}`;
-const fmtRate = (rate: number, n: number) => n > 0 && Number.isFinite(rate) ? fmtPct(rate) : 'n/a';
-const fmtQ = (q: number) => {
-  const value = fmtP(q);
-  return value.startsWith('<') ? `q${value}` : `q=${value}`;
-};
-
 interface Props {
   rep: TeamReport;
   scope: Scope;
-  srmStatus: SrmStatus;
   setTab: (tab: TeamTab) => void;
   qFilter: string;
   setQFilter: (filter: string) => void;
@@ -42,7 +34,7 @@ export function OverviewTab({
   const { bandit, random_holdout: holdout } = comparison;
   const hasMature = kpis.mature_offers > 0;
   const liftCents = kpis.bandit_lift_cents;
-  const hasLift = bandit.mature_offers >= MIN_MATURE && holdout.mature_offers >= MIN_MATURE && Number.isFinite(liftCents);
+  const hasLift = liftReadable(rep) && Number.isFinite(liftCents);
   const armCounts = `Bandit n=${fmtInt(bandit.mature_offers)} · Holdout n=${fmtInt(holdout.mature_offers)}`;
 
   const questionGroups = new Map<string, { label: string; n: number }>();
@@ -61,13 +53,12 @@ export function OverviewTab({
 
   const canCompare = (row: IntentSignalRow) => {
     const groupN = questionGroups.get(questionKey(row))?.n ?? 0;
-    return row.mature_random_n >= MIN_MATURE
-      && groupN - row.mature_random_n >= MIN_MATURE
+    return hasSample(row.mature_random_n, groupN - row.mature_random_n)
       && row.ci_high_pp > row.ci_low_pp
       && Number.isFinite(row.lift_pp);
   };
   const questionRows = signals.filter((row) => qFilter === 'all' || questionKey(row) === qFilter);
-  const misleadingRows = questionRows.filter((row) => row.naive_misleading);
+  const misleadingRows = questionRows.filter((row) => canCompare(row) && row.naive_misleading);
   const filteredIntent = (onlyMisleading ? misleadingRows : questionRows).sort((a, b) => {
     if (intentSort === 'n') return b.mature_random_n - a.mature_random_n;
     if (intentSort === 'deconf') {
@@ -84,7 +75,6 @@ export function OverviewTab({
   );
   const topSignals = rankedSignals.slice(0, 6);
   const fdrSig = rankedSignals.filter((row) => row.fdr_significant).length;
-  const misleadingCount = signals.filter((row) => row.naive_misleading).length;
   const topSig = rankedSignals.find((row) => row.lift_pp > 0);
   const verifiedTop = topSig?.fdr_significant ? topSig : null;
   const topAd = rep.ad_attribution[0];
@@ -115,7 +105,7 @@ export function OverviewTab({
         <h2 className="ci-verdict-headline">
           {hasLift && verifiedTop ? (
             <>
-              &ldquo;{verifiedTop.short_tag}&rdquo; (+{verifiedTop.lift_pp.toFixed(1)}pp, {fmtQ(verifiedTop.fdr_q_value)}
+              &ldquo;{verifiedTop.short_tag}&rdquo; (+{verifiedTop.lift_pp.toFixed(1)}pp, {fmtP(verifiedTop.fdr_q_value, 'q')}
               {verifiedTop.step_index === 1 ? ', within-branch' : ''}) is the strongest BH-FDR verified
               price-deconfounded buying signal, while Thompson Sampling {banditVerdictClause}.
             </>
@@ -141,7 +131,7 @@ export function OverviewTab({
           <button type="button" className="ci-obs-btn-ghost" onClick={() => setTab('people')}>
             Hot Leads ({fmtInt(rep.hot_leads.length)})
           </button>
-          {hasLift && topAd && topAd.visits > 0 && (
+          {hasLift && topAd && adReadable(rep, topAd) && topAd.visits > 0 && (
             <button type="button" className="ci-obs-btn-ghost" onClick={() => setTab('acquisition')}>
               Top Channel: {topAd.source} ({fmtUsd(topAd.net_rev_per_visitor_cents)}/vis)
             </button>
@@ -150,7 +140,7 @@ export function OverviewTab({
       </section>
 
       {/* 4 Elevated Studio KPIs */}
-      <section className="ci-kpi-grid ci-overview-kpis">
+      <section className="ci-kpi-grid">
         <article className="ci-kpi">
           <span className="ci-kpi-label">{scope === 'real' ? 'Live Orders' : '30d Simulated Orders'}</span>
           <div className="ci-kpi-row">
@@ -191,7 +181,7 @@ export function OverviewTab({
             >
               {hasLift ? fmtUsd(liftCents, true) : 'Collecting'}
             </span>
-            {hasLift && rep.model_calibration?.method === 'l2_logistic_cv5' && (
+            {hasLift && trainedModel(rep.model_calibration) && (
               <span className="ci-pill ci-pill-green mono">AUC {rep.model_calibration.roc_auc.toFixed(2)}</span>
             )}
           </div>
@@ -209,9 +199,6 @@ export function OverviewTab({
                 Price-deconfounded lift on the 30% random holdout ({rankedSignals.length > 0 && `${fdrSig} BH-FDR significant · `}Q2 rows compare within-branch).
               </p>
             </div>
-            {misleadingCount > 0 && (
-              <span className="ci-pill ci-pill-amber">{misleadingCount} naive-confounded</span>
-            )}
           </div>
           <div className="ci-spotlight-list">
             {topSignals.length === 0 ? (
@@ -228,9 +215,9 @@ export function OverviewTab({
                       · n={fmtInt(sig.mature_random_n)}
                     </div>
                   </div>
-                  <ConfidenceWhisker liftPp={sig.lift_pp} lowPp={sig.ci_low_pp} highPp={sig.ci_high_pp} />
+                  <ConfidenceWhisker significant={sig.fdr_significant} liftPp={sig.lift_pp} lowPp={sig.ci_low_pp} highPp={sig.ci_high_pp} />
                   <span className={`ci-pill mono ${sig.fdr_significant ? 'ci-pill-green' : 'ci-pill-neutral'}`}>
-                    {sig.fdr_significant ? fmtQ(sig.fdr_q_value) : 'n.s.'}
+                    {sig.fdr_significant ? fmtP(sig.fdr_q_value, 'q') : 'n.s.'}
                   </span>
                 </div>
               ))
@@ -244,15 +231,8 @@ export function OverviewTab({
               <h3 className="ci-card-title">Bandit Learning Trajectory</h3>
               <p className="ci-card-sub">Discount mix adaptation vs uniform random profit baseline.</p>
             </div>
-            <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setTab('pricing')}>
-              Open Pricing Studio →
-            </button>
           </div>
-          {hasLift ? (
-            <PolicyEvolutionChart points={comparison.policy_history} />
-          ) : (
-            <div className="ci-empty-state">Collecting · {armCounts}</div>
-          )}
+          <PolicyEvolutionChart rep={rep} />
         </article>
       </section>
 
@@ -307,61 +287,65 @@ export function OverviewTab({
           </div>
         </div>
         <div className="ci-table-wrap">
-          <table className="ci-table" id="ci-quiz-signals">
-            <thead>
-              <tr>
-                <th>Answer</th>
-                <th className="ci-num">Naive</th>
-                <th className="ci-num">Price-Deconfounded</th>
-                <th>Lift (95% CI)</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {visibleRows.map((row) => (
-                <tr key={`${row.question_key}-${row.branch_key}-${row.answer_index}`}>
-                  <td>
-                    <div style={{ fontWeight: 500, color: 'var(--color-ink)' }}>{row.short_tag}</div>
-                    <div className="ci-muted" style={{ fontSize: 11.5 }}>
-                      {row.step_index === 1
-                        ? `Q2 · ${BRANCH_LABELS[row.branch_key] ?? row.branch_key} (within-branch)`
-                        : `Q${row.step_index + 1}`}{' '}
-                      · {row.answer_label}
-                    </div>
-                  </td>
-                  <td className="ci-num ci-muted" data-label="Naive">
-                    {fmtRate(row.naive_rate, row.sample_n)}
-                    <div className="ci-sample">n={fmtInt(row.sample_n)}</div>
-                  </td>
-                  <td className="ci-num" data-label="Price-Deconfounded">
-                    <strong>{fmtRate(row.deconfounded_rate, row.mature_random_n)}</strong>
-                    <div className="ci-sample">Holdout n={fmtInt(row.mature_random_n)}</div>
-                  </td>
-                  <td className="ci-signal-lift" data-label="Lift (95% CI)">
-                    {canCompare(row) ? (
-                      <ConfidenceWhisker liftPp={row.lift_pp} lowPp={row.ci_low_pp} highPp={row.ci_high_pp} />
-                    ) : 'n/a'}
-                  </td>
-                  <td className="ci-signal-status">
-                    <div className="ci-chips">
-                      {!canCompare(row) ? (
-                        <span className="ci-pill ci-pill-neutral">Collecting</span>
-                      ) : row.fdr_significant ? (
-                        <span className="ci-pill ci-pill-green mono">{fmtQ(row.fdr_q_value)}</span>
-                      ) : (
-                        <span className="ci-pill ci-pill-neutral">n.s.</span>
-                      )}
-                      {row.naive_misleading && (
-                        <span className="ci-pill ci-pill-amber" title={row.misleading_reason ?? 'Confounded by bandit'}>
-                          Confounded
-                        </span>
-                      )}
-                    </div>
-                  </td>
+          {visibleRows.length === 0 ? (
+            <div className="ci-empty-state" role="status">No matching signals.</div>
+          ) : (
+            <table className="ci-table" id="ci-quiz-signals">
+              <thead>
+                <tr>
+                  <th>Answer</th>
+                  <th className="ci-num">Naive</th>
+                  <th className="ci-num">Price-Deconfounded</th>
+                  <th>Lift (95% CI)</th>
+                  <th>Status</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {visibleRows.map((row) => (
+                  <tr key={`${row.question_key}-${row.branch_key}-${row.answer_index}`}>
+                    <td>
+                      <div style={{ fontWeight: 500, color: 'var(--color-ink)' }}>{row.short_tag}</div>
+                      <div className="ci-muted" style={{ fontSize: 11.5 }}>
+                        {row.step_index === 1
+                          ? `Q2 · ${BRANCH_LABELS[row.branch_key] ?? row.branch_key} (within-branch)`
+                          : `Q${row.step_index + 1}`}{' '}
+                        · {row.answer_label}
+                      </div>
+                    </td>
+                    <td className="ci-num ci-muted" data-label="Naive">
+                      {fmtRate(row.naive_rate, row.sample_n)}
+                      <div className="ci-sample">n={fmtInt(row.sample_n)}</div>
+                    </td>
+                    <td className="ci-num" data-label="Price-Deconfounded">
+                      <strong>{fmtRate(row.deconfounded_rate, row.mature_random_n)}</strong>
+                      <div className="ci-sample">Holdout n={fmtInt(row.mature_random_n)}</div>
+                    </td>
+                    <td className="ci-signal-lift" data-label="Lift (95% CI)">
+                      {canCompare(row) ? (
+                        <ConfidenceWhisker significant={row.fdr_significant} liftPp={row.lift_pp} lowPp={row.ci_low_pp} highPp={row.ci_high_pp} />
+                      ) : 'n/a'}
+                    </td>
+                    <td className="ci-signal-status">
+                      <div className="ci-chips">
+                        {!canCompare(row) ? (
+                          <span className="ci-pill ci-pill-neutral">Collecting</span>
+                        ) : row.fdr_significant ? (
+                          <span className="ci-pill ci-pill-green mono">{fmtP(row.fdr_q_value, 'q')}</span>
+                        ) : (
+                          <span className="ci-pill ci-pill-neutral">n.s.</span>
+                        )}
+                        {canCompare(row) && row.naive_misleading && (
+                          <span className="ci-pill ci-pill-amber" title={row.misleading_reason ?? 'Confounded by bandit'}>
+                            Confounded
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
         {filteredIntent.length > PREVIEW_ROWS && (
           <div className="ci-signals-footer">

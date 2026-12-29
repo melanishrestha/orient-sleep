@@ -1,8 +1,3 @@
-.ci-people-grid :is(button, input):focus-visible {
-  outline: 2px solid var(--report-blue);
-  outline-offset: -2px;
-}
-
 .ci-people-rail {
   position: sticky;
   top: 74px;
@@ -13,7 +8,6 @@
 }
 
 .ci-people-head {
-  padding: 12px;
   border-bottom: var(--section-edge);
   display: flex;
   flex-direction: column;
@@ -68,6 +62,7 @@
   border: 0;
   border-bottom: var(--section-edge);
   background: transparent;
+  font: inherit;
   text-align: left;
   cursor: pointer;
   display: flex;
@@ -111,9 +106,7 @@
   min-width: 0;
   font-size: 12.5px;
   color: var(--color-ink);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .ci-prob-num {
@@ -138,12 +131,6 @@
   background: var(--report-blue);
 }
 
-.ci-people-grid .ci-tag {
-  max-width: 100%;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
 .ci-people-back {
   display: none;
 }
@@ -155,15 +142,6 @@
   gap: 14px;
   overflow-wrap: anywhere;
   container-type: inline-size;
-}
-
-.ci-xray-email {
-  margin: 0;
-  font-family: var(--font-display);
-  font-size: 17px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  color: var(--color-ink);
 }
 
 .ci-kv-cell {

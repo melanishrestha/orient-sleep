@@ -1,12 +1,10 @@
-import { useSyncExternalStore, type ReactNode } from 'react';
-import type { SrmCheck, TeamReport } from '../../api/types';
-import { fmtP, srmIsAlert, srmTotalN } from './shared';
+import type { ReactNode } from 'react';
+import type { TeamReport } from '../../api/types';
+import { fmtP, mediaQuery, MIN_SAMPLE, srmGate, srmSummary, trainedModel } from './shared';
 
-const SRM_MIN_N = 20;
-const GATE_MIN_N = 30;
-const MIN_MATURE_PER_GROUP = 20;
+const usePhone = mediaQuery('(max-width: 640px)');
 
-type Status = 'Collecting' | 'Pending' | 'Healthy' | 'ALERT' | 'Frozen';
+type Status = 'Collecting' | 'Healthy' | 'ALERT' | 'Frozen' | 'Armed' | 'n/a';
 
 function StatusCard({ label, value, status, children }: {
   label: string;
@@ -14,7 +12,7 @@ function StatusCard({ label, value, status, children }: {
   status: Status;
   children: ReactNode;
 }) {
-  const tone = status === 'Healthy' ? 'green' : status === 'ALERT' || status === 'Frozen' ? 'red' : 'neutral';
+  const tone = status === 'Healthy' || status === 'Armed' ? 'green' : status === 'ALERT' || status === 'Frozen' ? 'red' : 'neutral';
   return (
     <article className="ci-kpi">
       <span className="ci-kpi-label">{label}</span>
@@ -27,42 +25,19 @@ function StatusCard({ label, value, status, children }: {
   );
 }
 
-function splitStatus(check: SrmCheck, mature: number[]): Status {
-  if (srmTotalN(check) < SRM_MIN_N) return 'Collecting';
-  if (srmIsAlert(check)) return 'ALERT';
-  return mature.length === check.observed.length && mature.every(n => n >= MIN_MATURE_PER_GROUP)
-    ? 'Healthy'
-    : 'Collecting';
-}
-
-function SplitCard({ label, check, status, mature }: {
-  label: string;
-  check: SrmCheck;
-  status: Status;
-  mature: number[];
-}) {
-  const n = srmTotalN(check);
-  const ran = n >= SRM_MIN_N;
-  const p = ran ? fmtP(check.p_value) : '';
-  const value = ran ? `p${p.startsWith('<') ? '' : '='}${p}` : `n=${n}`;
+function SplitCard({ name, check, status, mature, total, ran }: ReturnType<typeof srmSummary>['splits'][number]) {
   return (
-    <StatusCard label={label} value={value} status={status}>
-      <span className="ci-kpi-sub">SRM ≥{SRM_MIN_N} offers{ran && ` · n=${n}`}</span>
+    <StatusCard label={name} value={ran ? fmtP(check.p_value) : `n=${total}`} status={status}>
+      <span className="ci-kpi-sub">SRM ≥{MIN_SAMPLE} offers{ran && ` · n=${total}`}</span>
       <span className="ci-kpi-sub mono">
         {ran && `χ²=${check.chi_square.toFixed(2)} · `}
         {check.observed.length === 3 && '$3/$6/$10 '}obs [{check.observed.join(' / ')}]
       </span>
       {ran && status === 'Collecting' && (
-        <span className="ci-kpi-sub">Mature [{mature.join(' / ')}] · ≥{MIN_MATURE_PER_GROUP} each</span>
+        <span className="ci-kpi-sub">Mature [{mature.join(' / ')}] · ≥{MIN_SAMPLE} each</span>
       )}
     </StatusCard>
   );
-}
-
-const phoneQuery = window.matchMedia('(max-width: 640px)');
-function subscribePhone(onChange: () => void) {
-  phoneQuery.addEventListener('change', onChange);
-  return () => phoneQuery.removeEventListener('change', onChange);
 }
 
 function PlanSection({ title, phone, first, children }: {
@@ -85,33 +60,22 @@ function PlanSection({ title, phone, first, children }: {
 }
 
 export function MethodTab({ rep }: { rep: TeamReport }) {
-  const phone = useSyncExternalStore(subscribePhone, () => phoneQuery.matches);
-  const { arm_split: arm, random_price_split: tiers } = rep.srm;
-  const { random_holdout, bandit, price_tiers, policy_history } = rep.bandit_comparison;
-  const armMature = [random_holdout.mature_offers, bandit.mature_offers];
-  const tierMature = price_tiers.map(tier => tier.random_mature_offers);
-  const armStatus = splitStatus(arm, armMature);
-  const tierStatus = splitStatus(tiers, tierMature);
+  const phone = usePhone();
+  const summary = srmSummary(rep);
+  const [arm, tiers] = summary.splits;
+  const { random_holdout, policy_history } = rep.bandit_comparison;
   const cal = rep.model_calibration;
-  const trained = cal?.method === 'l2_logistic_cv5';
-  const telemetry = rep.scope === 'real' ? rep.telemetry : undefined;
-  const gate = telemetry?.refit_gate;
-  const policy = telemetry?.policy_version ?? policy_history.at(-1)?.policy_version;
-  const total = srmTotalN(arm);
-  const holdout = srmTotalN(tiers);
-  const gateReady = gate?.srm_reason.startsWith('SRM healthy')
-    && total >= GATE_MIN_N
-    && armStatus === 'Healthy'
-    && tierStatus === 'Healthy';
+  const trained = trainedModel(cal);
+  const gate = rep.telemetry?.refit_gate;
 
   return (
     <>
-      <section className="ci-kpi-grid ci-method-status">
-        <SplitCard label="30/70 Arm SRM" check={arm} status={armStatus} mature={armMature} />
-        <SplitCard label="Holdout Tier SRM" check={tiers} status={tierStatus} mature={tierMature} />
+      <section className="ci-kpi-grid">
+        <SplitCard {...arm} />
+        <SplitCard {...tiers} />
         <StatusCard
           label="L2 Logistic 5-Fold CV"
-          value={trained ? cal.roc_auc.toFixed(3) : `n=${cal?.sample_n ?? random_holdout.mature_offers}`}
+          value={trained ? cal.roc_auc.toFixed(3) : `n=${rep.model_calibration?.sample_n ?? random_holdout.mature_offers}`}
           status={!trained ? 'Collecting' : cal.brier_skill_score > 0 ? 'Healthy' : 'ALERT'}
         >
           {trained ? (
@@ -127,13 +91,13 @@ export function MethodTab({ rep }: { rep: TeamReport }) {
         </StatusCard>
         <StatusCard
           label="SRM Promotion Gate"
-          value={`n=${total}`}
-          status={gate?.srm_blocked ? 'Frozen' : gateReady ? 'Healthy' : 'Pending'}
+          value={`n=${arm.total}`}
+          status={srmGate(rep, summary)}
         >
-          <span className="ci-kpi-sub">≥{GATE_MIN_N} offers · blocks at p &lt; 0.01</span>
-          {holdout < SRM_MIN_N && <span className="ci-kpi-sub">Holdout pending · n={holdout}/{SRM_MIN_N}</span>}
+          <span className="ci-kpi-sub">≥30 offers · blocks at p &lt; 0.01</span>
+          {tiers.status === 'Collecting' && <span className="ci-kpi-sub">Holdout · n={tiers.n}/{MIN_SAMPLE}</span>}
           {gate?.srm_blocked && <span className="ci-kpi-sub">{gate.srm_reason}</span>}
-          {policy && <span className="ci-kpi-sub mono">{policy}</span>}
+          {rep.scope === 'synthetic' && <span className="ci-kpi-sub mono">{policy_history.at(-1)?.policy_version}</span>}
         </StatusCard>
       </section>
 
