@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, MouseEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { hasUnsavedAnswers, session } from '../api/session';
 import { trackOnboardingEvent } from '../api/track';
 import { useNightProfile } from '../api/quizSchema';
 import type { OfferSummary, QuizResultResponse, SleepBrief } from '../api/types';
@@ -77,7 +78,7 @@ function loadStoredBrief(
 ): SleepBrief | null {
   if (!attemptId || !answers) return null;
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.brief);
+    const raw = session.getItem(STORAGE_KEYS.brief);
     return raw ? (JSON.parse(raw) as SleepBrief) : null;
   } catch {
     return null;
@@ -101,7 +102,7 @@ function normalizeAnswersMap(raw: unknown): Record<number, number> | null {
 
 function loadStoredAnswers(): Record<number, number> | null {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.answers);
+    const raw = session.getItem(STORAGE_KEYS.answers);
     if (!raw) return null;
     return normalizeAnswersMap(JSON.parse(raw));
   } catch {
@@ -112,13 +113,26 @@ function loadStoredAnswers(): Record<number, number> | null {
 // 'unsent' keeps the form open: claiming again with the same email retries the send.
 function loadOfferState(): 'none' | 'ready' | 'unsent' {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.offer);
+    const raw = session.getItem(STORAGE_KEYS.offer);
     const parsed = raw ? (JSON.parse(raw) as Partial<StoredOffer> | null) : null;
     if (typeof parsed?.code !== 'string' || !parsed.code.trim()) return 'none';
     return parsed.email_status === 'failed' ? 'unsent' : 'ready';
   } catch {
     return 'none';
   }
+}
+
+const CLAIM_FAILED = 'Could not send your code. Try again.';
+
+/** Our own words for a refused claim. The server's text never reaches the page. */
+function claimProblem(status: number, code: unknown): string {
+  if (code === 'attempt_already_claimed') return 'This quiz already has a code. Use the same email.';
+  if (code === 'quiz_incomplete') return 'Finish the quiz first.';
+  if (code === 'turnstile_required' || code === 'turnstile_failed') return 'Human check failed. Try again.';
+  if (status === 429) return 'Too many tries. Wait a minute.';
+  if (status === 404) return 'Your session expired. Take the quiz again.';
+  if (status === 400) return 'Check your email and try again.';
+  return CLAIM_FAILED;
 }
 
 // Same rules as the server's canonical_email, so the tick never vouches for a rejected address.
@@ -300,23 +314,24 @@ function useTurnstile(hasBrief: boolean) {
 
 export function ResultPage() {
   const navigate = useNavigate();
-  const attemptId = sessionStorage.getItem(STORAGE_KEYS.attemptId)?.trim();
+  const attemptId = session.getItem(STORAGE_KEYS.attemptId)?.trim();
   const [answers, setAnswers] = useState(loadStoredAnswers);
   const [brief, setBrief] = useState(() => loadStoredBrief(attemptId, answers));
   const night = useNightProfile(answers);
   const [offerState] = useState(loadOfferState);
   const [recovery, setRecovery] = useState<'loading' | 'required' | 'error'>(
-    attemptId ? 'loading' : 'required'
+    // An edit that never saved leaves the server on the older answers, so its result is stale
+    () => (attemptId && !hasUnsavedAnswers() ? 'loading' : 'required')
   );
 
-  const quizStarted = Boolean(attemptId) && Number(sessionStorage.getItem(STORAGE_KEYS.step)) > 0;
+  const quizStarted = Boolean(attemptId) && Number(session.getItem(STORAGE_KEYS.step)) > 0;
 
   const [email, setEmail] = useState<string>(
-    () => sessionStorage.getItem(STORAGE_KEYS.email) ?? ''
+    () => session.getItem(STORAGE_KEYS.email) ?? ''
   );
   const reminderKey = `orient_sleep_reminder:${attemptId}`;
   const [reminderOptIn, setReminderOptIn] = useState(
-    () => sessionStorage.getItem(reminderKey) !== 'false'
+    () => session.getItem(reminderKey) !== 'false'
   );
   const [website, setWebsite] = useState<string>('');
   const verification = useTurnstile(Boolean(brief) && offerState !== 'ready');
@@ -359,27 +374,13 @@ export function ResultPage() {
 
         if (!resolvedBrief?.headline || (!resolvedAnswers && !answers)) throw new Error();
         if (!cancelled) {
-          try {
-            sessionStorage.setItem(
-              STORAGE_KEYS.brief,
-              JSON.stringify(resolvedBrief)
-            );
-            if (resolvedAnswers) {
-              sessionStorage.setItem(
-                STORAGE_KEYS.answers,
-                JSON.stringify(resolvedAnswers)
-              );
-            }
-            if (resolvedBranchKey) {
-              sessionStorage.setItem(STORAGE_KEYS.branchKey, resolvedBranchKey);
-            }
-          } catch {
-            // ignore storage quota restrictions
-          }
+          session.setItem(STORAGE_KEYS.brief, JSON.stringify(resolvedBrief));
           setBrief(resolvedBrief);
           if (resolvedAnswers) {
+            session.setItem(STORAGE_KEYS.answers, JSON.stringify(resolvedAnswers));
             setAnswers(resolvedAnswers);
           }
+          if (resolvedBranchKey) session.setItem(STORAGE_KEYS.branchKey, resolvedBranchKey);
         }
       })
       .catch(() => {
@@ -421,7 +422,7 @@ export function ResultPage() {
 
     setSubmitting(true);
     setClaimError(null);
-    let failureMessage = 'Could not send your code. Try again.';
+    let failureMessage = CLAIM_FAILED;
 
     try {
       const res = await fetch('/api/offer/claim', {
@@ -442,8 +443,7 @@ export function ResultPage() {
         if (res.status === 403 && data?.code === 'turnstile_required') {
           verification.retryVerification();
         }
-        const message = data?.error || data?.message;
-        if (typeof message === 'string' && message) failureMessage = message;
+        failureMessage = claimProblem(res.status, data?.code);
         throw new Error();
       }
 
@@ -451,8 +451,8 @@ export function ResultPage() {
       const storedOffer = extractOfferFromResponse(data, trimmedEmail);
       if (!storedOffer.code || !storedOffer.offer_id) throw new Error();
 
-      sessionStorage.setItem(STORAGE_KEYS.email, trimmedEmail);
-      sessionStorage.setItem(STORAGE_KEYS.offer, JSON.stringify(storedOffer));
+      session.setItem(STORAGE_KEYS.email, trimmedEmail);
+      session.setItem(STORAGE_KEYS.offer, JSON.stringify(storedOffer));
 
       window.scrollTo(0, 0);
       navigate('/offer');
@@ -464,7 +464,7 @@ export function ResultPage() {
     }
   }
 
-  // The label above the headline already says "non-diagnostic"
+  // The note under the actions already says this is not a diagnosis
   const verdict = (brief?.pattern_summary ?? '')
     .replace(/^non-diagnostic:\s*/i, '')
     .replace(/^./, (first) => first.toUpperCase());
@@ -523,7 +523,7 @@ export function ResultPage() {
             <article className="rp-sheet">
               <div className="rp-top-bar">
                 <span className="rp-eyebrow">
-                  NON-DIAGNOSTIC
+                  QUIZ ESTIMATE
                 </span>
                 <span
                   className={`rp-ai-pill ${
@@ -546,7 +546,7 @@ export function ResultPage() {
                   </Link>
                 ) : (
                   <a href="#claim-gate" className="os-btn-primary os-result-cta" onClick={jumpToClaim}>
-                    Get $25 kit code ↓
+                    Get discount code ↓
                   </a>
                 )}
               </div>
@@ -560,10 +560,15 @@ export function ResultPage() {
                 </div>
 
                 <div className="rp-action-card is-accent">
-                  <span className="rp-action-label">ASK ADVISOR</span>
+                  <span className="rp-action-label">WORTH CHECKING</span>
                   <p className="rp-action-text">“{brief.advisor_question}”</p>
                 </div>
               </div>
+
+              <p className="os-offer-note">
+                Estimated from your quiz, not a recording. Warmth near a wake-up is not proof it was
+                the reason. Not a diagnosis of sleep apnea or any sleep disorder, and not medical advice.
+              </p>
 
               <details
                 className="rp-details"
@@ -574,15 +579,15 @@ export function ResultPage() {
                 }
               >
                 <summary className="rp-details-summary">
-                  How the $25 patch works
+                  What a one-night test would show
                 </summary>
                 <div className="rp-details-body">
                   <div className="rp-detail-block">
-                    <h3>Why this happens</h3>
+                    <h3>Background</h3>
                     <p>{brief.physiology_insight}</p>
                   </div>
                   <div className="rp-detail-block">
-                    <h3>What the patch measures</h3>
+                    <h3>What a recording adds</h3>
                     <p>{brief.patch_value}</p>
                   </div>
                 </div>
@@ -595,7 +600,7 @@ export function ResultPage() {
               aria-labelledby="unlock-heading"
             >
               <h2 id="unlock-heading" className="os-serif-md">
-                Get your $25 kit code
+                Get your discount code
               </h2>
 
               <form
@@ -648,7 +653,7 @@ export function ResultPage() {
                     checked={reminderOptIn}
                     onChange={(e) => {
                       setReminderOptIn(e.target.checked);
-                      sessionStorage.setItem(reminderKey, String(e.target.checked));
+                      session.setItem(reminderKey, String(e.target.checked));
                     }}
                   />
                   <span>
@@ -704,5 +709,3 @@ export function ResultPage() {
     </div>
   );
 }
-
-export default ResultPage;

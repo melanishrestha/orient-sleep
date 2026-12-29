@@ -1,3 +1,5 @@
+import { session } from './session';
+
 export type OnboardingEventType =
   | 'preview_pattern_tapped'
   | 'result_heatmap_tapped'
@@ -35,12 +37,7 @@ function isOnboardingEventType(value: unknown): value is OnboardingEventType {
 }
 
 function readSessionId(key: string): string | null {
-  try {
-    const value = sessionStorage.getItem(key)?.trim() ?? '';
-    return value.length > 0 ? value : null;
-  } catch {
-    return null;
-  }
+  return session.getItem(key)?.trim() || null;
 }
 
 function sanitizeMeta(
@@ -79,7 +76,7 @@ function sanitizeMeta(
 
 function readPendingEvents(): PendingOnboardingEvent[] {
   try {
-    const raw = sessionStorage.getItem(PENDING_EVENTS_KEY);
+    const raw = session.getItem(PENDING_EVENTS_KEY);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -108,7 +105,7 @@ function queuePendingEvent(entry: PendingOnboardingEvent): void {
     const existing = readPendingEvents();
     if (existing.length >= MAX_PENDING_EVENTS) return;
     existing.push(entry);
-    sessionStorage.setItem(PENDING_EVENTS_KEY, JSON.stringify(existing));
+    session.setItem(PENDING_EVENTS_KEY, JSON.stringify(existing));
   } catch {
     // ignore storage quota or private-mode errors
   }
@@ -175,11 +172,7 @@ export function flushPendingOnboardingEvents(
     if (!cleanVisitorId && !cleanAttemptId) return;
     const queued = readPendingEvents();
     if (queued.length === 0) return;
-    try {
-      sessionStorage.removeItem(PENDING_EVENTS_KEY);
-    } catch {
-      // ignore storage removal errors
-    }
+    session.removeItem(PENDING_EVENTS_KEY);
     const resolvedVisitorId = cleanVisitorId || null;
     const resolvedAttemptId = cleanAttemptId || null;
     for (const entry of queued) {
@@ -187,5 +180,28 @@ export function flushPendingOnboardingEvents(
     }
   } catch {
     // ignore storage, serialization, or fetch errors
+  }
+}
+
+const LANDING_VIEW_KEY = 'orient_sleep_landing_view';
+
+/**
+ * Count one landing page view per browser session and ad. Sends the ad source and nothing that
+ * identifies the visitor.
+ */
+export function recordLandingView(utmSource: string | null, attribution: string): void {
+  try {
+    if (sessionStorage.getItem(LANDING_VIEW_KEY) === attribution) return;
+    sessionStorage.setItem(LANDING_VIEW_KEY, attribution);
+    void fetch('/api/landing', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ utm_source: utmSource }),
+      keepalive: true,
+    }).catch(() => {
+      // counting must never block the page
+    });
+  } catch {
+    // ignore private-mode storage errors
   }
 }

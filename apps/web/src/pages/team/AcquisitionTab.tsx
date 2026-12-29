@@ -14,7 +14,7 @@ import { MetricChart } from '../../components/insights/MetricChart';
 import { MetricTiles } from '../../components/insights/MetricTiles';
 import { RankedBars } from '../../components/insights/RankedBars';
 import { Details, NeedMore } from './Plain';
-import { displayTag, fmtInt, fmtPct, hasSample, onboardingFindings, TOO_EARLY } from './shared';
+import { channelName, displayTag, fmtInt, fmtPct, hasSample, onboardingFindings, TOO_EARLY } from './shared';
 
 interface Props {
   rep: TeamReport;
@@ -153,7 +153,7 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
           />
           {ad && action && (
             <Picked
-              title={<><strong><bdi>{displayTag(ad.source)}</bdi></strong> <bdi>{displayTag(ad.campaign)}</bdi>{ad.ad_id !== 'none' && <> · <bdi>{displayTag(ad.ad_id)}</bdi></>}</>}
+              title={<><strong><bdi>{channelName(ad.source)}</bdi></strong> <bdi>{displayTag(ad.campaign)}</bdi>{ad.ad_id !== 'none' && <> · <bdi>{displayTag(ad.ad_id)}</bdi></>}</>}
               stats={asList ? channelStats(rep, ad).filter(([label]) => label !== 'Action') : []}
             >
               <span className="aq-action"><i style={{ background: action.color }} />{action.label}</span>

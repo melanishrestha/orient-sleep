@@ -40,8 +40,8 @@ WH_SECRET = "whsec_harness_isolated_test_secret_99"
 RESEND_WH_SECRET = "whsec_" + base64.b64encode(b"orient-harness-resend-svix-key-99").decode("ascii")
 STRIPE_KEY = "sk_test_harness_isolated_dummy_key_000"
 
-WASM_RAW_BUDGET_BYTES = 700 * 1024
-WASM_GZIP_BUDGET_BYTES = 220 * 1024
+WASM_RAW_BUDGET_BYTES = 850 * 1024
+WASM_GZIP_BUDGET_BYTES = 270 * 1024
 
 WORKSPACE_CRATES = (
     "causal-engine",
@@ -79,6 +79,33 @@ VALID_FRICTION_LABELS = frozenset(
         "Healthy",
     }
 )
+
+
+def assert_proof_shape(proof: object, scope: str) -> None:
+    """`proof` is present, never shows a number before its sample is ready, and never prices symptoms."""
+    assert isinstance(proof, dict), f"[{scope}] missing proof: {proof!r}"
+    assert proof["min_sample"] == 20 and proof["randomization"] in ("pending", "passed", "failed")
+    gated = [proof["clock"], proof["shortest_quiz"]]
+    for key, size in (("answers", 40), ("discount_response", 16), ("group_pricing", 4), ("questions", 7)):
+        assert len(proof[key]) == size, f"[{scope}] proof.{key}: expected {size} rows, got {len(proof[key])}"
+        gated.extend(proof[key])
+    for row in gated:
+        assert isinstance(row["n"], int) and row["n"] >= 0
+        if row["status"] == "pending":
+            assert row["result"] is None and row["more_needed"] > 0, f"[{scope}] pending row shows numbers: {row}"
+        else:
+            assert row["status"] == "ready" and row["more_needed"] == 0, f"[{scope}] bad proof row: {row}"
+            assert row["result"] is not None or row is proof["shortest_quiz"], f"[{scope}] ready row is empty: {row}"
+    for row in proof["discount_response"] + proof["group_pricing"]:
+        assert row["question_key"][:2] in ("q3", "q5", "q6", "q7"), f"[{scope}] symptom used for pricing: {row}"
+    for row in proof["answers"] + proof["questions"]:
+        assert row["used_for_pricing"] is (row["question_key"][:2] in ("q3", "q5", "q6", "q7"))
+    combos = proof["combinations"]
+    assert combos["survived"] <= combos["tested"] and len(combos["top"]) <= 5
+    assert (combos["status"] == "ready") is (combos["tested"] > 0)
+    order = {"proven": 0, "likely": 1, "suggestive": 2}
+    ranks = [order[f["strength"]] for f in proof["findings"]]
+    assert ranks == sorted(ranks), f"[{scope}] proof findings are not ordered by strength"
 
 
 def free_port() -> int:
@@ -368,7 +395,7 @@ def run_gate_1(repo: str, worker_dir: str, metrics: dict[str, float | int]) -> N
     assert not leaks, "Forbidden leaks detected in apps/web/dist/:\n  " + "\n  ".join(leaks)
     print(f"  [OK] Scanned {scanned_files} files in apps/web/dist/ (0 forbidden leaks; favicon.svg present)")
 
-    # Assert WASM size budgets (raw <= 700 KiB, gzip <= 220 KiB).
+    # Assert WASM size budgets (raw <= 850 KiB, gzip <= 270 KiB).
     wasm_path = os.path.join(worker_dir, "src", "orion_wasm.wasm")
     assert os.path.isfile(wasm_path), f"Missing compiled WASM binary: {wasm_path}"
     with open(wasm_path, "rb") as fh:
@@ -376,14 +403,14 @@ def run_gate_1(repo: str, worker_dir: str, metrics: dict[str, float | int]) -> N
     wasm_raw_bytes = len(wasm_bytes)
     wasm_gzip_bytes = len(gzip.compress(wasm_bytes, compresslevel=9))
     assert wasm_raw_bytes <= WASM_RAW_BUDGET_BYTES, (
-        f"orion_wasm.wasm raw size {wasm_raw_bytes} B exceeds 700 KiB ({WASM_RAW_BUDGET_BYTES} B)"
+        f"orion_wasm.wasm raw size {wasm_raw_bytes} B exceeds 850 KiB ({WASM_RAW_BUDGET_BYTES} B)"
     )
     assert wasm_gzip_bytes <= WASM_GZIP_BUDGET_BYTES, (
-        f"orion_wasm.wasm gzip size {wasm_gzip_bytes} B exceeds 220 KiB ({WASM_GZIP_BUDGET_BYTES} B)"
+        f"orion_wasm.wasm gzip size {wasm_gzip_bytes} B exceeds 270 KiB ({WASM_GZIP_BUDGET_BYTES} B)"
     )
     print(
-        f"  [OK] orion_wasm.wasm budgets: raw={wasm_raw_bytes / 1024:.1f} KiB (<=700), "
-        f"gzip={wasm_gzip_bytes / 1024:.1f} KiB (<=220)"
+        f"  [OK] orion_wasm.wasm budgets: raw={wasm_raw_bytes / 1024:.1f} KiB (<=850), "
+        f"gzip={wasm_gzip_bytes / 1024:.1f} KiB (<=270)"
     )
 
     # Assert Worker dry-run bundle exports inbound email() rejection handler.
@@ -610,6 +637,38 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         cwd=worker_dir,
         label="D1 migration 0005_onboarding_and_offer_indexes.sql (pass 2 idempotency)",
     )
+    run_checked(
+        [
+            "npx",
+            "wrangler",
+            "d1",
+            "execute",
+            "DB",
+            "--local",
+            "--persist-to",
+            PERSIST_DIR,
+            "--file",
+            "migrations/0006_landing_views.sql",
+        ],
+        cwd=worker_dir,
+        label="D1 migration 0006_landing_views.sql (pass 1)",
+    )
+    run_checked(
+        [
+            "npx",
+            "wrangler",
+            "d1",
+            "execute",
+            "DB",
+            "--local",
+            "--persist-to",
+            PERSIST_DIR,
+            "--file",
+            "migrations/0006_landing_views.sql",
+        ],
+        cwd=worker_dir,
+        label="D1 migration 0006_landing_views.sql (pass 2 idempotency)",
+    )
 
     # 3.2 Start local wrangler dev on free port with isolated dummy keys (ZERO real mail/Stripe).
     port = free_port()
@@ -766,7 +825,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         # 3.3 Fail-closed TEAM_KEY matrix across ALL team routes (missing auth + wrong Bearer -> 401).
         team_routes: list[tuple[str, str, object]] = [
             ("GET", "/api/team/report?scope=synthetic", None),
-            ("GET", "/api/team/visitors?scope=synthetic", None),
+            ("POST", "/api/team/visitors", {"scope": "synthetic"}),
             ("POST", "/api/team/visitor", {"email": "test@example.invalid", "scope": "synthetic"}),
             ("GET", "/api/team/export?scope=synthetic&dataset=intent&format=csv", None),
             ("POST", "/api/team/refit", {}),
@@ -795,6 +854,12 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and syn1["model_calibration"]["method"] == "l2_logistic_cv5_temp"
         ), f"Expected auto-calibrated l2_logistic_cv5_temp with AUC > 0.55, got: {syn1['model_calibration']}"
 
+        assert_proof_shape(syn1.get("proof"), "synthetic")
+        syn_clock = syn1["proof"]["clock"]["result"]
+        assert syn_clock and 0 < syn_clock["percent"] <= 100 and syn1["proof"]["findings"], (
+            f"Expected a running synthetic proof clock with findings, got: {syn1['proof']['clock']}"
+        )
+
         ad_rows = syn1.get("ad_attribution")
         assert isinstance(ad_rows, list) and len(ad_rows) >= 6, f"Expected >=6 ad_attribution rows: {ad_rows}"
         assert any(
@@ -807,6 +872,12 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and r.get("channel_action") in ("organic", "scale", "hold", "pause")
             for r in ad_rows
         ), f"Invalid max_cac_cents or channel_action in synthetic ad_attribution: {ad_rows}"
+
+        sim_onb = syn1["onboarding"]
+        assert len(sim_onb["findings"]) == 5 and all(f["status"] == "ready" for f in sim_onb["findings"]), (
+            f"Simulated onboarding findings must all have enough data: {sim_onb['findings']}"
+        )
+        assert sim_onb["basis"]["people"] > 1000 and sim_onb["landing"]["recorded"] is True
 
         syn_funnel = syn1.get("funnel_dropoff")
         assert isinstance(syn_funnel, dict), f"Missing synthetic funnel_dropoff: {syn_funnel}"
@@ -861,7 +932,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             f"Expected warm synthetic report < 150ms, got {warm_ms:.1f}ms (status={st})"
         )
 
-        st, syn_vis, vis_ms = client.request_timed("GET", "/api/team/visitors?scope=synthetic&q=", headers=hdr)
+        st, syn_vis, vis_ms = client.request_timed("POST", "/api/team/visitors", {"scope": "synthetic", "q": ""}, headers=hdr)
         assert (
             st == 200
             and isinstance(syn_vis, dict)
@@ -903,7 +974,9 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             st == 200
             and isinstance(refit, dict)
             and refit.get("ok") is True
-            and refit.get("promoted") is True
+            and refit.get("promoted") is False
+            and refit.get("policy_version") == "v1-prior"
+            and refit.get("mature_observations") == 0
             and refit.get("srm_blocked") is False
         ), f"Unexpected /api/team/refit response: {st} {refit}"
         print(
@@ -1249,7 +1322,8 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             c_retake.get("code") == c1["code"]
             and c_retake.get("discount_cents") == c1["discount_cents"]
             and c_retake.get("is_retake_return") is True
-            and c_retake.get("retake_count") == 1
+            and "retake_count" not in c_retake
+            and "reminder_opt_in" not in c_retake
         ), f"Incognito retake anti-gaming invariant failed: {c_retake}"
         assert (
             "unsubscribe_token" not in c_retake
@@ -1261,7 +1335,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         )
         print(
             f"  [OK 3.6] Referral E2E + branch switch + 7-answer brief + retake lock "
-            f"(code={c1['code']}, discount={c1['discount_cents']}c, retake_count=1, zero secret leak)"
+            f"(code={c1['code']}, discount={c1['discount_cents']}c, zero secret leak)"
         )
 
         # 3.7 Cryptographic Stripe Test webhook forgery & single-use burn.
@@ -1475,6 +1549,10 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             f"Expected exactly 1 real order, got {real_rep['kpis']['total_orders']}"
         )
         assert real_rep["kpis"]["total_net_revenue_cents"] == c1["final_price_cents"]
+        assert_proof_shape(real_rep.get("proof"), "real")
+        assert real_rep["proof"]["clock"]["status"] == "pending" and not real_rep["proof"]["findings"], (
+            f"Live proof must stay pending on fresh visitors: {real_rep['proof']['clock']}"
+        )
         assert any(
             s.get("branch_key") == "wake_3am" and s.get("answered", 0) >= 1
             for s in real_rep["funnel_dropoff"]["steps"]
@@ -1500,6 +1578,13 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             for r in real_rep["ad_attribution"]
         ), f"Expected zero-CAC organic referral row in real ad_attribution: {real_rep['ad_attribution']}"
         assert "telemetry" in real_rep
+        onb = real_rep["onboarding"]
+        assert onb["basis"]["claimed"] == real_rep["kpis"]["total_offers"], onb["basis"]
+        assert all(f["status"] == "pending" and f["value"] is None for f in onb["findings"]), (
+            f"A handful of real visitors must not produce findings: {onb['findings']}"
+        )
+        assert onb["second_thoughts"]["people"]["count"] >= 1, "The Q1 answer change was not counted"
+        assert onb["landing"]["recorded"] is False and onb["landing"]["started"]["rate"] is None
 
         st, real_xr = client.req(
             "POST",

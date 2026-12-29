@@ -84,41 +84,6 @@
   animation: osPulseRing 2.2s ease-in-out infinite;
 }
 
-.os-curve-callout {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding-top: 6px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  font-size: 12px;
-}
-
-.os-curve-frame-light .os-curve-callout {
-  border-top-color: var(--border-stone);
-}
-
-.os-curve-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-weight: 500;
-}
-
-.os-curve-badge-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #e08659;
-}
-
-.os-curve-metric {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: #e08659;
-}
-
 @keyframes osDrawPath {
   to {
     stroke-dashoffset: 0;

@@ -17,9 +17,11 @@ import {
   HttpError,
   incrementSyntheticExtraBatches,
   prepareStripeCheckoutOffer,
+  PRIOR_POLICY_VERSION,
   QUIZ_VERSION,
   realVisitorXRay,
   recordAnswer,
+  recordLandingView,
   recordOnboardingEvent,
   recordStripeTestOrder,
   refitAndPersistRealPolicy,
@@ -30,12 +32,12 @@ import {
   unsubscribeByToken,
 } from "./db";
 import {
+  channelLabel,
   containsEmailMarker,
   createStripeTestCheckoutSession,
   fetchStripeTestCheckoutSession,
   isAiLive,
   isEmailLive,
-  sanitizeChannelLabel,
   type SrmState,
   UpstreamHttpError,
   writeTeamExecutiveMemo,
@@ -57,7 +59,7 @@ interface SecretBindings {
 }
 
 type WorkerEnv = Env & SecretBindings;
-type CheckoutMode = "stripe-test" | "test_builtin";
+type CheckoutMode = "stripe-test" | "test_builtin" | "misconfigured";
 
 const SECURITY_HEADERS: Record<string, string> = {
   "X-Robots-Tag": "noindex, nofollow, noarchive",
@@ -103,7 +105,7 @@ function getCachedSyntheticReport(extraBatches: number): Record<string, unknown>
     ...report,
     telemetry: {
       email_counts: { sent: 0, preview: 0, failed: 0, queued: 0, suppressed: 0 },
-      policy_version: policy?.policy_version ?? "v1-prior",
+      policy_version: policy?.policy_version ?? PRIOR_POLICY_VERSION,
       policy_updated_at: policy?.timestamp_ms ?? null,
       refit_gate: null,
       stripe_webhooks: [],
@@ -119,8 +121,13 @@ function getCachedSyntheticReport(extraBatches: number): Record<string, unknown>
 
 function effectiveCheckoutMode(env: WorkerEnv): CheckoutMode {
   const configured = String(env.CHECKOUT_MODE || "stripe-test").trim().toLowerCase();
-  if (configured === "stripe-test") return "stripe-test";
-  return "test_builtin";
+  return configured === "stripe-test" || configured === "test_builtin" ? configured : "misconfigured";
+}
+
+function assertCheckoutConfigured(mode: CheckoutMode): void {
+  if (mode === "misconfigured") {
+    throw new HttpError(503, "Checkout is unavailable. No charge was made.", "checkout_misconfigured");
+  }
 }
 
 function withSecurityHeaders(res: Response, csp: string): Response {
@@ -368,7 +375,7 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     const dropoffRate = typeof rawRate === "number" && Number.isFinite(rawRate) ? rawRate : 0;
     const rawDropped = step["dropped"];
     const dropped = typeof rawDropped === "number" && Number.isFinite(rawDropped) ? rawDropped : 0;
-    if (dropped <= 0 || dropoffRate <= 0) continue;
+    if (dropped <= 0 || dropoffRate <= 0 || !(Number(step["answered"]) + dropped >= MIN_SAMPLE)) continue;
     if (dropoffRate > worstRate || (dropoffRate === worstRate && dropped > worstDropped)) {
       worstRate = dropoffRate;
       worstDropped = dropped;
@@ -439,14 +446,8 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     totalAdVisits += visits;
     if (is_zero_cac) zeroCacVisits += visits;
 
-    const labelParts: string[] = [];
-    if (source) labelParts.push(source);
-    if (campaign && campaign.toLowerCase() !== "none") {
-      labelParts.push(campaign);
-    } else if (adId && adId.toLowerCase() !== "none") {
-      labelParts.push(adId);
-    }
-    const label = sanitizeChannelLabel(labelParts.join(" / ") || "direct");
+    const detail = [campaign, adId].find((part) => part && part.toLowerCase() !== "none") ?? "";
+    const label = channelLabel(source || "direct", detail);
 
     const mature = Number(row["mature_offers"]) >= MIN_SAMPLE;
     parsedAds.push({ label, visits, max_cac_cents, is_zero_cac, action, mature });
@@ -515,16 +516,30 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
       return typeof val === "string" ? val.trim() : "";
     };
     const signalReadable = groupN.size > 0 && [...groupN.values()].every((n) => n >= MIN_SAMPLE);
+    // The engine names its worst steps whatever their size, so each needs a step of 20+ people behind it.
+    const stepReadable = (label: string, matches: (step: Record<string, unknown>) => boolean, size: (step: Record<string, unknown>) => number): boolean =>
+      steps.some((step) => isRecord(step) && label.startsWith(`Q${Number(step["step_index"]) + 1} `) && matches(step) && size(step) >= MIN_SAMPLE);
+    const answered = (step: Record<string, unknown>) => Number(step["answered"]);
+    const dropReadable = stepReadable(
+      readStr("biggest_drop_step"),
+      (step) => Math.abs(Number(step["dropoff_rate"]) - readNum("biggest_drop_rate")) < 1e-6,
+      (step) => answered(step) + Number(step["dropped"])
+    );
+    const slowReadable = stepReadable(
+      readStr("slowest_step"),
+      (step) => Math.abs(Number(step["median_latency_ms"]) / 1000 - readNum("slowest_step_seconds")) < 0.051,
+      answered
+    );
     const tapped = readNum("heatmap_interactions_count");
     const heatmapReadable = tapped >= MIN_SAMPLE && Number(kpis["quiz_completed"]) - tapped >= MIN_SAMPLE;
     onboarding = {
       median_quiz_seconds: readNum("median_quiz_seconds"),
       biggest_macro_leak_label: readStr("biggest_macro_leak_label"),
       biggest_macro_leak_drop_pct: readNum("biggest_macro_leak_drop_pct"),
-      biggest_drop_step: readStr("biggest_drop_step"),
-      biggest_drop_rate: readNum("biggest_drop_rate"),
-      slowest_step: readStr("slowest_step"),
-      slowest_step_seconds: readNum("slowest_step_seconds"),
+      biggest_drop_step: dropReadable ? readStr("biggest_drop_step") : "",
+      biggest_drop_rate: dropReadable ? readNum("biggest_drop_rate") : 0,
+      slowest_step: slowReadable ? readStr("slowest_step") : "",
+      slowest_step_seconds: slowReadable ? readNum("slowest_step_seconds") : 0,
       highest_signal_question: signalReadable ? readStr("highest_signal_question") : "",
       highest_signal_bits: signalReadable ? readNum("highest_signal_bits") : 0,
       lowest_signal_question: signalReadable ? readStr("lowest_signal_question") : "",
@@ -554,7 +569,9 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
 async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Response> {
   const path = url.pathname;
   const method = request.method.toUpperCase();
-  const publicOrigin = (env.PUBLIC_ORIGIN || url.origin).trim().replace(/\/+$/, "");
+  // Local previews link back to the local site; everything that can really be mailed links to PUBLIC_ORIGIN.
+  const isLocalPreview = (url.hostname === "localhost" || url.hostname === "127.0.0.1") && !isEmailLive(env);
+  const publicOrigin = ((!isLocalPreview && env.PUBLIC_ORIGIN) || url.origin).trim().replace(/\/+$/, "");
   const cfConnectingIp = request.headers.get("CF-Connecting-IP")?.trim() || "";
   const clientIp = cfConnectingIp || "local";
   const checkoutMode = effectiveCheckoutMode(env);
@@ -582,7 +599,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
         dbOk = false;
       }
     }
-    const ok = dbOk && wasmOk;
+    const ok = dbOk && wasmOk && checkoutMode !== "misconfigured";
     return jsonResponse(
       {
         ok,
@@ -653,6 +670,13 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       };
     }
     return jsonResponse(await startVisit(env.DB, { visitor_id: visitorId, attribution }));
+  }
+
+  if (path === "/api/landing" && method === "POST") {
+    const body = await readJsonObject(request, 1_024);
+    const source = readAttributionField(body, "utm_source", 100);
+    const isBot = /bot|crawl|spider|slurp|facebookexternalhit/i.test(request.headers.get("User-Agent") || "");
+    return jsonResponse({ ok: true, recorded: !isBot && (await recordLandingView(env.DB, source)) });
   }
 
   if (path === "/api/event" && method === "POST") {
@@ -834,10 +858,11 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     const body = await readJsonObject(request);
     const attemptId = readOptionalString(body, "attempt_id");
     const code = readOptionalString(body, "code");
-    return jsonResponse(await applyCode(env.DB, attemptId, code));
+    return jsonResponse(await applyCode(env.DB, attemptId, code, readOptionalBoolean(body, "resume")));
   }
 
   if (path === "/api/checkout/complete" && method === "POST") {
+    assertCheckoutConfigured(checkoutMode);
     if (checkoutMode === "stripe-test") {
       throw new HttpError(400, "Stripe Test Checkout is active; use /api/checkout/stripe-session.", "stripe_test_required");
     }
@@ -857,6 +882,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   }
 
   if (path === "/api/checkout/stripe-session" && method === "POST") {
+    assertCheckoutConfigured(checkoutMode);
     if (checkoutMode !== "stripe-test") {
       throw new HttpError(400, "Stripe Test Checkout is not enabled in this environment.", "bad_request");
     }
@@ -897,7 +923,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     await checkRateLimit(env.CLAIMS, `stripe_lookup:${clientIp}`, "Too many Stripe session lookups. Please wait a minute.");
     const session = await fetchStripeTestCheckoutSession(env.STRIPE_TEST_SECRET_KEY ?? "", sessionId);
     if (session.payment_status !== "paid") {
-      return jsonResponse({ ok: false, status: session.payment_status, receipt: null }, 202);
+      return jsonResponse({ ok: false, status: session.payment_status, session_status: session.status, receipt: null }, 202);
     }
     const offerId = session.metadata.offer_id || session.client_reference_id || "";
     if (!offerId) throw new HttpError(400, "Stripe test session missing offer metadata.", "bad_request");
@@ -1036,7 +1062,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
         : typeof rawDataId === "string"
           ? rawDataId
           : "";
-    return jsonResponse(await handleResendWebhook(env.DB, eventType, providerMessageId));
+    return jsonResponse(await handleResendWebhook(env.DB, eventType, providerMessageId, request.headers.get("svix-id") || ""));
   }
 
   if (path === "/api/team/report" && method === "GET") {
@@ -1046,10 +1072,11 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     return jsonResponse(getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB)));
   }
 
-  if (path === "/api/team/visitors" && method === "GET") {
+  if (path === "/api/team/visitors" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
-    const scope = url.searchParams.get("scope") === "real" ? "real" : "synthetic";
-    const q = url.searchParams.get("q") || "";
+    const body = await readJsonObject(request);
+    const scope = readOptionalString(body, "scope") === "real" ? "real" : "synthetic";
+    const q = readOptionalString(body, "q");
     if (scope === "real") return jsonResponse(await searchRealVisitors(env.DB, q));
     const extraBatches = await getSyntheticExtraBatches(env.DB);
     const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
@@ -1119,7 +1146,13 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
               all: true,
             });
       if (format === "json") return jsonResponse(res);
-      const csv = toCsv(res.matches, ["is_synthetic", "email", "offer_code", "discount_cents", "arm", "purchased", "unsubscribed", "source", "campaign", "ad_id", "offered_at"]);
+      const rows = res.matches.map((m: Record<string, unknown>) => ({
+        ...m,
+        discount_usd: (Number(m["discount_cents"]) / 100).toFixed(2),
+        discount_group: m["arm"] === "random_holdout" ? "Random discount" : "Smart pricing",
+        offered_at: new Date(Number(m["offered_at"])).toISOString(),
+      }));
+      const csv = toCsv(rows, ["is_synthetic", "email", "offer_code", "discount_usd", "discount_group", "purchased", "unsubscribed", "source", "campaign", "ad_id", "offered_at"]);
       return new Response(csv, {
         status: 200,
         headers: {
@@ -1179,10 +1212,11 @@ export default {
     let response: Response;
     try {
       if (url.pathname === "/health" && (request.method === "GET" || request.method === "HEAD")) {
+        const checkout = effectiveCheckoutMode(env);
         response = jsonResponse({
-          ok: true,
+          ok: checkout !== "misconfigured",
           mode: "test",
-          checkout: effectiveCheckoutMode(env),
+          checkout,
           team_protected: Boolean(env.TEAM_KEY?.trim()),
           service: "orient-sleep-cf-wasm",
           release: env.RELEASE_ID || "orient-v2-wasm",

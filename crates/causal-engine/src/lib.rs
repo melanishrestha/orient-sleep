@@ -8,15 +8,31 @@ pub use heavy_ranker::{
     ProbeCandidate, ProbeOptionDist, ProbeRanking, RankedScore,
 };
 pub use logistic::{
-    compute_roc_auc, cross_validate_logistic, evaluate_predictions, logit, sigmoid,
-    CalibratedLogisticModel, CalibrationMetrics, LogisticModel, SparseExample,
+    cholesky_solve_in_place, compute_roc_auc, cross_validate_logistic, evaluate_predictions, logit,
+    sigmoid, CalibratedLogisticModel, CalibrationMetrics, LogisticModel, SparseExample,
     AUTO_CALIBRATED_LAMBDA_GRID,
 };
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+
+/// Indices `0..n` in stable sorted order. The standard sort compiles to about 3 KB per call site;
+/// sharing this one keeps the WASM binary inside its size budget.
+pub fn stable_order(n: usize, cmp: &dyn Fn(usize, usize) -> Ordering) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| cmp(a, b));
+    order
+}
+
+/// Drop-in for `Vec::sort_by` built on [`stable_order`].
+pub fn stable_sort<T>(items: &mut Vec<T>, cmp: &dyn Fn(&T, &T) -> Ordering) {
+    let order = stable_order(items.len(), &|a, b| cmp(&items[a], &items[b]));
+    let mut slots: Vec<Option<T>> = items.drain(..).map(Some).collect();
+    items.extend(order.into_iter().filter_map(|i| slots[i].take()));
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WilsonInterval {
@@ -312,7 +328,7 @@ pub fn benjamini_hochberg(p_values: &[f64]) -> Vec<f64> {
             )
         })
         .collect();
-    indexed.sort_by(|a, b| a.1.total_cmp(&b.1));
+    stable_sort(&mut indexed, &|a, b| a.1.total_cmp(&b.1));
 
     let mut q_sorted = vec![1.0_f64; m];
     let mut running_min = 1.0_f64;
@@ -745,7 +761,7 @@ fn integrate_active_arm(
     if lo <= 0.0 && hi >= 1.0 && (needs_power_sub(arm.alpha) || needs_power_sub(arm.beta)) {
         breaks.push(0.5);
     }
-    breaks.sort_by(f64::total_cmp);
+    stable_sort(&mut breaks, &f64::total_cmp);
 
     let mut unique_breaks: Vec<f64> = Vec::with_capacity(breaks.len());
     for pt in breaks {

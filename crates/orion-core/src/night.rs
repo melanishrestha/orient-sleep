@@ -8,7 +8,7 @@ pub const NIGHT_SLOTS: usize = 16;
 const NIGHT_START_MIN: usize = 22 * 60;
 const SLOT_MIN: usize = 30;
 
-/// How strongly the answers point to bed heat.
+/// How strongly the answers point to warmth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HeatRole {
@@ -44,6 +44,7 @@ pub struct HeatWindow {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeatSlot {
+    /// Clock label on the map's example night, not the visitor's own times.
     pub time: String,
     /// 0 low, 1 slight, 2 some, 3 high, 4 peak.
     pub level: u8,
@@ -65,7 +66,7 @@ pub struct NightProfile {
     /// Thermal match percent, indexed by the Q3 answer, then the Q4 answer.
     pub match_pct: [[u8; 4]; 4],
     pub window: Option<HeatWindow>,
-    pub window_label: String,
+    pub window_label: &'static str,
     pub window_sub: &'static str,
     pub callout: &'static str,
     pub measure: &'static str,
@@ -151,36 +152,25 @@ fn slot_level(heat: HeatRole, window: Option<HeatWindow>, slot: usize, floor: u8
 
 fn slot_note(q1: usize, q2: usize, heat: HeatRole, kind: StageKind, level: u8) -> &'static str {
     if heat == HeatRole::Unlikely {
-        return "Nothing in your answers points to heat here.";
+        return "Few clues point to warmth here.";
     }
     let in_window = level >= if heat == HeatRole::Likely { 3 } else { 2 };
     if in_window {
-        return match (q1, q2, kind) {
-            (0, 3, _) => "Sudden heat, then a chill, can wake you.",
-            (1, 2, _) => "A partner's movement or warmth can wake you here.",
-            (2, 1, _) => "Cold feet or heavy covers can slow your cooling.",
-            (_, _, StageKind::Onset) if heat == HeatRole::Likely => {
-                "A warm bed slows the cooling that brings on sleep."
-            }
-            (_, _, StageKind::Onset) => "If the bed runs warm, sleep can take longer to come.",
-            (_, _, StageKind::Deep) => "Trapped heat can cut deep sleep short.",
-            (_, _, StageKind::Rem) if heat == HeatRole::Likely => {
-                "Your body handles heat less well in REM, so a warm bed can wake you."
-            }
-            (_, _, StageKind::Rem) => {
-                "Your body handles heat less well in REM. A warm bed could disturb you."
-            }
-            (_, _, StageKind::Light) => "Light sleep is easy to break if the bed runs warm.",
+        return match (q1, q2) {
+            (0, 0..=2) => "You said you feel warm around here.",
+            (0, _) => "Sudden warmth can come at any point.",
+            (1, 2) => "A shared bed can feel warmer here.",
+            (2, 0) => "Warm bedding can slow the usual cool-down before sleep.",
+            (2, 1) => "Cold feet can slow heat release before sleep.",
+            (2, _) => "The usual cool-down before sleep may be slower.",
+            _ if heat == HeatRole::Likely => "Likely warm here, from your answers.",
+            _ => "Could be warm here, from your answers.",
         };
     }
-    if level > 0 {
-        return "Some heat is possible around here.";
-    }
-    match kind {
-        StageKind::Onset => "Your body cools down to fall asleep.",
-        StageKind::Deep => "A cool bed helps deep sleep last.",
-        StageKind::Rem => "A cool bed helps you stay asleep in REM.",
-        StageKind::Light => "Light sleep. Brief wake-ups are normal.",
+    match (level, kind) {
+        (0, StageKind::Onset) => "Body temperature usually starts to drop here.",
+        (0, _) => "Likely cool here, from your answers.",
+        _ => "Some warmth is possible around here.",
     }
 }
 
@@ -189,7 +179,7 @@ pub fn night_profile(q1: usize, q2: usize) -> NightProfile {
     let (q1, q2) = clamp_pair(q1, q2);
     use HeatRole::{Likely, Possible, Unlikely};
 
-    // Base match percent, heat window, and driver levels [trapped bed heat, heat in REM, slow cool-down].
+    // Base match percent, heat window, and driver levels [warmth in bed, warmth in REM, slower cool-down].
     let (heat, base, window, drivers) = match (q1, q2) {
         (0, 0) => (Likely, 82, window(0, 4, 2), [3, 0, 3]),
         (0, 1) => (Likely, 84, window(6, 10, 7), [3, 1, 0]),
@@ -212,18 +202,43 @@ pub fn night_profile(q1: usize, q2: usize) -> NightProfile {
     let match_pct = PARTNER.map(|p| FREQUENCY.map(|f| (base + p + f) as u8));
 
     let (match_label, match_sub, callout) = match heat {
-        Likely => ("High", "Your answers point to heat", "Heat risk"),
-        Possible => ("Moderate", "Heat could play a part", "Possible heat"),
-        Unlikely => ("Low", "Heat looks unlikely", ""),
+        Likely => ("High", "Strong warmth clues", "Warmer"),
+        Possible => ("Moderate", "Some warmth clues", "Maybe warmer"),
+        Unlikely => ("Low", "Few warmth clues", ""),
     };
-    let (window_sub, measure) = match (q1, q2) {
-        _ if heat == Unlikely => ("Nothing points to heat", "Rule Out Heat"),
-        (0, 0) => ("When you said it gets warm", "Early-Night Heat"),
-        (0, 1) => ("When you said it gets warm", "Mid-Night Heat"),
-        (0, 2) => ("When you said it gets warm", "Pre-Wake Heat"),
-        (0, _) => ("Typical. Sweats can come any time", "Heat Surges"),
-        (2, _) => ("While you try to fall asleep", "Bedtime Cool-Down"),
-        _ => ("Typical. When REM runs longer", "Heat in REM"),
+    // Words, not clock times: the quiz never asks when the visitor goes to bed or wakes.
+    let (window_label, window_sub, measure) = match (q1, q2) {
+        _ if heat == Unlikely => ("None", "Few clues point to warmth", "Overnight Curve"),
+        (0, 0) => (
+            "First 2 hours",
+            "When you said you feel warm",
+            "Early-Night Warmth",
+        ),
+        (0, 1) => (
+            "Middle of the night",
+            "When you said you feel warm",
+            "Mid-Night Warmth",
+        ),
+        (0, 2) => (
+            "Last hour",
+            "When you said you feel warm",
+            "Late-Night Warmth",
+        ),
+        (0, _) => (
+            "Later in the night",
+            "Typical. Sweats can come any time",
+            "Warm Spells",
+        ),
+        (2, _) => (
+            "Falling asleep",
+            "While your body cools down",
+            "Bedtime Cool-Down",
+        ),
+        _ => (
+            "Later in the night",
+            "Typical. REM runs longer then",
+            "Warmth in REM",
+        ),
     };
 
     let stages: &'static [Stage] = if q1 == 2 {
@@ -251,7 +266,7 @@ pub fn night_profile(q1: usize, q2: usize) -> NightProfile {
         match_sub,
         match_pct,
         window,
-        window_label: window.map_or_else(|| "None".into(), |w| clock_range(w.start, w.end)),
+        window_label,
         window_sub,
         callout,
         measure,
@@ -259,15 +274,15 @@ pub fn night_profile(q1: usize, q2: usize) -> NightProfile {
         slots,
         drivers: [
             Driver {
-                label: "Trapped Bed Heat",
+                label: "Warmth in Bed",
                 level: drivers[0],
             },
             Driver {
-                label: "Heat in REM",
+                label: "Warmth in REM",
                 level: drivers[1],
             },
             Driver {
-                label: "Slow Cool-Down",
+                label: "Slower Cool-Down",
                 level: drivers[2],
             },
         ],
@@ -293,100 +308,100 @@ pub(crate) struct NightCopy {
 pub(crate) fn night_copy(q1: usize, q2: usize) -> NightCopy {
     let (headline, pattern, why, tonight, ask) = match clamp_pair(q1, q2) {
         (0, 0) => (
-            "Bed heat builds as you fall asleep",
-            "You get too warm in the first two hours of the night.",
-            "Your body sheds heat to fall asleep. Bedding that traps it keeps you warm through the first hours.",
-            "Fold the duvet back 20 minutes before bed so trapped heat escapes.",
-            "Did my temperature stay high in the first two hours?",
+            "Your answers suggest warm early nights",
+            "You feel too warm in the first two hours of the night.",
+            "Body temperature usually drops as sleep starts. Warm bedding can slow that drop.",
+            "Fold the duvet back 20 minutes before bed so it can cool.",
+            "Does my temperature stay high in the first two hours?",
         ),
         (0, 1) => (
-            "Bed heat builds through the night",
-            "You get too warm in the middle of the night.",
-            "Bedding traps body heat for hours. By the middle of the night it can cut deep sleep short.",
+            "Your answers suggest warm nights",
+            "You feel too warm in the middle of the night.",
+            "Body temperature usually dips overnight. Warm bedding can slow that dip.",
             "Use a lighter cover tonight and note when you kick it off.",
-            "Did my temperature climb in the middle of the night?",
+            "Does my temperature climb in the middle of the night?",
         ),
         (0, 2) => (
-            "Bed heat peaks before you wake",
-            "You get too warm in the last hour before waking.",
-            "Body temperature starts to rise before you wake. A warm bed adds to it.",
-            "Keep a light sheet in reach and swap to it if you wake early.",
-            "Did my temperature rise early, before I woke?",
+            "Your answers suggest warmth before waking",
+            "You feel too warm in the last hour of the night.",
+            "Body temperature usually starts to rise before morning. Warm bedding can add to that.",
+            "Keep a light sheet in reach and swap to it if you feel warm.",
+            "When does my temperature start to rise?",
         ),
         (0, _) => (
-            "Sudden heat is breaking your sleep",
-            "Sudden hot flashes or sweats break up your night.",
-            "Sudden heat, then a chill, can wake you. If night sweats persist, share the pattern with a clinician.",
-            "Keep a light layer in reach and note the time of each sweat.",
-            "What did my temperature do around each sweat?",
+            "Your answers point to sudden sweats",
+            "You get sudden hot flashes or night sweats.",
+            "Body temperature usually dips overnight, and sweats have many possible reasons. If they persist, talk to a clinician.",
+            "Keep a light layer in reach and note each sweat.",
+            "What does my temperature do around each sweat?",
         ),
         (1, 0) => (
-            "A warm bed may be waking you",
+            "Your answers suggest warm wake-ups",
             "You wake at night and the bed feels warm.",
-            "REM sleep runs longer later in the night, and your body handles heat less well in it. A warm bed can wake you then.",
+            "Body temperature usually reaches its low a few hours before morning, when sleep is often lighter.",
             "Keep a light sheet nearby and swap to it if the bed feels warm.",
-            "Did my temperature rise before I woke?",
+            "Do temperature changes line up with my wake-ups?",
         ),
         (1, 1) => (
-            "A racing mind may keep you up",
-            "You wake at night with a racing mind, so heat looks unlikely.",
-            "Brief wake-ups are normal. An alert mind can stop you drifting off again.",
+            "Your answers point to a racing mind",
+            "You wake at night with a racing mind. Few clues point to warmth.",
+            "Brief wake-ups are normal. An alert mind can make it harder to drift off again.",
             "Keep a notepad by the bed and write the thought down.",
-            "Does my temperature rule heat out?",
+            "Does my temperature stay steady through the night?",
         ),
         (1, 2) => (
-            "Sharing a bed may be waking you",
+            "Your answers point to a shared bed",
             "You wake when your partner moves or feels warm.",
-            "Movement can break light sleep. A partner's body heat can also warm a shared bed.",
+            "Movement can interrupt light sleep, and a shared bed can feel warmer.",
             "Try separate covers tonight and see if you wake less.",
-            "Was it movement or heat that woke me?",
+            "Do temperature changes line up with my wake-ups?",
         ),
         (1, _) => (
-            "Your wake-ups have no clear cause yet",
-            "You wake at night without a clear trigger.",
-            "Brief wake-ups are normal, and many things can cause more. Heat is one of them.",
-            "Each time you wake, note the hour and whether you feel warm.",
-            "Did my temperature change before I woke?",
+            "Your wake-ups have no clear pattern yet",
+            "You wake at night and nothing stands out.",
+            "Brief wake-ups are normal, and many things can add to them.",
+            "Each time you wake, note whether you feel warm.",
+            "Do temperature changes line up with my wake-ups?",
         ),
         (2, 0) => (
-            "A warm bed may delay your sleep",
-            "A warm bed keeps you awake at bedtime.",
-            "Your body cools down to fall asleep. A warm bed slows that.",
-            "Fold the duvet back 20 minutes before bed so trapped heat escapes.",
-            "How fast did I cool down in my first hour in bed?",
+            "Your answers suggest a warm bedtime",
+            "You take a long time to fall asleep in a warm bed.",
+            "Body temperature usually starts to drop before sleep. Warm bedding can slow that drop.",
+            "Fold the duvet back 20 minutes before bed so it can cool.",
+            "How fast does my temperature drop in my first hour in bed?",
         ),
         (2, 1) => (
-            "Cold feet or heavy covers delay sleep",
-            "Cold feet or heavy blankets keep you awake at bedtime.",
-            "Your body cools by sending heat out through warm hands and feet. Cold feet or heavy covers can slow that.",
+            "Your answers point to slow cooling",
+            "Cold feet or heavy blankets bother you at bedtime.",
+            "Body temperature usually starts to drop before sleep. Warm hands and feet help release heat.",
             "Warm your feet for 10 minutes before bed in a cool room.",
-            "How fast did I cool down in my first hour in bed?",
+            "How fast does my temperature drop in my first hour in bed?",
         ),
         (2, 2) => (
-            "An active mind keeps you awake",
-            "An active mind keeps you awake at bedtime, so heat looks unlikely.",
+            "Your answers point to an active mind",
+            "An active mind keeps you up at bedtime. Few clues point to warmth.",
             "An alert mind can hold off sleep, even in a comfortable bed.",
             "Write tomorrow's list an hour before bed, then dim the lights.",
-            "Does my temperature rule heat out?",
+            "Does my temperature drop at a steady pace at bedtime?",
         ),
         (2, _) => (
-            "Your slow nights have no single cause",
-            "What keeps you awake at bedtime changes from night to night.",
-            "Stress, light, timing and a warm bed can all delay sleep. Changing nights often have more than one cause.",
-            "Note your bedtime, mood and room warmth, then compare nights.",
-            "Did I cool down at a normal pace at bedtime?",
+            "Your slow nights have no single pattern",
+            "What holds off sleep changes from night to night.",
+            "Stress, light, timing and warm bedding can all play a part. Changing nights often have more than one reason.",
+            "Note your mood and room warmth at bedtime, then compare nights.",
+            "Does my temperature drop at a steady pace at bedtime?",
         ),
         (_, q2) => (
-            "You sleep enough but wake up tired",
+            "Your answers point to tired mornings",
             match q2 {
                 0 => "You wake up tired, and the first hour is the hardest.",
                 1 => "You wake up tired, and it lasts into late morning.",
                 2 => "You wake up tired, and it hits hardest mid-afternoon.",
                 _ => "You wake up tired, and it lasts most of the day.",
             },
-            "Many things can lighten sleep without fully waking you. A warm bed is one. If fatigue persists, talk to a clinician.",
+            "Temperature is one of many things that can shape a night. If fatigue persists, talk to a clinician.",
             "Rate your energy tomorrow and note how warm the bed felt.",
-            "Did heat disturb my sleep without waking me?",
+            "How much does my temperature change across the night?",
         ),
     };
     NightCopy {

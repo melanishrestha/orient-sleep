@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use causal_engine::{logit, sigmoid};
 use causal_engine::{
-    ActionProbs, ActionWeights, CalibrationMetrics, HeavyRankerScorer, LogisticModel, SparseExample,
+    stable_sort, ActionProbs, ActionWeights, CalibrationMetrics, HeavyRankerScorer, LogisticModel,
+    SparseExample,
 };
 
 const DOWNSTREAM_SHRINKAGE_M: f64 = 10.0;
@@ -708,7 +709,7 @@ pub fn score_hot_leads(
             .filter(|(_, delta_pp)| *delta_pp >= 1.0)
             .collect();
 
-        ranked_chips.sort_by(|a, b| b.1.total_cmp(&a.1));
+        stable_sort(&mut ranked_chips, &|a, b| b.1.total_cmp(&a.1));
         ranked_chips.truncate(4);
 
         let chips: Vec<LeadReasonChip> = ranked_chips
@@ -740,7 +741,7 @@ pub fn score_hot_leads(
     // Rank highest buy probability first, breaking ties by net multi-action LTV then recency,
     // and apply X-Algorithm `HeavyRankerScorer::rerank_by_group` across `utm_source` within
     // equal-`buy_probability` runs so outbound queues stay diverse without breaking monotonicity.
-    leads.sort_by(|a, b| {
+    stable_sort(&mut leads, &|a, b| {
         b.buy_probability
             .total_cmp(&a.buy_probability)
             .then_with(|| b.expected_ltv_cents.total_cmp(&a.expected_ltv_cents))
@@ -798,7 +799,7 @@ pub fn rerank_hot_leads_by_source(leads: &[HotLeadRow]) -> Vec<HotLeadRow> {
     }
     let scorer = source_diversity_scorer();
     let mut indexed: Vec<(usize, &HotLeadRow)> = leads.iter().enumerate().collect();
-    indexed.sort_by(|(_, a), (_, b)| {
+    stable_sort(&mut indexed, &|(_, a), (_, b)| {
         b.expected_ltv_cents
             .total_cmp(&a.expected_ltv_cents)
             .then_with(|| b.buy_probability.total_cmp(&a.buy_probability))

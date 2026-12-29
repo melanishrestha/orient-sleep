@@ -125,7 +125,7 @@ pub fn logit(p: f64) -> f64 {
 /// Panic-free pure-Rust Cholesky solver for SPD linear system `A x = b` (`dim x dim`).
 /// Reads only the lower triangle of `a` (`row >= col`) and reuses caller-provided
 /// scratch buffers `l` (`dim * dim`), `y` (`dim`), and `x` (`dim`).
-fn cholesky_solve_in_place(
+pub fn cholesky_solve_in_place(
     dim: usize,
     a: &[f64],
     b: &[f64],
@@ -697,7 +697,7 @@ pub fn compute_roc_auc(preds: &[(f64, bool)]) -> f64 {
         .iter()
         .map(|&(p, y)| (if p.is_finite() { p } else { 0.5 }, y))
         .collect();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    crate::stable_sort(&mut sorted, &|a, b| a.0.total_cmp(&b.0));
 
     let mut rank_sum_pos = 0.0_f64;
     let mut idx = 0_usize;

@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
 import { api } from './client';
+import { session } from './session';
 import type { NightProfile, QuizSchemaResponse } from './types';
 
 const CACHE_KEY = 'orient_sleep_schema_cache';
 
 export function loadCachedSchema(): QuizSchemaResponse | null {
   try {
-    const raw = sessionStorage.getItem(CACHE_KEY);
+    const raw = session.getItem(CACHE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<QuizSchemaResponse> | null;
     if (
@@ -30,11 +31,7 @@ export function loadCachedSchema(): QuizSchemaResponse | null {
 }
 
 export function saveCachedSchema(schema: QuizSchemaResponse): void {
-  try {
-    sessionStorage.setItem(CACHE_KEY, JSON.stringify(schema));
-  } catch {
-    // Ignore storage quota or private-mode errors
-  }
+  session.setItem(CACHE_KEY, JSON.stringify(schema));
 }
 
 /** The engine's profile for these answers. Every surface about the visitor's night reads this. */

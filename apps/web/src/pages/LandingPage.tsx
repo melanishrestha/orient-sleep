@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
+import { session } from '../api/session';
 import { api } from '../api/client';
-import { flushPendingOnboardingEvents } from '../api/track';
+import { flushPendingOnboardingEvents, recordLandingView } from '../api/track';
 import { OrientDesktopPreview } from '../components/OrientDesktopPreview';
 import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
@@ -34,59 +35,54 @@ const STORAGE_KEYS = {
   schemaCache: 'orient_sleep_schema_cache',
 };
 
-const KIT_STEPS = [
+const TEST_STEPS = [
   {
     num: '01',
-    title: 'Stick on the patch',
-    description: 'Wire-free underarm patch at bedtime. Nothing to charge or return.',
+    title: 'Take the quiz',
+    description: 'Seven questions about your nights.',
   },
   {
     num: '02',
-    title: 'See your curve',
-    description: 'Minute-by-minute overnight graph pinpointing exact heat spikes.',
+    title: 'Record one night',
+    description: 'The test is designed to record temperature from bedtime to morning.',
   },
   {
     num: '03',
-    title: '30-min Advisor call',
-    description: '1:1 review with one clear fix.',
+    title: 'See the pattern',
+    description: 'Where temperature changes line up with wake-ups.',
   },
 ] as const;
 
-const PATCH_VS_WEARABLES = [
+const QUIZ_VS_TEST = [
   {
-    metric: 'Placement',
-    orient: 'Underarm, inside covers',
-    wearable: 'Wrist/finger, exposed to air',
+    metric: 'Based on',
+    quiz: 'Your 7 answers',
+    test: 'One night of temperature',
   },
   {
-    metric: 'Hand movement',
-    orient: 'Unaffected all night',
-    wearable: 'Drops outside blanket',
+    metric: 'Shows',
+    quiz: 'A likely pattern',
+    test: 'Changes near wake-ups',
   },
   {
-    metric: 'Resolution',
-    orient: '1-minute curve',
-    wearable: 'Single nightly average',
-  },
-  {
-    metric: 'Price & review',
-    orient: '$25 once + 30-min Advisor',
-    wearable: '$300–$450 + app only',
+    metric: 'Price',
+    quiz: 'Free',
+    test: '$25 (demo, no charge)',
   },
 ] as const;
 
 const FAQS = [
   {
-    q: 'What is in the $25 kit?',
-    a: 'One underarm patch, next-morning temperature graph, and a 30-min Sleep Advisor call.',
-  },
-  {
-    q: 'Why not Oura, Whoop, or Apple Watch?',
-    a: 'Hands leave covers and distort wrist/ring averages. Underarm stays inside the bed microclimate.',
+    q: 'Does it prove heat is the reason I wake up?',
+    a: 'No. A temperature change can line up with a wake-up without being the reason for it.',
   },
   {
     q: 'Is this a medical test?',
-    a: 'No. Non-diagnostic thermal data. Share your graph with a doctor if needed.',
+    a: 'No. It is not a diagnosis of sleep apnea or any sleep disorder, and it is not medical advice.',
+  },
+  {
+    q: 'Will I be charged?',
+    a: 'No. This is a test-mode demo. No card is charged and nothing ships.',
   },
 ] as const;
 
@@ -131,7 +127,7 @@ function readAttributionFromLocation(
 
 function readStoredAttribution(): AttributionPayload | null {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.attribution);
+    const raw = session.getItem(STORAGE_KEYS.attribution);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return null;
@@ -183,19 +179,19 @@ function resolveIntentPill(attribution: AttributionPayload | null): string | nul
     return 'Shared by a partner · 45-second sleep check';
   }
   if (/3am|wake/i.test(campaign)) {
-    return 'Waking at 3 AM? See if bed heat is the cause';
+    return 'Waking at 3 AM? See what your answers suggest';
   }
   if (/wearable|oura|whoop/i.test(campaign)) {
-    return 'Wearable missing it? Measure overnight core heat';
+    return 'Have a wearable? Look at overnight temperature';
   }
   if (/sleep-disruption/i.test(campaign)) {
-    return 'Broken sleep? See if bed heat is the cause';
+    return 'Broken sleep? See what your answers suggest';
   }
   if (/cooler-nights/i.test(campaign)) {
-    return 'Too warm at night? See when it peaks';
+    return 'Too warm at night? Map when it happens';
   }
   if (/menopause/i.test(campaign)) {
-    return 'Night sweats? See when the heat peaks';
+    return 'Night sweats? Map when they happen';
   }
   return null;
 }
@@ -204,10 +200,10 @@ let schemaPrefetch: Promise<void> | undefined;
 
 async function prefetchSchema() {
   try {
-    if (sessionStorage.getItem(STORAGE_KEYS.schemaCache)) return;
+    if (session.getItem(STORAGE_KEYS.schemaCache)) return;
     const schema = await api.getQuizSchema();
     if (!schema || typeof schema !== 'object') return;
-    sessionStorage.setItem(STORAGE_KEYS.schemaCache, JSON.stringify(schema));
+    session.setItem(STORAGE_KEYS.schemaCache, JSON.stringify(schema));
   } catch {
     // Silent prefetch; QuizPage fetches directly if cache is absent
   }
@@ -232,22 +228,22 @@ export function LandingPage() {
     if (incoming) {
       const stored = readStoredAttribution();
       if (hasDifferentTrackedAttribution(stored, incoming)) {
-        sessionStorage.removeItem(STORAGE_KEYS.visitorId);
-        sessionStorage.removeItem(STORAGE_KEYS.attemptId);
-        sessionStorage.removeItem(STORAGE_KEYS.answers);
-        sessionStorage.removeItem(STORAGE_KEYS.pendingAnswers);
-        sessionStorage.removeItem(STORAGE_KEYS.branchKey);
-        sessionStorage.removeItem(STORAGE_KEYS.step);
-        sessionStorage.removeItem(STORAGE_KEYS.brief);
-        sessionStorage.removeItem(STORAGE_KEYS.offer);
-        sessionStorage.removeItem(STORAGE_KEYS.receipt);
-        sessionStorage.setItem(
+        session.removeItem(STORAGE_KEYS.visitorId);
+        session.removeItem(STORAGE_KEYS.attemptId);
+        session.removeItem(STORAGE_KEYS.answers);
+        session.removeItem(STORAGE_KEYS.pendingAnswers);
+        session.removeItem(STORAGE_KEYS.branchKey);
+        session.removeItem(STORAGE_KEYS.step);
+        session.removeItem(STORAGE_KEYS.brief);
+        session.removeItem(STORAGE_KEYS.offer);
+        session.removeItem(STORAGE_KEYS.receipt);
+        session.setItem(
           STORAGE_KEYS.attribution,
           JSON.stringify(incoming)
         );
       }
     } else if (!readStoredAttribution()) {
-      sessionStorage.setItem(
+      session.setItem(
         STORAGE_KEYS.attribution,
         JSON.stringify({
           utm_source: null,
@@ -259,6 +255,8 @@ export function LandingPage() {
         })
       );
     }
+    const current = readStoredAttribution();
+    recordLandingView(current?.utm_source ?? null, JSON.stringify(current));
   }, [location.search]);
 
   // The router keeps the previous page's scroll position, so set it on arrival
@@ -284,7 +282,7 @@ export function LandingPage() {
     setError(null);
 
     try {
-      const existingVisitor = sessionStorage.getItem(STORAGE_KEYS.visitorId);
+      const existingVisitor = session.getItem(STORAGE_KEYS.visitorId);
       const attribution = getStoredAttribution();
 
       const res = await fetch('/api/visit/start', {
@@ -301,15 +299,15 @@ export function LandingPage() {
       }
 
       const data = (await res.json()) as StartVisitResponse;
-      sessionStorage.setItem(STORAGE_KEYS.visitorId, data.visitor_id);
-      sessionStorage.setItem(STORAGE_KEYS.attemptId, data.attempt_id);
-      sessionStorage.removeItem(STORAGE_KEYS.answers);
-      sessionStorage.removeItem(STORAGE_KEYS.pendingAnswers);
-      sessionStorage.removeItem(STORAGE_KEYS.branchKey);
-      sessionStorage.setItem(STORAGE_KEYS.step, '0');
-      sessionStorage.removeItem(STORAGE_KEYS.brief);
-      sessionStorage.removeItem(STORAGE_KEYS.offer);
-      sessionStorage.removeItem(STORAGE_KEYS.receipt);
+      session.setItem(STORAGE_KEYS.visitorId, data.visitor_id);
+      session.setItem(STORAGE_KEYS.attemptId, data.attempt_id);
+      session.removeItem(STORAGE_KEYS.answers);
+      session.removeItem(STORAGE_KEYS.pendingAnswers);
+      session.removeItem(STORAGE_KEYS.branchKey);
+      session.setItem(STORAGE_KEYS.step, '0');
+      session.removeItem(STORAGE_KEYS.brief);
+      session.removeItem(STORAGE_KEYS.offer);
+      session.removeItem(STORAGE_KEYS.receipt);
       flushPendingOnboardingEvents(data.visitor_id, data.attempt_id);
 
       // Navigate first, so Back still returns to this scroll position
@@ -338,7 +336,7 @@ export function LandingPage() {
 
           <nav className="cos-nav" aria-label="Primary navigation">
             <a href="#how-it-works">How It Works</a>
-            <a href="#compare">vs. Wearables</a>
+            <a href="#compare">Quiz vs. Test</a>
             <a href="#faq">FAQ</a>
           </nav>
 
@@ -369,10 +367,10 @@ export function LandingPage() {
             </div>
           )}
           <h1 className="cos-hero-h1">
-            The $25 overnight sleep test that shows if heat wakes you up.
+            See your temperature patterns through one night.
           </h1>
           <p className="cos-hero-sub">
-            One wire-free underarm patch. Next-morning temperature graph + 30-min Advisor call.
+            A $25 sleep test that lines temperature changes up with wake-ups. Demo: no charge, nothing ships.
           </p>
 
           <div className="cos-hero-actions">
@@ -386,12 +384,12 @@ export function LandingPage() {
               <span>{starting ? 'Starting Quiz…' : 'Take the 45-Second Quiz'}</span>
             </button>
             <a href="#how-it-works" className="cos-btn-silver-lg">
-              What's Inside ($25)
+              How It Works
             </a>
           </div>
         </section>
 
-        <section className="cos-stage-section" aria-label="Sample Orient overnight report">
+        <section className="cos-stage-section" aria-label="Example overnight report">
           <div className="cos-stage-backdrop">
             <OrientDesktopPreview
               onStartQuiz={handleStartAudit}
@@ -412,7 +410,7 @@ export function LandingPage() {
             </div>
 
             <div className="cos-step-list">
-              {KIT_STEPS.map((step) => (
+              {TEST_STEPS.map((step) => (
                 <article key={step.num} className="cos-step-row">
                   <span className="cos-step-idx mono">{step.num}</span>
                   <div className="cos-step-body">
@@ -427,27 +425,27 @@ export function LandingPage() {
 
         <section id="compare" className="cos-section">
           <p className="cos-eyebrow">
-            vs. Wearables
+            Quiz vs. Test
           </p>
           <h2 className="cos-heading">
-            Why rings and watches miss 3 AM spikes.
+            The quiz estimates. A recording shows.
           </h2>
 
           <div className="cos-table-wrap">
             <table className="cos-table">
               <thead>
                 <tr>
-                  <th scope="col">Measure</th>
-                  <th scope="col">Orient</th>
-                  <th scope="col">Oura / Whoop / Apple Watch</th>
+                  <th scope="col">Compare</th>
+                  <th scope="col">Quiz</th>
+                  <th scope="col">One-night test</th>
                 </tr>
               </thead>
               <tbody>
-                {PATCH_VS_WEARABLES.map((row) => (
+                {QUIZ_VS_TEST.map((row) => (
                   <tr key={row.metric}>
                     <th scope="row" className="cos-td-metric">{row.metric}</th>
-                    <td className="cos-td-orient">{row.orient}</td>
-                    <td className="cos-td-other">{row.wearable}</td>
+                    <td className="cos-td-other">{row.quiz}</td>
+                    <td className="cos-td-orient">{row.test}</td>
                   </tr>
                 ))}
               </tbody>
@@ -465,8 +463,8 @@ export function LandingPage() {
             </div>
 
             <div className="cos-faq-list">
-              {FAQS.map((item, idx) => (
-                <details key={item.q} className="cos-faq-item" open={idx === 0}>
+              {FAQS.map((item) => (
+                <details key={item.q} className="cos-faq-item" open>
                   <summary className="cos-faq-summary">
                     <span>{item.q}</span>
                     <span className="cos-faq-plus" aria-hidden="true" />
@@ -480,7 +478,7 @@ export function LandingPage() {
 
         <section className="cos-closing">
           <h2 className="cos-heading">
-            45-second quiz. Instant kit code.
+            45-second quiz. Instant discount code.
           </h2>
           <div className="cos-hero-actions">
             <button
@@ -507,11 +505,11 @@ export function LandingPage() {
           <div className="cos-footer-brand">
             <OrientMark size={16} />
             <span className="cos-wordmark" style={{ fontSize: 16 }}>orient</span>
-            <span className="cos-footer-copy">Non-diagnostic · $25 Sleep Test</span>
+            <span className="cos-footer-copy">Test-mode demo · $25 Sleep Test</span>
           </div>
           <div className="cos-footer-links">
             <a href="#how-it-works">How It Works</a>
-            <a href="#compare">vs. Wearables</a>
+            <a href="#compare">Quiz vs. Test</a>
             <a href="#faq">FAQ</a>
             <Link to="/team">Team Studio</Link>
           </div>
@@ -520,5 +518,3 @@ export function LandingPage() {
     </div>
   );
 }
-
-export default LandingPage;

@@ -7,6 +7,7 @@ use crate::bandit::{
     OfferObservation, SegmentKey,
 };
 use crate::hot_leads::sigmoid;
+use crate::onboarding::AnswerChange;
 use orion_core::{
     branch_key_for_q1, DISCOUNT_TIERS_CENTS, ESTIMATED_COGS_CENTS, TEST_PRICE_CENTS,
     TOTAL_QUIZ_STEPS,
@@ -1239,6 +1240,37 @@ pub fn generate_synthetic_dataset(now_ms: i64, n_visitors: usize, seed: u64) -> 
         next_seed: seed.wrapping_add(10_007),
         total_generated_visitors: n_visitors,
     }
+}
+
+/// Simulated people who went back and changed an answer, derived from the answered steps with the
+/// independent SplitMix64 mixer so the visitor/offer/order RNG stream stays bit-for-bit unchanged.
+/// The chance depends only on the question: no link to claiming or buying is built in.
+pub fn simulate_answer_changes(exposures: &[RecordExposure]) -> Vec<AnswerChange> {
+    const CHANGE_PROB: [f64; TOTAL_QUIZ_STEPS] = [0.05, 0.06, 0.03, 0.03, 0.04, 0.08, 0.05];
+    exposures
+        .iter()
+        .filter_map(|e| {
+            let to_answer = e.answer_index?;
+            let mut state = e
+                .attempt_id
+                .bytes()
+                .fold(0x0C4A_16E5_2026_0001_u64, |h, b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3)
+                })
+                ^ (e.step_index as u64).rotate_left(40);
+            let roll = splitmix64_unit_f64(&mut state);
+            if roll >= *CHANGE_PROB.get(e.step_index)? {
+                return None;
+            }
+            let shift = splitmix64_range_i64(&mut state, 1, 4) as usize;
+            Some(AnswerChange {
+                attempt_id: e.attempt_id.clone(),
+                question_key: e.question_key.clone(),
+                from_answer: (to_answer + shift) % 4,
+                to_answer,
+            })
+        })
+        .collect()
 }
 
 /// Simulate an additional batch of visitors (e.g., `+500`) under the current policy,

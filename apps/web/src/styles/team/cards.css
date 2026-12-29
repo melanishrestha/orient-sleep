@@ -1,7 +1,7 @@
 .ci-seg {
   display: inline-flex;
   padding: 3px;
-  border-radius: 9px;
+  border-radius: var(--radius-control);
   background: rgba(15, 23, 42, 0.055);
   border: 1px solid rgba(15, 23, 42, 0.05);
   gap: 2px;
@@ -17,7 +17,7 @@
   height: 27px;
   padding: 0 11px;
   border: 1px solid transparent;
-  border-radius: 6.5px;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-nav);
   font: 500 12px/1 var(--font-sans);
@@ -55,7 +55,7 @@
   height: 30px;
   padding: 0 12px;
   border-radius: var(--radius-control);
-  font: 500 12px/1 var(--font-ui);
+  font: 500 12px/1 var(--font-sans);
   letter-spacing: -0.015em;
   cursor: pointer;
   text-decoration: none;
@@ -135,9 +135,8 @@
 
 .ci-card,
 .ci-kpi,
-.ci-verdict,
 .ci-auth-card {
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
 }
 
 .ci-kpi,
@@ -145,13 +144,8 @@
   padding: 12px 14px;
 }
 
-.ci-arm-card,
-.ci-plan-card {
+.ci-arm-card {
   padding: 14px 16px;
-}
-
-.ci-verdict {
-  padding: 16px 18px;
 }
 
 .ci-auth-card {
@@ -191,19 +185,7 @@
   color: var(--color-muted);
 }
 
-.ci-obs-mono {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--color-muted);
-}
-
 /* ── KPI Strip ────────────────────────────────────────────────────────────── */
-
-.ci-kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
 
 .ci-kpi {
   display: flex;
@@ -216,14 +198,6 @@
   font-size: 11.5px;
   font-weight: 500;
   color: var(--color-muted);
-}
-
-.ci-kpi-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 .ci-kpi-val {
@@ -245,13 +219,6 @@
 }
 
 /* ── Grids, Spotlights & Pricing Studio ───────────────────────────────────── */
-
-.ci-grid-2,
-.ci-plan-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
 
 .ci-people-grid {
   display: grid;
@@ -293,13 +260,18 @@
 .ci-select {
   height: 32px;
   padding: 0 10px;
-  border-radius: var(--radius-lg);
-  border: 1px solid rgba(15, 23, 42, 0.12);
-  background: var(--glass-control);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--field-line);
+  background: var(--glass-raised);
   color: var(--color-ink);
   font: 400 12.5px/1 var(--font-sans);
   min-width: 0;
   max-width: 100%;
+}
+
+.ci-input::placeholder {
+  color: var(--color-muted);
+  opacity: 1;
 }
 
 .ci-input-lg {
@@ -362,8 +334,6 @@
 }
 
 .ci-muted { color: var(--color-muted); }
-.ci-good { color: var(--delta-good); font-weight: 600; }
-.ci-bad { color: var(--delta-bad); font-weight: 600; }
 
 .ci-pill,
 .ci-tag,
@@ -374,7 +344,7 @@
   align-items: center;
   gap: 5px;
   padding: 2px 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   font-size: 11px;
   font-weight: 600;
   line-height: 1.45;
@@ -395,7 +365,6 @@
   gap: 4px;
 }
 
-.ci-empty-chart,
 .ci-empty-state {
   padding: 24px 16px;
   text-align: center;
@@ -407,12 +376,12 @@
   gap: 8px;
 }
 
+.ci-empty-state strong {
+  color: var(--color-ink);
+  font-size: 14px;
+}
+
 @media (max-width: 1080px) {
-  .ci-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .ci-grid-2,
-  .ci-plan-grid,
   .ci-people-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -428,20 +397,19 @@
 }
 
 @media (max-width: 640px) {
-  .ci-kpi-grid .ci-kpi-val {
-    font-size: clamp(20px, 5.6vw, 24px);
-  }
   .ci-card-head,
   .ci-kpi,
   .ci-ai-memo {
     padding: 10px 12px;
   }
-  .ci-verdict {
-    padding: 14px;
-  }
   :is(.ci-shell, .ci-auth-shell) :is(button, a, input, select) {
     min-height: 44px;
     min-width: 44px;
+  }
+  /* Under 16px, iOS zooms the page when a field takes focus */
+  .ci-input,
+  .ci-select {
+    font-size: 16px;
   }
   .ci-seg-full .ci-seg-btn {
     padding-inline: 4px;
@@ -453,11 +421,5 @@
   .ci-controls .ci-select {
     flex: 1 1 180px;
     width: 100%;
-  }
-}
-
-@media (max-width: 359px) {
-  .ci-kpi-grid {
-    grid-template-columns: minmax(0, 1fr);
   }
 }

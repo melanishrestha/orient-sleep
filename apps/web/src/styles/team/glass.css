@@ -1,36 +1,8 @@
-/* Glass: one fixed colour field, then rail and top bar, then panes, then popovers.
+/* Glass: the backdrop in tokens.css, then rail and top bar, then panes, then popovers.
    Only the large layers blur. Rows, pills and controls are plain translucent fills. */
 
-.ci-shell,
-.ci-auth-shell {
-  isolation: isolate;
-
-  /* Shared tokens, re-pointed so every tab sits on glass and text clears AA there */
-  --color-muted: #50525c;
-  --color-app-label: #50525c;
-  --color-chrome: var(--glass-inset);
-  --color-zinc-50: var(--glass-inset);
-  --color-hairline-soft: rgba(15, 23, 42, 0.11);
-  --section-edge: 1px solid var(--glass-line);
-  --delta-good: #00672e;
-  --delta-bad: #b70021;
-  --radius-control: 8px;
-  --button-silver: linear-gradient(var(--glass-raised), var(--glass-control));
-  --shadow-btn-light: inset 0 0 0 1px var(--glass-edge), 0 1px 3px rgba(23, 37, 63, 0.16);
-  --shadow-btn-dark: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 1px 3px rgba(23, 37, 63, 0.3);
-}
-
-:is(.ci-shell, .ci-auth-shell)::before {
-  content: '';
-  position: fixed;
-  inset: 0;
-  z-index: -1;
-  background:
-    radial-gradient(60vmax 50vmax at 8% 4%, var(--glass-field-cool), transparent 70%),
-    radial-gradient(55vmax 46vmax at 96% 12%, var(--glass-field-warm), transparent 70%),
-    radial-gradient(60vmax 50vmax at 88% 100%, var(--glass-field-cool), transparent 70%),
-    radial-gradient(56vmax 48vmax at 22% 104%, var(--glass-field-dusk), transparent 70%),
-    var(--glass-base);
+:is(.ci-shell, .ci-auth-shell) {
+  min-height: 100dvh;
 }
 
 /* The top bar and Insights panes blur on a pseudo element, so that a popover or
@@ -42,6 +14,7 @@
   position: absolute;
   inset: 0;
   z-index: -1;
+  -webkit-backdrop-filter: blur(24px) saturate(1.6);
   backdrop-filter: var(--glass-blur);
 }
 
@@ -54,6 +27,7 @@
 .ci-rail-inner {
   background: var(--glass-rail);
   border-right: 1px solid var(--glass-edge);
+  -webkit-backdrop-filter: blur(24px) saturate(1.6);
   backdrop-filter: var(--glass-blur);
 }
 
@@ -70,10 +44,17 @@
 .ci-card,
 .ci-kpi,
 .ci-auth-card {
+  -webkit-backdrop-filter: blur(24px) saturate(1.6);
   backdrop-filter: var(--glass-blur);
 }
 
-/* Insights sections have no padding of their own, so the pane reaches past them */
+/* Insights sections have no padding of their own, so the pane reaches past them. The
+   padding and gap here line those panes up with the cards on the other tabs. */
+.ix {
+  gap: 32px;
+  padding: 10px 14px;
+}
+
 .ix-tiles,
 :is(.ix-chart, .ix-section, .ix-moves, .ix > .ix-empty) {
   position: relative;
@@ -83,7 +64,7 @@
 .ix-tiles::before,
 :is(.ix-chart, .ix-section, .ix-moves, .ix > .ix-empty)::before {
   inset: -10px -14px;
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
 }
 
 .ci-popover,
@@ -92,7 +73,19 @@
   background: var(--glass-pop);
   border: 1px solid var(--glass-edge);
   box-shadow: var(--glass-shadow-pop);
+  -webkit-backdrop-filter: blur(24px) saturate(1.6);
   backdrop-filter: var(--glass-blur);
+}
+
+/* Small fills inside a pane take the control radius, not the pane radius */
+.ci-nav-btn,
+.ci-chart-readout,
+.ci-cal-strip {
+  border-radius: var(--radius-control);
+}
+
+.ci-swatch {
+  border-radius: 2px;
 }
 
 @media (max-width: 1080px) {
@@ -100,36 +93,13 @@
     border-right: 0;
   }
 
+  .ix {
+    gap: 30px;
+    padding-inline: 10px;
+  }
+
   .ix-tiles::before,
   :is(.ix-chart, .ix-section, .ix-moves, .ix > .ix-empty)::before {
-    inset-inline: -9px;
-  }
-}
-
-/* Near-opaque surfaces, on request or where blur is missing */
-@media (prefers-reduced-transparency: reduce) {
-  .ci-shell,
-  .ci-auth-shell {
-    --glass-rail: #f3f5f9;
-    --glass-bar: #f6f8fb;
-    --glass-card: #fafbfd;
-    --glass-pop: #ffffff;
-    --glass-control: #ffffff;
-    --glass-raised: #ffffff;
-    --glass-edge: rgba(15, 23, 42, 0.14);
-    --glass-blur: none;
-  }
-}
-
-@supports not (backdrop-filter: blur(1px)) {
-  .ci-shell,
-  .ci-auth-shell {
-    --glass-rail: #f3f5f9;
-    --glass-bar: #f6f8fb;
-    --glass-card: #fafbfd;
-    --glass-pop: #ffffff;
-    --glass-control: #ffffff;
-    --glass-raised: #ffffff;
-    --glass-edge: rgba(15, 23, 42, 0.14);
+    inset-inline: -10px;
   }
 }

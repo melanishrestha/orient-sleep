@@ -80,7 +80,7 @@ export function ThermalCurveSvg({ night }: ThermalCurveSvgProps) {
   const warm = heat && (slots[heat.peak]?.level ?? 0) >= 3 ? '#E08659' : '#D9A441';
   const pctAt = (slot: number) => `${(slot / SLOTS) * 100}%`;
   const label = heat
-    ? `${night.match_sub}, ${night.window_label}.`
+    ? `${night.match_sub}. ${night.window_label}.`
     : `${night.match_sub}.`;
 
   return (
@@ -100,7 +100,7 @@ export function ThermalCurveSvg({ night }: ThermalCurveSvgProps) {
           </span>
           <span className="os-curve-legend-item">
             <span className="os-curve-swatch-ideal" aria-hidden="true" />
-            Ideal
+            Reference
           </span>
         </span>
       </div>
@@ -309,5 +309,3 @@ export function ThermalCurveSvg({ night }: ThermalCurveSvgProps) {
     </div>
   );
 }
-
-export default ThermalCurveSvg;

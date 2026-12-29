@@ -3,6 +3,7 @@ import {
   adIsZeroCac,
   adReadable,
   adVerdict,
+  channelName,
   displayTag,
   fmtInt,
   fmtLatency,
@@ -14,8 +15,11 @@ import {
   missingPeople,
   needMore,
   onboardingFindings,
+  questionName,
   stepLabel,
   TOO_EARLY,
+  topPaidAd,
+  worstQuestion,
 } from '../../pages/team/shared';
 import type { AxisUnit } from './chartMath';
 import { KPI_COLORS, type ChartPoint, type ChartSpec, type Metric } from './metrics';
@@ -81,8 +85,8 @@ function channelChart(rep: TeamReport, channels: AdAttributionRow[], spec: {
 }): ChartSpec | null {
   if (!channels.length) return null;
   const points = channels.map((ad): ChartPoint => ({
-    label: clip(`${displayTag(ad.source)} · ${displayTag(ad.campaign)}`),
-    tick: displayTag(ad.source),
+    label: clip(`${channelName(ad.source)} · ${displayTag(ad.campaign)}`),
+    tick: channelName(ad.source),
     sub: displayTag(ad.campaign),
     n: ad.visits,
     color: actionOf(rep, ad).color,
@@ -112,15 +116,12 @@ export function asRows(chart: ChartSpec, channels: AdAttributionRow[]): ChartSpe
       const { text, color } = points[i]!;
       return {
         id: channelKey(ad), value, color,
-        label: `${displayTag(ad.source)} · ${displayTag(ad.campaign)}`,
+        label: `${channelName(ad.source)} · ${displayTag(ad.campaign)}`,
         text: text ?? format(value),
       };
     }),
   };
 }
-
-const questionName = (step: { step_index: number; branch_key: string; title: string }) =>
-  `Q${step.step_index + 1} · ${stepLabel(step.step_index, step.branch_key) || step.title}`;
 
 function quizTimeChart(rep: TeamReport): ChartSpec | null {
   const timed = rep.funnel_dropoff.steps.filter((s) => s.median_latency_ms > 0);
@@ -137,15 +138,6 @@ function quizTimeChart(rep: TeamReport): ChartSpec | null {
   } : null;
 }
 
-/** The question that lost the most people, counting every branch. The curve and the list both mark this one. */
-function worstQuestion(rep: TeamReport) {
-  const lost = new Map<number, number>();
-  for (const s of rep.funnel_dropoff.steps) lost.set(s.step_index, (lost.get(s.step_index) ?? 0) + s.dropped);
-  const [index, dropped] = [...lost].reduce((best, row) => (row[1] > best[1] ? row : best), [-1, 0]);
-  const reached = rep.funnel_dropoff.steps.reduce((n, s) => (s.step_index === index ? n + s.answered + s.dropped : n), 0);
-  return hasSample(reached) ? { index, dropped } : null;
-}
-
 /** People lost per question and branch, in quiz order. */
 export function dropoffRows(rep: TeamReport): RankedRow[] {
   const worst = worstQuestion(rep);
@@ -158,7 +150,7 @@ export function dropoffRows(rep: TeamReport): RankedRow[] {
       value: ready ? s.dropped : 0,
       text: ready ? undefined : '',
       note: ready ? fmtPct(s.dropoff_rate) : `${missingPeople([resolved])}+ more needed`,
-      hot: ready && s.step_index === worst?.index,
+      hot: ready && s.step_index === worst?.step_index && s.branch_key === worst.branch_key,
     };
   });
 }
@@ -191,7 +183,7 @@ export function quizCurve(rep: TeamReport): ChartSpec | null {
     kind: 'line', title: 'Quiz Retention', unit: '%', max: 100, tickGap: 32,
     format: (value) => fmtPct(value / 100),
     points: [{ label: 'Start', n: starters }, ...questions.map((q) => q.point)],
-    mark: worst ? { index: questions.findIndex((q) => q.index === worst.index) + 1, text: `Biggest drop: ${fmtInt(worst.dropped)} lost` } : undefined,
+    mark: worst ? { index: questions.findIndex((q) => q.index === worst.step_index) + 1, text: `Biggest drop: ${worst.step_index === 1 ? `${stepLabel(1, worst.branch_key)}, ` : ''}${fmtInt(worst.dropped)} lost` } : undefined,
     series: [{
       id: 'kept', label: 'Still in', color: '#3b82f6',
       values: [100, ...questions.map((q) => Math.min(100, (100 * q.answered) / starters))],
@@ -210,7 +202,7 @@ export function buildAdMetrics(rep: TeamReport): AdMetric[] {
   const visits = total(seen, 'visits');
   const orders = total(seen, 'orders');
   const byCost = by((a) => maxCost(rep, a) ?? -1).filter((a) => !adIsZeroCac(a));
-  const top = byCost.find((a) => maxCost(rep, a) != null);
+  const top = topPaidAd(rep);
   const paused = paid.filter((a) => adVerdict(rep, a) === 'pause');
   const judged = paid.length > 0 && paid.every((a) => adVerdict(rep, a) && a.visits >= PAUSE_VISITS);
   // The paid channel closest to a verdict sets how many more people it takes.
@@ -263,7 +255,7 @@ export function buildAdMetrics(rep: TeamReport): AdMetric[] {
       id: 'max_cac_cents', label: 'Max Cost / Visit', color: KPI_COLORS.teal,
       icon: <><circle cx="8" cy="8" r="6.2" /><path d="M10 5.9C9.6 5.2 8.9 4.9 8 4.9c-1.1 0-2 .5-2 1.5 0 2.1 4.1 1 4.1 3.2 0 1-1 1.5-2.1 1.5-1 0-1.8-.4-2.2-1.1M8 3.8v8.4" /></>,
       value: top ? fmtUsd(top.max_cac_cents!) : paid.length ? 'Too early' : 'n/a',
-      note: top ? clip(displayTag(top.source), 14) : paid.length ? paidNeeds : undefined,
+      note: top ? clip(channelName(top.source), 14) : paid.length ? paidNeeds : undefined,
       channels: byCost,
       chart: top
         ? channelChart(rep, byCost, {

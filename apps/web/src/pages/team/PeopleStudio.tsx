@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
 import { Details } from './Plain';
-import { buyerPicks, fmtInt, fmtLatency, fmtPct, fmtPoints, fmtUsd, RANDOM_GROUP, SMART_GROUP, stepLabel, TOO_EARLY, trainedModel } from './shared';
+import { buyerPicks, channelName, fmtInt, fmtLatency, fmtPct, fmtPoints, fmtUsd, RANDOM_GROUP, SMART_GROUP, stepLabel, TOO_EARLY, trainedModel } from './shared';
 import type {
   CalibrationMetrics,
   HotLeadRow,
@@ -286,7 +285,7 @@ function buildVisitorDiagnosis(xray: VisitorXRay, canSendReminder: boolean): Vis
     .join(' · ');
 
   if (xray.order) {
-    const source = xray.attribution.utm_source || 'direct';
+    const source = channelName(xray.attribution.utm_source);
     const discountPart = xray.offer
       ? ` with ${xray.offer.code} (-${fmtUsdCompact(xray.offer.discount_cents)})`
       : '';
@@ -392,16 +391,15 @@ function formatEventDetail(detail: Record<string, unknown>): string {
 
 /** Back-to-back repeats of one event read as a single row with a count. */
 function groupEvents(events: VisitorXRay['events']) {
-  const rows: Array<{ id: string; label: string; at: number; count: number; error: string }> = [];
+  const rows: Array<{ id: string; label: string; at: number; count: number }> = [];
   for (const ev of events) {
     const label = formatEventLabel(ev.event_type);
-    const error = ev.event_type.endsWith('_failed') && ev.detail.error ? String(ev.detail.error) : '';
     const last = rows[rows.length - 1];
-    if (last && last.label === label && !error) {
+    if (last && last.label === label) {
       last.count += 1;
       last.at = ev.occurred_at;
     } else {
-      rows.push({ id: ev.id, label, at: ev.occurred_at, count: 1, error });
+      rows.push({ id: ev.id, label, at: ev.occurred_at, count: 1 });
     }
   }
   return rows;
@@ -458,7 +456,6 @@ export function PeopleStudio({
     searchQ.trim().length > 0 ? 'all' : hotLeads.length > 0 ? 'leads' : 'all'
   );
 
-  const [params, setParams] = useSearchParams();
   const searchInput = useRef<HTMLInputElement>(null);
   const activeRow = useRef<HTMLButtonElement>(null);
   const backButton = useRef<HTMLButtonElement>(null);
@@ -469,15 +466,6 @@ export function PeopleStudio({
     detail?.scope === scope && detail.is_synthetic === simulated && detail.email === selectedEmail?.toLowerCase()
       ? detail
       : null;
-
-  useEffect(() => {
-    if (!params.has('email')) return;
-    const next = new URLSearchParams(params);
-    next.delete('email');
-    next.set('tab', 'people');
-    next.set('scope', scope);
-    setParams(next, { replace: true });
-  }, [params, scope, setParams]);
 
   useEffect(() => {
     if (listMode === 'all' && visitorState !== 'ready') return;
@@ -677,7 +665,7 @@ export function PeopleStudio({
                       />
                     </div>
                     <div className="ci-person-meta mono">
-                      <span>{lead.source || 'direct'} · {fmtOff(lead.discount_cents)}</span>
+                      <span>{channelName(lead.source)} · {fmtOff(lead.discount_cents)}</span>
                       <span>
                         Expected profit {fmtUsd(lead.expected_test_margin_cents)}
                       </span>
@@ -704,7 +692,12 @@ export function PeopleStudio({
             </div>
           ) : visitors.length === 0 ? (
             <div className="ci-empty-state" role="status">
-              {searchQ.trim() ? 'No matching claimants.' : 'No claimants.'}
+              {searchQ.trim() ? 'No match.' : (
+                <>
+                  <strong>No one here yet</strong>
+                  <span>People appear once they claim a code.</span>
+                </>
+              )}
             </div>
           ) : (
             visitors.map((v) => (
@@ -724,7 +717,7 @@ export function PeopleStudio({
                   </span>
                 </div>
                 <div className="ci-person-meta mono">
-                  <span>{v.offer_code} · {v.source || 'direct'}</span>
+                  <span>{v.offer_code} · {channelName(v.source)}</span>
                   <span>{fmtTime(v.offered_at)}</span>
                 </div>
               </button>
@@ -749,7 +742,9 @@ export function PeopleStudio({
             </button>
           </div>
         ) : !xray ? (
-          <div className="ci-card ci-empty-state">{people.length > 0 ? 'Select a person' : 'No one to show'}</div>
+          <div className="ci-card ci-empty-state">
+            {people.length > 0 ? 'Pick a person' : <span>Their quiz, code and order will show here.</span>}
+          </div>
         ) : (
           <>
             <article className="ci-card">
@@ -810,7 +805,7 @@ export function PeopleStudio({
                 <div className="ci-kv-cell">
                   <span className="ci-kv-label">Came from</span>
                   <span className="ci-kv-val">
-                    {[xray.attribution.utm_source || 'direct', xray.attribution.utm_campaign].filter(Boolean).join(' · ')}
+                    {[channelName(xray.attribution.utm_source), xray.attribution.utm_campaign].filter(Boolean).join(' · ')}
                   </span>
                 </div>
                 <div className="ci-kv-cell">
@@ -926,7 +921,6 @@ export function PeopleStudio({
                             <span className={`ci-pill ${j.status === 'sent' ? 'ci-pill-green' : j.status === 'failed' ? 'ci-pill-red' : 'ci-pill-neutral'}`}>
                               {humanizeToken(MAIL_STATUS_LABELS, j.status)}
                             </span>
-                            {j.last_error && <span className="ci-bad" style={{ marginLeft: 8, fontSize: 11 }}>{j.last_error}</span>}
                           </td>
                           <td className="mono ci-muted">{j.sent_at ? <><span>Sent </span>{fmtTime(j.sent_at)}</> : 'Not sent'}</td>
                           <td>
@@ -951,7 +945,6 @@ export function PeopleStudio({
                     <span className="mono ci-muted">{fmtTime(ev.at)}</span>
                     <span className="ci-tl-type">
                       {ev.label}{ev.count > 1 && ` ×${ev.count}`}
-                      {ev.error && <span className="ci-bad"> · {ev.error}</span>}
                     </span>
                   </div>
                 ))}

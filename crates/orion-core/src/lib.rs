@@ -540,7 +540,7 @@ pub fn question_for_step(step_index: usize, q1_answer: Option<usize>) -> Option<
             title: "How many nights a week does this happen?".into(),
             subtitle: None,
             options: vec![
-                opt(0, "Less than 1 night", "<1 night/wk"),
+                opt(0, "1 night or fewer", "0–1 nights/wk"),
                 opt(1, "2–3 nights", "2–3 nights/wk"),
                 opt(2, "4–5 nights", "4–5 nights/wk"),
                 opt(3, "6–7 nights", "6–7 nights/wk"),
@@ -774,7 +774,87 @@ pub const FORBIDDEN_MEDICAL_PHRASES: [&str; 65] = [
     "lower your dose",
 ];
 
-const CONDITION_CLAIMS: [&str; 45] = [
+/// Claims the test cannot support: heat as the proven reason for a wake-up, and extras Orient does not offer.
+pub const FORBIDDEN_OVERCLAIMS: [&str; 33] = [
+    "wakes you",
+    "woke you",
+    "wake you",
+    "waking you",
+    "awakens you",
+    "awakened you",
+    "snaps you awake",
+    "snap you awake",
+    "jolts you awake",
+    "jolt you awake",
+    "is the cause",
+    "are the cause",
+    "is the culprit",
+    "is to blame",
+    "is behind your",
+    "the cause of your",
+    "the reason you wake",
+    "causes your",
+    "caused your",
+    "causing your",
+    "cause your",
+    "triggers your",
+    "due to heat",
+    "due to bed heat",
+    "because of heat",
+    "because of bed heat",
+    "driven by heat",
+    "driven by bed heat",
+    "sleep advisor",
+    "advisor call",
+    "underarm",
+    "minute by minute",
+    "orion",
+];
+
+const HEAT_SUBJECTS: [&str; 10] = [
+    "heat",
+    "heat spike",
+    "heat spikes",
+    "warmth",
+    "overheating",
+    "temperature",
+    "temperature rise",
+    "warm bed",
+    "hot bed",
+    "warm bedding",
+];
+
+const HEAT_EFFECT_VERBS: [&str; 19] = [
+    "keeps you",
+    "wakes",
+    "woke",
+    "waking",
+    "causes",
+    "caused",
+    "causing",
+    "triggers",
+    "triggered",
+    "triggering",
+    "breaks",
+    "breaking",
+    "disrupts",
+    "disrupting",
+    "interrupts",
+    "ruins",
+    "forces",
+    "ends",
+    "cuts",
+];
+
+const HEAT_VERB_LINKS: [&str; 7] = ["is", "are", "that", "which", "often", "likely", "probably"];
+
+const CONDITION_CLAIMS: [&str; 51] = [
+    "signs of",
+    "sign of",
+    "symptoms of",
+    "symptom of",
+    "caused by",
+    "linked to",
     "you have",
     "you've got",
     "you have got",
@@ -930,6 +1010,9 @@ fn is_gap(c: char) -> bool {
 
 struct ClaimScreen {
     phrases: Vec<String>,
+    heat_subjects: Vec<String>,
+    heat_effect_verbs: Vec<String>,
+    heat_verb_links: Vec<String>,
     condition_claims: Vec<String>,
     conditions: Vec<String>,
     medication_directives: Vec<String>,
@@ -938,7 +1021,10 @@ struct ClaimScreen {
 }
 
 static CLAIM_SCREEN: LazyLock<ClaimScreen> = LazyLock::new(|| ClaimScreen {
-    phrases: compact_all(&FORBIDDEN_MEDICAL_PHRASES),
+    phrases: compact_all(&[&FORBIDDEN_MEDICAL_PHRASES[..], &FORBIDDEN_OVERCLAIMS[..]].concat()),
+    heat_subjects: compact_all(&HEAT_SUBJECTS),
+    heat_effect_verbs: compact_all(&HEAT_EFFECT_VERBS),
+    heat_verb_links: compact_all(&HEAT_VERB_LINKS),
     condition_claims: compact_all(&CONDITION_CLAIMS),
     conditions: compact_all(&CONDITIONS),
     medication_directives: compact_all(&MEDICATION_DIRECTIVES),
@@ -975,11 +1061,11 @@ fn qualified_target_follows(text: &str, targets: &[String], qualifiers: &[String
 
 fn contains_forbidden_claim(text: &str) -> bool {
     let screen = &*CLAIM_SCREEN;
-    let claim_follows = |text: &str, claims: &[String], targets: &[String]| {
+    let claim_follows = |text: &str, claims: &[String], targets: &[String], links: &[String]| {
         claims
             .iter()
             .filter_map(|c| strip_phrase(text, c))
-            .any(|rest| qualified_target_follows(rest, targets, &screen.qualifiers))
+            .any(|rest| qualified_target_follows(rest, targets, links))
     };
     let screened: String = screen_chars(text).collect();
     let mut rest = screened.trim_start_matches(is_gap);
@@ -991,14 +1077,74 @@ fn contains_forbidden_claim(text: &str) -> bool {
                 .phrases
                 .iter()
                 .any(|p| strip_phrase(rest, p).is_some())
-            || claim_follows(rest, &screen.condition_claims, &screen.conditions)
-            || claim_follows(rest, &screen.medication_directives, &screen.medications)
+            || claim_follows(
+                rest,
+                &screen.condition_claims,
+                &screen.conditions,
+                &screen.qualifiers,
+            )
+            || claim_follows(
+                rest,
+                &screen.medication_directives,
+                &screen.medications,
+                &screen.qualifiers,
+            )
+            || claim_follows(
+                rest,
+                &screen.heat_subjects,
+                &screen.heat_effect_verbs,
+                &screen.heat_verb_links,
+            )
         {
             return true;
         }
         rest = tail.trim_start_matches(is_gap);
     }
     false
+}
+
+/// True when `text` starts with a time of day: "3 AM", "3:14", "3 o'clock", "three in the morning".
+fn starts_with_clock_time(text: &str) -> bool {
+    const HOURS: [&str; 12] = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+        "twelve",
+    ];
+    let word = text.split(is_gap).next().unwrap_or_default();
+    if word == "midnight" || word == "noon" {
+        return true;
+    }
+    let digits = text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let tail = if (1..=2).contains(&digits) {
+        &text[digits..]
+    } else if HOURS.contains(&word) {
+        &text[word.len()..]
+    } else {
+        return false;
+    };
+    let minutes = tail
+        .strip_prefix(':')
+        .is_some_and(|m| m.len() - m.trim_start_matches(|c: char| c.is_ascii_digit()).len() == 2);
+    minutes
+        || ["am", "pm", "oclock", "inthemorning", "atnight"]
+            .iter()
+            .filter_map(|suffix| strip_phrase(tail, suffix))
+            .any(|rest| !rest.starts_with(char::is_alphanumeric))
+}
+
+/// The quiz never asks for a clock time, so no copy may tie the visitor's waking to one.
+fn pairs_waking_with_clock_time(text: &str) -> bool {
+    let screened: String = screen_chars(text).collect();
+    let mut rest = screened.trim_start_matches(is_gap);
+    let (mut waking, mut clock) = (false, false);
+    while !rest.is_empty() {
+        let (word, tail) = rest.split_at(rest.find(is_gap).unwrap_or(rest.len()));
+        waking |= ["wak", "woke", "awak", "awoke"]
+            .iter()
+            .any(|stem| word.starts_with(stem));
+        clock |= starts_with_clock_time(rest);
+        rest = tail.trim_start_matches(is_gap);
+    }
+    waking && clock
 }
 
 /// Runtime non-diagnostic & safety filter shared by deterministic and LLM Sleep Briefs.
@@ -1018,6 +1164,12 @@ pub fn is_safe_brief(brief: &SleepBrief) -> bool {
         return false;
     }
     if !is_valid_curve_profile(&brief.curve_profile) {
+        return false;
+    }
+    if required
+        .iter()
+        .any(|field| pairs_waking_with_clock_time(field))
+    {
         return false;
     }
     let combined = format!(
@@ -1055,11 +1207,7 @@ pub fn deterministic_sleep_brief(answers: &BTreeMap<usize, usize>) -> SleepBrief
         (_, 2) => "Changing the mattress or topper has not solved it.",
         _ => "You are starting fresh, with no fixes tried.",
     };
-    let patch_value = if q5 == 1 {
-        "Your tracker reads skin at the wrist or finger. Orient's $25 underarm patch tracks closer to core temperature, plus a 30-minute advisor call."
-    } else {
-        "One night with Orient's $25 underarm patch shows whether heat plays a part, plus a 30-minute advisor call."
-    };
+    let patch_value = "A one-night recording would show temperature patterns and where changes line up with wake-ups.";
 
     SleepBrief {
         headline: copy.headline.to_string(),
@@ -1185,7 +1333,10 @@ mod tests {
 
     #[test]
     fn is_safe_brief_ascii_case_folding_and_field_invariants() {
-        for phrase in FORBIDDEN_MEDICAL_PHRASES {
+        for phrase in FORBIDDEN_MEDICAL_PHRASES
+            .into_iter()
+            .chain(FORBIDDEN_OVERCLAIMS)
+        {
             assert!(
                 phrase.is_ascii(),
                 "forbidden phrase '{phrase}' must be ASCII"
@@ -1204,7 +1355,10 @@ mod tests {
         assert!(is_safe_brief(&base));
 
         // Every forbidden phrase is rejected in uppercase and mixed-case alongside Unicode text.
-        for phrase in FORBIDDEN_MEDICAL_PHRASES {
+        for phrase in FORBIDDEN_MEDICAL_PHRASES
+            .into_iter()
+            .chain(FORBIDDEN_OVERCLAIMS)
+        {
             let upper = phrase.to_ascii_uppercase();
             let mut mixed = String::with_capacity(phrase.len());
             let mut upper_next = true;
@@ -1278,7 +1432,10 @@ mod tests {
             "\u{2013}", "\u{2014}", "\u{2015}", "\u{202f}", "\u{2060}", "\u{2212}", "\u{3000}",
             "\u{feff}", "\u{fe63}", "\u{ff0d}", ", ", "... ", ": ", "/", "_", " **", "",
         ];
-        for phrase in FORBIDDEN_MEDICAL_PHRASES {
+        for phrase in FORBIDDEN_MEDICAL_PHRASES
+            .into_iter()
+            .chain(FORBIDDEN_OVERCLAIMS)
+        {
             let words: Vec<&str> = phrase.split([' ', '-']).collect();
             for sep in separators {
                 let joined = words.join(sep);
@@ -1348,6 +1505,30 @@ mod tests {
     }
 
     #[test]
+    fn is_safe_brief_rejects_heat_as_cause_and_promised_extras() {
+        for text in [
+            "Bed heat wakes you around 3 AM",
+            "Heat is the cause.",
+            "A heat spike wakes you.",
+            "Trapped mattress heat breaks deep sleep",
+            "Warmth is likely disrupting your sleep.",
+            "Slight bed warmth snaps you awake.",
+            "Your wake-ups are due to heat.",
+            "This pattern is driven by bed heat.",
+            "These are signs of sleep apnea.",
+            "Fatigue caused by insomnia.",
+            "Bring this to your 30-minute advisor call.",
+            "The underarm patch logs a minute-by-minute graph.",
+            "Orion will explain your night.",
+        ] {
+            assert!(
+                !is_safe_brief(&brief_with_insight(text)),
+                "must reject {text:?}"
+            );
+        }
+    }
+
+    #[test]
     fn is_safe_brief_accepts_honest_non_diagnostic_copy() {
         for text in [
             "This is not a medical diagnosis. Share your graph with a doctor if needed.",
@@ -1368,7 +1549,9 @@ mod tests {
             "You have restless nights when the bed runs warm.",
             "You have a warm bed and a racing mind.",
             "Your sleep onset slows when your hands and feet stay cold.",
-            "This suggests a sleep pattern driven by bed heat.",
+            "This suggests a sleep pattern with warm hours.",
+            "A recording would show where changes line up with wake-ups.",
+            "Heat and wake-ups can line up by chance.",
             "Try a lighter sheet and start your fan an hour before bed.",
             "Consider a cooler bedroom and reduce your bedding.",
             "Your core temperature dips \u{2248}1\u{b0}C: that drop starts sleep.",
@@ -1412,10 +1595,62 @@ mod tests {
         assert_eq!(checked, 4 * 4096);
     }
 
+    fn names_clock_time(text: &str) -> bool {
+        let screened: String = screen_chars(text).collect();
+        screened
+            .char_indices()
+            .filter(|&(i, _)| i == 0 || screened[..i].ends_with(is_gap))
+            .any(|(i, _)| starts_with_clock_time(&screened[i..]))
+    }
+
+    #[test]
+    fn is_safe_brief_rejects_waking_at_a_clock_time() {
+        for text in [
+            "You wake at 3 AM.",
+            "Your wake-ups cluster around 2–4 a.m.",
+            "Waking at 3:14 is common.",
+            "Awake by 3am most nights.",
+            "You woke at three o'clock.",
+            "You wake at four in the morning.",
+            "You keep waking at midnight.",
+        ] {
+            assert!(!is_safe_brief(&brief_with_insight(text)), "{text:?}");
+        }
+        for text in [
+            "Rate your energy at 2 PM tomorrow.",
+            "You wake up 2 or 3 times a night.",
+            "Note one a month when you wake.",
+            "Fold the duvet back 20 minutes before bed and note each time you wake.",
+        ] {
+            assert!(is_safe_brief(&brief_with_insight(text)), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn weekly_frequency_options_cover_zero_to_seven_nights() {
+        let question = question_for_step(3, None).unwrap();
+        assert_eq!(question.key, "q4_frequency");
+        let mut covered = Vec::new();
+        for (i, option) in question.options.iter().enumerate() {
+            assert_eq!(option.index, i);
+            let nights: Vec<usize> = option
+                .label
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            match nights[..] {
+                [most] if option.label.contains("or fewer") => covered.extend(0..=most),
+                [from, to] => covered.extend(from..=to),
+                _ => panic!("unreadable range {:?}", option.label),
+            }
+        }
+        assert_eq!(covered, (0..=7).collect::<Vec<_>>());
+    }
+
     /// Walks all 16,384 answer paths and holds every visitor-facing surface to one story.
     #[test]
     fn every_answer_path_tells_one_consistent_story() {
-        const HEAT_WORDS: [&str; 6] = ["heat", "hot", "warm", "cool", "temperature", "3 am"];
+        const WARM_WORDS: [&str; 6] = ["heat", "hot", "warm", "sweat", "cool", "temperature"];
         let schema = quiz_schema();
         let mut checked = 0_usize;
         for code in 0..16_384_usize {
@@ -1437,15 +1672,15 @@ mod tests {
             };
             assert_eq!((night.heat, night.match_label), expected, "{ctx} pct={pct}");
 
-            // The headline names heat only when heat is the likely cause.
+            // The headline names warmth only when the answers point to it.
             let headline = brief.headline.to_lowercase();
-            let names_heat = HEAT_WORDS.iter().any(|w| headline.contains(w));
+            let names_warmth = WARM_WORDS.iter().any(|w| headline.contains(w));
             assert_eq!(
-                names_heat,
-                night.heat == HeatRole::Likely,
+                names_warmth,
+                night.heat == HeatRole::Likely || (q1, q2) == (2, 1),
                 "{ctx} {headline}"
             );
-            let says_unlikely = brief.pattern_summary.contains("heat looks unlikely");
+            let says_unlikely = brief.pattern_summary.contains("Few clues point to warmth");
             assert_eq!(says_unlikely, night.heat == HeatRole::Unlikely, "{ctx}");
 
             // The window follows the timing the visitor gave.
@@ -1472,6 +1707,20 @@ mod tests {
 
             let brief_text = format!("{brief:?}");
             assert!(!brief_text.contains('\u{2014}'), "{ctx}");
+            // Nothing outside the map marked as an example night may state a time of day.
+            for text in [
+                brief.headline.as_str(),
+                brief.pattern_summary.as_str(),
+                brief.physiology_insight.as_str(),
+                brief.patch_value.as_str(),
+                brief.tonight_experiment.as_str(),
+                brief.advisor_question.as_str(),
+                night.window_label,
+                night.window_sub,
+                night.measure,
+            ] {
+                assert!(!names_clock_time(text), "{ctx}: {text}");
+            }
             assert!(
                 !brief_text.contains('\u{b0}'),
                 "{ctx}: invented degree figure"
@@ -1484,17 +1733,17 @@ mod tests {
 
     #[test]
     fn every_night_map_matches_its_own_window_and_cause() {
-        let labels: Vec<String> = all_night_profiles()
+        let labels: Vec<&str> = all_night_profiles()
             .iter()
             .flatten()
-            .map(|n| n.window_label.clone())
+            .map(|n| n.window_label)
             .collect();
-        assert_eq!(labels[0], "10:00 PM – 12:00 AM");
-        assert_eq!(labels[1], "1:00 – 3:00 AM");
-        assert_eq!(labels[2], "5:00 – 6:00 AM");
-        assert_eq!(labels[4], "2:30 – 4:00 AM");
+        assert_eq!(labels[0], "First 2 hours");
+        assert_eq!(labels[1], "Middle of the night");
+        assert_eq!(labels[2], "Last hour");
+        assert_eq!(labels[4], "Later in the night");
         assert_eq!(labels[5], "None");
-        assert_eq!(labels[8], "10:00 – 11:30 PM");
+        assert_eq!(labels[8], "Falling asleep");
 
         for (i, night) in all_night_profiles().iter().flatten().enumerate() {
             let ctx = format!("q1={} q2={}", i / 4, i % 4);

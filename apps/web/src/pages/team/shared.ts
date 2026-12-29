@@ -35,7 +35,6 @@ export const fmtUsd = (cents: number, signed = false) => {
   })}`;
 };
 export const fmtP = (p: number, label = 'p') => `${label}${p < 0.001 ? '<0.001' : '=' + p.toFixed(3)}`;
-export const collecting = (n: number) => `Collecting · n=${fmtInt(n)}`;
 
 export const liftReadable = ({ bandit_comparison: { bandit, random_holdout } }: TeamReport) =>
   hasSample(bandit.mature_offers, random_holdout.mature_offers);
@@ -52,6 +51,19 @@ export const adReadable = (_rep: TeamReport, ad: AdAttributionRow) => hasSample(
 
 export const displayTag = (value: string) => /@|%40/.test(value) ? 'redacted' : value;
 
+const CHANNEL_NAMES: Record<string, string> = {
+  tiktok: 'TikTok',
+  youtube: 'YouTube',
+  linkedin: 'LinkedIn',
+  x: 'X',
+};
+
+/** Channel name for the screen. Links and keys keep the raw tag. */
+export const channelName = (source: string) => {
+  const name = displayTag(source).trim().replace(/[_-]+/g, ' ') || 'direct';
+  return CHANNEL_NAMES[name.toLowerCase()] ?? name.charAt(0).toUpperCase() + name.slice(1);
+};
+
 export const adIsZeroCac = (a: AdAttributionRow): boolean => {
   if (typeof a.is_zero_cac === 'boolean') return a.is_zero_cac;
   const src = a.source.trim().toLowerCase();
@@ -67,8 +79,22 @@ export function adVerdict(rep: TeamReport, a: AdAttributionRow) {
 const topBy = <T>(rows: T[], value: (row: T) => number) =>
   rows.reduce<T | null>((best, row) => (!best || value(row) > value(best) ? row : best), null);
 
-const near = (a: number | undefined, b: number | undefined, tolerance = 1e-6) =>
-  Math.abs((a ?? 0) - (b ?? 0)) <= tolerance;
+/** The paid channel that can afford the most per visit. */
+export const topPaidAd = (rep: TeamReport) =>
+  topBy(
+    rep.ad_attribution.filter((a) => a.visits > 0 && a.max_cac_cents != null && !adIsZeroCac(a) && adReadable(rep, a)),
+    (a) => a.max_cac_cents ?? 0,
+  );
+
+/** Where the most people leave the quiz: the engine's `quiz_leak` finding. Every "biggest" drop on the dashboard is this one. */
+export function worstQuestion({ onboarding: { findings, question_value } }: TeamReport) {
+  const leak = findings.find((f) => f.kind === 'quiz_leak');
+  const row = leak?.detected && question_value.find((q) => q.question.question_key === leak.subject_key);
+  return row ? { ...row.question, dropped: row.left_here.count, reached: row.left_here.n, name: questionName(row.question) } : null;
+}
+
+const near = (a: number | undefined, b: number | undefined) =>
+  Math.abs((a ?? 0) - (b ?? 0)) <= 1e-6;
 
 /** Holdout offers behind a question's information gain. */
 export const stepHoldoutN = (rep: TeamReport, step: StepDropoffRow) =>
@@ -78,7 +104,6 @@ export const stepHoldoutN = (rep: TeamReport, step: StepDropoffRow) =>
 /** The onboarding findings that clear MIN_SAMPLE. The engine summary itself is not sample-gated. */
 export function onboardingFindings(rep: TeamReport) {
   const { stages, steps, onboarding_summary: ob } = rep.funnel_dropoff;
-  const drop = topBy(steps.filter(s => s.dropped > 0 && hasSample(s.answered + s.dropped)), s => s.dropoff_rate);
   const slow = topBy(steps.filter(s => s.median_latency_ms > 0 && hasSample(s.answered)), s => s.median_latency_ms);
   const signals = steps.filter(s => hasSample(stepHoldoutN(rep, s)));
   const high = topBy(signals.filter(s => (s.info_gain_bits ?? 0) > 0), s => s.info_gain_bits ?? 0);
@@ -94,21 +119,13 @@ export function onboardingFindings(rep: TeamReport) {
     if (same && engineName) return engineName;
     return step.step_index === 1 ? `Q2 (${BRANCH_LABELS[step.branch_key] ?? step.branch_key})` : `Q${step.step_index + 1}`;
   };
-  const sameDrop = near(ob?.biggest_drop_rate, drop?.dropoff_rate);
-  const sameSlow = near(ob?.slowest_step_seconds, (slow?.median_latency_ms ?? 0) / 1000, 0.051);
   const sameHigh = near(ob?.highest_signal_bits, high?.info_gain_bits);
-  const sameLeak = near(ob?.biggest_macro_leak_drop_pct, leak?.dropPct, 0.01);
   return {
-    drop,
     slow,
     high,
     leak,
-    dropName: name(drop, ob?.biggest_drop_step, sameDrop),
-    slowName: name(slow, ob?.slowest_step, sameSlow),
     highName: name(high, ob?.highest_signal_question, sameHigh),
     lowName: name(low, ob?.lowest_signal_question, near(ob?.lowest_signal_bits, low?.info_gain_bits)),
-    // The engine sentence quotes its own picks, so show it only when each one is a readable finding.
-    headline: sameDrop && sameSlow && sameHigh && sameLeak ? ob?.plain_english_headline || null : null,
   };
 }
 
@@ -157,6 +174,9 @@ const STEP_LABELS = ['Sleep Pattern', '', 'Partner Bed', 'Frequency', 'Prior Sol
 /** Short question name shown next to its Q tag; the full wording goes in a title attribute. */
 export const stepLabel = (stepIndex: number, branchKey: string | null) =>
   (stepIndex === 1 ? BRANCH_LABELS[branchKey ?? ''] ?? branchKey : STEP_LABELS[stepIndex]) || '';
+
+export const questionName = (step: { step_index: number; branch_key: string; title: string }) =>
+  `Q${step.step_index + 1} · ${stepLabel(step.step_index, step.branch_key) || step.title}`;
 
 /* ── Plain wording, shared by every tab. Exact statistics live in each card's Details. ── */
 

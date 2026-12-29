@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { session } from '../api/session';
 import { trackOnboardingEvent } from '../api/track';
 import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
@@ -19,10 +20,11 @@ interface StoredReceipt {
 interface StripeStatusResponse {
   ok?: boolean;
   status?: 'paid' | 'unpaid' | 'processing';
+  session_status?: 'open' | 'complete' | 'expired' | null;
   receipt?: StoredReceipt | null;
 }
 
-type Problem = 'invalid' | 'missing' | 'unpaid' | 'processing' | 'unreachable';
+type Problem = 'invalid' | 'missing' | 'unpaid' | 'expired' | 'processing' | 'unreachable';
 
 type StripeFetchState =
   | { kind: 'idle' }
@@ -34,11 +36,11 @@ const MAX_STRIPE_POLL_ATTEMPTS = 5;
 const STRIPE_POLL_DELAY_MS = 1200;
 const STRIPE_TIMEOUT_MS = 15000;
 
-// Stripe reports an expired or abandoned session as unpaid, so both share that message.
 const PROBLEMS: Record<Problem, { title: string; text: string; canRetry: boolean }> = {
   invalid: { title: 'This receipt link isn’t valid.', text: 'It may have been cut short.', canRetry: false },
   missing: { title: 'We can’t find this order.', text: 'Your checkout may not have finished.', canRetry: false },
   unpaid: { title: 'Not paid yet.', text: 'Just paid? Check again. If not, return to checkout.', canRetry: true },
+  expired: { title: 'This checkout expired.', text: 'No charge was made. Return to checkout.', canRetry: false },
   processing: { title: 'Still confirming.', text: 'This is taking longer than usual.', canRetry: true },
   unreachable: { title: 'We couldn’t check your order.', text: 'Try again in a moment.', canRetry: true },
 };
@@ -67,22 +69,6 @@ function formatDollars(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
 }
 
-function safeSetSessionItem(key: string, value: string): void {
-  try {
-    sessionStorage.setItem(key, value);
-  } catch {
-    // ignore storage errors
-  }
-}
-
-function safeRemoveSessionItem(key: string): void {
-  try {
-    sessionStorage.removeItem(key);
-  } catch {
-    // ignore storage errors
-  }
-}
-
 function isReceipt(receipt: StoredReceipt | null | undefined): receipt is StoredReceipt {
   return Boolean(
     receipt &&
@@ -102,20 +88,20 @@ function initialReceiptState(sessionId: string): StripeFetchState {
     return { kind: 'error', problem: 'invalid' };
   }
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.receipt);
+    const raw = session.getItem(STORAGE_KEYS.receipt);
     const receipt = raw ? JSON.parse(raw) : null;
     if (isReceipt(receipt) && (!sessionId || receipt.payment_ref === sessionId)) {
       return { kind: 'resolved', receipt };
     }
   } catch {
-    safeRemoveSessionItem(STORAGE_KEYS.receipt);
+    session.removeItem(STORAGE_KEYS.receipt);
   }
   return sessionId ? { kind: 'loading', attempt: 1 } : { kind: 'idle' };
 }
 
 function markStoredOfferRedeemed(redeemedCode: string): void {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.offer);
+    const raw = session.getItem(STORAGE_KEYS.offer);
     if (!raw) return;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
@@ -126,7 +112,7 @@ function markStoredOfferRedeemed(redeemedCode: string): void {
         : '';
     const targetCode = redeemedCode.trim().toUpperCase();
     if (storedCode && storedCode === targetCode) {
-      sessionStorage.setItem(
+      session.setItem(
         STORAGE_KEYS.offer,
         JSON.stringify({ ...record, redeemed: true })
       );
@@ -178,6 +164,10 @@ function Receipt({ sessionId }: { sessionId: string }) {
         if (signal.aborted) return;
 
         if (res.status === 202 && (data?.status === 'unpaid' || data?.status === 'processing')) {
+          if (data.session_status === 'expired') {
+            setStripeState({ kind: 'error', problem: 'expired' });
+            return;
+          }
           if (attempt < MAX_STRIPE_POLL_ATTEMPTS) {
             nextCheck = window.setTimeout(() => {
               setStripeState({ kind: 'loading', attempt: attempt + 1 });
@@ -197,8 +187,8 @@ function Receipt({ sessionId }: { sessionId: string }) {
           isReceipt(receipt) &&
           receipt.payment_ref === sessionId
         ) {
-          safeSetSessionItem(STORAGE_KEYS.receipt, JSON.stringify(receipt));
-          if (receipt.email) safeSetSessionItem(STORAGE_KEYS.email, receipt.email);
+          session.setItem(STORAGE_KEYS.receipt, JSON.stringify(receipt));
+          if (receipt.email) session.setItem(STORAGE_KEYS.email, receipt.email);
           markStoredOfferRedeemed(receipt.code);
           setStripeState({ kind: 'resolved', receipt });
           return;
@@ -223,14 +213,10 @@ function Receipt({ sessionId }: { sessionId: string }) {
 
   function handleStartNewVisit() {
     for (const key of SESSION_KEYS) {
-      safeRemoveSessionItem(key);
+      session.removeItem(key);
     }
     navigate('/');
   }
-
-  const teamHref = activeReceipt?.email
-    ? `/team?email=${encodeURIComponent(activeReceipt.email)}`
-    : '/team';
 
   const [shareStatus, setShareStatus] = useState<'idle' | 'copied' | 'shared' | 'failed'>('idle');
   const shareTimerRef = useRef<number | null>(null);
@@ -275,7 +261,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
       try {
         await navigator.share({
           title: 'Orient 45-Second Sleep Check',
-          text: 'Check if overnight bed heat is behind your wake-ups (45s quiz).',
+          text: 'A 45-second quiz about warmth and sleep.',
           url: shareUrl,
         });
         markShared('shared');
@@ -338,7 +324,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
             <span className="os-brand-sep"> · </span>
             <span className="os-brand-sub">Receipt</span>
           </Link>
-          <Link to={teamHref} className="os-team-link" style={{ minHeight: 44, display: 'inline-flex', alignItems: 'center' }}>
+          <Link to="/team" state={{ email: activeReceipt?.email }} className="os-team-link" style={{ minHeight: 44, display: 'inline-flex', alignItems: 'center' }}>
             Team Insights →
           </Link>
         </div>
@@ -479,5 +465,3 @@ function EmailText({ email }: { email: string }) {
   const at = email.lastIndexOf('@');
   return at < 0 ? <>{email}</> : <>{email.slice(0, at)}<wbr />{email.slice(at)}</>;
 }
-
-export default ReceiptPage;

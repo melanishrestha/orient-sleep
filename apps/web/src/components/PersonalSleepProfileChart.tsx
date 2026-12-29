@@ -130,7 +130,7 @@ export function PartnerShareBar({ profileKey }: PartnerShareBarProps) {
       try {
         await navigator.share({
           title: 'Orient 45-Second Sleep Check',
-          text: 'Check if overnight bed heat is behind your wake-ups (45s quiz).',
+          text: 'A 45-second quiz about warmth and sleep.',
           url: shareUrl,
         });
         showShareStatus('shared');
@@ -316,11 +316,11 @@ export function PersonalSleepProfileChart({ night, answers }: PersonalSleepProfi
   }
 
   return (
-    <section className="rp-viz" aria-label="Personalized overnight sleep heat risk profile">
+    <section className="rp-viz" aria-label="Estimated overnight warmth, from your quiz answers">
       {/* Band 1: 3-Column Personalized Signal KPIs */}
       <div className="rp-signals">
         <div className="rp-sig">
-          <span className="rp-sig-label">Thermal Match</span>
+          <span className="rp-sig-label">Warmth Score</span>
           <div className="rp-sig-val">
             <span>{matchPct}%</span>
             <span className={`rp-sig-pill ${TIER_CLASS[night.heat]}`}>{night.match_label}</span>
@@ -329,23 +329,23 @@ export function PersonalSleepProfileChart({ night, answers }: PersonalSleepProfi
         </div>
 
         <div className="rp-sig">
-          <span className="rp-sig-label">Heat Window</span>
+          <span className="rp-sig-label">Warm Window</span>
           <div className="rp-sig-val">{night.window_label}</div>
           <span className="rp-sig-sub">{night.window_sub}</span>
         </div>
 
         <div className="rp-sig">
-          <span className="rp-sig-label">What to Measure</span>
+          <span className="rp-sig-label">What to Record</span>
           <div className="rp-sig-val">{night.measure}</div>
-          <span className="rp-sig-sub">Underarm patch, 1 night</span>
+          <span className="rp-sig-sub">One-night recording</span>
         </div>
       </div>
 
-      {/* Band 2: Interactive 16-Slot 10 PM -> 6 AM Sleep-Stage x Bed-Heat Matrix */}
+      {/* Band 2: Interactive 16-Slot 10 PM -> 6 AM map of one example night */}
       <div className="rp-heatmap-card">
         <div className="rp-heatmap-head">
           <h2 className="rp-heatmap-title">Example Night, From Your Answers</h2>
-          <div className="rp-heatmap-legend" role="img" aria-label="Heat risk scale, from low to peak">
+          <div className="rp-heatmap-legend" role="img" aria-label="Estimated warmth scale, from low to peak">
             Low
             <span className="rp-heat-ramp">
               {HEAT_LEVELS.map((level) => (
@@ -370,7 +370,7 @@ export function PersonalSleepProfileChart({ night, answers }: PersonalSleepProfi
 
         <div className="rp-timeline" ref={timelineRef}>
           <span className="rp-track-label">STAGE</span>
-          <div className="rp-stage-grid" aria-label="Sleep stages from 10 PM to 6 AM">
+          <div className="rp-stage-grid" aria-label="Typical sleep stages, example night from 10 PM to 6 AM">
             {night.stages.map((seg) => {
               const containsActive =
                 activeSlotIdx >= seg.start && activeSlotIdx < seg.start + seg.span;
@@ -392,12 +392,12 @@ export function PersonalSleepProfileChart({ night, answers }: PersonalSleepProfi
             })}
           </div>
 
-          <span className="rp-track-label">HEAT RISK</span>
+          <span className="rp-track-label">WARMTH</span>
           <div
             ref={heatGridRef}
             className="rp-heat-grid"
             role="group"
-            aria-label="Half-hour overnight heat risk slots"
+            aria-label="Half-hour estimated warmth slots, example night"
             onPointerDown={handleHeatGridPointerDown}
             onPointerMove={handleHeatGridPointerMove}
             onPointerUp={handleHeatGridPointerEnd}
@@ -458,8 +458,8 @@ export function PersonalSleepProfileChart({ night, answers }: PersonalSleepProfi
         </div>
       </div>
 
-      {/* Band 3: which kind of heat, on the same scale as the map */}
-      <div className="rp-drivers" aria-label="Where heat may come in">
+      {/* Band 3: where warmth may come in, on the same scale as the map */}
+      <div className="rp-drivers" aria-label="Where warmth may come in">
         {night.drivers.map((driver) => (
           <div key={driver.label} className="rp-driver">
             <div className="rp-driver-head">
@@ -483,5 +483,3 @@ export function PersonalSleepProfileChart({ night, answers }: PersonalSleepProfi
     </section>
   );
 }
-
-export default PersonalSleepProfileChart;
