@@ -122,12 +122,16 @@ def main():
         assert st == 200 and warm_ms < 250, f"Expected cached synthetic report <250ms, got {warm_ms:.1f}ms"
         st, csv_out = req("GET", "/api/team/export?scope=synthetic&dataset=intent&format=csv", headers=hdr)
         assert st == 200 and "deconfounded_rate" in str(csv_out)
+        t_vis = time.monotonic()
         st, sv = req("GET", "/api/team/visitors?scope=synthetic&q=", headers=hdr)
-        assert st == 200 and sv["total"] >= 1000 and len(sv["matches"]) >= 10
+        vis_ms = (time.monotonic() - t_vis) * 1000
+        assert st == 200 and sv["total"] >= 1000 and len(sv["matches"]) >= 10 and vis_ms < 80, f"Expected cached visitors <80ms, got {vis_ms:.1f}ms"
         lead_email = syn1["hot_leads"][0]["email"]
+        t_xr = time.monotonic()
         st, sx = req("GET", f"/api/team/visitor/{urllib.parse.quote(lead_email, safe='')}?scope=synthetic", headers=hdr)
-        assert st == 200 and sx["email"] == lead_email and len(sx["exposures"]) >= 7 and sx["ai_result"]["headline"]
-        print(f"[PASS 3/10] TEAM_KEY enforced (401/200), synthetic cache {cold_ms:.0f}ms -> {warm_ms:.1f}ms, X-Ray & CSV export OK")
+        xr_ms = (time.monotonic() - t_xr) * 1000
+        assert st == 200 and sx["email"] == lead_email and len(sx["exposures"]) >= 7 and sx["ai_result"]["headline"] and xr_ms < 80, f"Expected cached xray <80ms, got {xr_ms:.1f}ms"
+        print(f"[PASS 3/10] TEAM_KEY enforced (401/200), synthetic cache {cold_ms:.0f}ms -> {warm_ms:.1f}ms, visitors {vis_ms:.1f}ms, X-Ray {xr_ms:.1f}ms, CSV OK")
 
         # 4. Zero-answer lockout & Q1 branch-switch regression
         st, v = req("POST", "/api/visit/start", {"attribution": {"utm_source": "google", "utm_campaign": "sleep-test", "ad_id": "ad-1"}})

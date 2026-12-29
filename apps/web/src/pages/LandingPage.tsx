@@ -207,28 +207,31 @@ export function LandingPage() {
   }
 
   return (
-    <div className="os-page">
-      <header className="os-microbar os-store-header">
-        <div className="os-microbar-inner os-store-header-inner">
-          <Link to="/" className="os-brand-mark os-store-brand">
-            <span className="os-brand-dot" aria-hidden="true" />
-            <span className="os-store-wordmark">Orient</span>
-            <span className="os-brand-sub-desktop">
-              <span className="os-brand-sep"> · </span>
-              <span className="os-brand-sub">Sleep</span>
-            </span>
+    <div className="cos-page">
+      <header className="cos-header">
+        <div className="cos-header-inner">
+          <Link to="/" className="cos-brand" aria-label="Orient Sleep home">
+            <svg width="20" height="14" viewBox="0 0 22 15" fill="none" aria-hidden="true">
+              <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="#0a0a0a" strokeWidth="2.2" />
+              <circle cx="11" cy="7.5" r="2" fill="#0a0a0a" />
+            </svg>
+            <span className="cos-wordmark">orient</span>
           </Link>
 
-          <nav className="os-store-nav" aria-label="Primary navigation">
+          <nav className="cos-nav" aria-label="Primary navigation">
             <a href="#how-it-works">How It Works</a>
             <a href="#compare">vs. Wearables</a>
             <a href="#faq">FAQ</a>
+            <Link to="/team">Insights</Link>
           </nav>
 
-          <div className="os-store-header-actions">
+          <div className="cos-header-actions">
+            <Link to="/team" className="cos-btn-silver">
+              Team Studio
+            </Link>
             <button
               type="button"
-              className="os-header-audit-btn"
+              className="cos-btn-ink-nav"
               onClick={handleStartAudit}
               disabled={starting}
             >
@@ -238,228 +241,252 @@ export function LandingPage() {
         </div>
       </header>
 
-      <main>
-        {/* Minimal Luxury Hero — 100% focused on the $25 At-Home Sleep Test */}
-        <section className="os-hero-dark">
-          <div className="os-container">
-            <div className="os-hero-grid" style={{ alignItems: 'start' }}>
-              <div className="os-hero-copy">
-                <p className="os-eyebrow os-eyebrow-dark">
-                  AT-HOME OVERNIGHT SLEEP TEST · $25
-                </p>
-                <h1 className="os-serif-xl" style={{ marginTop: 0 }}>
-                  Find out if heat is waking you at 3 AM.
-                </h1>
-                <p className="os-hero-sub">
-                  A wire-free one-night underarm temperature patch and a
-                  30-minute Sleep Advisor call. Take our 45-second quiz to
-                  unlock a personal credit toward your $25 kit.
-                </p>
+      <main className="cos-main">
+        {/* Exact cosene.ai White Architectural Hero */}
+        <section className="cos-hero">
+          <h1 className="cos-hero-h1">
+            Orient is the one-night
+            <br />
+            at-home thermal sleep test
+            <br />
+            for 3 AM wake-ups.
+          </h1>
+          <p className="cos-hero-sub">
+            Wear one wire-free underarm patch tonight, inspect your minute-by-minute
+            temperature curve tomorrow morning, and review it 1:1 with a Sleep Advisor.
+          </p>
 
-                <div className="os-hero-actions">
-                  <button
-                    type="button"
-                    className="os-btn-primary os-btn-primary-on-dark"
-                    onClick={handleStartAudit}
-                    disabled={starting}
-                  >
-                    {starting
-                      ? 'Starting Quiz…'
-                      : 'Take the 45-Second Quiz & Unlock Credit →'}
-                  </button>
-                  <a href="#how-it-works" className="os-btn-ghost-dark">
-                    See what’s inside ($25)
-                  </a>
+          <div className="cos-hero-actions">
+            <button
+              type="button"
+              className="cos-btn-dark"
+              onClick={handleStartAudit}
+              disabled={starting}
+            >
+              <svg width="14" height="10" viewBox="0 0 22 15" fill="none" aria-hidden="true">
+                <ellipse cx="11" cy="7.5" rx="8.5" ry="5.5" stroke="currentColor" strokeWidth="2.3" />
+                <circle cx="11" cy="7.5" r="2" fill="currentColor" />
+              </svg>
+              <span>{starting ? 'Starting Quiz…' : 'Take the 45-Second Quiz'}</span>
+            </button>
+            <a href="#how-it-works" className="cos-btn-silver-lg">
+              What’s Inside ($25)
+            </a>
+            <a href="#compare" className="cos-action-link">
+              <span>Compare vs. Wearables</span>
+              <span aria-hidden="true">→</span>
+            </a>
+          </div>
+
+          {error && (
+            <p role="alert" className="cos-error-note">
+              {error}
+            </p>
+          )}
+        </section>
+
+        {/* Exact cosene.ai Metallic Gradient Stage + Floating Studio Showcase Window */}
+        <section className="cos-stage-section" aria-label="Sample overnight thermal trace">
+          <div className="cos-stage-backdrop">
+            <div className="cos-stage-window">
+              <div className="cos-stage-chrome">
+                <div className="cos-chrome-left">
+                  <span className="cos-win-dots" aria-hidden="true">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                  <span className="cos-chrome-title mono">
+                    ORIENT OVERNIGHT TRACE · $25 ONE-NIGHT PATCH
+                  </span>
                 </div>
 
-                {error && (
-                  <p
-                    role="alert"
-                    style={{
-                      margin: '12px 0 0',
-                      color: '#fca5a5',
-                      fontSize: 13.5,
-                    }}
-                  >
-                    {error}
-                  </p>
-                )}
-
                 <div
-                  className="os-hero-trust-row"
-                  style={{ marginTop: 22 }}
+                  className="cos-trace-tabs"
+                  role="tablist"
+                  aria-label="Sample overnight patterns"
                 >
-                  <span>1-night wire-free patch</span>
-                  <span>Minute-by-minute curve</span>
-                  <span>30-min Sleep Advisor call</span>
-                  <span>No subscription</span>
+                  {TRACE_TABS.map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={heroProfile === tab.id}
+                      className={`cos-trace-tab ${heroProfile === tab.id ? 'is-active' : ''}`}
+                      onClick={() => setHeroProfile(tab.id)}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
                 </div>
               </div>
 
-              <div className="os-hero-visual">
-                <div className="os-curve-card">
-                  <div className="os-curve-card-header">
-                    <span className="os-eyebrow os-eyebrow-dark">
-                      SAMPLE OVERNIGHT TRACE
-                    </span>
-                    <span className="os-badge-mono">1-NIGHT PATCH</span>
-                  </div>
+              <div className="cos-stage-canvas">
+                <ThermalCurveSvg profile={heroProfile} theme="dark" animated />
+              </div>
 
-                  <ThermalCurveSvg
-                    profile={heroProfile}
-                    theme="dark"
-                    animated
-                  />
-
-                  <div
-                    className="os-trace-pills"
-                    role="tablist"
-                    aria-label="Sample overnight patterns"
-                  >
-                    {TRACE_TABS.map((tab) => (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={heroProfile === tab.id}
-                        className={`os-trace-pill ${
-                          heroProfile === tab.id ? 'is-active' : ''
-                        }`}
-                        onClick={() => setHeroProfile(tab.id)}
-                      >
-                        {tab.label}
-                      </button>
-                    ))}
-                  </div>
+              <div className="cos-stage-specs mono">
+                <div>
+                  <span>SENSOR</span>
+                  <strong>1-night wire-free underarm patch</strong>
+                </div>
+                <div>
+                  <span>OUTPUT</span>
+                  <strong>Minute-by-minute overnight curve</strong>
+                </div>
+                <div>
+                  <span>REVIEW</span>
+                  <strong>30-min 1:1 Sleep Advisor call</strong>
+                </div>
+                <div>
+                  <span>PRICE</span>
+                  <strong>$25 once (before quiz credit)</strong>
                 </div>
               </div>
             </div>
           </div>
         </section>
 
-        {/* What's Inside the $25 Kit */}
-        <section id="how-it-works" className="os-section">
-          <div className="os-container">
-            <div className="os-section-head">
-              <p className="os-eyebrow">THE $25 AT-HOME KIT</p>
-              <h2 className="os-serif-lg">One night. Clear answers.</h2>
+        {/* Exact cosene.ai Two-Tone Statement Band */}
+        <section className="cos-section cos-statement-wrap">
+          <h2 className="cos-statement">
+            <span className="cos-ink-lead">A clearer answer than a ring or watch.</span>{' '}
+            <span className="cos-ink-dim">
+              Built around an adhesive underarm sensor anchored inside your bed
+              microclimate, Orient captures continuous overnight thermal drift and pairs
+              your graph with a Sleep Advisor—without subscriptions or return shipping.
+            </span>
+          </h2>
+        </section>
+
+        {/* Exact cosene.ai Asymmetric 2-Column Numbered Workflow (01 / 02 / 03) */}
+        <section id="how-it-works" className="cos-section cos-workflow-section">
+          <div className="cos-workflow-grid">
+            <div className="cos-workflow-left">
+              <p className="cos-eyebrow">
+                <span className="cos-eyebrow-sq" aria-hidden="true" />
+                How Orient Works
+              </p>
+              <h2 className="cos-heading-grad">
+                Everything you need to test overnight heat, in one $25 kit.
+              </h2>
+              <p className="cos-lead">
+                Take the 45-second quiz to unlock a personal credit toward your kit, wear
+                the patch for one night, and get a straight answer the next morning.
+              </p>
             </div>
 
-            <div className="os-steps-grid">
+            <div className="cos-step-list">
               {KIT_STEPS.map((step) => (
-                <article key={step.num} className="os-step-card">
-                  <span className="os-step-num mono">{step.num}</span>
-                  <h3>{step.title}</h3>
-                  <p>{step.description}</p>
+                <article key={step.num} className="cos-step-row">
+                  <span className="cos-step-idx mono">{step.num}</span>
+                  <div className="cos-step-body">
+                    <h3>{step.title}</h3>
+                    <p>{step.description}</p>
+                  </div>
                 </article>
               ))}
             </div>
           </div>
         </section>
 
-        {/* Compact Comparison vs. Finger / Wrist Wearables */}
-        <section id="compare" className="os-section os-section-tinted">
-          <div className="os-container">
-            <div className="os-section-head">
-              <p className="os-eyebrow">WHY AN UNDERARM PATCH</p>
-              <h2 className="os-serif-lg">
-                Why wrist and ring trackers miss 3 AM heat spikes.
-              </h2>
-            </div>
+        {/* Exact cosene.ai Minimal Hairline Spec Matrix */}
+        <section id="compare" className="cos-section">
+          <p className="cos-eyebrow">
+            <span className="cos-eyebrow-sq" aria-hidden="true" />
+            Why an Underarm Patch
+          </p>
+          <h2 className="cos-heading-grad" style={{ maxWidth: 680 }}>
+            Why wrist and ring trackers miss 3 AM heat spikes.
+          </h2>
 
-            <div className="os-compare-wrap">
-              <table className="os-compare-table">
-                <thead>
-                  <tr>
-                    <th>Measure</th>
-                    <th>Orient $25 Patch Test</th>
-                    <th>Oura / Whoop / Apple Watch</th>
+          <div className="cos-table-wrap">
+            <table className="cos-table">
+              <thead>
+                <tr>
+                  <th>Measure</th>
+                  <th>Orient $25 Patch Test</th>
+                  <th>Oura / Whoop / Apple Watch</th>
+                </tr>
+              </thead>
+              <tbody>
+                {PATCH_VS_WEARABLES.map((row) => (
+                  <tr key={row.metric}>
+                    <td className="cos-td-metric">{row.metric}</td>
+                    <td className="cos-td-orient">{row.orient}</td>
+                    <td className="cos-td-other">{row.wearable}</td>
                   </tr>
-                </thead>
-                <tbody>
-                  {PATCH_VS_WEARABLES.map((row) => (
-                    <tr key={row.metric}>
-                      <td className="os-compare-metric">{row.metric}</td>
-                      <td className="os-compare-orient">{row.orient}</td>
-                      <td className="os-compare-other">{row.wearable}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </section>
-
-        {/* Short 4-Item FAQ */}
-        <section id="faq" className="os-section">
-          <div className="os-container">
-            <div className="os-faq-layout">
-              <div className="os-faq-intro">
-                <p className="os-eyebrow">FAQ</p>
-                <h2 className="os-serif-lg">Common questions.</h2>
-              </div>
-
-              <div className="os-faq-list">
-                {FAQS.map((item, idx) => (
-                  <details
-                    key={item.q}
-                    className="os-faq-item"
-                    open={idx === 0}
-                  >
-                    <summary className="os-faq-summary">
-                      <span>{item.q}</span>
-                      <span className="os-faq-plus" aria-hidden="true" />
-                    </summary>
-                    <p className="os-faq-answer">{item.a}</p>
-                  </details>
                 ))}
-              </div>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* Exact cosene.ai 2-Column Hairline FAQ */}
+        <section id="faq" className="cos-section">
+          <div className="cos-workflow-grid">
+            <div className="cos-workflow-left">
+              <p className="cos-eyebrow">
+                <span className="cos-eyebrow-sq" aria-hidden="true" />
+                Common Questions
+              </p>
+              <h2 className="cos-heading-grad">Straight answers before you test.</h2>
+            </div>
+
+            <div className="cos-faq-list">
+              {FAQS.map((item, idx) => (
+                <details key={item.q} className="cos-faq-item" open={idx === 0}>
+                  <summary className="cos-faq-summary">
+                    <span>{item.q}</span>
+                    <span className="cos-faq-plus" aria-hidden="true" />
+                  </summary>
+                  <p className="cos-faq-answer">{item.a}</p>
+                </details>
+              ))}
             </div>
           </div>
         </section>
 
-        {/* Clean Final CTA Band */}
-        <section className="os-section">
-          <div className="os-container">
-            <div className="os-cta-band">
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <p className="os-eyebrow os-eyebrow-dark">
-                  45-SECOND SLEEP QUIZ
-                </p>
-                <h2
-                  className="os-serif-lg"
-                  style={{ color: 'var(--ink-on-dark)' }}
-                >
-                  Unlock your personal credit toward the $25 test.
-                </h2>
-                <p>
-                  Seven quick taps tailored to your sleep pattern. Get your
-                  instant Sleep Brief and single-use code.
-                </p>
-              </div>
-              <button
-                type="button"
-                className="os-btn-primary os-btn-primary-on-dark"
-                onClick={handleStartAudit}
-                disabled={starting}
-              >
-                {starting
-                  ? 'Starting Quiz…'
-                  : 'Start the 45-Second Quiz →'}
-              </button>
-            </div>
+        {/* Exact cosene.ai Closing Editorial CTA Band */}
+        <section className="cos-closing">
+          <p className="cos-eyebrow">
+            <span className="cos-eyebrow-sq" aria-hidden="true" />
+            45-Second Sleep Quiz
+          </p>
+          <h2 className="cos-heading-grad">
+            Unlock your personal credit toward the $25 test.
+          </h2>
+          <p className="cos-hero-sub" style={{ marginTop: 10 }}>
+            Seven quick taps tailored to your sleep pattern. Get an instant Sleep Brief
+            and your single-use code by email.
+          </p>
+          <div className="cos-hero-actions" style={{ marginTop: 22 }}>
+            <button
+              type="button"
+              className="cos-btn-dark"
+              onClick={handleStartAudit}
+              disabled={starting}
+            >
+              <span>{starting ? 'Starting Quiz…' : 'Start the 45-Second Quiz'}</span>
+            </button>
+            <Link to="/team" className="cos-btn-silver-lg">
+              Open Team Insights Studio
+            </Link>
           </div>
         </section>
       </main>
 
-      <footer className="os-footer">
-        <div className="os-container">
-          <div className="os-footer-inner os-footer-bottom">
-            <span>© 2026 Orient Sleep · At-Home Overnight Sleep Test</span>
-            <div style={{ display: 'flex', gap: 18, alignItems: 'center' }}>
-              <span>Wellness insight · Non-diagnostic</span>
-              <Link to="/team">Team Insights →</Link>
-            </div>
+      <footer className="cos-footer">
+        <div className="cos-footer-inner">
+          <div className="cos-footer-brand">
+            <span className="cos-wordmark" style={{ fontSize: 17 }}>orient</span>
+            <span className="cos-footer-copy">© 2026 Orient Sleep · Non-diagnostic wellness insight</span>
+          </div>
+          <div className="cos-footer-links">
+            <a href="#how-it-works">How It Works</a>
+            <a href="#compare">vs. Wearables</a>
+            <a href="#faq">FAQ</a>
+            <Link to="/team">Team Studio →</Link>
           </div>
         </div>
       </footer>

@@ -19,23 +19,38 @@ export class WasmDispatchError extends Error {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+let cachedExports: WasmExports | null = null;
+
+function getWasmExports(): WasmExports {
+  if (!cachedExports) {
+    const instance = new WebAssembly.Instance(wasmModule, {});
+    cachedExports = instance.exports as unknown as WasmExports;
+  }
+  return cachedExports;
+}
+
 /**
- * Instantiates the stateless compiled Rust WASM module per call so isolates
- * never retain mutable cross-request state in WASM linear memory.
+ * Dispatches synchronously into a single isolate-local Rust WASM instance.
+ * Only deterministic, zero-PII synthetic datasets are cached in WASM memory;
+ * all live visitor/order operations remain stateless, and any trap resets the instance.
  */
 export function callWasm<T>(op: string, payload: unknown = null): T {
-  const instance = new WebAssembly.Instance(wasmModule, {});
-  const exports = instance.exports as unknown as WasmExports;
+  const exports = getWasmExports();
 
   const reqBytes = encoder.encode(JSON.stringify({ op, payload }));
-  const reqPtr = exports.wasm_alloc(reqBytes.length);
-  new Uint8Array(exports.memory.buffer, reqPtr, reqBytes.length).set(reqBytes);
-
+  let reqPtr = 0;
   let packed: bigint;
   try {
-    packed = exports.wasm_dispatch(reqPtr, reqBytes.length);
-  } finally {
-    exports.wasm_dealloc(reqPtr, reqBytes.length);
+    reqPtr = exports.wasm_alloc(reqBytes.length);
+    new Uint8Array(exports.memory.buffer, reqPtr, reqBytes.length).set(reqBytes);
+    try {
+      packed = exports.wasm_dispatch(reqPtr, reqBytes.length);
+    } finally {
+      exports.wasm_dealloc(reqPtr, reqBytes.length);
+    }
+  } catch (err) {
+    cachedExports = null;
+    throw err;
   }
 
   const resPtr = Number((packed >> 32n) & 0xffffffffn);
@@ -44,8 +59,13 @@ export function callWasm<T>(op: string, payload: unknown = null): T {
   try {
     const view = new Uint8Array(exports.memory.buffer, resPtr, resLen);
     resJson = decoder.decode(view);
+  } catch (err) {
+    cachedExports = null;
+    throw err;
   } finally {
-    exports.wasm_dealloc(resPtr, resLen);
+    if (cachedExports) {
+      exports.wasm_dealloc(resPtr, resLen);
+    }
   }
 
   const parsed = JSON.parse(resJson) as

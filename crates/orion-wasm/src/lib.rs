@@ -15,6 +15,7 @@ use orion_stats::{
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
 const SYNTHETIC_INITIAL_VISITORS: usize = 3600;
@@ -452,13 +453,45 @@ fn op_build_real_report(payload: Value) -> String {
     ok_json(&report)
 }
 
-fn build_synthetic_dataset(now_ms: i64, extra_batches: u32) -> SyntheticDataset {
+thread_local! {
+    static SYNTHETIC_DS_CACHE: RefCell<Option<(i64, u32, SyntheticDataset)>> = const { RefCell::new(None) };
+}
+
+fn with_synthetic_dataset<T>(
+    now_ms: i64,
+    extra_batches: u32,
+    f: impl FnOnce(&SyntheticDataset) -> T,
+) -> T {
     let clamped = extra_batches.min(MAX_SYNTHETIC_EXTRA_BATCHES);
-    let mut ds = generate_synthetic_dataset(now_ms, SYNTHETIC_INITIAL_VISITORS, SYNTHETIC_SEED);
-    for _ in 0..clamped {
-        append_synthetic_batch(&mut ds, now_ms, 500);
-    }
-    ds
+    SYNTHETIC_DS_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let needs_rebuild = match guard.as_ref() {
+            Some((cached_now, cached_batches, _)) => {
+                *cached_now != now_ms || clamped < *cached_batches
+            }
+            None => true,
+        };
+        if needs_rebuild {
+            let mut ds =
+                generate_synthetic_dataset(now_ms, SYNTHETIC_INITIAL_VISITORS, SYNTHETIC_SEED);
+            for _ in 0..clamped {
+                append_synthetic_batch(&mut ds, now_ms, 500);
+            }
+            *guard = Some((now_ms, clamped, ds));
+        } else if let Some((_, cached_batches, ds)) = guard.as_mut() {
+            while *cached_batches < clamped {
+                append_synthetic_batch(ds, now_ms, 500);
+                *cached_batches += 1;
+            }
+        }
+        if let Some((_, _, ds)) = guard.as_ref() {
+            f(ds)
+        } else {
+            let fallback =
+                generate_synthetic_dataset(now_ms, SYNTHETIC_INITIAL_VISITORS, SYNTHETIC_SEED);
+            f(&fallback)
+        }
+    })
 }
 
 #[derive(Deserialize)]
@@ -473,18 +506,19 @@ fn op_synthetic_report(payload: Value) -> String {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid synthetic_report payload: {e}")),
     };
-    let ds = build_synthetic_dataset(input.now_ms, input.extra_batches);
-    let report = compute_team_report(
-        "synthetic",
-        input.now_ms,
-        &ds.visits,
-        &ds.exposures,
-        &ds.offers,
-        &ds.orders,
-        &ds.events,
-        &ds.policy_history,
-    );
-    ok_json(&report)
+    with_synthetic_dataset(input.now_ms, input.extra_batches, |ds| {
+        let report = compute_team_report(
+            "synthetic",
+            input.now_ms,
+            &ds.visits,
+            &ds.exposures,
+            &ds.offers,
+            &ds.orders,
+            &ds.events,
+            &ds.policy_history,
+        );
+        ok_json(&report)
+    })
 }
 
 #[derive(Deserialize)]
@@ -517,56 +551,57 @@ fn op_synthetic_visitors(payload: Value) -> String {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid synthetic_visitors payload: {e}")),
     };
-    let ds = build_synthetic_dataset(input.now_ms, input.extra_batches);
-    let q = input.query.trim().to_lowercase();
-    let ordered_offers: HashMap<&str, bool> = ds
-        .orders
-        .iter()
-        .map(|o| (o.offer_id.as_str(), true))
-        .collect();
-    let visit_by_id: HashMap<&str, &RecordVisit> =
-        ds.visits.iter().map(|v| (v.visit_id.as_str(), v)).collect();
+    with_synthetic_dataset(input.now_ms, input.extra_batches, |ds| {
+        let q = input.query.trim().to_lowercase();
+        let ordered_offers: HashMap<&str, bool> = ds
+            .orders
+            .iter()
+            .map(|o| (o.offer_id.as_str(), true))
+            .collect();
+        let visit_by_id: HashMap<&str, &RecordVisit> =
+            ds.visits.iter().map(|v| (v.visit_id.as_str(), v)).collect();
 
-    let mut matches: Vec<VisitorSearchMatch> = ds
-        .offers
-        .iter()
-        .filter(|o| {
-            if q.is_empty() {
-                return true;
-            }
-            let src = visit_by_id
-                .get(o.visit_id.as_str())
-                .and_then(|v| v.utm_source.as_deref())
-                .unwrap_or("direct")
-                .to_lowercase();
-            o.email.to_lowercase().contains(&q)
-                || o.offer_code.to_lowercase().contains(&q)
-                || src.contains(&q)
-        })
-        .map(|o| {
-            let v = visit_by_id.get(o.visit_id.as_str());
-            VisitorSearchMatch {
-                email: o.email.clone(),
-                person_id: o.person_id.clone(),
-                offer_code: o.offer_code.clone(),
-                discount_cents: o.discount_cents,
-                arm: o.arm.clone(),
-                purchased: ordered_offers.contains_key(o.offer_id.as_str()),
-                unsubscribed: o.unsubscribed,
-                offered_at: o.offered_at,
-                source: v
-                    .and_then(|x| x.utm_source.clone())
-                    .unwrap_or_else(|| "direct".to_string()),
-                campaign: v.and_then(|x| x.utm_campaign.clone()).unwrap_or_default(),
-                ad_id: v.and_then(|x| x.ad_id.clone()).unwrap_or_default(),
-                is_synthetic: true,
-            }
-        })
-        .collect();
-    matches.sort_by_key(|a| std::cmp::Reverse(a.offered_at));
-    let total = matches.len();
-    matches.truncate(50);
-    ok_json(&json!({ "scope": "synthetic", "total": total, "matches": matches }))
+        let mut matches: Vec<VisitorSearchMatch> = ds
+            .offers
+            .iter()
+            .filter(|o| {
+                if q.is_empty() {
+                    return true;
+                }
+                let src = visit_by_id
+                    .get(o.visit_id.as_str())
+                    .and_then(|v| v.utm_source.as_deref())
+                    .unwrap_or("direct")
+                    .to_lowercase();
+                o.email.to_lowercase().contains(&q)
+                    || o.offer_code.to_lowercase().contains(&q)
+                    || src.contains(&q)
+            })
+            .map(|o| {
+                let v = visit_by_id.get(o.visit_id.as_str());
+                VisitorSearchMatch {
+                    email: o.email.clone(),
+                    person_id: o.person_id.clone(),
+                    offer_code: o.offer_code.clone(),
+                    discount_cents: o.discount_cents,
+                    arm: o.arm.clone(),
+                    purchased: ordered_offers.contains_key(o.offer_id.as_str()),
+                    unsubscribed: o.unsubscribed,
+                    offered_at: o.offered_at,
+                    source: v
+                        .and_then(|x| x.utm_source.clone())
+                        .unwrap_or_else(|| "direct".to_string()),
+                    campaign: v.and_then(|x| x.utm_campaign.clone()).unwrap_or_default(),
+                    ad_id: v.and_then(|x| x.ad_id.clone()).unwrap_or_default(),
+                    is_synthetic: true,
+                }
+            })
+            .collect();
+        matches.sort_by_key(|a| std::cmp::Reverse(a.offered_at));
+        let total = matches.len();
+        matches.truncate(50);
+        ok_json(&json!({ "scope": "synthetic", "total": total, "matches": matches }))
+    })
 }
 
 #[derive(Deserialize)]
@@ -582,125 +617,126 @@ fn op_synthetic_xray(payload: Value) -> String {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid synthetic_xray payload: {e}")),
     };
-    let ds = build_synthetic_dataset(input.now_ms, input.extra_batches);
-    let target = input.email.trim().to_lowercase();
-    let Some(offer) = ds.offers.iter().find(|o| o.email.to_lowercase() == target) else {
-        return err_json(404, "Synthetic visitor not found.");
-    };
-    let visit = ds.visits.iter().find(|v| v.visit_id == offer.visit_id);
-    let order = ds.orders.iter().find(|o| o.offer_id == offer.offer_id);
-    let mut events: Vec<Value> = ds
-        .events
-        .iter()
-        .filter(|e| {
-            e.person_id.as_deref() == Some(offer.person_id.as_str())
-                || e.visit_id.as_deref() == Some(offer.visit_id.as_str())
-        })
-        .map(|e| {
-            json!({
-                "id": e.event_id,
-                "event_type": e.event_type,
-                "detail": { "synthetic": true },
-                "occurred_at": e.occurred_at,
+    with_synthetic_dataset(input.now_ms, input.extra_batches, |ds| {
+        let target = input.email.trim().to_lowercase();
+        let Some(offer) = ds.offers.iter().find(|o| o.email.to_lowercase() == target) else {
+            return err_json(404, "Synthetic visitor not found.");
+        };
+        let visit = ds.visits.iter().find(|v| v.visit_id == offer.visit_id);
+        let order = ds.orders.iter().find(|o| o.offer_id == offer.offer_id);
+        let mut events: Vec<Value> = ds
+            .events
+            .iter()
+            .filter(|e| {
+                e.person_id.as_deref() == Some(offer.person_id.as_str())
+                    || e.visit_id.as_deref() == Some(offer.visit_id.as_str())
             })
-        })
-        .collect();
-    events.sort_by_key(|e| e["occurred_at"].as_i64().unwrap_or(0));
-
-    let mut exposures: Vec<Value> = ds
-        .exposures
-        .iter()
-        .filter(|e| e.attempt_id == offer.attempt_id)
-        .map(|e| {
-            json!({
-                "step_index": e.step_index,
-                "question_key": e.question_key,
-                "branch_key": e.branch_key,
-                "answer_index": e.answer_index,
-                "latency_ms": e.latency_ms,
+            .map(|e| {
+                json!({
+                    "id": e.event_id,
+                    "event_type": e.event_type,
+                    "detail": { "synthetic": true },
+                    "occurred_at": e.occurred_at,
+                })
             })
-        })
-        .collect();
-    exposures.sort_by_key(|e| e["step_index"].as_u64().unwrap_or(0));
+            .collect();
+        events.sort_by_key(|e| e["occurred_at"].as_i64().unwrap_or(0));
 
-    let brief = deterministic_sleep_brief(&offer.answers);
-    let branch_key = offer
-        .answers
-        .get(&0)
-        .map(|&q1| branch_key_for_q1(q1).to_string());
+        let mut exposures: Vec<Value> = ds
+            .exposures
+            .iter()
+            .filter(|e| e.attempt_id == offer.attempt_id)
+            .map(|e| {
+                json!({
+                    "step_index": e.step_index,
+                    "question_key": e.question_key,
+                    "branch_key": e.branch_key,
+                    "answer_index": e.answer_index,
+                    "latency_ms": e.latency_ms,
+                })
+            })
+            .collect();
+        exposures.sort_by_key(|e| e["step_index"].as_u64().unwrap_or(0));
 
-    let mut email_jobs = vec![json!({
-        "id": format!("sim-welcome-{}", offer.offer_id),
-        "job_type": "welcome_code",
-        "status": "sent",
-        "provider_message_id": format!("sim_msg_{}", offer.offer_id),
-        "created_at": offer.offered_at,
-        "sent_at": offer.offered_at + 1_200,
-        "delivered_at": offer.offered_at + 4_500,
-        "opened_at": offer.offered_at + 120_000,
-        "clicked_at": if order.is_some() { Some(offer.offered_at + 180_000) } else { None },
-    })];
-    if offer.reminder_status.starts_with("sent") {
-        email_jobs.push(json!({
-            "id": format!("sim-rem-{}", offer.offer_id),
-            "job_type": "reminder_48h",
+        let brief = deterministic_sleep_brief(&offer.answers);
+        let branch_key = offer
+            .answers
+            .get(&0)
+            .map(|&q1| branch_key_for_q1(q1).to_string());
+
+        let mut email_jobs = vec![json!({
+            "id": format!("sim-welcome-{}", offer.offer_id),
+            "job_type": "welcome_code",
             "status": "sent",
-            "provider_message_id": format!("sim_rem_{}", offer.offer_id),
-            "created_at": offer.offered_at + 48 * 3_600_000,
-            "sent_at": offer.offered_at + 48 * 3_600_000 + 1_000,
-            "delivered_at": offer.offered_at + 48 * 3_600_000 + 4_000,
-            "opened_at": Value::Null,
-            "clicked_at": Value::Null,
-        }));
-    }
+            "provider_message_id": format!("sim_msg_{}", offer.offer_id),
+            "created_at": offer.offered_at,
+            "sent_at": offer.offered_at + 1_200,
+            "delivered_at": offer.offered_at + 4_500,
+            "opened_at": offer.offered_at + 120_000,
+            "clicked_at": if order.is_some() { Some(offer.offered_at + 180_000) } else { None },
+        })];
+        if offer.reminder_status.starts_with("sent") {
+            email_jobs.push(json!({
+                "id": format!("sim-rem-{}", offer.offer_id),
+                "job_type": "reminder_48h",
+                "status": "sent",
+                "provider_message_id": format!("sim_rem_{}", offer.offer_id),
+                "created_at": offer.offered_at + 48 * 3_600_000,
+                "sent_at": offer.offered_at + 48 * 3_600_000 + 1_000,
+                "delivered_at": offer.offered_at + 48 * 3_600_000 + 4_000,
+                "opened_at": Value::Null,
+                "clicked_at": Value::Null,
+            }));
+        }
 
-    ok_json(&json!({
-        "scope": "synthetic",
-        "is_synthetic": true,
-        "visitor_id": visit.map(|v| v.visitor_id.as_str()).unwrap_or(""),
-        "person_id": offer.person_id,
-        "email": offer.email,
-        "created_at": visit.map(|v| v.started_at).unwrap_or(offer.offered_at),
-        "reminder_opt_in": offer.reminder_opt_in,
-        "unsubscribed_at": if offer.unsubscribed { Some(offer.offered_at + 3_600_000) } else { None },
-        "attribution": {
-            "utm_source": visit.and_then(|v| v.utm_source.clone()).unwrap_or_else(|| "direct".to_string()),
-            "utm_medium": visit.and_then(|v| v.utm_medium.clone()).unwrap_or_default(),
-            "utm_campaign": visit.and_then(|v| v.utm_campaign.clone()).unwrap_or_default(),
-            "utm_content": visit.and_then(|v| v.utm_content.clone()).unwrap_or_default(),
-            "ad_id": visit.and_then(|v| v.ad_id.clone()).unwrap_or_default(),
-            "referrer": visit.and_then(|v| v.referrer.clone()).unwrap_or_default(),
-        },
-        "branch_key": branch_key,
-        "answers": offer.answers,
-        "exposures": exposures,
-        "ai_result": brief,
-        "offer": {
-            "offer_id": offer.offer_id,
-            "code": offer.offer_code,
-            "list_price_cents": offer.list_price_cents,
-            "discount_cents": offer.discount_cents,
-            "final_price_cents": offer.final_price_cents,
-            "arm": offer.arm,
-            "policy_version": offer.policy_version,
-            "propensity_score": offer.propensity_score,
-            "is_exploration": offer.arm == "random_holdout",
-            "retake_count": i64::from(offer.is_retake_return),
-            "unsubscribe_token": format!("synthetic-{}", offer.offer_id),
-            "issued_at": offer.offered_at,
-        },
-        "order": order.map(|o| json!({
-            "order_id": o.order_id,
-            "gross_cents": o.list_price_cents,
-            "discount_cents": o.discount_cents,
-            "net_cents": o.net_paid_cents,
-            "payment_mode": "synthetic_seed",
-            "payment_ref": format!("synth_{}", o.order_id),
-            "purchased_at": o.ordered_at,
-        })),
-        "email_jobs": email_jobs,
-        "events": events,
-    }))
+        ok_json(&json!({
+            "scope": "synthetic",
+            "is_synthetic": true,
+            "visitor_id": visit.map(|v| v.visitor_id.as_str()).unwrap_or(""),
+            "person_id": offer.person_id,
+            "email": offer.email,
+            "created_at": visit.map(|v| v.started_at).unwrap_or(offer.offered_at),
+            "reminder_opt_in": offer.reminder_opt_in,
+            "unsubscribed_at": if offer.unsubscribed { Some(offer.offered_at + 3_600_000) } else { None },
+            "attribution": {
+                "utm_source": visit.and_then(|v| v.utm_source.clone()).unwrap_or_else(|| "direct".to_string()),
+                "utm_medium": visit.and_then(|v| v.utm_medium.clone()).unwrap_or_default(),
+                "utm_campaign": visit.and_then(|v| v.utm_campaign.clone()).unwrap_or_default(),
+                "utm_content": visit.and_then(|v| v.utm_content.clone()).unwrap_or_default(),
+                "ad_id": visit.and_then(|v| v.ad_id.clone()).unwrap_or_default(),
+                "referrer": visit.and_then(|v| v.referrer.clone()).unwrap_or_default(),
+            },
+            "branch_key": branch_key,
+            "answers": offer.answers,
+            "exposures": exposures,
+            "ai_result": brief,
+            "offer": {
+                "offer_id": offer.offer_id,
+                "code": offer.offer_code,
+                "list_price_cents": offer.list_price_cents,
+                "discount_cents": offer.discount_cents,
+                "final_price_cents": offer.final_price_cents,
+                "arm": offer.arm,
+                "policy_version": offer.policy_version,
+                "propensity_score": offer.propensity_score,
+                "is_exploration": offer.arm == "random_holdout",
+                "retake_count": i64::from(offer.is_retake_return),
+                "unsubscribe_token": format!("synthetic-{}", offer.offer_id),
+                "issued_at": offer.offered_at,
+            },
+            "order": order.map(|o| json!({
+                "order_id": o.order_id,
+                "gross_cents": o.list_price_cents,
+                "discount_cents": o.discount_cents,
+                "net_cents": o.net_paid_cents,
+                "payment_mode": "synthetic_seed",
+                "payment_ref": format!("synth_{}", o.order_id),
+                "purchased_at": o.ordered_at,
+            })),
+            "email_jobs": email_jobs,
+            "events": events,
+        }))
+    })
 }
 
 #[derive(Deserialize)]

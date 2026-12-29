@@ -47,6 +47,7 @@ interface SecretBindings {
   TEAM_KEY?: string;
   INVITE?: string;
   RELEASE_ID?: string;
+  TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
 }
 
@@ -224,6 +225,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   }
 
   if (path === "/api/config" && method === "GET") {
+    const turnstileReady = Boolean(env.TURNSTILE_SECRET_KEY?.trim() && env.TURNSTILE_SITE_KEY?.trim());
     return jsonResponse({
       quiz_version: QUIZ_VERSION,
       list_price_cents: TEST_PRICE_CENTS,
@@ -232,7 +234,8 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       ai_live: isAiLive(env),
       checkout_mode: checkoutMode,
       team_key_required: Boolean(env.TEAM_KEY?.trim()),
-      turnstile_enabled: Boolean(env.TURNSTILE_SECRET_KEY?.trim()),
+      turnstile_enabled: turnstileReady,
+      turnstile_site_key: turnstileReady ? env.TURNSTILE_SITE_KEY!.trim() : null,
     });
   }
 
@@ -272,29 +275,53 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       reminder_opt_in?: boolean;
       website?: string;
       turnstile_token?: string;
+      "cf-turnstile-response"?: string;
     }>(request);
     if (typeof body.website === "string" && body.website.trim().length > 0) {
       throw new HttpError(400, "Submission rejected.", "bot_rejected");
     }
     const tsSecret = env.TURNSTILE_SECRET_KEY?.trim();
     if (tsSecret) {
-      const token = typeof body.turnstile_token === "string" ? body.turnstile_token.trim() : "";
-      if (!token) {
+      const rawToken =
+        typeof body["cf-turnstile-response"] === "string"
+          ? body["cf-turnstile-response"]
+          : typeof body.turnstile_token === "string"
+            ? body.turnstile_token
+            : "";
+      const token = rawToken.trim();
+      if (!token || token.length > 2048) {
         throw new HttpError(403, "Bot verification required.", "turnstile_required");
       }
+      const expectedHost = new URL(publicOrigin).hostname.toLowerCase();
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 4000);
+      const timer = setTimeout(() => ctrl.abort(), 10_000);
       try {
         const verifyRes = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ secret: tsSecret, response: token, remoteip: clientIp }),
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ secret: tsSecret, response: token, remoteip: clientIp }),
           signal: ctrl.signal,
         });
-        const verifyJson = (await verifyRes.json().catch(() => ({}))) as { success?: boolean };
-        if (!verifyRes.ok || !verifyJson.success) {
+        if (!verifyRes.ok) {
+          throw new HttpError(403, "Bot verification unavailable. Please retry.", "turnstile_failed");
+        }
+        const verifyJson = (await verifyRes.json().catch(() => ({}))) as {
+          success?: boolean;
+          action?: string;
+          hostname?: string;
+        };
+        const returnedHost = (verifyJson.hostname || "").toLowerCase();
+        if (
+          !verifyJson.success ||
+          (verifyJson.action && verifyJson.action !== "offer_claim") ||
+          !returnedHost ||
+          returnedHost !== expectedHost
+        ) {
           throw new HttpError(403, "Bot verification failed. Please retry.", "turnstile_failed");
         }
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+        throw new HttpError(403, "Bot verification failed. Please retry.", "turnstile_failed");
       } finally {
         clearTimeout(timer);
       }

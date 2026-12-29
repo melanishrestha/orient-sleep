@@ -1,9 +1,29 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import type { OfferSummary, SleepBrief } from '../api/types';
 import { ThermalCurveSvg } from '../components/ThermalCurveSvg';
 import '../styles/consumer.css';
+
+declare global {
+  interface Window {
+    turnstile?: {
+      render: (
+        container: HTMLElement,
+        options: {
+          sitekey: string;
+          action?: string;
+          theme?: 'light' | 'dark' | 'auto';
+          callback?: (token: string) => void;
+          'expired-callback'?: () => void;
+          'error-callback'?: () => void;
+        }
+      ) => string;
+      reset: (widgetId?: string) => void;
+      remove: (widgetId?: string) => void;
+    };
+  }
+}
 
 interface StoredOffer extends OfferSummary {
   email?: string;
@@ -91,8 +111,87 @@ export function ResultPage() {
   );
   const [reminderOptIn, setReminderOptIn] = useState<boolean>(true);
   const [website, setWebsite] = useState<string>('');
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState<string | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState<string>('');
+  const turnstileBoxRef = useRef<HTMLDivElement | null>(null);
+  const turnstileWidgetIdRef = useRef<string | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [claimError, setClaimError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/config')
+      .then((r) => (r.ok ? (r.json() as Promise<{ turnstile_enabled?: boolean; turnstile_site_key?: string | null }>) : null))
+      .then((cfg) => {
+        if (!cancelled && cfg?.turnstile_enabled && cfg.turnstile_site_key) {
+          setTurnstileSiteKey(cfg.turnstile_site_key);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!turnstileSiteKey || !brief || !turnstileBoxRef.current) return;
+    let cancelled = false;
+    const mountWidget = () => {
+      if (cancelled || !turnstileBoxRef.current || !window.turnstile) return;
+      if (turnstileWidgetIdRef.current) {
+        try {
+          window.turnstile.remove(turnstileWidgetIdRef.current);
+        } catch {
+          // ignore
+        }
+      }
+      turnstileWidgetIdRef.current = window.turnstile.render(turnstileBoxRef.current, {
+        sitekey: turnstileSiteKey,
+        action: 'offer_claim',
+        theme: 'light',
+        callback: (token: string) => {
+          if (!cancelled) setTurnstileToken(token);
+        },
+        'expired-callback': () => {
+          if (!cancelled) setTurnstileToken('');
+        },
+        'error-callback': () => {
+          if (!cancelled) setTurnstileToken('');
+        },
+      });
+    };
+
+    if (window.turnstile) {
+      mountWidget();
+    } else {
+      let script = document.querySelector<HTMLScriptElement>('script[data-orient-turnstile="1"]');
+      if (!script) {
+        script = document.createElement('script');
+        script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+        script.async = true;
+        script.defer = true;
+        script.dataset['orientTurnstile'] = '1';
+        document.head.appendChild(script);
+      }
+      script.addEventListener('load', mountWidget);
+      return () => {
+        cancelled = true;
+        script?.removeEventListener('load', mountWidget);
+      };
+    }
+
+    return () => {
+      cancelled = true;
+      if (turnstileWidgetIdRef.current && window.turnstile) {
+        try {
+          window.turnstile.remove(turnstileWidgetIdRef.current);
+        } catch {
+          // ignore
+        }
+        turnstileWidgetIdRef.current = null;
+      }
+    };
+  }, [turnstileSiteKey, brief]);
 
   useEffect(() => {
     if (brief) return;
@@ -157,6 +256,11 @@ export function ResultPage() {
       return;
     }
 
+    if (turnstileSiteKey && !turnstileToken) {
+      setClaimError('Please complete the quick human verification check below.');
+      return;
+    }
+
     setSubmitting(true);
     setClaimError(null);
 
@@ -169,6 +273,7 @@ export function ResultPage() {
           email: trimmed,
           reminder_opt_in: reminderOptIn,
           website,
+          ...(turnstileSiteKey ? { 'cf-turnstile-response': turnstileToken } : {}),
         }),
       });
 
@@ -182,6 +287,10 @@ export function ResultPage() {
         } catch {
           const text = await res.text();
           if (text) message = text;
+        }
+        if (turnstileWidgetIdRef.current && window.turnstile) {
+          window.turnstile.reset(turnstileWidgetIdRef.current);
+          setTurnstileToken('');
         }
         throw new Error(message);
       }
@@ -402,6 +511,10 @@ export function ResultPage() {
                     pointerEvents: 'none',
                   }}
                 />
+
+                {turnstileSiteKey && (
+                  <div ref={turnstileBoxRef} aria-label="Human verification" />
+                )}
 
                 <button
                   type="submit"

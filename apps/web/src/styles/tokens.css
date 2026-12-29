@@ -12,9 +12,17 @@
   --color-muted: #818181;
   --color-nav: #44444b;
 
-  /* Cosene Signature Tactile Controls */
+  /* Cosene.ai Exact Structural & Surface Tokens */
+  --site-bar: 56px;
+  --gutter: clamp(20px, 5vw, 56px);
+  --radius-control: 2px;
+  --tracking-tight-4: -0.04em;
   --button-ink: linear-gradient(171deg, #2b2b2b 14.644%, #131313 50%, #000000 85.356%);
+  --button-ink-nav: linear-gradient(90deg, #353535 0%, #151414 50%, #090909 62.622%, #000000 100%);
   --button-silver: linear-gradient(180deg, #fefefe 0%, #f6f7f8 55%, #eef0f2 100%);
+  --chrome-accent: linear-gradient(90deg, #e2e4e8 0%, #9a9da4 45%, #3c3e43 100%);
+  --shadow-btn-dark: inset 0 1px 2px 0 rgba(255, 255, 255, 0.18), 0 2px 2px 0 var(--color-hairline-soft);
+  --shadow-btn-light: inset 0 1px 0 rgba(255, 255, 255, 0.8), inset 0 0 0 0.5px rgba(20, 24, 34, 0.08), 0 2px 2px 0 var(--color-hairline);
   --nav-surface: radial-gradient(ellipse 150% 82% at 0% 0%, rgba(255, 255, 255, 0.56), transparent),
     linear-gradient(165deg, rgba(250, 249, 247, 0.96), rgba(244, 245, 248, 0.96));
   --nav-selection: rgba(45, 49, 60, 0.08);
@@ -59,17 +67,18 @@
   --accent-emerald: #00803b;
   --accent-emerald-soft: rgba(0, 128, 59, 0.1);
 
-  /* Typography */
+  /* Typography — Exact cosene.ai Outfit + Inter + Geist Mono */
   --font-display: 'Outfit', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-serif: 'Instrument Serif', Georgia, serif;
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: 'Outfit', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-ui: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'Geist Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 
   /* Motion & Radii */
   --ease-serene: cubic-bezier(0.23, 1, 0.32, 1);
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
+  --radius-sm: 2px;
+  --radius-md: 4px;
+  --radius-lg: 8px;
   --radius-pill: 999px;
 }
 
