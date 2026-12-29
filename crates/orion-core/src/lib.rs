@@ -1666,6 +1666,65 @@ mod tests {
         assert_eq!(covered, (0..=7).collect::<Vec<_>>());
     }
 
+    #[test]
+    fn quiz_does_not_assume_warmth_causes_waking() {
+        let schema = quiz_schema();
+        for q in std::iter::once(&schema.q1)
+            .chain(schema.q2_branches.values())
+            .chain(&schema.shared_questions)
+        {
+            for option in &q.options {
+                let prompt = format!(
+                    "{} {} {} {} {}",
+                    q.eyebrow,
+                    q.title,
+                    q.subtitle.as_deref().unwrap_or_default(),
+                    option.label,
+                    option.short_tag
+                );
+                assert!(is_safe_brief(&brief_with_insight(&prompt)), "{prompt}");
+            }
+        }
+        // A leading question can imply causation even if the option only says "warm".
+        let wake = &schema.q2_branches["wake_3am"];
+        assert_eq!(wake.title, "What do you notice first when you wake up?");
+        assert_eq!(wake.options[0].label, "The bed feels warm or stuffy");
+        assert_eq!(wake.options[2].label, "My partner moves or feels warm");
+    }
+
+    #[test]
+    fn purchase_answers_never_change_the_sleep_brief() {
+        fn sleep_fields(brief: SleepBrief) -> [String; 7] {
+            [
+                brief.headline,
+                brief.pattern_summary,
+                brief.physiology_insight,
+                brief.patch_value,
+                brief.tonight_experiment,
+                brief.advisor_question,
+                brief.curve_profile,
+            ]
+        }
+
+        let mut checked = 0;
+        for code in 0..4_usize.pow(5) {
+            let mut answers: BTreeMap<_, _> = (0..5)
+                .map(|step| (step, (code >> (2 * step)) & 3))
+                .collect();
+            let expected = sleep_fields(deterministic_sleep_brief(&answers));
+            for q6 in 0..4 {
+                for q7 in 0..4 {
+                    answers.insert(5, q6);
+                    answers.insert(6, q7);
+                    let actual = sleep_fields(deterministic_sleep_brief(&answers));
+                    assert_eq!(actual, expected, "{answers:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 16_384);
+    }
+
     /// Walks all 16,384 answer paths and holds every visitor-facing surface to one story.
     #[test]
     fn every_answer_path_tells_one_consistent_story() {
