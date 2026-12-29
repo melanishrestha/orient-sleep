@@ -438,7 +438,7 @@ export function OfferPage() {
               <section className="os-surface-card" aria-label="Order">
                 <div className="os-price-rows">
                   <div className="os-price-row">
-                    <span>One-night sleep test</span>
+                    <span>One-night patch, report and call</span>
                     <span className="mono">{formatDollars(offer.list_price_cents)}</span>
                   </div>
                   <div className="os-price-row os-price-row-discount">

@@ -363,7 +363,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
             <dl className="os-receipt-facts">
               <div>
                 <dt>Item</dt>
-                <dd>Overnight Sleep Test</dd>
+                <dd>One-night sleep test (demo)</dd>
               </div>
               {activeReceipt.code && (
                 <div>
