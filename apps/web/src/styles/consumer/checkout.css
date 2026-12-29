@@ -1,6 +1,7 @@
 .os-input-mono {
   font-family: var(--font-mono);
   letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 .os-inline-form {
@@ -9,6 +10,8 @@
 }
 
 .os-apply-btn {
+  flex-shrink: 0;
+  min-width: 104px;
   height: 44px;
   padding: 0 18px;
   border-radius: var(--radius-md);
@@ -23,18 +26,13 @@
   transition: border-color 0.15s ease;
 }
 
-.os-apply-btn:hover:not(:disabled) {
+.os-apply-btn:hover:not([aria-disabled='true']) {
   border-color: var(--ink-primary);
 }
 
 .os-apply-btn.is-applied {
   background: var(--status-green-bg);
   border-color: rgba(0, 128, 59, 0.25);
-  color: var(--status-green-ink);
-}
-
-.os-banner-success {
-  background: var(--status-green-bg);
   color: var(--status-green-ink);
 }
 
@@ -46,14 +44,93 @@
   overflow-wrap: anywhere;
 }
 
-.os-apply-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
+.os-apply-btn[aria-disabled='true'] {
+  cursor: default;
 }
 
-@media (max-width: 520px) {
-  .os-inline-form {
-    flex-direction: column;
+.os-checkout .os-btn-primary[aria-disabled='true'] {
+  opacity: 0.75;
+  cursor: progress;
+  transform: none;
+}
+
+.os-checkout-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.os-checkout-test {
+  flex-shrink: 0;
+  background: var(--status-amber-bg);
+  border-color: transparent;
+  color: var(--status-amber-ink);
+}
+
+.os-checkout-card {
+  gap: 16px;
+}
+
+.os-checkout-item {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+
+.os-checkout-item > .mono {
+  flex-shrink: 0;
+}
+
+.os-checkout-item strong,
+.os-checkout-item small {
+  display: block;
+}
+
+.os-checkout-item strong {
+  font-size: 16px;
+  color: var(--ink-primary);
+}
+
+.os-checkout-item small {
+  margin-top: 4px;
+  font-size: 13.5px;
+}
+
+.os-code-status:empty {
+  display: none;
+}
+
+.os-checkout-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  color: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  text-underline-offset: 3px;
+}
+
+.os-banner .os-checkout-link {
+  margin: -12px 0 -12px 10px;
+}
+
+.os-checkout-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: center;
+  color: var(--ink-secondary);
+}
+
+.os-checkout-note .mono {
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .os-inline-form .os-input {
+    min-width: 0;
+    padding: 0 12px;
+    letter-spacing: 0;
   }
 }
 
