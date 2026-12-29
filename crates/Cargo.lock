@@ -1077,6 +1077,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "orion-wasm"
+version = "0.1.0"
+dependencies = [
+ "orion-core",
+ "orion-stats",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

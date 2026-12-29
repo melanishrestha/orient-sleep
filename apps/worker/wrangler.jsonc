@@ -1,0 +1,66 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "orient-sleep-funnel",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-29",
+  "compatibility_flags": ["nodejs_compat"],
+  "upload_source_maps": true,
+  "placement": {
+    "mode": "smart"
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "invocation_logs": false
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "assets": {
+    "directory": "../web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/*", "!/assets/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "orient-sleep-funnel-test",
+      "database_id": "3453577d-6949-4a04-9088-a69064f6d9e2",
+      "migrations_dir": "./migrations"
+    }
+  ],
+  "ratelimits": [
+    {
+      "name": "REQUESTS",
+      "namespace_id": "28756",
+      "simple": {
+        "limit": 180,
+        "period": 60
+      }
+    },
+    {
+      "name": "CLAIMS",
+      "namespace_id": "28757",
+      "simple": {
+        "limit": 10,
+        "period": 60
+      }
+    }
+  ],
+  "triggers": {
+    "crons": ["13 * * * *"]
+  },
+  "vars": {
+    "PUBLIC_ORIGIN": "https://orientsleep.com",
+    "MAIL_FROM": "noreply@orientsleep.com",
+    "MAIL_MODE": "resend",
+    "RESULT_WRITER": "claude",
+    "SITE_ACCESS": "public",
+    "CHECKOUT_MODE": "test_builtin"
+  }
+}
