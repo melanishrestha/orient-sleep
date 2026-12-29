@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   assertNever,
@@ -27,7 +27,7 @@ import { MethodTab } from './team/MethodTab';
 import { OverviewTab } from './team/OverviewTab';
 import { PeopleStudio } from './team/PeopleStudio';
 import { PricingTab } from './team/PricingTab';
-import { fmtInt, fmtP, srmIsAlert, srmTotalN, type IntentSort } from './team/shared';
+import { fmtInt, fmtP, srmIsAlert, srmSummary, srmTotalN, type IntentSort } from './team/shared';
 import '../styles/team.css';
 
 type LoadState =
@@ -46,9 +46,32 @@ const NAV_ITEMS: Array<{
   { id: 'overview', title: 'Insights', subtitle: 'Executive verdict, price-deconfounded buying signals & profit lift', group: 'Analyze', icon: IconSpark },
   { id: 'pricing', title: 'Pricing & Bandit', subtitle: 'Thompson Sampling elasticity, segment mix & counterfactual AIPW', group: 'Analyze', icon: IconSliders },
   { id: 'acquisition', title: 'Funnel & Ads', subtitle: 'Drop-off waterfall, adaptive Q2 branches & ad link ROI', group: 'Analyze', icon: IconFunnel },
-  { id: 'people', title: 'People & X-Ray', subtitle: 'L2-ranked hot leads & end-to-end visitor timelines', group: 'Operate', icon: IconUsers },
+  { id: 'people', title: 'People & X-Ray', subtitle: 'Hot leads & end-to-end visitor timelines', group: 'Operate', icon: IconUsers },
   { id: 'method', title: 'Method & Health', subtitle: 'SRM audit, 5-fold CV calibration & 30-day learning plan', group: 'Operate', icon: IconShield },
 ];
+
+function PageSubtitle({ text }: { text: string }) {
+  const slot = useRef<HTMLSpanElement>(null);
+  const label = useRef<HTMLSpanElement>(null);
+
+  useEffect(() => {
+    const container = slot.current;
+    const content = label.current;
+    if (!container || !content) return;
+    const observer = new ResizeObserver(() => {
+      content.style.visibility = content.offsetWidth <= container.clientWidth ? 'visible' : 'hidden';
+    });
+    observer.observe(container);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <span className="ci-page-sub" ref={slot}>
+      <span ref={label}>{text}</span>
+    </span>
+  );
+}
 
 export function TeamPage() {
   const [searchParams] = useSearchParams();
@@ -74,7 +97,7 @@ export function TeamPage() {
   const [keyDraft, setKeyDraft] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authChecking, setAuthChecking] = useState(false);
-  const [state, setState] = useState<LoadState>({ kind: 'loading' });
+  const [state, setState] = useState<LoadState>({ kind: teamKey ? 'loading' : 'auth' });
   const [schema, setSchema] = useState<QuizSchemaResponse | null>(null);
   const [toast, setToast] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
   const [srmOpen, setSrmOpen] = useState(false);
@@ -106,48 +129,54 @@ export function TeamPage() {
   const [xrayRetryNonce, setXrayRetryNonce] = useState(0);
 
   const popRef = useRef<HTMLDivElement | null>(null);
-  const prevScopeRef = useRef<Scope>(scope);
+  const srmButton = useRef<HTMLButtonElement>(null);
+  const scopeEpoch = useRef(0);
   const reportReqRef = useRef(0);
   const visitorsReqRef = useRef(0);
   const aiMemoReqRef = useRef(0);
-  const skipNextLoadSigRef = useRef<string | null>(null);
+  const navRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
+    const nav = navRef.current;
+    const active = nav?.querySelector<HTMLElement>('[aria-current="page"]');
+    if (nav && active && nav.scrollWidth > nav.clientWidth) {
+      nav.scrollLeft = active.offsetLeft - (nav.clientWidth - active.offsetWidth) / 2;
+    }
     window.scrollTo({ top: 0, behavior: 'auto' });
-  }, [tab]);
+  }, [tab, teamKey]);
+
+  const handleDismissAiMemo = useCallback(() => {
+    aiMemoReqRef.current += 1;
+    setAiMemo(null);
+    setAiMemoError(null);
+    setAiMemoLoading(false);
+  }, []);
+
+  const resetScope = useCallback(() => {
+    scopeEpoch.current += 1;
+    reportReqRef.current += 1;
+    visitorsReqRef.current += 1;
+    handleDismissAiMemo();
+    setToast(null);
+    setSrmOpen(false);
+    setBusyAction(false);
+    setSendingEmail(null);
+    setSentOverrides({});
+    setSearchQ('');
+    setXray(null);
+    setXrayError(null);
+    setXrayLoading(false);
+    setSelectedEmail(null);
+    setVisitors([]);
+    setVisitorsTotal(0);
+  }, [handleDismissAiMemo]);
 
   const handleScopeChange = (nextScope: Scope) => {
     if (nextScope === scope) return;
-    prevScopeRef.current = nextScope;
-    visitorsReqRef.current += 1;
-    aiMemoReqRef.current += 1;
-    setXray(null);
-    setXrayError(null);
-    setXrayLoading(false);
-    setAiMemo(null);
-    setAiMemoError(null);
-    setAiMemoLoading(false);
-    setSelectedEmail(null);
-    setVisitors([]);
-    setVisitorsTotal(0);
+    resetScope();
+    setState({ kind: 'loading' });
     setScope(nextScope);
   };
-
-  useEffect(() => {
-    if (prevScopeRef.current === scope) return;
-    prevScopeRef.current = scope;
-    visitorsReqRef.current += 1;
-    aiMemoReqRef.current += 1;
-    setXray(null);
-    setXrayError(null);
-    setXrayLoading(false);
-    setAiMemo(null);
-    setAiMemoError(null);
-    setAiMemoLoading(false);
-    setSelectedEmail(null);
-    setVisitors([]);
-    setVisitorsTotal(0);
-  }, [scope]);
 
   const headers = useCallback(
     (extra?: Record<string, string>): Record<string, string> => {
@@ -164,114 +193,103 @@ export function TeamPage() {
     } catch {
       // ignore
     }
-    aiMemoReqRef.current += 1;
-    setAiMemo(null);
-    setAiMemoError(null);
-    setAiMemoLoading(false);
+    resetScope();
+    setTeamKey('');
+    setKeyDraft('');
     setAuthError(showError ? 'Invalid or expired TEAM_KEY (401 Unauthorized). Please re-enter your key.' : null);
     setState({ kind: 'auth' });
-  }, []);
+  }, [resetScope]);
+
+  const acceptReport = useCallback((report: TeamReport) => {
+    if (report.scope !== scope) throw new Error('Report scope mismatch.');
+    handleDismissAiMemo();
+    setState({ kind: 'ready', report: scope === 'real' ? report : { ...report, telemetry: undefined } });
+  }, [scope, handleDismissAiMemo]);
 
   const loadReport = useCallback(
-    async (targetScope: Scope) => {
+    async (unlockKey?: string) => {
       const reqId = ++reportReqRef.current;
-      setState((prev) =>
-        prev.kind === 'ready' && prev.report.scope === targetScope ? prev : { kind: 'loading' }
-      );
+      handleDismissAiMemo();
       try {
-        const res = await fetch(`/api/team/report?scope=${targetScope}`, {
+        const res = await fetch(`/api/team/report?scope=${scope}`, {
           cache: 'no-store',
-          headers: headers(),
+          headers: { Authorization: `Bearer ${unlockKey ?? teamKey}` },
         });
         if (reqId !== reportReqRef.current) return;
         if (res.status === 401 || res.status === 403) {
-          handleUnauthorized(Boolean(teamKey));
+          if (unlockKey) setAuthError(`Invalid TEAM_KEY (${res.status}). Check the key and try again.`);
+          else handleUnauthorized(true);
           return;
         }
-        if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
+        if (res.status === 429) throw new Error('Too many team requests (429). Please wait a moment.');
+        if (res.status === 503) throw new Error('Workspace unavailable (503). Try again later.');
+        if (!res.ok) throw new Error(`Unable to load insights (HTTP ${res.status}).`);
         const report = (await res.json()) as TeamReport;
         if (reqId !== reportReqRef.current) return;
-        setAuthError(null);
-        setState({ kind: 'ready', report });
+        acceptReport(report);
+        if (unlockKey) {
+          try {
+            sessionStorage.setItem('orient_team_key', unlockKey);
+          } catch {}
+          setTeamKey(unlockKey);
+          setKeyDraft('');
+          setAuthError(null);
+        }
+        return report;
       } catch (err) {
         if (reqId !== reportReqRef.current) return;
-        setState({ kind: 'error', message: err instanceof Error ? err.message : 'Unable to load insights.' });
+        const message = err instanceof Error ? err.message : 'Unable to load insights.';
+        if (unlockKey) setAuthError(message);
+        else setState({ kind: 'error', message });
+        return;
+      } finally {
+        if (unlockKey && reqId === reportReqRef.current) setAuthChecking(false);
       }
     },
-    [headers, handleUnauthorized, teamKey]
+    [scope, teamKey, handleUnauthorized, handleDismissAiMemo, acceptReport]
   );
 
   useEffect(() => {
-    const sig = `${teamKey}|${scope}`;
-    if (skipNextLoadSigRef.current === sig) {
-      skipNextLoadSigRef.current = null;
+    if (state.kind === 'loading' && teamKey) void loadReport();
+  }, [state.kind, teamKey, loadReport]);
+
+  const handleUnlock = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (authChecking) return;
+    const clean = keyDraft.trim();
+    if (!clean) {
+      setAuthError('Enter your team key.');
       return;
     }
-    void loadReport(scope);
-  }, [scope, teamKey, loadReport]);
-
-  const handleUnlock = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    const clean = keyDraft.trim();
-    if (!clean || authChecking) return;
     setAuthChecking(true);
     setAuthError(null);
-    try {
-      const res = await fetch(`/api/team/report?scope=${scope}`, {
-        cache: 'no-store',
-        headers: { Authorization: `Bearer ${clean}` },
-      });
-      if (res.status === 401 || res.status === 403) {
-        try {
-          sessionStorage.removeItem('orient_team_key');
-        } catch {
-          // ignore
-        }
-        setAuthError('Invalid TEAM_KEY (401 Unauthorized). Check the key and try again.');
-        return;
-      }
-      if (!res.ok) {
-        const msg = await res.text().catch(() => '');
-        setAuthError(msg || `Unable to verify TEAM_KEY (HTTP ${res.status}).`);
-        return;
-      }
-      const report = (await res.json()) as TeamReport;
-      reportReqRef.current += 1;
-      try {
-        sessionStorage.setItem('orient_team_key', clean);
-      } catch {
-        // ignore
-      }
-      if (clean !== teamKey) {
-        skipNextLoadSigRef.current = `${clean}|${scope}`;
-      }
-      setKeyDraft('');
-      setAuthError(null);
-      setTeamKey(clean);
-      setState({ kind: 'ready', report });
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Unable to reach server to verify TEAM_KEY.');
-    } finally {
-      setAuthChecking(false);
-    }
+    void loadReport(clean);
   };
 
   useEffect(() => {
+    if (state.kind !== 'ready' || tab !== 'people' || schema) return;
+    const epoch = scopeEpoch.current;
     fetch('/api/quiz/schema')
       .then((r) => (r.ok ? (r.json() as Promise<QuizSchemaResponse>) : null))
       .then((s) => {
-        if (s) setSchema(s);
+        if (s && epoch === scopeEpoch.current) setSchema(s);
       })
       .catch(() => {});
-  }, []);
+  }, [schema, scope, state.kind, tab]);
 
   useEffect(() => {
     if (!srmOpen) return;
+    popRef.current?.querySelector('button')?.focus({ preventScroll: true });
     const onDown = (e: MouseEvent) => {
-      if (popRef.current && !popRef.current.contains(e.target as Node)) setSrmOpen(false);
+      if (!popRef.current?.contains(e.target as Node) && !srmButton.current?.contains(e.target as Node)) {
+        setSrmOpen(false);
+      }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSrmOpen(false);
+      if (e.key === 'Escape') {
+        setSrmOpen(false);
+        srmButton.current?.focus();
+      }
     };
     document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey);
@@ -311,7 +329,7 @@ export function TeamPage() {
   );
 
   useEffect(() => {
-    if (tab !== 'people' || state.kind === 'auth') return;
+    if (tab !== 'people' || state.kind !== 'ready') return;
     const t = window.setTimeout(() => void loadVisitors(scope, searchQ), 140);
     return () => window.clearTimeout(t);
   }, [tab, scope, searchQ, loadVisitors, state.kind]);
@@ -328,8 +346,10 @@ export function TeamPage() {
       setXrayLoading(false);
       return;
     }
-    if (tab !== 'people' || state.kind === 'auth') return;
+    if (tab !== 'people' || state.kind !== 'ready') return;
+    const epoch = scopeEpoch.current;
     let cancelled = false;
+    const current = () => !cancelled && epoch === scopeEpoch.current;
     setXrayLoading(true);
     setXrayError(null);
     fetch(`/api/team/visitor/${encodeURIComponent(selectedEmail)}?scope=${scope}`, {
@@ -338,7 +358,7 @@ export function TeamPage() {
     })
       .then(async (r) => {
         if (r.status === 401) {
-          if (!cancelled) handleUnauthorized(true);
+          if (current()) handleUnauthorized(true);
           return null;
         }
         if (!r.ok) {
@@ -348,16 +368,16 @@ export function TeamPage() {
         return (await r.json()) as VisitorXRay;
       })
       .then((data) => {
-        if (!cancelled) setXray(data);
+        if (current()) setXray(data);
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (current()) {
           setXray(null);
           setXrayError(err instanceof Error ? err.message : 'Unable to fetch visitor X-Ray.');
         }
       })
       .finally(() => {
-        if (!cancelled) setXrayLoading(false);
+        if (current()) setXrayLoading(false);
       });
     return () => {
       cancelled = true;
@@ -365,56 +385,75 @@ export function TeamPage() {
   }, [tab, scope, selectedEmail, headers, handleUnauthorized, state.kind, xrayRetryNonce]);
 
   const handleSimulateStep = async () => {
+    const epoch = scopeEpoch.current;
+    handleDismissAiMemo();
     setBusyAction(true);
     setToast(null);
     try {
       const res = await fetch('/api/team/simulate-step', { method: 'POST', headers: headers() });
+      if (epoch !== scopeEpoch.current) return;
       if (res.status === 401) {
         handleUnauthorized(true);
         return;
       }
       if (!res.ok) throw new Error(await res.text());
       const report = (await res.json()) as TeamReport;
-      setState({ kind: 'ready', report });
+      if (epoch !== scopeEpoch.current) return;
+      reportReqRef.current += 1;
+      acceptReport(report);
       setToast({ tone: 'ok', text: `Simulated +500 visitors (${fmtInt(report.kpis.total_visits)} total). Bandit refit complete.` });
     } catch (err) {
+      if (epoch !== scopeEpoch.current) return;
       setToast({ tone: 'error', text: err instanceof Error ? err.message : 'Simulation failed.' });
     } finally {
-      setBusyAction(false);
+      if (epoch === scopeEpoch.current) setBusyAction(false);
     }
   };
 
   const handleManualRefit = async () => {
+    const epoch = scopeEpoch.current;
+    handleDismissAiMemo();
     setBusyAction(true);
     setToast(null);
     try {
       const res = await fetch('/api/team/refit', { method: 'POST', headers: headers() });
+      if (epoch !== scopeEpoch.current) return;
       if (res.status === 401) {
         handleUnauthorized(true);
         return;
       }
       const data = (await res.json()) as {
+        promoted: boolean;
         policy_version?: string;
         mature_observations?: number;
         srm_blocked?: boolean;
         srm_reason?: string;
         error?: string;
       };
+      if (epoch !== scopeEpoch.current) return;
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      await loadReport('real');
-      setToast(
-        data.srm_blocked
-          ? { tone: 'error', text: data.srm_reason || 'Policy promotion blocked by SRM gate.' }
-          : { tone: 'ok', text: `Policy promoted (${data.policy_version}, ${data.mature_observations ?? 0} mature offers).` }
-      );
+      const refreshed = await loadReport();
+      if (!refreshed || epoch !== scopeEpoch.current) return;
+      if (data.srm_blocked) {
+        setToast({ tone: 'error', text: data.srm_reason || 'Policy promotion blocked by SRM gate.' });
+      } else if (data.mature_observations === 0) {
+        setToast({ tone: 'ok', text: 'No mature observations yet.' });
+      } else if (data.promoted && data.policy_version && data.mature_observations) {
+        setToast({ tone: 'ok', text: `Policy promoted (${data.policy_version}, ${data.mature_observations} mature offers).` });
+      } else if (data.srm_reason) {
+        setToast({ tone: 'ok', text: data.srm_reason });
+      }
     } catch (err) {
+      if (epoch !== scopeEpoch.current) return;
       setToast({ tone: 'error', text: err instanceof Error ? err.message : 'Policy refit failed.' });
     } finally {
-      setBusyAction(false);
+      if (epoch === scopeEpoch.current) setBusyAction(false);
     }
   };
 
   const handleSendReminder = async (email: string) => {
+    if (scope !== 'real') return;
+    const epoch = scopeEpoch.current;
     setSendingEmail(email);
     setToast(null);
     try {
@@ -423,6 +462,7 @@ export function TeamPage() {
         headers: headers({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ email }),
       });
+      if (epoch !== scopeEpoch.current) return;
       if (res.status === 401) {
         handleUnauthorized(true);
         return;
@@ -435,6 +475,7 @@ export function TeamPage() {
         skipped_already_queued?: number;
         error?: string;
       };
+      if (epoch !== scopeEpoch.current) return;
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       if ((data.sent ?? 0) > 0) {
         setSentOverrides((prev) => ({ ...prev, [email]: 'sent' }));
@@ -454,22 +495,26 @@ export function TeamPage() {
         setToast({ tone: 'ok', text: `48h reminder for ${email}: not eligible (already redeemed, unsubscribed, or opted out).` });
       }
     } catch (err) {
+      if (epoch !== scopeEpoch.current) return;
       setToast({ tone: 'error', text: err instanceof Error ? err.message : 'Reminder failed.' });
     } finally {
-      setSendingEmail(null);
+      if (epoch === scopeEpoch.current) setSendingEmail(null);
     }
   };
 
   const handleExportCsv = async () => {
+    const epoch = scopeEpoch.current;
     const dataset = tab === 'people' ? 'visitors' : 'intent';
     try {
       const res = await fetch(`/api/team/export?scope=${scope}&dataset=${dataset}&format=csv`, { headers: headers() });
+      if (epoch !== scopeEpoch.current) return;
       if (res.status === 401) {
         handleUnauthorized(true);
         return;
       }
       if (!res.ok) throw new Error(`Export failed (${res.status})`);
       const blob = await res.blob();
+      if (epoch !== scopeEpoch.current) return;
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -477,6 +522,7 @@ export function TeamPage() {
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) {
+      if (epoch !== scopeEpoch.current) return;
       setToast({ tone: 'error', text: err instanceof Error ? err.message : 'Export failed.' });
     }
   };
@@ -512,7 +558,7 @@ export function TeamPage() {
       }
       const data = (await res.json()) as TeamAiMemoResponse;
       if (reqId !== aiMemoReqRef.current) return;
-      if (!data.ok || !Array.isArray(data.bullets)) {
+      if (data.scope !== targetScope || !data.ok || !Array.isArray(data.bullets)) {
         throw new Error('Unexpected readout payload from server.');
       }
       setAiMemo(data);
@@ -526,24 +572,10 @@ export function TeamPage() {
     }
   }, [scope, headers, handleUnauthorized]);
 
-  const handleDismissAiMemo = useCallback(() => {
-    aiMemoReqRef.current += 1;
-    setAiMemo(null);
-    setAiMemoError(null);
-    setAiMemoLoading(false);
-  }, []);
-
-  const report = state.kind === 'ready' ? state.report : null;
+  const report = state.kind === 'ready' && state.report.scope === scope ? state.report : null;
   const activeNav = NAV_ITEMS.find((n) => n.id === tab) ?? NAV_ITEMS[0]!;
 
-  const srmStatus = useMemo(() => {
-    if (!report) return { state: 'pending' as const, minP: 1 };
-    const { arm_split, random_price_split } = report.srm;
-    if (srmTotalN(arm_split) < 20) return { state: 'pending' as const, minP: 1 };
-    const minP = Math.min(arm_split.p_value, random_price_split.p_value);
-    const alert = srmIsAlert(arm_split) || srmIsAlert(random_price_split);
-    return { state: alert ? ('fail' as const) : ('pass' as const), minP };
-  }, [report]);
+  const srmStatus = report ? srmSummary(report) : null;
 
   if (state.kind === 'auth') {
     return (
@@ -565,16 +597,19 @@ export function TeamPage() {
             </p>
           </div>
           {authError && (
-            <div className="ci-toast" data-tone="error" role="alert">
+            <div id="team-key-error" className="ci-toast" data-tone="error" role="alert">
               <span>{authError}</span>
             </div>
           )}
-          <form onSubmit={(e) => void handleUnlock(e)} className="ci-auth-form">
+          <form onSubmit={handleUnlock} className="ci-auth-form" noValidate>
+            <label htmlFor="team-key">Team key</label>
             <input
+              id="team-key"
+              aria-describedby={authError ? 'team-key-error' : undefined}
               type="password"
               className="ci-input ci-input-lg"
               placeholder="Paste TEAM_KEY"
-              autoComplete="off"
+              autoComplete="current-password"
               aria-invalid={Boolean(authError)}
               value={keyDraft}
               onChange={(e) => {
@@ -600,14 +635,15 @@ export function TeamPage() {
       case 'error':
         return (
           <div className="ci-toast" data-tone="error">
-            <span>Unable to load insights: {state.message}</span>
-            <button type="button" className="ci-btn-silver" onClick={() => void loadReport(scope)}>
+            <span>{state.message}</span>
+            <button type="button" className="ci-btn-silver" onClick={() => void loadReport()}>
               Retry
             </button>
           </div>
         );
       case 'ready': {
         const rep = state.report;
+        if (!srmStatus || rep.scope !== scope) return <div className="ci-card ci-empty-state">Loading Orient Insights…</div>;
         switch (tab) {
           case 'overview': {
             const activeAiMemo = aiMemo && aiMemo.scope === scope ? aiMemo : null;
@@ -638,14 +674,14 @@ export function TeamPage() {
                 )}
 
                 {activeAiMemo && (
-                  <section className="ci-ai-memo" aria-label="Claude 3-bullet funnel readout">
+                  <section className="ci-card ci-ai-memo" aria-label="Claude 3-bullet funnel readout">
                     <div className="ci-ai-memo-head">
                       <div className="ci-controls">
-                        <span className="ci-ai-memo-pill" data-source={activeAiMemo.source}>
+                        <span className="ci-pill ci-ai-memo-pill mono" data-source={activeAiMemo.source}>
                           {activeAiMemo.source === 'claude' ? 'CLAUDE' : 'FALLBACK'}
                         </span>
                         <span className="ci-muted mono" style={{ fontSize: 11 }}>
-                          {activeAiMemo.scope === 'real' ? 'Live' : 'Simulated'} · {activeAiMemo.model_id}
+                          {activeAiMemo.scope === 'real' ? 'Live' : 'Simulated (FAKE)'} · {activeAiMemo.model_id}
                         </span>
                       </div>
                       <button
@@ -657,7 +693,7 @@ export function TeamPage() {
                         Dismiss
                       </button>
                     </div>
-                    <h3 className="ci-ai-memo-title">{activeAiMemo.headline}</h3>
+                    <h3 className="ci-card-title ci-ai-memo-title">{activeAiMemo.headline}</h3>
                     <ul className="ci-ai-memo-list">
                       {activeAiMemo.bullets.slice(0, 3).map((bullet, idx) => (
                         <li key={idx}>{bullet}</li>
@@ -704,8 +740,8 @@ export function TeamPage() {
             return (
               <PeopleStudio
                 scope={scope}
-                hotLeads={rep.scope === scope ? rep.hot_leads : []}
-                calibration={rep.scope === scope ? rep.model_calibration : undefined}
+                hotLeads={rep.hot_leads}
+                calibration={rep.model_calibration}
                 visitors={visitors}
                 visitorsTotal={visitorsTotal}
                 searchQ={searchQ}
@@ -738,81 +774,77 @@ export function TeamPage() {
   return (
     <div className="ci-shell">
       <aside className="ci-rail">
-        <div className="ci-rail-brand">
-          <Link to="/" className="ci-brand-link">
-            <span className="ci-brand-mark">O</span>
-            <span>Orient Insights</span>
-          </Link>
-          <Link to="/" className="ci-rail-back" title="Open consumer storefront">
-            Site <IconArrowUpRight width={12} height={12} />
-          </Link>
+        <div className="ci-rail-inner">
+          <div className="ci-rail-brand">
+            <Link to="/" className="ci-brand-link">
+              <span className="ci-brand-mark">O</span>
+              <span>Orient Insights</span>
+            </Link>
+            <Link to="/" className="ci-rail-back" title="Open consumer storefront">
+              Site <IconArrowUpRight width={12} height={12} />
+            </Link>
+          </div>
+
+          <nav className="ci-nav" aria-label="Workspace" ref={navRef}>
+            {(['Analyze', 'Operate'] as const).map((group) => (
+              <div key={group} className="ci-nav-group">
+                <div className="ci-nav-label">{group}</div>
+                {NAV_ITEMS.filter((i) => i.group === group).map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="ci-nav-btn"
+                      aria-current={tab === item.id ? 'page' : undefined}
+                      onClick={() => setTab(item.id)}
+                    >
+                      <span className="ci-nav-btn-left">
+                        <Icon />
+                        <span>{item.title}</span>
+                      </span>
+                      {item.id === 'people' && report && report.hot_leads.length > 0 && (
+                        <span className="ci-nav-count mono">{fmtInt(report.hot_leads.length)}</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </nav>
+
+          {report?.telemetry && (
+            <div className="ci-rail-status mono">
+              <div className="ci-rail-status-head">
+                <span>Engine Telemetry</span>
+              </div>
+              <div className="ci-tele-row">
+                <span>Policy</span>
+                <span>{report.telemetry.policy_version}</span>
+              </div>
+              <div className="ci-tele-row">
+                <span>Emails ok/err</span>
+                <span>
+                  {report.telemetry.email_counts['sent'] ?? 'n/a'}/{report.telemetry.email_counts['failed'] ?? 'n/a'}
+                </span>
+              </div>
+              <div className="ci-tele-row">
+                <span>Stripe fulfilled</span>
+                <span>{report.telemetry.stripe_webhooks.find((r) => r.outcome === 'fulfilled_v2')?.count ?? 'n/a'}</span>
+              </div>
+            </div>
+          )}
         </div>
-
-        {(['Analyze', 'Operate'] as const).map((group) => (
-          <div key={group} className="ci-nav-group">
-            <div className="ci-nav-label">{group}</div>
-            {NAV_ITEMS.filter((i) => i.group === group).map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  className="ci-nav-btn"
-                  aria-current={tab === item.id ? 'page' : undefined}
-                  onClick={() => setTab(item.id)}
-                >
-                  <span className="ci-nav-btn-left">
-                    <Icon />
-                    <span>{item.title}</span>
-                  </span>
-                  {item.id === 'people' && report && report.hot_leads.length > 0 && (
-                    <span className="ci-nav-count mono">{fmtInt(report.hot_leads.length)}</span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        ))}
-
-        {report?.telemetry && (
-          <div className="ci-rail-status mono">
-            <div className="ci-rail-status-head">
-              <span className="ci-dot ci-dot-green" />
-              <span>Engine Telemetry</span>
-            </div>
-            <div className="ci-tele-row">
-              <span>Policy</span>
-              <span>{report.telemetry.policy_version}</span>
-            </div>
-            <div className="ci-tele-row">
-              <span>SRM Gate</span>
-              <span className={report.telemetry.refit_gate?.srm_blocked ? 'ci-bad' : 'ci-good'}>
-                {report.telemetry.refit_gate?.srm_blocked ? 'Blocked' : 'Armed'}
-              </span>
-            </div>
-            <div className="ci-tele-row">
-              <span>Emails ok/err</span>
-              <span>
-                {report.telemetry.email_counts['sent'] ?? 0}/{report.telemetry.email_counts['failed'] ?? 0}
-              </span>
-            </div>
-            <div className="ci-tele-row">
-              <span>Stripe hooks</span>
-              <span>{report.telemetry.stripe_webhooks.reduce((s, r) => s + r.count, 0)}</span>
-            </div>
-          </div>
-        )}
       </aside>
 
       <div className="ci-workspace">
         <header className="ci-topbar">
           <div className="ci-topbar-left">
             <h1 className="ci-page-title">{activeNav.title}</h1>
-            {tab === 'overview' && state.kind === 'ready' && (
+            {tab === 'overview' && report && (
               <button
                 type="button"
                 className="ci-ai-btn"
-                style={{ alignSelf: 'center', flexShrink: 0 }}
                 disabled={aiMemoLoading}
                 aria-busy={aiMemoLoading}
                 onClick={() => void handleGenerateAiMemo()}
@@ -821,15 +853,15 @@ export function TeamPage() {
                 <span>{aiMemoLoading ? 'Reading funnel…' : 'Claude 3-Bullet Readout'}</span>
               </button>
             )}
-            <span className="ci-page-sub">{activeNav.subtitle}</span>
+            <PageSubtitle text={activeNav.subtitle} />
           </div>
 
-          <div className="ci-topbar-right" ref={popRef}>
+          <div className="ci-topbar-right">
             <div className="ci-seg" role="group" aria-label="Traffic scope">
               <button
                 type="button"
                 className="ci-seg-btn"
-                data-active={scope === 'synthetic'}
+                aria-pressed={scope === 'synthetic'}
                 onClick={() => handleScopeChange('synthetic')}
               >
                 <span className="ci-dot ci-dot-amber" />
@@ -838,7 +870,7 @@ export function TeamPage() {
               <button
                 type="button"
                 className="ci-seg-btn"
-                data-active={scope === 'real'}
+                aria-pressed={scope === 'real'}
                 onClick={() => handleScopeChange('real')}
               >
                 <span className="ci-dot ci-dot-green" />
@@ -846,77 +878,58 @@ export function TeamPage() {
               </button>
             </div>
 
-            <button
-              type="button"
-              className="ci-btn-silver"
-              onClick={() => setSrmOpen((o) => !o)}
-              aria-expanded={srmOpen}
-            >
-              <span
-                className={`ci-dot ${
-                  srmStatus.state === 'pass' ? 'ci-dot-green' : srmStatus.state === 'fail' ? 'ci-dot-red' : 'ci-dot-amber'
-                }`}
-              />
-              {srmStatus.state === 'pending' ? 'SRM n<20' : `SRM ${srmStatus.state === 'pass' ? 'OK' : 'ALERT'}`}
-            </button>
-
-            <button type="button" className="ci-btn-icon" title="Export CSV" aria-label="Export CSV" onClick={() => void handleExportCsv()}>
-              <IconDownload />
-            </button>
-            <button type="button" className="ci-btn-icon" title="Refresh" aria-label="Refresh" onClick={() => void loadReport(scope)}>
-              <IconRefresh />
-            </button>
-            {teamKey && (
+            {srmStatus && (
               <button
                 type="button"
-                className="ci-btn-icon"
-                title="Lock workspace"
-                aria-label="Lock workspace"
-                onClick={() => {
-                  try {
-                    sessionStorage.removeItem('orient_team_key');
-                  } catch {
-                    // ignore
-                  }
-                  skipNextLoadSigRef.current = `|${scope}`;
-                  aiMemoReqRef.current += 1;
-                  setAiMemo(null);
-                  setAiMemoError(null);
-                  setAiMemoLoading(false);
-                  setAuthError(null);
-                  setKeyDraft('');
-                  setTeamKey('');
-                  setState({ kind: 'auth' });
-                }}
+                className="ci-btn-silver ci-srm-btn"
+                ref={srmButton}
+                aria-haspopup="dialog"
+                onClick={() => setSrmOpen((o) => !o)}
+                aria-expanded={srmOpen}
               >
-                <IconLock />
+                <span
+                  className={`ci-dot ${
+                    srmStatus.state === 'pass' ? 'ci-dot-green' : srmStatus.state === 'fail' ? 'ci-dot-red' : 'ci-dot-amber'
+                  }`}
+                />
+                {srmStatus.state === 'pending' ? `SRM n=${srmStatus.n}` : `SRM ${srmStatus.state === 'pass' ? 'OK' : 'ALERT'}`}
               </button>
             )}
 
-            {srmOpen && report && (
-              <div className="ci-popover" role="dialog" aria-label="SRM audit">
+            {report && (tab === 'overview' || tab === 'people') && (
+              <button type="button" className="ci-btn-icon" title="Export CSV" aria-label="Export CSV" onClick={() => void handleExportCsv()}>
+                <IconDownload />
+              </button>
+            )}
+            <button type="button" className="ci-btn-icon" title="Refresh" aria-label="Refresh" onClick={() => void loadReport()}>
+              <IconRefresh />
+            </button>
+
+            {srmOpen && srmStatus && (
+              <div className="ci-popover" ref={popRef} role="dialog" aria-label="SRM audit">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <strong style={{ fontSize: 12.5 }}>Randomization Integrity (SRM)</strong>
-                  <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setSrmOpen(false)}>
+                  <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => {
+                    setSrmOpen(false);
+                    srmButton.current?.focus();
+                  }}>
                     Close
                   </button>
                 </div>
-                {[
-                  { name: '30/70 Arm Split', s: report.srm.arm_split },
-                  { name: 'Holdout $3/$6/$10 Split', s: report.srm.random_price_split },
-                ].map(({ name, s }) => {
+                {srmStatus.splits.map(({ name, check: s, mature }) => {
                   const totalN = srmTotalN(s);
                   const isAlert = srmIsAlert(s);
+                  const collecting = !isAlert && (mature === null || mature < 20);
                   return (
                     <div key={name}>
                       <div className="ci-pop-row">
                         <span>{name}</span>
-                        <span className={`ci-pill mono ${totalN < 20 ? 'ci-pill-neutral' : isAlert ? 'ci-pill-red' : 'ci-pill-green'}`}>
-                          {totalN < 20 ? `n=${totalN}` : `p=${fmtP(s.p_value)}`}
+                        <span className={`ci-pill mono ${totalN < 20 || collecting ? 'ci-pill-neutral' : isAlert ? 'ci-pill-red' : 'ci-pill-green'}`}>
+                          {totalN < 20 ? `n=${totalN}` : collecting ? `mature n=${mature ?? 'n/a'}` : `p=${fmtP(s.p_value)}`}
                         </span>
                       </div>
                       <div className="ci-muted mono" style={{ fontSize: 11 }}>
-                        obs [{s.observed.join(' / ')}] · χ²={s.chi_square.toFixed(2)}
+                        obs [{s.observed.join(' / ')}]{totalN >= 20 && ` · χ²=${s.chi_square.toFixed(2)}`}
                       </div>
                     </div>
                   );
@@ -924,6 +937,15 @@ export function TeamPage() {
               </div>
             )}
           </div>
+          <button
+            type="button"
+            className="ci-btn-icon ci-lock-btn"
+            title="Lock workspace"
+            aria-label="Lock workspace"
+            onClick={() => handleUnauthorized(false)}
+          >
+            <IconLock />
+          </button>
         </header>
 
         <main className="ci-main">

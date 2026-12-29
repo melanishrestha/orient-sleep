@@ -30,8 +30,9 @@
   transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
 }
 
-.ci-seg-btn[data-active='true'] {
-  background: #ffffff;
+.ci-seg-btn[data-active='true'],
+.ci-seg-btn[aria-pressed='true'] {
+  background: var(--color-canvas);
   color: var(--color-ink);
   border-color: rgba(15, 23, 42, 0.06);
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
@@ -40,9 +41,6 @@
 
 .ci-inline-badge {
   font-family: var(--font-mono);
-  font-size: 10.5px;
-  padding: 1px 5px;
-  border-radius: 99px;
   background: rgba(15, 23, 42, 0.07);
 }
 
@@ -82,7 +80,7 @@
 
 .ci-btn-ink {
   background: var(--button-ink);
-  color: #ffffff;
+  color: var(--color-canvas);
   border: 0;
   box-shadow: var(--shadow-btn-dark);
 }
@@ -104,7 +102,7 @@
 
 .ci-btn-silver[data-active='true'] {
   background: var(--button-ink);
-  color: #ffffff;
+  color: var(--color-canvas);
   box-shadow: var(--shadow-btn-dark);
 }
 
@@ -126,16 +124,36 @@
   cursor: not-allowed;
 }
 
-.ci-card {
-  background: #ffffff;
+.ci-card,
+.ci-kpi,
+.ci-panel {
+  min-width: 0;
+  background: var(--color-canvas);
   border: 1px solid rgba(15, 23, 42, 0.075);
   border-radius: 14px;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 8px 24px -12px rgba(15, 23, 42, 0.06);
+}
+
+.ci-card,
+.ci-panel {
   overflow: hidden;
 }
 
-.ci-card-head {
+.ci-card-head,
+.ci-panel-head,
+.ci-kpi,
+.ci-card:is(.ci-arm-card, .ci-branch-card, .ci-plan-card, .ci-brief-obsidian, .ci-ai-memo),
+.ci-card .ci-people-head,
+.ci-shell .ci-verdict {
   padding: 16px 20px;
+}
+
+.ci-shell .ci-verdict {
+  border-radius: 14px;
+}
+
+.ci-card-head,
+.ci-panel-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -144,13 +162,19 @@
   border-bottom: 1px solid rgba(15, 23, 42, 0.06);
 }
 
-.ci-card-title {
+.ci-card-title,
+.ci-panel-title {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 14.5px;
   font-weight: 600;
   letter-spacing: -0.015em;
   color: var(--color-ink);
+}
+
+.ci-card-title,
+.ci-panel-title,
+.ci-card :is(.ci-branch-name, .ci-obs-title, .ci-xray-email) {
+  font-size: 14.5px;
 }
 
 .ci-card-sub {
@@ -182,15 +206,10 @@
 }
 
 .ci-kpi {
-  background: #ffffff;
-  border: 1px solid rgba(15, 23, 42, 0.075);
-  border-radius: 14px;
-  padding: 16px 18px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 6px 20px -12px rgba(15, 23, 42, 0.05);
   display: flex;
   flex-direction: column;
   gap: 6px;
-  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .ci-kpi-label {
@@ -201,6 +220,7 @@
 
 .ci-kpi-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -273,11 +293,6 @@
 }
 
 .ci-step-tag {
-  display: inline-block;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 5px;
   background: #f1f3f7;
   color: var(--color-app-strong);
   margin-right: 4px;
@@ -298,9 +313,9 @@
 .ci-select {
   height: 32px;
   padding: 0 10px;
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   border: 1px solid rgba(15, 23, 42, 0.12);
-  background: #ffffff;
+  background: var(--color-canvas);
   color: var(--color-ink);
   font: 400 12.5px/1 var(--font-sans);
   min-width: 0;
@@ -313,10 +328,10 @@
   padding: 0 12px;
 }
 
-.ci-input:focus,
-.ci-select:focus {
-  outline: 2px solid rgba(10, 10, 10, 0.15);
-  outline-offset: -1px;
+:is(.ci-shell, .ci-auth-shell) :focus-visible {
+  outline: 2px solid var(--report-blue);
+  outline-offset: -2px;
+  scroll-margin-top: 124px;
 }
 
 .ci-table-wrap {
@@ -338,7 +353,7 @@
   font-weight: 600;
   letter-spacing: 0.03em;
   color: var(--color-muted);
-  background: #fafafa;
+  background: var(--color-zinc-50);
   border-bottom: 1px solid rgba(15, 23, 42, 0.06);
   white-space: nowrap;
 }
@@ -371,7 +386,10 @@
 .ci-bad { color: var(--delta-bad); font-weight: 600; }
 
 .ci-pill,
-.ci-tag {
+.ci-tag,
+.ci-inline-badge,
+.ci-step-tag,
+.ci-shell .ci-act-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -380,7 +398,8 @@
   font-size: 11px;
   font-weight: 600;
   line-height: 1.45;
-  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .ci-pill-green { background: var(--status-green-bg); color: var(--status-green-ink); }
@@ -388,7 +407,7 @@
 .ci-pill-red { background: var(--status-red-bg); color: var(--status-red-ink); }
 .ci-pill-blue { background: var(--status-blue-bg); color: var(--status-blue-ink); }
 .ci-pill-neutral { background: #f2f3f6; color: var(--color-nav); }
-.ci-tag-soft { background: #eef1f6; color: #364152; font-weight: 500; font-size: 10.5px; }
+.ci-tag-soft { background: #eef1f6; color: #364152; }
 
 .ci-chips {
   display: flex;
@@ -437,9 +456,6 @@
   .ci-seg {
     max-width: 100%;
   }
-  .ci-kpi-row {
-    flex-wrap: wrap;
-  }
   .ci-kv-strip,
   .ci-ad-inputs,
   .ci-arm-metrics {
@@ -448,10 +464,26 @@
 }
 
 @media (max-width: 640px) {
-  .ci-kpi-grid,
+  .ci-kpi-grid {
+    gap: 10px;
+  }
+  .ci-kpi-grid .ci-kpi-val {
+    font-size: clamp(20px, 5.6vw, 28px);
+  }
   .ci-branch-grid,
   .ci-cac-strip {
     grid-template-columns: minmax(0, 1fr);
+  }
+  :is(.ci-shell, .ci-auth-shell) :is(button, a, input, select) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .ci-people-list > button {
+    flex-shrink: 0;
+  }
+  .ci-seg-full .ci-seg-btn {
+    padding-inline: 4px;
+    white-space: normal;
   }
   .ci-card-head .ci-controls {
     width: 100%;
@@ -459,5 +491,11 @@
   .ci-controls .ci-select {
     flex: 1 1 180px;
     width: 100%;
+  }
+}
+
+@media (max-width: 359px) {
+  .ci-kpi-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
