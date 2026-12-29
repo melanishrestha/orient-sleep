@@ -1755,7 +1755,7 @@ mod tests {
             res["data"]["proof"].clone()
         };
         let live = proof(
-            r#"{"op":"build_real_report","payload":{"now_ms":1798500000000,"visits":[],"exposures":[],"offers":[],"orders":[],"events":[],"policy_history":[]}}"#,
+            r#"{"op":"build_real_report","payload":{"now_ms":1798500000000,"visits":[],"exposures":[],"offers":[],"orders":[],"events":[],"policy_history":[],"onboarding":{"answer_changes":[],"checkout_starts":[],"repeat_attempt_ids":[],"landing":null}}}"#,
         );
         assert_eq!(live["clock"]["status"], "pending");
         assert_eq!(live["clock"]["more_needed"], 20);
