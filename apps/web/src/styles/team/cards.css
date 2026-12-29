@@ -135,7 +135,6 @@
 
 .ci-card,
 .ci-kpi,
-.ci-verdict,
 .ci-auth-card {
   border-radius: var(--radius-lg);
 }
@@ -145,13 +144,8 @@
   padding: 12px 14px;
 }
 
-.ci-arm-card,
-.ci-plan-card {
+.ci-arm-card {
   padding: 14px 16px;
-}
-
-.ci-verdict {
-  padding: 16px 18px;
 }
 
 .ci-auth-card {
@@ -191,19 +185,7 @@
   color: var(--color-muted);
 }
 
-.ci-obs-mono {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--color-muted);
-}
-
 /* ── KPI Strip ────────────────────────────────────────────────────────────── */
-
-.ci-kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
 
 .ci-kpi {
   display: flex;
@@ -216,14 +198,6 @@
   font-size: 11.5px;
   font-weight: 500;
   color: var(--color-muted);
-}
-
-.ci-kpi-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 .ci-kpi-val {
@@ -245,13 +219,6 @@
 }
 
 /* ── Grids, Spotlights & Pricing Studio ───────────────────────────────────── */
-
-.ci-grid-2,
-.ci-plan-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
 
 .ci-people-grid {
   display: grid;
@@ -367,8 +334,6 @@
 }
 
 .ci-muted { color: var(--color-muted); }
-.ci-good { color: var(--delta-good); font-weight: 600; }
-.ci-bad { color: var(--delta-bad); font-weight: 600; }
 
 .ci-pill,
 .ci-tag,
@@ -400,7 +365,6 @@
   gap: 4px;
 }
 
-.ci-empty-chart,
 .ci-empty-state {
   padding: 24px 16px;
   text-align: center;
@@ -412,12 +376,12 @@
   gap: 8px;
 }
 
+.ci-empty-state strong {
+  color: var(--color-ink);
+  font-size: 14px;
+}
+
 @media (max-width: 1080px) {
-  .ci-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .ci-grid-2,
-  .ci-plan-grid,
   .ci-people-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -433,16 +397,10 @@
 }
 
 @media (max-width: 640px) {
-  .ci-kpi-grid .ci-kpi-val {
-    font-size: clamp(20px, 5.6vw, 24px);
-  }
   .ci-card-head,
   .ci-kpi,
   .ci-ai-memo {
     padding: 10px 12px;
-  }
-  .ci-verdict {
-    padding: 14px;
   }
   :is(.ci-shell, .ci-auth-shell) :is(button, a, input, select) {
     min-height: 44px;
@@ -463,11 +421,5 @@
   .ci-controls .ci-select {
     flex: 1 1 180px;
     width: 100%;
-  }
-}
-
-@media (max-width: 359px) {
-  .ci-kpi-grid {
-    grid-template-columns: minmax(0, 1fr);
   }
 }

@@ -142,7 +142,7 @@ def main(persist):
         assert all(r["max_cac_cents"] < r["net_rev_per_visitor_cents"] for r in syn1["ad_attribution"] if r["orders"]), "Max CPA must exclude kit cost"
         assert syn1["telemetry"]["policy_version"] == syn1["bandit_comparison"]["policy_history"][-1]["policy_version"], "Simulated telemetry must describe the simulated policy"
         t_vis = time.monotonic()
-        st, sv = req("GET", "/api/team/visitors?scope=synthetic&q=", headers=hdr)
+        st, sv = req("POST", "/api/team/visitors", {"scope": "synthetic", "q": ""}, headers=hdr)
         vis_ms = (time.monotonic() - t_vis) * 1000
         assert st == 200 and sv["total"] >= 1000 and len(sv["matches"]) >= 10 and vis_ms < 80, f"Expected cached visitors <80ms, got {vis_ms:.1f}ms"
         st, vis_csv = req("GET", "/api/team/export?scope=synthetic&dataset=visitors&format=csv", headers=hdr)
@@ -267,7 +267,7 @@ def main(persist):
         clean = stored[leaked["visitor_id"]]
         assert all(clean[k] == "redacted" for k in keys) and "b.co" not in clean["detail_json"], f"Email leaked into attribution: {clean}"
         assert all(0 < len(stored[long_visit["visitor_id"]][k]) <= 240 for k in keys)
-        st, live = req("GET", "/api/team/visitors?scope=real&q=", headers=hdr)
+        st, live = req("POST", "/api/team/visitors", {"scope": "real", "q": ""}, headers=hdr)
         assert st == 200 and live["total"] == 2101 and len(live["matches"]) == 50
         st, live_csv = req("GET", "/api/team/export?scope=real&dataset=visitors&format=csv", headers=hdr)
         live_rows = list(csv.DictReader(live_csv.splitlines()))

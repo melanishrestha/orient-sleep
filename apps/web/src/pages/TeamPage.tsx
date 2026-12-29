@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
+import { ApiError, apiError, errorText } from '../api/client';
+import { session } from '../api/session';
 import {
   assertNever,
   type AdAttributionRow,
@@ -77,37 +79,21 @@ function PageSubtitle({ text }: { text: string }) {
   );
 }
 
-async function responseError(res: Response) {
-  const body = await res.json().catch(() => null);
-  return new Error(typeof body?.error === 'string' && body.error.trim() ? body.error : 'The server had a problem. Try again.');
-}
-
-/** Browser wording such as "Failed to fetch" or a JSON parse error never reaches the screen. */
-function errorText(err: unknown, fallback: string) {
-  if (err instanceof TypeError) return 'No connection. Try again.';
-  return err instanceof Error && !(err instanceof SyntaxError) ? err.message : fallback;
-}
-
 export function TeamPage() {
   const compact = useCompactHeader();
   const shortSplitLabel = useShortSplitLabel();
   const [searchParams, setSearchParams] = useSearchParams();
-  const emailParam = (searchParams.get('email') || '').trim();
+  // The receipt hands over its buyer in router state, so an email never sits in the address bar.
+  const linkedEmail = ((useLocation().state as { email?: string } | null)?.email ?? '').trim();
   const tabParam = searchParams.get('tab');
   const scopeParam = searchParams.get('scope');
   const validTab = (v: string | null): v is TeamTab =>
     v === 'overview' || v === 'pricing' || v === 'acquisition' || v === 'people' || v === 'method';
 
   const scope: Scope =
-    scopeParam === 'real' ? 'real' : scopeParam === 'synthetic' ? 'synthetic' : emailParam ? 'real' : 'synthetic';
-  const tab = validTab(tabParam) ? tabParam : emailParam ? 'people' : 'overview';
-  const [teamKey, setTeamKey] = useState<string>(() => {
-    try {
-      return sessionStorage.getItem('orient_team_key') || '';
-    } catch {
-      return '';
-    }
-  });
+    scopeParam === 'real' ? 'real' : scopeParam === 'synthetic' ? 'synthetic' : linkedEmail ? 'real' : 'synthetic';
+  const tab = validTab(tabParam) ? tabParam : linkedEmail ? 'people' : 'overview';
+  const [teamKey, setTeamKey] = useState<string>(() => session.getItem('orient_team_key') || '');
   const [keyDraft, setKeyDraft] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -134,11 +120,11 @@ export function TeamPage() {
   // People & X-Ray state
   const [sendingEmail, setSendingEmail] = useState<string | null>(null);
   const [sentOverrides, setSentOverrides] = useState<Record<string, string>>({});
-  const [searchQ, setSearchQ] = useState(emailParam);
+  const [searchQ, setSearchQ] = useState(linkedEmail);
   const [visitors, setVisitors] = useState<VisitorListMatch[]>([]);
   const [visitorState, setVisitorState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [visitorsTotal, setVisitorsTotal] = useState(0);
-  const [selectedEmail, setSelectedEmail] = useState<string | null>(emailParam || null);
+  const [selectedEmail, setSelectedEmail] = useState<string | null>(linkedEmail || null);
   const [xray, setXray] = useState<VisitorXRay | null>(null);
   const [xrayLoading, setXrayLoading] = useState(false);
   const [xrayError, setXrayError] = useState<string | null>(null);
@@ -215,15 +201,14 @@ export function TeamPage() {
     if (shownScope.current === scope) return;
     shownScope.current = scope;
     resetScope();
-    setSearchQ(emailParam);
-    setSelectedEmail(emailParam || null);
+    setSearchQ(linkedEmail);
+    setSelectedEmail(linkedEmail || null);
     setState((prev) => (prev.kind === 'auth' ? prev : { kind: 'loading' }));
-  }, [scope, emailParam, resetScope]);
+  }, [scope, linkedEmail, resetScope]);
 
   const navigate = (nextTab: TeamTab, nextScope = scope) => {
     if (nextTab === tab && nextScope === scope) return;
     const params = new URLSearchParams(searchParams);
-    params.delete('email');
     params.set('tab', nextTab);
     params.set('scope', nextScope);
     setSearchParams(params);
@@ -239,11 +224,7 @@ export function TeamPage() {
   );
 
   const handleUnauthorized = useCallback((showError: boolean) => {
-    try {
-      sessionStorage.removeItem('orient_team_key');
-    } catch {
-      // ignore
-    }
+    session.removeItem('orient_team_key');
     resetScope();
     setTeamKey('');
     setKeyDraft('');
@@ -275,16 +256,12 @@ export function TeamPage() {
           } else handleUnauthorized(true);
           return;
         }
-        if (res.status === 429) throw new Error('Too many tries. Wait a moment.');
-        if (res.status === 503) throw new Error('Dashboard unavailable. Try again later.');
-        if (!res.ok) throw new Error('The server had a problem. Try again.');
+        if (!res.ok) throw await apiError(res);
         const report = (await res.json()) as TeamReport;
         if (reqId !== reportReqRef.current) return;
         acceptReport(report);
         if (unlockKey) {
-          try {
-            sessionStorage.setItem('orient_team_key', unlockKey);
-          } catch {}
+          session.setItem('orient_team_key', unlockKey);
           setTeamKey(unlockKey);
           setKeyDraft('');
           setAuthError(null);
@@ -362,16 +339,18 @@ export function TeamPage() {
       const reqId = ++visitorsReqRef.current;
       setVisitorState('loading');
       try {
-        const res = await fetch(`/api/team/visitors?scope=${targetScope}&q=${encodeURIComponent(q)}`, {
+        const res = await fetch('/api/team/visitors', {
+          method: 'POST',
           cache: 'no-store',
-          headers: headers(),
+          headers: headers({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ scope: targetScope, q }),
         });
         if (reqId !== visitorsReqRef.current) return;
         if (res.status === 401) {
           handleUnauthorized(true);
           return;
         }
-        if (!res.ok) throw await responseError(res);
+        if (!res.ok) throw await apiError(res);
         const data = (await res.json()) as { total: number; matches: VisitorListMatch[] };
         if (reqId !== visitorsReqRef.current) return;
         setVisitors(data.matches);
@@ -418,7 +397,7 @@ export function TeamPage() {
           if (current()) handleUnauthorized(true);
           return null;
         }
-        if (!r.ok) throw await responseError(r);
+        if (!r.ok) throw await apiError(r);
         return (await r.json()) as VisitorXRay;
       })
       .then((data) => {
@@ -427,7 +406,7 @@ export function TeamPage() {
       .catch((err) => {
         if (current()) {
           setXray(null);
-          setXrayError(errorText(err, 'Unable to fetch visitor X-Ray.'));
+          setXrayError(errorText(err, 'Try again.'));
         }
       })
       .finally(() => {
@@ -449,7 +428,7 @@ export function TeamPage() {
         handleUnauthorized(true);
         return;
       }
-      if (!res.ok) throw await responseError(res);
+      if (!res.ok) throw await apiError(res);
       const report = (await res.json()) as TeamReport;
       if (epoch !== scopeEpoch.current) return;
       reportReqRef.current += 1;
@@ -457,7 +436,8 @@ export function TeamPage() {
       setToast({ tone: 'ok', text: `Simulated +500 visitors (${fmtInt(report.kpis.total_visits)} total). Smart pricing updated.` });
     } catch (err) {
       if (epoch !== scopeEpoch.current) return;
-      setToast({ tone: 'error', text: errorText(err, 'Simulation failed.') });
+      const full = err instanceof ApiError && err.status === 400;
+      setToast({ tone: 'error', text: full ? 'Simulation is full (15,000 visitors).' : errorText(err, 'Simulation failed.') });
     } finally {
       if (epoch === scopeEpoch.current) setBusyAction(false);
     }
@@ -474,26 +454,24 @@ export function TeamPage() {
         handleUnauthorized(true);
         return;
       }
+      if (!res.ok) throw await apiError(res);
       const data = (await res.json()) as {
         promoted: boolean;
         policy_version?: string;
         mature_observations?: number;
         srm_blocked?: boolean;
-        srm_reason?: string;
-        error?: string;
       };
       if (epoch !== scopeEpoch.current) return;
-      if (!res.ok) throw new Error(data.error || 'The server had a problem. Try again.');
       const refreshed = await loadReport();
       if (!refreshed || epoch !== scopeEpoch.current) return;
       if (data.srm_blocked) {
-        setToast({ tone: 'error', text: data.srm_reason || 'Price updates paused. The visitor split is off.' });
+        setToast({ tone: 'error', text: 'Price updates paused. The visitor split is off.' });
       } else if (data.mature_observations === 0) {
         setToast({ tone: 'ok', text: 'Not enough data yet.' });
       } else if (data.promoted && data.policy_version && data.mature_observations) {
         setToast({ tone: 'ok', text: `Live pricing updated (${data.mature_observations} people).` });
-      } else if (data.srm_reason) {
-        setToast({ tone: 'ok', text: data.srm_reason });
+      } else {
+        setToast({ tone: 'ok', text: 'Pricing checked. No change.' });
       }
     } catch (err) {
       if (epoch !== scopeEpoch.current) return;
@@ -519,33 +497,31 @@ export function TeamPage() {
         handleUnauthorized(true);
         return;
       }
+      if (!res.ok) throw await apiError(res);
       const data = (await res.json()) as {
         checked_eligible?: number;
         sent?: number;
         preview?: number;
         failed?: number;
         skipped_already_queued?: number;
-        error?: string;
       };
       if (epoch !== scopeEpoch.current) return;
-      if (!res.ok) throw new Error(data.error || 'The server had a problem. Try again.');
-      if ((data.sent ?? 0) > 0) {
-        setSentOverrides((prev) => ({ ...prev, [email]: 'sent' }));
-        setToast({ tone: 'ok', text: `48h reminder for ${email}: sent.` });
-        if (selectedEmail === email) setXrayRetryNonce((n) => n + 1);
-      } else if ((data.preview ?? 0) > 0) {
-        setSentOverrides((prev) => ({ ...prev, [email]: 'preview' }));
-        setToast({ tone: 'ok', text: `48h reminder for ${email}: preview.` });
-        if (selectedEmail === email) setXrayRetryNonce((n) => n + 1);
-      } else if ((data.skipped_already_queued ?? 0) > 0) {
-        setSentOverrides((prev) => ({ ...prev, [email]: 'sent' }));
-        setToast({ tone: 'ok', text: `48h reminder for ${email}: already queued or sent (skipped).` });
-      } else if ((data.failed ?? 0) > 0) {
-        setSentOverrides((prev) => ({ ...prev, [email]: 'failed' }));
-        setToast({ tone: 'error', text: `48h reminder for ${email}: failed.` });
-      } else {
-        setToast({ tone: 'ok', text: `48h reminder for ${email}: not eligible (already redeemed, unsubscribed, or opted out).` });
-      }
+      const sent = (data.sent ?? 0) > 0;
+      const previewed = !sent && (data.preview ?? 0) > 0;
+      const failed = !sent && !previewed && (data.failed ?? 0) > 0;
+      // Only a reminder that went out, or was previewed, is remembered. For the rest the reloaded record decides.
+      if (sent || previewed) setSentOverrides((prev) => ({ ...prev, [email]: sent ? 'sent' : 'preview' }));
+      setToast(failed ? { tone: 'error', text: 'Reminder failed.' } : {
+        tone: 'ok',
+        text: sent
+          ? 'Reminder sent.'
+          : previewed
+            ? 'Reminder previewed, not sent.'
+            : (data.skipped_already_queued ?? 0) > 0
+              ? 'No new reminder sent. One is already on file.'
+              : 'Not sent. They already bought or opted out.',
+      });
+      if (selectedEmail === email) setXrayRetryNonce((n) => n + 1);
     } catch (err) {
       if (epoch !== scopeEpoch.current) return;
       setToast({ tone: 'error', text: errorText(err, 'Reminder failed.') });
@@ -564,7 +540,7 @@ export function TeamPage() {
         handleUnauthorized(true);
         return;
       }
-      if (!res.ok) throw new Error('Export failed. Try again.');
+      if (!res.ok) throw await apiError(res);
       const blob = await res.blob();
       if (epoch !== scopeEpoch.current) return;
       const url = URL.createObjectURL(blob);
@@ -596,7 +572,7 @@ export function TeamPage() {
         handleUnauthorized(true);
         return;
       }
-      if (!res.ok) throw await responseError(res);
+      if (!res.ok) throw await apiError(res);
       const data = (await res.json()) as TeamAiMemoResponse;
       if (reqId !== aiMemoReqRef.current) return;
       if (data.scope !== targetScope || !data.ok || !Array.isArray(data.bullets)) {
@@ -605,7 +581,7 @@ export function TeamPage() {
       setAiMemo(data);
     } catch (err) {
       if (reqId !== aiMemoReqRef.current) return;
-      setAiMemoError(errorText(err, 'Unable to generate Claude readout.'));
+      setAiMemoError(errorText(err, 'Try again.'));
     } finally {
       if (reqId === aiMemoReqRef.current) {
         setAiMemoLoading(false);
@@ -757,7 +733,6 @@ export function TeamPage() {
                   refreshing={refreshing}
                   handleSimulateStep={handleSimulateStep}
                   handleManualRefit={handleManualRefit}
-                  onRefresh={() => void loadReport()}
                 />
               </>
             );
@@ -1016,9 +991,6 @@ export function TeamPage() {
             )}
           </div>
           {!compact && lock}
-        </header>
-
-        <main className="ci-main">
           {toast && (
             <div className="ci-toast ci-toast-float" data-tone={toast.tone} role={toast.tone === 'error' ? 'alert' : 'status'}>
               <span>{toast.text}</span>
@@ -1027,6 +999,9 @@ export function TeamPage() {
               </button>
             </div>
           )}
+        </header>
+
+        <main className="ci-main">
           {renderMain()}
         </main>
       </div>

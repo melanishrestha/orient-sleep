@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { session } from '../api/session';
 import { trackOnboardingEvent } from '../api/track';
 import type { OfferSummary } from '../api/types';
 import { OrientMark } from '../components/OrientMark';
@@ -49,7 +50,7 @@ function formatDollars(cents: number): string {
 
 function readStored(key: string): Record<string, unknown> | null {
   try {
-    const parsed: unknown = JSON.parse(sessionStorage.getItem(key) || 'null');
+    const parsed: unknown = JSON.parse(session.getItem(key) || 'null');
     return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
   } catch {
     return null;
@@ -59,22 +60,6 @@ function readStored(key: string): Record<string, unknown> | null {
 function storedCode(key: string): string {
   const code = readStored(key)?.code;
   return typeof code === 'string' ? code : '';
-}
-
-function readAttemptId(): string {
-  try {
-    return sessionStorage.getItem(STORAGE_KEYS.attemptId) || '';
-  } catch {
-    return '';
-  }
-}
-
-function store(key: string, value: string): void {
-  try {
-    sessionStorage.setItem(key, value);
-  } catch {
-    // ignore storage errors
-  }
 }
 
 async function postJson<T>(path: string, body: unknown, signal: AbortSignal) {
@@ -147,7 +132,7 @@ export function CheckoutPage() {
     try {
       const { ok, status, data } = await postJson<ApplyResponse>(
         '/api/checkout/apply',
-        { attempt_id: readAttemptId(), code },
+        { attempt_id: session.getItem(STORAGE_KEYS.attemptId) || '', code },
         controller.signal
       );
       if (controller.signal.aborted) return;
@@ -182,7 +167,7 @@ export function CheckoutPage() {
       }
       // Only a live code may resume its visit: a used one would lock the quiz
       const resolvedAttemptId = data.attempt_id?.trim();
-      if (resolvedAttemptId) store(STORAGE_KEYS.attemptId, resolvedAttemptId);
+      if (resolvedAttemptId) session.setItem(STORAGE_KEYS.attemptId, resolvedAttemptId);
       setOffer(data as ApplyResponse);
       setCodeInput(confirmedCode);
       if (confirmedCode !== searchParams.get('code')) {
@@ -202,7 +187,7 @@ export function CheckoutPage() {
     window.scrollTo(0, 0);
 
     const queryAttempt = searchParams.get('attempt')?.trim();
-    if (queryAttempt) store(STORAGE_KEYS.attemptId, queryAttempt);
+    if (queryAttempt) session.setItem(STORAGE_KEYS.attemptId, queryAttempt);
 
     const markCheckoutViewed = () => {
       if (checkoutViewed.current) return;
@@ -256,7 +241,7 @@ export function CheckoutPage() {
     setCanceled(false);
     const controller = new AbortController();
     pendingRequest.current = controller;
-    const body = { attempt_id: readAttemptId(), code: offer.code };
+    const body = { attempt_id: session.getItem(STORAGE_KEYS.attemptId) || '', code: offer.code };
 
     try {
       const activeMode = (await modeRequest.current) ?? mode;
@@ -275,10 +260,10 @@ export function CheckoutPage() {
         );
         if (controller.signal.aborted) return;
         if (result.ok && result.data.ok && result.data.order_id) {
-          store(STORAGE_KEYS.receipt, JSON.stringify(result.data));
+          session.setItem(STORAGE_KEYS.receipt, JSON.stringify(result.data));
           const saved = readStored(STORAGE_KEYS.offer);
           if (saved?.code === offer.code) {
-            store(STORAGE_KEYS.offer, JSON.stringify({ ...saved, redeemed: true }));
+            session.setItem(STORAGE_KEYS.offer, JSON.stringify({ ...saved, redeemed: true }));
           }
           navigate('/receipt');
           return;
@@ -477,5 +462,3 @@ export function CheckoutPage() {
     </div>
   );
 }
-
-export default CheckoutPage;

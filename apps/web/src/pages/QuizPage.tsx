@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { session } from '../api/session';
 import { api } from '../api/client';
 import type { QuizQuestion, QuizSchemaResponse, SleepBrief } from '../api/types';
 import { OrientMark } from '../components/OrientMark';
@@ -108,11 +109,11 @@ function normalizeAnswersMap(raw: unknown): Record<number, number> | null {
 }
 
 function readAnswersMap(key: string): Record<number, number> {
-  if (!sessionStorage.getItem(STORAGE_KEYS.attemptId)) {
+  if (!session.getItem(STORAGE_KEYS.attemptId)) {
     return {};
   }
   try {
-    const raw = sessionStorage.getItem(key);
+    const raw = session.getItem(key);
     if (!raw) return {};
     return normalizeAnswersMap(JSON.parse(raw)) ?? {};
   } catch {
@@ -138,24 +139,24 @@ function savePendingAnswers(steps: Set<number>, answers: Record<number, number>)
     if (option !== undefined) pending[step] = option;
   }
   if (Object.keys(pending).length > 0) {
-    sessionStorage.setItem(STORAGE_KEYS.pendingAnswers, JSON.stringify(pending));
+    session.setItem(STORAGE_KEYS.pendingAnswers, JSON.stringify(pending));
   } else {
-    sessionStorage.removeItem(STORAGE_KEYS.pendingAnswers);
+    session.removeItem(STORAGE_KEYS.pendingAnswers);
   }
 }
 
 function loadStoredStep(): number {
-  if (!sessionStorage.getItem(STORAGE_KEYS.attemptId)) {
+  if (!session.getItem(STORAGE_KEYS.attemptId)) {
     return 0;
   }
-  const raw = sessionStorage.getItem(STORAGE_KEYS.step);
+  const raw = session.getItem(STORAGE_KEYS.step);
   const parsed = raw ? Number(raw) : 0;
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
 }
 
 function loadCachedSchema(): QuizSchemaResponse | null {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.schemaCache);
+    const raw = session.getItem(STORAGE_KEYS.schemaCache);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<QuizSchemaResponse> | null;
     if (
@@ -178,11 +179,7 @@ function loadCachedSchema(): QuizSchemaResponse | null {
 }
 
 function saveCachedSchema(schema: QuizSchemaResponse): void {
-  try {
-    sessionStorage.setItem(STORAGE_KEYS.schemaCache, JSON.stringify(schema));
-  } catch {
-    // Ignore storage quota or private-mode errors
-  }
+  session.setItem(STORAGE_KEYS.schemaCache, JSON.stringify(schema));
 }
 
 function extractAttribution() {
@@ -202,12 +199,12 @@ function extractAttribution() {
       ad_id: ad_id || null,
       referrer: document.referrer || null,
     };
-    sessionStorage.setItem(STORAGE_KEYS.attribution, JSON.stringify(fresh));
+    session.setItem(STORAGE_KEYS.attribution, JSON.stringify(fresh));
     return fresh;
   }
 
   try {
-    const existing = sessionStorage.getItem(STORAGE_KEYS.attribution);
+    const existing = session.getItem(STORAGE_KEYS.attribution);
     if (existing) {
       return JSON.parse(existing);
     }
@@ -259,7 +256,7 @@ async function readErrorPayload(res: Response): Promise<ApiErrorPayload> {
 // The server locks the attempt that earned the code; a retake that got the old code back stays open
 function hasLockingOffer(): boolean {
   try {
-    const offer = JSON.parse(sessionStorage.getItem(STORAGE_KEYS.offer) ?? 'null') as {
+    const offer = JSON.parse(session.getItem(STORAGE_KEYS.offer) ?? 'null') as {
       is_retake_return?: boolean;
     } | null;
     return Boolean(offer) && !offer?.is_retake_return;
@@ -296,7 +293,7 @@ export function QuizPage() {
     initialSchema
   );
   const [attemptId, setAttemptId] = useState<string | null>(() =>
-    sessionStorage.getItem(STORAGE_KEYS.attemptId)
+    session.getItem(STORAGE_KEYS.attemptId)
   );
   const [answers, setAnswers] = useState<Record<number, number>>(loadStoredAnswers);
   const [stepIndex, setStepIndex] = useState<number>(() => {
@@ -310,7 +307,7 @@ export function QuizPage() {
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [isConfirming, setIsConfirming] = useState(false);
   const [hasStoredBrief, setHasStoredBrief] = useState<boolean>(() =>
-    Boolean(sessionStorage.getItem(STORAGE_KEYS.brief))
+    Boolean(session.getItem(STORAGE_KEYS.brief))
   );
   // Claiming a code locks the answers, so say so before a tap instead of after it
   const [attemptLocked, setAttemptLocked] = useState<boolean>(hasLockingOffer);
@@ -343,7 +340,7 @@ export function QuizPage() {
     briefRaw: string | null;
   }>({
     answers: readAnswersMap(STORAGE_KEYS.answers),
-    briefRaw: sessionStorage.getItem(STORAGE_KEYS.brief),
+    briefRaw: session.getItem(STORAGE_KEYS.brief),
   });
   const optionBtnRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
@@ -366,7 +363,7 @@ export function QuizPage() {
   }, []);
 
   const ensureAttempt = useCallback(async (): Promise<string> => {
-    const existing = sessionStorage.getItem(STORAGE_KEYS.attemptId);
+    const existing = session.getItem(STORAGE_KEYS.attemptId);
     if (existing) {
       setAttemptId(existing);
       return existing;
@@ -374,7 +371,7 @@ export function QuizPage() {
 
     if (!inFlightVisitRef.current) {
       inFlightVisitRef.current = (async () => {
-        const existingVisitor = sessionStorage.getItem(STORAGE_KEYS.visitorId);
+        const existingVisitor = session.getItem(STORAGE_KEYS.visitorId);
         const res = await fetch('/api/visit/start', {
           signal: AbortSignal.timeout(ANSWER_TIMEOUT_MS),
           method: 'POST',
@@ -388,13 +385,13 @@ export function QuizPage() {
           throw errorForStatus(res.status);
         }
         const data = (await res.json()) as StartVisitResponse;
-        sessionStorage.setItem(STORAGE_KEYS.visitorId, data.visitor_id);
-        sessionStorage.setItem(STORAGE_KEYS.attemptId, data.attempt_id);
+        session.setItem(STORAGE_KEYS.visitorId, data.visitor_id);
+        session.setItem(STORAGE_KEYS.attemptId, data.attempt_id);
         if (Object.keys(answersRef.current).length === 0) {
-          sessionStorage.removeItem(STORAGE_KEYS.answers);
-          sessionStorage.removeItem(STORAGE_KEYS.branchKey);
-          sessionStorage.removeItem(STORAGE_KEYS.brief);
-          sessionStorage.setItem(STORAGE_KEYS.step, '0');
+          session.removeItem(STORAGE_KEYS.answers);
+          session.removeItem(STORAGE_KEYS.branchKey);
+          session.removeItem(STORAGE_KEYS.brief);
+          session.setItem(STORAGE_KEYS.step, '0');
           setHasStoredBrief(false);
           lastConfirmedRef.current = { answers: {}, briefRaw: null };
         }
@@ -418,9 +415,9 @@ export function QuizPage() {
       }
       setError(null);
       if (Object.keys(answersRef.current).length === 0) {
-        sessionStorage.removeItem(STORAGE_KEYS.answers);
-        sessionStorage.removeItem(STORAGE_KEYS.branchKey);
-        sessionStorage.removeItem(STORAGE_KEYS.pendingAnswers);
+        session.removeItem(STORAGE_KEYS.answers);
+        session.removeItem(STORAGE_KEYS.branchKey);
+        session.removeItem(STORAGE_KEYS.pendingAnswers);
       } else {
         for (const step of Object.keys(readAnswersMap(STORAGE_KEYS.pendingAnswers))) {
           unsyncedStepsRef.current.add(Number(step));
@@ -468,7 +465,7 @@ export function QuizPage() {
 
   useEffect(() => {
     stepShownAtRef.current = performance.now();
-    sessionStorage.setItem(STORAGE_KEYS.step, String(stepIndex));
+    session.setItem(STORAGE_KEYS.step, String(stepIndex));
   }, [stepIndex]);
 
   const currentQuestion: QuizQuestion | null = useMemo(() => {
@@ -514,7 +511,7 @@ export function QuizPage() {
   const handleAttemptLocked = useCallback(() => {
     attemptLockedRef.current = true;
     unsyncedStepsRef.current.clear();
-    sessionStorage.removeItem(STORAGE_KEYS.pendingAnswers);
+    session.removeItem(STORAGE_KEYS.pendingAnswers);
     if (confirmTimerRef.current !== null) {
       window.clearTimeout(confirmTimerRef.current);
       confirmTimerRef.current = null;
@@ -527,7 +524,7 @@ export function QuizPage() {
     answersRef.current = confirmed;
     setAnswers(confirmed);
     if (lastConfirmedRef.current.briefRaw) {
-      sessionStorage.setItem(STORAGE_KEYS.brief, lastConfirmedRef.current.briefRaw);
+      session.setItem(STORAGE_KEYS.brief, lastConfirmedRef.current.briefRaw);
       setHasStoredBrief(true);
     }
     setAttemptLocked(true);
@@ -576,9 +573,9 @@ export function QuizPage() {
       if (changedOnServer) {
         lastConfirmedRef.current.briefRaw = null;
       }
-      sessionStorage.setItem(STORAGE_KEYS.answers, JSON.stringify(nextConfirmed));
+      session.setItem(STORAGE_KEYS.answers, JSON.stringify(nextConfirmed));
       if (committedStep === 0) {
-        sessionStorage.setItem(
+        session.setItem(
           STORAGE_KEYS.branchKey,
           branchKeyForQ1(committedOption)
         );
@@ -671,7 +668,7 @@ export function QuizPage() {
       try {
         let activeAttemptId =
           providedAttemptId ||
-          sessionStorage.getItem(STORAGE_KEYS.attemptId) ||
+          session.getItem(STORAGE_KEYS.attemptId) ||
           attemptId ||
           (await ensureAttempt());
 
@@ -712,7 +709,7 @@ export function QuizPage() {
           fetchBrief().catch(async (err: unknown) => {
             if (!(err instanceof AttemptGoneError)) throw err;
             // Replay the same answers into a fresh attempt instead of failing every retry
-            sessionStorage.removeItem(STORAGE_KEYS.attemptId);
+            session.removeItem(STORAGE_KEYS.attemptId);
             activeAttemptId = await ensureAttempt();
             return fetchBrief(true);
           }),
@@ -745,12 +742,12 @@ export function QuizPage() {
           serverBranchKey ?? branchKeyForQ1(finalAnswers[0]);
 
         const briefRaw = JSON.stringify(brief);
-        sessionStorage.setItem(STORAGE_KEYS.brief, briefRaw);
-        sessionStorage.setItem(
+        session.setItem(STORAGE_KEYS.brief, briefRaw);
+        session.setItem(
           STORAGE_KEYS.answers,
           JSON.stringify(finalAnswers)
         );
-        sessionStorage.setItem(STORAGE_KEYS.branchKey, resolvedBranchKey);
+        session.setItem(STORAGE_KEYS.branchKey, resolvedBranchKey);
         lastConfirmedRef.current = {
           answers: { ...finalAnswers },
           briefRaw,
@@ -792,7 +789,7 @@ export function QuizPage() {
 
           try {
             const activeAttempt =
-              sessionStorage.getItem(STORAGE_KEYS.attemptId) ??
+              session.getItem(STORAGE_KEYS.attemptId) ??
               attemptId ??
               (await ensureAttempt());
 
@@ -957,7 +954,7 @@ export function QuizPage() {
       }
 
       if (answerChanged) {
-        sessionStorage.removeItem(STORAGE_KEYS.brief);
+        session.removeItem(STORAGE_KEYS.brief);
         setHasStoredBrief(false);
       }
 
@@ -1301,5 +1298,3 @@ export function QuizPage() {
     </div>
   );
 }
-
-export default QuizPage;

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
+import { session } from '../api/session';
 import { api } from '../api/client';
 import { flushPendingOnboardingEvents } from '../api/track';
 import { OrientDesktopPreview } from '../components/OrientDesktopPreview';
@@ -131,7 +132,7 @@ function readAttributionFromLocation(
 
 function readStoredAttribution(): AttributionPayload | null {
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.attribution);
+    const raw = session.getItem(STORAGE_KEYS.attribution);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return null;
@@ -204,10 +205,10 @@ let schemaPrefetch: Promise<void> | undefined;
 
 async function prefetchSchema() {
   try {
-    if (sessionStorage.getItem(STORAGE_KEYS.schemaCache)) return;
+    if (session.getItem(STORAGE_KEYS.schemaCache)) return;
     const schema = await api.getQuizSchema();
     if (!schema || typeof schema !== 'object') return;
-    sessionStorage.setItem(STORAGE_KEYS.schemaCache, JSON.stringify(schema));
+    session.setItem(STORAGE_KEYS.schemaCache, JSON.stringify(schema));
   } catch {
     // Silent prefetch; QuizPage fetches directly if cache is absent
   }
@@ -232,22 +233,22 @@ export function LandingPage() {
     if (incoming) {
       const stored = readStoredAttribution();
       if (hasDifferentTrackedAttribution(stored, incoming)) {
-        sessionStorage.removeItem(STORAGE_KEYS.visitorId);
-        sessionStorage.removeItem(STORAGE_KEYS.attemptId);
-        sessionStorage.removeItem(STORAGE_KEYS.answers);
-        sessionStorage.removeItem(STORAGE_KEYS.pendingAnswers);
-        sessionStorage.removeItem(STORAGE_KEYS.branchKey);
-        sessionStorage.removeItem(STORAGE_KEYS.step);
-        sessionStorage.removeItem(STORAGE_KEYS.brief);
-        sessionStorage.removeItem(STORAGE_KEYS.offer);
-        sessionStorage.removeItem(STORAGE_KEYS.receipt);
-        sessionStorage.setItem(
+        session.removeItem(STORAGE_KEYS.visitorId);
+        session.removeItem(STORAGE_KEYS.attemptId);
+        session.removeItem(STORAGE_KEYS.answers);
+        session.removeItem(STORAGE_KEYS.pendingAnswers);
+        session.removeItem(STORAGE_KEYS.branchKey);
+        session.removeItem(STORAGE_KEYS.step);
+        session.removeItem(STORAGE_KEYS.brief);
+        session.removeItem(STORAGE_KEYS.offer);
+        session.removeItem(STORAGE_KEYS.receipt);
+        session.setItem(
           STORAGE_KEYS.attribution,
           JSON.stringify(incoming)
         );
       }
     } else if (!readStoredAttribution()) {
-      sessionStorage.setItem(
+      session.setItem(
         STORAGE_KEYS.attribution,
         JSON.stringify({
           utm_source: null,
@@ -284,7 +285,7 @@ export function LandingPage() {
     setError(null);
 
     try {
-      const existingVisitor = sessionStorage.getItem(STORAGE_KEYS.visitorId);
+      const existingVisitor = session.getItem(STORAGE_KEYS.visitorId);
       const attribution = getStoredAttribution();
 
       const res = await fetch('/api/visit/start', {
@@ -301,15 +302,15 @@ export function LandingPage() {
       }
 
       const data = (await res.json()) as StartVisitResponse;
-      sessionStorage.setItem(STORAGE_KEYS.visitorId, data.visitor_id);
-      sessionStorage.setItem(STORAGE_KEYS.attemptId, data.attempt_id);
-      sessionStorage.removeItem(STORAGE_KEYS.answers);
-      sessionStorage.removeItem(STORAGE_KEYS.pendingAnswers);
-      sessionStorage.removeItem(STORAGE_KEYS.branchKey);
-      sessionStorage.setItem(STORAGE_KEYS.step, '0');
-      sessionStorage.removeItem(STORAGE_KEYS.brief);
-      sessionStorage.removeItem(STORAGE_KEYS.offer);
-      sessionStorage.removeItem(STORAGE_KEYS.receipt);
+      session.setItem(STORAGE_KEYS.visitorId, data.visitor_id);
+      session.setItem(STORAGE_KEYS.attemptId, data.attempt_id);
+      session.removeItem(STORAGE_KEYS.answers);
+      session.removeItem(STORAGE_KEYS.pendingAnswers);
+      session.removeItem(STORAGE_KEYS.branchKey);
+      session.setItem(STORAGE_KEYS.step, '0');
+      session.removeItem(STORAGE_KEYS.brief);
+      session.removeItem(STORAGE_KEYS.offer);
+      session.removeItem(STORAGE_KEYS.receipt);
       flushPendingOnboardingEvents(data.visitor_id, data.attempt_id);
 
       // Navigate first, so Back still returns to this scroll position
@@ -520,5 +521,3 @@ export function LandingPage() {
     </div>
   );
 }
-
-export default LandingPage;
