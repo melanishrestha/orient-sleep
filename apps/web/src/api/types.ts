@@ -339,6 +339,215 @@ export interface LiveTelemetry {
   stripe_webhooks: Array<{ outcome: string; count: number; observed_at: number }>;
 }
 
+// ---------------------------------------------------------------------------
+// Onboarding section. Rates and shares are fractions from 0 to 1, `_pp` is percentage points,
+// `_ms` is milliseconds. A value is null until its `status` is 'ready'.
+// ---------------------------------------------------------------------------
+
+export type OnboardingStatus = 'pending' | 'ready';
+export type OnboardingVerdict = 'higher' | 'lower' | 'no_clear_difference';
+
+export interface OnboardingShare {
+  count: number;
+  n: number;
+  status: OnboardingStatus;
+  rate: number | null;
+  ci_low: number | null;
+  ci_high: number | null;
+}
+
+export interface OnboardingSpread {
+  n: number;
+  status: OnboardingStatus;
+  p25_ms: number | null;
+  median_ms: number | null;
+  p75_ms: number | null;
+  p90_ms: number | null;
+}
+
+/** `group` minus `reference`. An association, not a cause. */
+export interface OnboardingComparison {
+  status: OnboardingStatus;
+  group: OnboardingShare;
+  reference: OnboardingShare;
+  diff_pp: number | null;
+  ci_low_pp: number | null;
+  ci_high_pp: number | null;
+  q_value: number | null;
+  verdict: OnboardingVerdict | null;
+}
+
+export interface OnboardingQuestionRef {
+  step_index: number;
+  number: string;
+  question_key: string;
+  branch_key: string;
+  title: string;
+}
+
+export interface OnboardingFinding {
+  kind: 'quiz_leak' | 'stall' | 'best_question' | 'channel_leak' | 'behaviour_signal';
+  subject_key: string | null;
+  subject_label: string | null;
+  /** Step key for `channel_leak`, test name for `behaviour_signal`. */
+  segment_key: string | null;
+  value: number | null;
+  ci_low: number | null;
+  ci_high: number | null;
+  unit: 'share' | 'bits_per_minute' | 'pp';
+  n: number;
+  min_n: number;
+  status: OnboardingStatus;
+  /** False with status 'ready' means enough data and nothing found. */
+  detected: boolean;
+}
+
+export interface OnboardingArrivalSlot {
+  index: number;
+  starts: number;
+  finished: OnboardingShare;
+}
+
+export interface OnboardingReport {
+  minimums: { group: number; arrival_cell: number; path: number; arrival_pattern: number };
+  basis: {
+    attempts: number;
+    people: number;
+    extra_attempts_excluded: number;
+    in_progress: number;
+    finished: number;
+    claimed: number;
+    mature_offers: number;
+    bought_7d: number;
+  };
+  findings: OnboardingFinding[];
+  landing: {
+    recorded: boolean;
+    recorded_since: number | null;
+    views: number;
+    started: OnboardingShare;
+  };
+  survival: Array<{
+    /** 'all' or a Q2 branch key. */
+    branch_key: string;
+    starts: number;
+    points: Array<{
+      /** 'q1' to 'q7', 'finished', 'claimed'. */
+      key: string;
+      still_in: OnboardingShare;
+      time_to_reach: OnboardingSpread;
+    }>;
+  }>;
+  hesitation: Array<{
+    question: OnboardingQuestionRef;
+    everyone: OnboardingSpread;
+    buyers: OnboardingSpread;
+    non_buyers: OnboardingSpread;
+    slow_above_ms: number | null;
+    claim_slow_vs_fast: OnboardingComparison;
+    buy_slow_vs_fast: OnboardingComparison;
+  }>;
+  second_thoughts: {
+    people: OnboardingShare;
+    questions: Array<{
+      question: OnboardingQuestionRef;
+      changed: OnboardingShare;
+      top_switch: { from_label: string; to_label: string; count: number } | null;
+      claim_changed_vs_kept: OnboardingComparison;
+      buy_changed_vs_kept: OnboardingComparison;
+    }>;
+  };
+  pace: {
+    n: number;
+    min_n: number;
+    status: OnboardingStatus;
+    groups: Array<{
+      key: 'fast' | 'steady' | 'slow';
+      from_ms: number | null;
+      to_ms: number | null;
+      people: number;
+      claimed: OnboardingShare;
+      bought: OnboardingShare;
+    }>;
+    claim_slow_vs_fast: OnboardingComparison;
+    buy_slow_vs_fast: OnboardingComparison;
+  };
+  question_value: Array<{
+    question: OnboardingQuestionRef;
+    rank: number | null;
+    median_ms: number | null;
+    left_here: OnboardingShare;
+    n: number;
+    min_n: number;
+    status: OnboardingStatus;
+    answers_compared: number;
+    measured_bits: number | null;
+    noise_bits: number | null;
+    signal_bits: number | null;
+    bits_per_minute: number | null;
+    q_value: number | null;
+    signal_proven: boolean;
+    advice: 'keep' | 'shorten' | 'move_later' | null;
+  }>;
+  paths: {
+    n: number;
+    min_n: number;
+    status: OnboardingStatus;
+    /** Columns 0 to 5: start, Q1 answer, Q2 answer, quiz, claim, purchase. */
+    nodes: Array<{ id: string; column: number; label: string; count: number }>;
+    links: Array<{ from: string; to: string; count: number }>;
+    top_paths: Array<{ node_ids: string[]; count: number; share: number }>;
+  };
+  channels: Array<{
+    channel: string;
+    starts: number;
+    steps: Array<{
+      /** 'landing', 'q1' to 'q7', 'claim'. */
+      step_key: string;
+      left: OnboardingShare;
+      vs_others_pp: number | null;
+      vs_others_low_pp: number | null;
+      vs_others_high_pp: number | null;
+      q_value: number | null;
+      verdict: OnboardingVerdict | null;
+    }>;
+    worst_step_key: string | null;
+  }>;
+  gaps: Array<{
+    key: 'quiz_to_claim' | 'claim_to_checkout' | 'checkout_to_paid';
+    from: string;
+    to: string;
+    moved_on: OnboardingShare;
+    stalled: number;
+    still_open: number;
+    time: OnboardingSpread;
+    /** The last bucket has no upper edge. */
+    buckets: Array<{ up_to_ms: number | null; count: number }>;
+  }>;
+  arrivals: {
+    timezone: string;
+    timezone_label: string;
+    n: number;
+    min_n: number;
+    status: OnboardingStatus;
+    pattern_p_value: number | null;
+    follows_clock: boolean | null;
+    /** Set only when `follows_clock` is true. */
+    busiest_hour: number | null;
+    hours: OnboardingArrivalSlot[];
+    /** Monday is 0. */
+    days: OnboardingArrivalSlot[];
+    cells: Array<{
+      day: number;
+      hour: number;
+      starts: number;
+      n: number;
+      finish_rate: number | null;
+      status: OnboardingStatus;
+    }>;
+  };
+}
+
 export interface TeamReport {
   scope: Scope;
   generated_at: number;
@@ -366,6 +575,7 @@ export interface TeamReport {
   };
   policy_summary: PolicySegmentAllocation[];
   funnel_dropoff: FunnelDropoffReport;
+  onboarding: OnboardingReport;
   ad_attribution: AdAttributionRow[];
   hot_leads: HotLeadRow[];
   telemetry?: LiveTelemetry;

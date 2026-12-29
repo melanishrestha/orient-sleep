@@ -7,10 +7,12 @@ use orion_core::{
     TEST_PRICE_CENTS, TOTAL_QUIZ_STEPS,
 };
 use orion_stats::{
-    append_synthetic_batch, assign_discount_for_context, compute_team_report,
+    append_synthetic_batch, assign_discount_for_context, compute_onboarding, compute_team_report,
     generate_synthetic_dataset, policy_allocation_summary, refit_from_observations,
-    AssignmentDecision, BanditPolicy, OfferObservation, PolicyPoint, RecordEvent, RecordExposure,
-    RecordOffer, RecordOrder, RecordVisit, SegmentKey, SrmCheck, SyntheticDataset, TeamReport,
+    simulate_answer_changes, AnswerChange, AssignmentDecision, BanditPolicy, CheckoutStart,
+    LandingSource, LandingViews, OfferObservation, OnboardingInput, OnboardingReport, PolicyPoint,
+    RecordEvent, RecordExposure, RecordOffer, RecordOrder, RecordVisit, SegmentKey, SrmCheck,
+    SyntheticDataset, TeamReport,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -409,6 +411,24 @@ fn op_refit_policy(payload: Value) -> String {
     })
 }
 
+/// The team report plus its `onboarding` section, serialized as one object.
+#[derive(Serialize)]
+struct FullReport {
+    #[serde(flatten)]
+    report: TeamReport,
+    onboarding: OnboardingReport,
+}
+
+/// Onboarding signals read from D1 beside the shared records.
+#[derive(Deserialize)]
+struct RealOnboardingSignals {
+    answer_changes: Vec<AnswerChange>,
+    checkout_starts: Vec<CheckoutStart>,
+    repeat_attempt_ids: Vec<String>,
+    /// `None` when the landing counter table is missing or still empty.
+    landing: Option<LandingViews>,
+}
+
 #[derive(Deserialize)]
 struct BuildRealReportInput {
     now_ms: i64,
@@ -418,6 +438,7 @@ struct BuildRealReportInput {
     orders: Vec<RecordOrder>,
     events: Vec<RecordEvent>,
     policy_history: Vec<PolicyPoint>,
+    onboarding: RealOnboardingSignals,
 }
 
 #[derive(Deserialize)]
@@ -486,7 +507,18 @@ fn op_build_real_report(payload: Value) -> String {
         &input.events,
         &input.policy_history,
     );
-    ok_json(&report)
+    let onboarding = compute_onboarding(&OnboardingInput {
+        now_ms: input.now_ms,
+        visits: &input.visits,
+        exposures: &input.exposures,
+        offers: &offers,
+        orders: &input.orders,
+        answer_changes: &input.onboarding.answer_changes,
+        checkout_starts: &input.onboarding.checkout_starts,
+        repeat_attempt_ids: &input.onboarding.repeat_attempt_ids,
+        landing: LandingSource::Counter(input.onboarding.landing.as_ref()),
+    });
+    ok_json(&FullReport { report, onboarding })
 }
 
 struct SyntheticSearchIndex {
@@ -665,7 +697,30 @@ fn op_synthetic_report(payload: Value) -> String {
             &entry.dataset.events,
             &entry.dataset.policy_history,
         );
-        let serialized = ok_json(&report);
+        let ds = &entry.dataset;
+        let checkout_starts: Vec<CheckoutStart> = ds
+            .events
+            .iter()
+            .filter(|e| e.event_type == "checkout_started")
+            .filter_map(|e| {
+                Some(CheckoutStart {
+                    offer_id: e.offer_id.clone()?,
+                    started_at: e.occurred_at,
+                })
+            })
+            .collect();
+        let onboarding = compute_onboarding(&OnboardingInput {
+            now_ms: input.now_ms,
+            visits: &ds.visits,
+            exposures: &ds.exposures,
+            offers: &ds.offers,
+            orders: &ds.orders,
+            answer_changes: &simulate_answer_changes(&ds.exposures),
+            checkout_starts: &checkout_starts,
+            repeat_attempt_ids: &[],
+            landing: LandingSource::Visits,
+        });
+        let serialized = ok_json(&FullReport { report, onboarding });
         entry.report_json = Some(serialized.clone());
         serialized
     })
@@ -1511,6 +1566,36 @@ mod tests {
         assert_eq!(expected_ratios.len(), 2);
         assert!((expected_ratios[0].as_f64().unwrap() - RANDOM_HOLDOUT_PROB).abs() < 1e-12);
         assert!((expected_ratios[1].as_f64().unwrap() - (1.0 - RANDOM_HOLDOUT_PROB)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn both_report_scopes_carry_the_onboarding_section() {
+        let real = |onboarding: &str| -> Value {
+            let raw = dispatch_json(&format!(
+                r#"{{"op":"build_real_report","payload":{{"now_ms":1790000000000,"visits":[],
+                "exposures":[],"offers":[],"orders":[],"events":[],"policy_history":[]{onboarding}}}}}"#
+            ));
+            serde_json::from_str(&raw).unwrap()
+        };
+        let empty = real(
+            r#","onboarding":{"answer_changes":[],"checkout_starts":[],"repeat_attempt_ids":[],"landing":null}"#,
+        );
+        let onb = &empty["data"]["onboarding"];
+        assert_eq!(onb["basis"]["attempts"], 0);
+        assert_eq!(onb["landing"]["recorded"], false);
+        assert_eq!(onb["findings"].as_array().unwrap().len(), 5);
+        assert!(onb["findings"][0]["value"].is_null());
+        assert_eq!(
+            real("")["ok"],
+            false,
+            "a missing section is an error, not zeros"
+        );
+
+        let raw = dispatch_json(r#"{"op":"synthetic_report","payload":{"now_ms":1790000000000}}"#);
+        let sim: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(sim["data"]["scope"], "synthetic");
+        assert_eq!(sim["data"]["onboarding"]["landing"]["recorded"], true);
+        assert_eq!(sim["data"]["onboarding"]["pace"]["status"], "ready");
     }
 
     #[test]
