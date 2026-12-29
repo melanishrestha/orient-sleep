@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { PolicyPoint, TeamReport } from '../api/types';
-import { collecting, fmtInt, fmtPct, fmtUsd, hasSample, liftReadable, subsetReadable } from '../pages/team/shared';
+import { NeedMore } from '../pages/team/Plain';
+import { fmtPct, fmtPeople, fmtUsd, hasSample, liftReadable, RANDOM_GROUP, SMART_GROUP, subsetReadable } from '../pages/team/shared';
 
 const discounts = [3, 6, 10];
 const colors = ['var(--status-blue-bg)', 'var(--status-green-bg)', 'var(--status-red-bg)'];
@@ -18,7 +19,7 @@ export function PolicyEvolutionChart({ rep }: { rep: TeamReport }) {
   if (!liftReadable(rep) || !latest || !canCompare(latest)) {
     return (
       <div className="ci-empty-chart">
-        {collecting(history.at(-1)?.mature_observations ?? rep.kpis.mature_offers)}
+        <NeedMore counts={[bandit.mature_offers, random_holdout.mature_offers]} />
       </div>
     );
   }
@@ -35,7 +36,7 @@ export function PolicyEvolutionChart({ rep }: { rep: TeamReport }) {
   const banditLine = points.map((p) => margin(p.bandit_net_contribution_cents));
   const random = points.map((p) => margin(p.random_net_contribution_cents));
   const ticks = [...new Set([0, Math.round(last / 2), last])];
-  const summary = `Day ${active.day_index}, n=${fmtInt(active.mature_observations)}, $3 ${fmtPct(active.share_300, 0)}, $6 ${fmtPct(active.share_600, 0)}, $10 ${fmtPct(active.share_1000, 0)}`;
+  const summary = `Day ${active.day_index}, ${fmtPeople(active.mature_observations)}, $3 ${fmtPct(active.share_300, 0)}, $6 ${fmtPct(active.share_600, 0)}, $10 ${fmtPct(active.share_1000, 0)}`;
 
   return (
     <div className="ci-chart-wrap">
@@ -46,15 +47,15 @@ export function PolicyEvolutionChart({ rep }: { rep: TeamReport }) {
           ))}
         </div>
         <div className="ci-legend-group">
-          <span><i className="ci-line-swatch solid" />Bandit net</span>
-          <span><i className="ci-line-swatch dashed" />Random net</span>
+          <span><i className="ci-line-swatch solid" />{SMART_GROUP} profit</span>
+          <span><i className="ci-line-swatch dashed" />{RANDOM_GROUP} profit</span>
         </div>
       </div>
       <div className="ci-chart-readout mono">
         {last > 0 ? (
           <select
             className="ci-select"
-            aria-label="Policy day"
+            aria-label="Day"
             value={activeIdx}
             onChange={(e) => setSelected(Number(e.target.value))}
           >
@@ -62,17 +63,17 @@ export function PolicyEvolutionChart({ rep }: { rep: TeamReport }) {
           </select>
         ) : <strong>Day {active.day_index}</strong>}
         <div aria-live="polite">
-          <span>n={fmtInt(active.mature_observations)}</span>
+          <span>{fmtPeople(active.mature_observations)}</span>
           <span>$3 {fmtPct(active.share_300, 0)}</span>
           <span>$6 {fmtPct(active.share_600, 0)}</span>
           <span>$10 {fmtPct(active.share_1000, 0)}</span>
           <div className="ci-legend-group">
             {canCompare(active) ? (
               <>
-                <strong>Bandit net {fmtUsd(active.bandit_net_contribution_cents)}</strong>
-                <span>Random net {fmtUsd(active.random_net_contribution_cents)}</span>
+                <strong>{SMART_GROUP} {fmtUsd(active.bandit_net_contribution_cents)}</strong>
+                <span>{RANDOM_GROUP} {fmtUsd(active.random_net_contribution_cents)}</span>
               </>
-            ) : 'Collecting'}
+            ) : 'Too early to compare'}
           </div>
         </div>
       </div>
@@ -80,7 +81,7 @@ export function PolicyEvolutionChart({ rep }: { rep: TeamReport }) {
         <svg
           className="ci-chart-svg"
           role="img"
-          aria-label={`Policy evolution. ${summary}`}
+          aria-label={`Smart pricing over time. ${summary}`}
           onPointerLeave={() => setHovered(null)}
           onPointerMove={(e) => {
             if (e.pointerType !== 'mouse') return;

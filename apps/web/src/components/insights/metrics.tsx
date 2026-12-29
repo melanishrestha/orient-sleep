@@ -1,7 +1,8 @@
 import type { ReactNode } from 'react';
 import type { PolicyPoint, Scope, TeamReport } from '../../api/types';
-import { displayTag, fmtInt, fmtPct, fmtRate, fmtUsd, hasSample, liftReadable, subsetReadable } from '../../pages/team/shared';
+import { displayTag, fmtInt, fmtPct, fmtPeople, fmtRate, fmtUsd, hasSample, liftReadable, missingPeople, RANDOM_GROUP, SMART_GROUP, subsetReadable } from '../../pages/team/shared';
 import type { AxisUnit } from './chartMath';
+import type { RankedRow } from './RankedBars';
 
 /** Cosene series palette (`insights/metrics.ts`). */
 export const KPI_COLORS = {
@@ -23,18 +24,38 @@ export interface ChartSeries {
   range?: Array<readonly [number, number]>;
 }
 
+export interface ChartPoint {
+  label: string;
+  n: number;
+  pos?: number;
+  /** Axis text when it differs from `label`, with an optional second line on bars. */
+  tick?: string;
+  sub?: string;
+  /** Overrides the series color and the formatted value for this point. */
+  color?: string;
+  text?: string;
+  details?: Array<readonly [string, string]>;
+}
+
+type Legend = Array<{ label: string; color: string }>;
+
 interface PlotSpec {
   title: string;
   unit: AxisUnit;
   format: (value: number) => string;
-  points: Array<{ label: string; n: number; pos?: number }>;
+  points: ChartPoint[];
+  legend?: Legend;
+  /** Fixed axis top, such as 100 for a share of everyone. */
+  max?: number;
+  mark?: { index: number; text: string };
+  tickGap?: number;
   series: ChartSeries[];
 }
 
 export type ChartSpec =
   | ({ kind: 'line' } & PlotSpec)
   | ({ kind: 'bar' } & PlotSpec)
-  | { kind: 'rank'; title: string; rows: Array<{ label: string; value: number }> };
+  | { kind: 'rank'; title: string; rows: RankedRow[]; legend?: Legend };
 
 export interface Metric {
   id: string;
@@ -88,30 +109,30 @@ export function buildMetrics(rep: TeamReport, scope: Scope): Metric[] {
       return {
         kind: 'line', title: 'Net Profit / Offer', unit: '$', format: usd, points: days(profitable),
         series: [
-          { id: 'bandit', label: 'Smart pricing', color: KPI_COLORS.teal, values: profitable.map((p) => p.bandit_net_contribution_cents / 100) },
-          { id: 'holdout', label: 'Holdout', color: KPI_COLORS.slate, values: profitable.map((p) => p.random_net_contribution_cents / 100) },
+          { id: 'bandit', label: SMART_GROUP, color: KPI_COLORS.teal, values: profitable.map((p) => p.bandit_net_contribution_cents / 100) },
+          { id: 'holdout', label: 'Random', color: KPI_COLORS.slate, values: profitable.map((p) => p.random_net_contribution_cents / 100) },
         ],
       };
     }
     return tiersReadable ? {
       kind: 'bar', title: 'Net Profit / Offer by Discount', unit: '$', format: usd, points: tierPoints,
-      series: [{ id: 'profit', label: 'Holdout', color: KPI_COLORS.teal, values: tiers.map((t) => t.expected_net_contribution_cents / 100) }],
+      series: [{ id: 'profit', label: RANDOM_GROUP, color: KPI_COLORS.teal, values: tiers.map((t) => t.expected_net_contribution_cents / 100) }],
     } : null;
   };
 
   const liftChart = (): ChartSpec | null => {
     if (profitable.length > 1) {
       return {
-        kind: 'line', title: 'Smart Pricing Lift', unit: '$', format: signedUsd, points: days(profitable),
+        kind: 'line', title: 'Smart vs Random, Extra Profit / Offer', unit: '$', format: signedUsd, points: days(profitable),
         series: [{
-          id: 'lift', label: 'Lift / offer', color: KPI_COLORS.green,
+          id: 'lift', label: 'Extra profit / offer', color: KPI_COLORS.green,
           values: profitable.map((p) => (p.bandit_net_contribution_cents - p.random_net_contribution_cents) / 100),
         }],
       };
     }
     return compared ? {
-      kind: 'bar', title: 'Smart Pricing vs Holdout', unit: '$', format: usd,
-      points: [{ label: 'Smart pricing', n: bandit.mature_offers }, { label: 'Holdout', n: holdout.mature_offers }],
+      kind: 'bar', title: 'Smart vs Random, Net Profit / Offer', unit: '$', format: usd,
+      points: [{ label: SMART_GROUP, n: bandit.mature_offers }, { label: RANDOM_GROUP, n: holdout.mature_offers }],
       series: [{
         id: 'arms', label: 'Net profit / offer', color: KPI_COLORS.green,
         values: [bandit, holdout].map((arm) => arm.net_contribution_per_claimant_cents / 100),
@@ -120,16 +141,16 @@ export function buildMetrics(rep: TeamReport, scope: Scope): Metric[] {
   };
 
   const discountChart = (): ChartSpec | null => observed.length > 1 ? {
-    kind: 'line', title: 'Smart Discount Mix', unit: '%', format: share, points: days(observed),
+    kind: 'line', title: 'Discounts Smart Pricing Gives', unit: '%', format: share, points: days(observed),
     series: ([['share_300', '$3 off'], ['share_600', '$6 off'], ['share_1000', '$10 off']] as const).map(([key, label], i) => ({
       id: key, label, color: TIER_COLORS[i]!, values: observed.map((p) => p[key] * 100),
     })),
   } : compared ? {
-    kind: 'bar', title: 'Discount Mix', unit: '%', format: share,
+    kind: 'bar', title: 'Discounts Given', unit: '%', format: share,
     points: tierPoints.map((p) => ({ ...p, n: kpis.mature_offers })),
     series: [
-      { id: 'bandit', label: 'Smart pricing', color: KPI_COLORS.coral, values: [bandit.discount_share_300, bandit.discount_share_600, bandit.discount_share_1000].map((v) => v * 100) },
-      { id: 'holdout', label: 'Holdout', color: KPI_COLORS.slate, values: [holdout.discount_share_300, holdout.discount_share_600, holdout.discount_share_1000].map((v) => v * 100) },
+      { id: 'bandit', label: SMART_GROUP, color: KPI_COLORS.coral, values: [bandit.discount_share_300, bandit.discount_share_600, bandit.discount_share_1000].map((v) => v * 100) },
+      { id: 'holdout', label: RANDOM_GROUP, color: KPI_COLORS.slate, values: [holdout.discount_share_300, holdout.discount_share_600, holdout.discount_share_1000].map((v) => v * 100) },
     ],
   } : null;
 
@@ -151,20 +172,20 @@ export function buildMetrics(rep: TeamReport, scope: Scope): Metric[] {
         kind: 'bar', title: '7-Day Orders by Discount', unit: 'count', format: fmtInt,
         points: tiers.map((t, i) => ({ label: tierPoints[i]!.label, n: t.bandit_mature_offers + t.random_mature_offers })),
         series: [
-          { id: 'bandit', label: 'Smart pricing', color: KPI_COLORS.orange, values: tiers.map((t) => t.bandit_orders_7d) },
-          { id: 'holdout', label: 'Holdout', color: KPI_COLORS.slate, values: tiers.map((t) => t.random_orders_7d) },
+          { id: 'bandit', label: SMART_GROUP, color: KPI_COLORS.orange, values: tiers.map((t) => t.bandit_orders_7d) },
+          { id: 'holdout', label: RANDOM_GROUP, color: KPI_COLORS.slate, values: tiers.map((t) => t.random_orders_7d) },
         ],
       } : null,
     },
     {
-      id: 'conversion', label: hasMature ? '7-Day Conversion' : 'Overall Conversion', color: KPI_COLORS.violet,
+      id: 'conversion', label: hasMature ? 'Bought in 7 Days' : 'Bought So Far', color: KPI_COLORS.violet,
       icon: <><circle cx="8" cy="8" r="6.2" /><circle cx="8" cy="8" r="2.6" /></>,
       value: hasMature ? fmtRate(kpis.conv_rate_7d, kpis.mature_offers) : fmtRate(kpis.overall_conv_rate, kpis.total_offers),
-      note: kpis.total_offers > 0 ? `n=${fmtInt(hasMature ? kpis.mature_offers : kpis.total_offers)}` : undefined,
+      note: kpis.total_offers > 0 ? `of ${fmtPeople(hasMature ? kpis.mature_offers : kpis.total_offers)}` : undefined,
       chart: tiersReadable ? {
-        kind: 'bar', title: '7-Day Conversion by Discount', unit: '%', format: pct, points: tierPoints,
+        kind: 'bar', title: 'Bought in 7 Days, by Discount', unit: '%', format: pct, points: tierPoints,
         series: [{
-          id: 'conversion', label: 'Holdout', color: KPI_COLORS.violet,
+          id: 'conversion', label: RANDOM_GROUP, color: KPI_COLORS.violet,
           values: tiers.map((t) => t.deconfounded_conv_rate * 100),
           range: tiers.map((t) => [t.ci_low * 100, t.ci_high * 100] as const),
         }],
@@ -177,13 +198,13 @@ export function buildMetrics(rep: TeamReport, scope: Scope): Metric[] {
       chart: profitChart(),
     },
     {
-      id: 'lift', label: 'Smart Pricing Lift', color: KPI_COLORS.green,
+      id: 'lift', label: 'Smart vs Random', color: KPI_COLORS.green,
       icon: <path d="M1.8 11.8 6 7.6l2.6 2.6 5.4-5.8M10.2 4.4H14v3.8" />,
-      value: hasLift ? fmtUsd(lift, true) : 'Collecting',
+      value: hasLift ? fmtUsd(lift, true) : 'Too early',
       tone: !hasLift || Math.abs(lift) <= 1 ? undefined : lift > 0 ? 'good' : 'bad',
-      note: hasLift ? undefined : `n=${fmtInt(Math.min(bandit.mature_offers, holdout.mature_offers))}`,
+      note: hasLift ? undefined : `${missingPeople([bandit.mature_offers, holdout.mature_offers])}+ more people needed`,
       delta: hasLift && holdoutNet > 0 && Math.abs(lift) > 1
-        ? { sign: lift > 0 ? 'up' : 'down', text: fmtPct(Math.abs(lift) / holdoutNet, 0), title: '70% smart pricing vs 30% random holdout' }
+        ? { sign: lift > 0 ? 'up' : 'down', text: fmtPct(Math.abs(lift) / holdoutNet, 0), title: 'Net profit per offer: smart pricing vs random discount' }
         : undefined,
       chart: liftChart(),
     },

@@ -1,3 +1,5 @@
+import { fmtPoints } from '../pages/team/shared';
+
 interface ConfidenceWhiskerProps {
   significant: boolean;
   liftPp: number;
@@ -48,7 +50,7 @@ export function ConfidenceWhisker({
     <div
       className="ci-whisker"
       role="img"
-      aria-label={`Lift ${fmtSigned(liftPp)} percentage points, 95% confidence interval ${fmtSigned(low)} to ${fmtSigned(high)} percentage points`}
+      aria-label={`${fmtPoints(liftPp)} points likelier to buy, likely range ${fmtPoints(low)} to ${fmtPoints(high)}`}
       title={`95% CI ${ciText} pp${clippedLow || clippedHigh ? ' · clipped' : ''}`}
     >
       <svg width="100%" viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
@@ -83,9 +85,9 @@ export function ConfidenceWhisker({
         )}
         <circle cx={xMid} cy={cy} r={3} fill={stroke} />
       </svg>
-      <div className="ci-whisker-meta mono">
-        <span className={`ci-val-${tone}`}>{fmtSigned(liftPp)} pp</span>
-        <span className="ci-range">{ciText}</span>
+      <div className="ci-whisker-meta">
+        <span className={`ci-val-${tone}`}>{fmtPoints(liftPp)} points</span>
+        <span className="ci-range">{fmtPoints(low)} to {fmtPoints(high)}</span>
       </div>
     </div>
   );

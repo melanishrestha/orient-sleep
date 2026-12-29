@@ -1,12 +1,12 @@
 import type { CSSProperties } from 'react';
 import type { IntentSignalRow } from '../../api/types';
-import { BRANCH_LABELS } from '../../pages/team/shared';
+import { BRANCH_LABELS, fmtPoints } from '../../pages/team/shared';
 import { pickNiceAxisStep } from './chartMath';
 
 const signed = (v: number, digits = 1) => `${v > 0 ? '+' : ''}${v.toFixed(digits)}`;
 export const signalKey = (row: IntentSignalRow) => `${row.question_key}-${row.branch_key}-${row.answer_index}`;
 
-/** Diverging lift bars around zero with their 95% CI. Callers pass only sample-gated rows. */
+/** Diverging lift bars around zero with their 95% interval. Callers pass only sample-gated rows. */
 export function SignalBars({ rows }: { rows: IntentSignalRow[] }) {
   const bounds = rows.flatMap((r) => [r.lift_pp, r.ci_low_pp, r.ci_high_pp, 0]);
   const min = Math.min(...bounds);
@@ -34,7 +34,7 @@ export function SignalBars({ rows }: { rows: IntentSignalRow[] }) {
               <span
                 className="ix-signal-track"
                 role="img"
-                aria-label={`${row.fdr_significant ? 'Proven' : 'Not proven'}, ${ci}`}
+                aria-label={`${row.fdr_significant ? 'Strong evidence' : 'Could be luck'}, likely range ${fmtPoints(row.ci_low_pp)} to ${fmtPoints(row.ci_high_pp)} points`}
                 style={{
                   '--zero': `${at(0)}%`,
                   '--from': `${at(Math.min(0, row.lift_pp))}%`,
@@ -47,7 +47,7 @@ export function SignalBars({ rows }: { rows: IntentSignalRow[] }) {
                 <i data-up={up || undefined} />
                 <b />
               </span>
-              <span className="ix-signal-value">{signed(row.lift_pp)}<small>pp</small></span>
+              <span className="ix-signal-value">{fmtPoints(row.lift_pp)}</span>
             </li>
           );
         })}

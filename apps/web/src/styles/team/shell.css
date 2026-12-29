@@ -4,23 +4,13 @@
   min-height: 100vh;
   display: grid;
   grid-template-columns: 236px minmax(0, 1fr);
-  background:
-    radial-gradient(ellipse 85% 320px at 60% 0%, rgba(255, 255, 255, 0.92), transparent),
-    #f5f5f7;
   color: var(--color-ink);
   font-family: var(--font-sans);
   font-size: 13px;
   line-height: 1.48;
 }
 
-/* ── Frosted Translucent Navigation Rail ──────────────────────────────────── */
-
-.ci-rail {
-  background: rgba(251, 251, 252, 0.88);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  border-right: 1px solid rgba(15, 23, 42, 0.075);
-}
+/* ── Navigation Rail ──────────────────────────────────────────────────────── */
 
 .ci-rail-inner {
   position: sticky;
@@ -143,11 +133,11 @@
 }
 
 .ci-nav-btn[aria-current='page'] {
-  background: var(--color-canvas);
+  background: var(--glass-raised);
   color: var(--color-ink);
   font-weight: 600;
-  border-color: rgba(15, 23, 42, 0.075);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+  border-color: var(--glass-edge);
+  box-shadow: 0 1px 4px rgba(23, 37, 63, 0.1);
 }
 
 .ci-nav-count {
@@ -159,9 +149,8 @@
   margin-top: auto;
   padding: 10px 11px;
   border-radius: 10px;
-  background: var(--color-canvas);
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.025);
+  background: var(--glass-control);
+  border: 1px solid var(--glass-edge);
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -205,10 +194,6 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  background: rgba(245, 245, 247, 0.82);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  border-bottom: 1px solid rgba(15, 23, 42, 0.065);
 }
 
 .ci-topbar-left {
@@ -285,9 +270,9 @@
   height: 28px;
   padding: 0 10px;
   border-radius: 5px;
-  border: 1px solid #cfe3fb;
-  background: #eef6ff;
-  color: #1565b8;
+  border: 1px solid var(--glass-edge);
+  background: color-mix(in srgb, var(--status-blue-bg) 72%, transparent);
+  color: var(--status-blue-ink);
   font: 500 12px/1 var(--font-ui);
   letter-spacing: -0.015em;
   cursor: pointer;
@@ -298,9 +283,7 @@
 }
 
 .ci-ai-btn:hover:not(:disabled) {
-  background: #dbeafe;
-  border-color: #93c5fd;
-  color: #0f4f94;
+  background: var(--status-blue-bg);
 }
 
 .ci-ai-btn:disabled {
@@ -387,8 +370,8 @@
   flex-wrap: wrap;
   padding: 8px 11px;
   border-radius: var(--radius-md);
-  background: var(--color-zinc-50);
-  border: 1px solid #ececef;
+  background: var(--glass-control);
+  border: 1px solid var(--glass-edge);
   font-family: var(--font-ui);
   font-size: 12.5px;
   line-height: 1.45;
@@ -445,9 +428,8 @@
   padding: 9px 12px;
   border-radius: 10px;
   font-size: 12.5px;
-  background: var(--color-canvas);
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
+  background: var(--glass-control);
+  border: 1px solid var(--glass-edge);
 }
 
 .ci-toast-float {
@@ -465,7 +447,7 @@
 }
 
 .ci-toast[data-tone='error'] {
-  background: var(--status-red-bg);
+  background: color-mix(in srgb, var(--status-red-bg) 86%, transparent);
   color: var(--status-red-ink);
   border-color: #f3c6ce;
 }
@@ -475,10 +457,7 @@
   top: calc(100% + 6px);
   right: 0;
   width: 340px;
-  background: var(--color-canvas);
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  border-radius: 12px;
-  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14);
+  border-radius: 14px;
   padding: 12px 14px;
   z-index: 60;
   display: flex;
@@ -502,17 +481,11 @@
   display: grid;
   place-items: center;
   padding: 16px;
-  background:
-    radial-gradient(ellipse 70% 45% at 50% 0%, var(--color-canvas), transparent),
-    #f5f5f7;
 }
 
 .ci-auth-card {
   min-width: 0;
   width: min(396px, 100%);
-  background: var(--color-canvas);
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  box-shadow: 0 12px 40px -12px rgba(15, 23, 42, 0.12);
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -544,10 +517,6 @@
   .ci-shell {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto 1fr;
-  }
-  .ci-rail {
-    border-right: none;
-    border-bottom: var(--section-edge);
   }
   .ci-rail-inner {
     position: static;

@@ -2,7 +2,6 @@
 
 .os-page {
   min-height: 100vh;
-  background: var(--color-canvas);
   color: var(--ink-primary);
   display: flex;
   flex-direction: column;
@@ -25,10 +24,6 @@
   position: sticky;
   top: 0;
   z-index: 40;
-  background: rgba(255, 255, 255, 0.88);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border-bottom: var(--section-edge);
 }
 
 .os-microbar-inner {
@@ -74,7 +69,7 @@
 }
 
 .os-brand-sep {
-  color: var(--color-hairline);
+  color: var(--ink-muted);
 }
 
 .os-brand-sub {
@@ -185,16 +180,16 @@
 
 .os-btn-secondary {
   min-height: 44px;
-  border: 1px solid var(--color-hairline);
+  border: 1px solid var(--glass-line);
   background: var(--button-silver);
   color: var(--ink-primary);
   font-size: 14px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), inset 0 1px 0 var(--color-canvas);
+  box-shadow: var(--shadow-btn-light);
   transition: border-color 0.15s ease, transform 0.15s var(--ease-serene);
 }
 
 .os-btn-secondary:hover:not(:disabled) {
-  border-color: var(--ink-on-dark-muted);
+  border-color: var(--field-line);
   transform: translateY(-1px);
 }
 
@@ -223,8 +218,6 @@
 /* ── Code Vault & Surface Cards ────────────────────────────────────────────── */
 
 .os-surface-card {
-  background: var(--color-canvas);
-  border: 1px solid var(--border-stone);
   border-radius: var(--radius-lg);
   padding: 20px 22px;
   display: flex;
@@ -251,12 +244,17 @@
   height: 44px;
   padding: 0 14px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--color-hairline);
-  background: var(--color-canvas);
+  border: 1px solid var(--field-line);
+  background: var(--glass-raised);
   color: var(--ink-primary);
   font-family: var(--font-sans);
   font-size: 14.5px;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.os-input::placeholder {
+  color: var(--ink-muted);
+  opacity: 1;
 }
 
 .os-input:focus {

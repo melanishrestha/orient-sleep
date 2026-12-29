@@ -1,0 +1,135 @@
+/* Glass: one fixed colour field, then rail and top bar, then panes, then popovers.
+   Only the large layers blur. Rows, pills and controls are plain translucent fills. */
+
+.ci-shell,
+.ci-auth-shell {
+  isolation: isolate;
+
+  /* Shared tokens, re-pointed so every tab sits on glass and text clears AA there */
+  --color-muted: #50525c;
+  --color-app-label: #50525c;
+  --color-chrome: var(--glass-inset);
+  --color-zinc-50: var(--glass-inset);
+  --color-hairline-soft: rgba(15, 23, 42, 0.11);
+  --section-edge: 1px solid var(--glass-line);
+  --delta-good: #00672e;
+  --delta-bad: #b70021;
+  --radius-control: 8px;
+  --button-silver: linear-gradient(var(--glass-raised), var(--glass-control));
+  --shadow-btn-light: inset 0 0 0 1px var(--glass-edge), 0 1px 3px rgba(23, 37, 63, 0.16);
+  --shadow-btn-dark: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 1px 3px rgba(23, 37, 63, 0.3);
+}
+
+:is(.ci-shell, .ci-auth-shell)::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background:
+    radial-gradient(60vmax 50vmax at 8% 4%, var(--glass-field-cool), transparent 70%),
+    radial-gradient(55vmax 46vmax at 96% 12%, var(--glass-field-warm), transparent 70%),
+    radial-gradient(60vmax 50vmax at 88% 100%, var(--glass-field-cool), transparent 70%),
+    radial-gradient(56vmax 48vmax at 22% 104%, var(--glass-field-dusk), transparent 70%),
+    var(--glass-base);
+}
+
+/* The top bar and Insights panes blur on a pseudo element, so that a popover or
+   tooltip inside them can still blur the page behind it. */
+.ci-topbar::before,
+.ix-tiles::before,
+:is(.ix-chart, .ix-section, .ix-moves, .ix > .ix-empty)::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  backdrop-filter: var(--glass-blur);
+}
+
+.ci-topbar::before {
+  background: var(--glass-bar);
+  border-bottom: 1px solid var(--glass-edge);
+  box-shadow: 0 8px 24px -18px rgba(23, 37, 63, 0.4);
+}
+
+.ci-rail-inner {
+  background: var(--glass-rail);
+  border-right: 1px solid var(--glass-edge);
+  backdrop-filter: var(--glass-blur);
+}
+
+.ci-card,
+.ci-kpi,
+.ci-auth-card,
+.ix-tiles::before,
+:is(.ix-chart, .ix-section, .ix-moves, .ix > .ix-empty)::before {
+  background: var(--glass-card);
+  border: 1px solid var(--glass-edge);
+  box-shadow: var(--glass-shadow);
+}
+
+.ci-card,
+.ci-kpi,
+.ci-auth-card {
+  backdrop-filter: var(--glass-blur);
+}
+
+/* Insights sections have no padding of their own, so the pane reaches past them */
+.ix-tiles,
+:is(.ix-chart, .ix-section, .ix-moves, .ix > .ix-empty) {
+  position: relative;
+  isolation: isolate;
+}
+
+.ix-tiles::before,
+:is(.ix-chart, .ix-section, .ix-moves, .ix > .ix-empty)::before {
+  inset: -10px -14px;
+  border-radius: 14px;
+}
+
+.ci-popover,
+.ci-toast-float,
+.ix-tip {
+  background: var(--glass-pop);
+  border: 1px solid var(--glass-edge);
+  box-shadow: var(--glass-shadow-pop);
+  backdrop-filter: var(--glass-blur);
+}
+
+@media (max-width: 1080px) {
+  .ci-rail-inner {
+    border-right: 0;
+  }
+
+  .ix-tiles::before,
+  :is(.ix-chart, .ix-section, .ix-moves, .ix > .ix-empty)::before {
+    inset-inline: -9px;
+  }
+}
+
+/* Near-opaque surfaces, on request or where blur is missing */
+@media (prefers-reduced-transparency: reduce) {
+  .ci-shell,
+  .ci-auth-shell {
+    --glass-rail: #f3f5f9;
+    --glass-bar: #f6f8fb;
+    --glass-card: #fafbfd;
+    --glass-pop: #ffffff;
+    --glass-control: #ffffff;
+    --glass-raised: #ffffff;
+    --glass-edge: rgba(15, 23, 42, 0.14);
+    --glass-blur: none;
+  }
+}
+
+@supports not (backdrop-filter: blur(1px)) {
+  .ci-shell,
+  .ci-auth-shell {
+    --glass-rail: #f3f5f9;
+    --glass-bar: #f6f8fb;
+    --glass-card: #fafbfd;
+    --glass-pop: #ffffff;
+    --glass-control: #ffffff;
+    --glass-raised: #ffffff;
+    --glass-edge: rgba(15, 23, 42, 0.14);
+  }
+}

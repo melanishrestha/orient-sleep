@@ -1,14 +1,9 @@
-/* Orient Sleep — Result Diagnostic Sheet & Personal Sleep Profile Visualizer
- * Pure light-mode Cosene palette: #ffffff diagnostic sheet on #f7f7f7 canvas,
- * #0a0a0a ink, #e4e4e7 1px hairlines, Outfit + Inter + Geist Mono, 2px–6px inner radii.
+/* Orient Sleep: result sheet and personal sleep profile.
+ * The sheet is one blurred glass pane (consumer/glass.css); everything inside it is a
+ * plain translucent fill, and only the heat cells keep opaque colour.
  */
 
 /* ── Page Canvas Integration (scoped exclusively to ResultPage) ────────────── */
-
-.os-page:has(.rp-sheet) {
-  background: var(--color-chrome, #f7f7f7);
-  color: var(--color-ink, #0a0a0a);
-}
 
 .os-page:has(.rp-sheet) .os-container-brief {
   padding: 18px 18px 44px;
@@ -16,13 +11,8 @@
 }
 
 .os-page:has(.rp-sheet) .os-surface-card {
-  background: #ffffff;
-  border-color: #e4e4e7;
   padding: 20px;
   gap: 12px;
-  box-shadow:
-    0 1px 2px rgba(10, 10, 10, 0.04),
-    0 10px 28px -14px rgba(10, 10, 10, 0.08);
 }
 
 /* ── Result Diagnostic Sheet (.rp-sheet) ───────────────────────────────────── */
@@ -30,19 +20,13 @@
 .rp-sheet {
   width: 100%;
   min-width: 0;
-  background: #ffffff;
   color: #0a0a0a;
-  border: 1px solid #e4e4e7;
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   padding: 20px;
   display: flex;
   flex-direction: column;
   gap: 14px;
   font-family: var(--font-ui);
-  box-shadow:
-    0 1px 2px rgba(10, 10, 10, 0.04),
-    0 10px 28px -14px rgba(10, 10, 10, 0.1),
-    inset 0 1px 0 rgba(255, 255, 255, 0.9);
 }
 
 /* Top Metadata Bar */
@@ -59,12 +43,12 @@
 .rp-eyebrow {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   line-height: 1.3;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: #71717a;
+  color: var(--ink-muted);
 }
 
 .rp-ai-pill {
@@ -72,10 +56,10 @@
   align-items: center;
   gap: 6px;
   padding: 3px 8px;
-  border-radius: 4px;
-  border: 1px solid #e4e4e7;
+  border-radius: 6px;
+  border: 1px solid var(--glass-line);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   line-height: 1.3;
   letter-spacing: 0.01em;
@@ -84,15 +68,13 @@
 }
 
 .rp-ai-pill.is-claude {
-  background: #eef6ff;
-  color: #1565b8; /* WCAG AA 5.37:1 on #eef6ff */
-  border-color: #cfe3fb;
+  background: var(--glass-raised);
+  color: var(--status-blue-ink);
 }
 
 .rp-ai-pill.is-fallback {
-  background: #f4f4f6;
-  color: #52525b; /* WCAG AA 7.04:1 on #f4f4f6 */
-  border-color: #e4e4e7;
+  background: var(--glass-inset);
+  color: var(--ink-muted);
 }
 
 .rp-ai-dot {
@@ -109,7 +91,7 @@
 }
 
 .rp-ai-pill.is-fallback .rp-ai-dot {
-  background: #71717a;
+  background: var(--ink-muted);
 }
 
 /* Headline & 1-Line Verdict */
@@ -154,7 +136,7 @@
   gap: 5px;
   height: 28px;
   padding: 0 10px;
-  border-radius: 4px;
+  border-radius: 8px;
   background: #0a0a0a;
   border: 1px solid #0a0a0a;
   color: #ffffff;
@@ -200,32 +182,32 @@
 
 .rp-action-card {
   min-width: 0;
-  background: #fafafa;
-  border: 1px solid #e9e9ec;
-  border-radius: 6px;
+  background: var(--glass-control);
+  border: 1px solid var(--glass-edge);
+  border-radius: 8px;
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
 }
 
 .rp-action-card.is-accent {
-  background: #fffaf8;
-  border-color: rgba(220, 74, 31, 0.22);
+  background: var(--glass-raised);
+  border-color: rgba(220, 74, 31, 0.28);
 }
 
 .rp-action-label {
   display: block;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 1.3;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: #71717a;
+  color: var(--ink-muted);
 }
 
 .rp-action-card.is-accent .rp-action-label {
-  color: #c23f18; /* WCAG AA 5.05:1 on #fffaf8 */
+  color: #b23812;
 }
 
 .rp-action-text {
@@ -241,7 +223,7 @@
 /* Collapsible Science & Patch Details (Closed by Default) */
 
 .rp-details {
-  border-top: 1px solid #ececef;
+  border-top: 1px solid var(--glass-line);
   padding-top: 10px;
   min-width: 0;
 }
@@ -256,7 +238,7 @@
   font-size: 12.5px;
   font-weight: 500;
   line-height: 1.4;
-  color: #52525b;
+  color: var(--ink-muted);
   list-style: none;
   user-select: none;
   border-radius: 4px;
@@ -328,7 +310,7 @@
   font-size: 12.5px;
   font-weight: 400;
   line-height: 1.46;
-  color: #52525b;
+  color: var(--ink-muted);
   overflow-wrap: break-word;
 }
 
@@ -351,9 +333,9 @@
 }
 
 .rp-sig {
-  background: #fafafa;
-  border: 1px solid #e9e9ec;
-  border-radius: 6px;
+  background: var(--glass-control);
+  border: 1px solid var(--glass-edge);
+  border-radius: 8px;
   padding: 9px 11px;
   display: flex;
   flex-direction: column;
@@ -363,12 +345,12 @@
 
 .rp-sig-label {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   line-height: 1.3;
   letter-spacing: 0.05em;
   text-transform: uppercase;
-  color: #71717a;
+  color: var(--ink-muted);
 }
 
 .rp-sig-val {
@@ -390,7 +372,7 @@
   display: inline-flex;
   align-items: center;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 1.2;
   letter-spacing: 0.02em;
@@ -422,7 +404,7 @@
   font-size: 11.5px;
   font-weight: 400;
   line-height: 1.38;
-  color: #71717a;
+  color: var(--ink-muted);
   overflow-wrap: break-word;
   white-space: normal;
 }
@@ -430,9 +412,9 @@
 /* Band 2: Interactive 16-Slot Overnight Heat Risk Heatmap */
 
 .rp-heatmap-card {
-  background: #ffffff;
-  border: 1px solid #e4e4e7;
-  border-radius: 6px;
+  background: var(--glass-control);
+  border: 1px solid var(--glass-edge);
+  border-radius: 10px;
   padding: 12px;
   display: flex;
   flex-direction: column;
@@ -467,7 +449,7 @@
   font-family: var(--font-ui);
   font-size: 11px;
   line-height: 1.3;
-  color: #71717a;
+  color: var(--ink-muted);
 }
 
 .rp-heatmap-legend > span,
@@ -506,9 +488,9 @@
 /* Interactive Active-Slot Readout Strip */
 
 .rp-slot-readout {
-  background: #f7f7f9;
-  border: 1px solid #ececef;
-  border-radius: 4px;
+  background: var(--glass-raised);
+  border: 1px solid var(--glass-edge);
+  border-radius: 6px;
   padding: 7px 10px;
   display: flex;
   align-items: baseline;
@@ -534,7 +516,7 @@
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
-  color: #1565b8; /* WCAG AA 5.47:1 on #f7f7f9 */
+  color: #1565b8;
   white-space: nowrap;
 }
 
@@ -543,7 +525,7 @@
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
-  color: #c23f18; /* WCAG AA 4.92:1 on #f7f7f9 */
+  color: #c23f18;
   white-space: nowrap;
 }
 
@@ -569,19 +551,19 @@
 
 .rp-track-label {
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 1.2;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: #71717a;
+  color: var(--ink-muted);
   white-space: nowrap;
 }
 
 .rp-stage-seg {
   height: 18px;
   border-radius: 3px;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 500;
   font-family: var(--font-mono);
   letter-spacing: -0.01em;
@@ -636,7 +618,7 @@
   min-width: 0;
   height: 40px;
   border: 1.5px solid var(--ink-muted);
-  border-radius: var(--radius-md);
+  border-radius: 6px;
   cursor: pointer;
   padding: 0;
   margin: 0;
@@ -691,10 +673,10 @@
   grid-template-columns: 1fr 2fr 2fr 2fr 1fr;
   text-align: center;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.2;
   font-variant-numeric: tabular-nums;
-  color: #71717a;
+  color: var(--ink-muted);
   min-width: 0;
 }
 
@@ -716,9 +698,9 @@
 
 .rp-driver {
   padding: 8px 11px;
-  border: 1px solid #ececef;
-  border-radius: 6px;
-  background: #fafafa;
+  border: 1px solid var(--glass-edge);
+  border-radius: 8px;
+  background: var(--glass-control);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -751,7 +733,7 @@
 .rp-driver-track {
   height: 6px;
   width: 100%;
-  background: #e9e9ec;
+  background: rgba(15, 23, 42, 0.1);
   border-radius: 999px;
   overflow: hidden;
 }
@@ -767,7 +749,7 @@
   font-size: 11px;
   font-weight: 400;
   line-height: 1.35;
-  color: #71717a;
+  color: var(--ink-muted);
   overflow-wrap: break-word;
 }
 
@@ -779,9 +761,9 @@
   justify-content: space-between;
   gap: 8px 12px;
   flex-wrap: wrap;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-radius: 6px;
+  background: var(--glass-control);
+  border: 1px solid var(--glass-edge);
+  border-radius: 8px;
   padding: 8px 11px;
   min-width: 0;
 }
@@ -809,7 +791,7 @@
   font-size: 11.5px;
   font-weight: 400;
   line-height: 1.35;
-  color: #52525b; /* WCAG AA 7.39:1 on #f8fafc */
+  color: var(--ink-muted);
   overflow-wrap: break-word;
 }
 
@@ -822,9 +804,9 @@
   gap: 6px;
   min-height: 28px;
   padding: 0 10px;
-  background: #ffffff;
-  border: 1px solid #d4d4d8;
-  border-radius: 4px;
+  background: var(--button-silver);
+  border: 1px solid var(--glass-line);
+  border-radius: 8px;
   font-family: var(--font-ui);
   font-size: 12px;
   font-weight: 500;
@@ -835,7 +817,7 @@
   max-width: 100%;
   cursor: pointer;
   touch-action: manipulation;
-  box-shadow: 0 1px 1px rgba(10, 10, 10, 0.04);
+  box-shadow: var(--shadow-btn-light);
   transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
@@ -844,8 +826,8 @@
 }
 
 .rp-share-btn:hover {
-  background: #f4f4f6;
-  border-color: #a1a1aa;
+  background: var(--glass-raised);
+  border-color: var(--field-line);
 }
 
 .rp-share-btn:focus-visible {

@@ -1,0 +1,91 @@
+/* Glass for the public pages: the same tokens and backdrop as the team dashboard.
+   One fixed colour field, then the bar, then panes. Only the layers listed under
+   "Blurred layers" blur; everything inside them is a plain translucent fill. */
+
+:is(.cos-page, .os-page, .os-quiz-page, .os-transition-screen) {
+  isolation: isolate;
+  background: var(--glass-base);
+
+  /* Shared tokens, re-pointed so text clears AA on every part of the backdrop */
+  --color-muted: #484a54;
+  --ink-muted: #484a54;
+  --ink-secondary: #3d3f48;
+  --color-chrome: var(--glass-inset);
+  --color-zinc-50: var(--glass-inset);
+  --color-hairline-soft: rgba(15, 23, 42, 0.11);
+  --border-stone: rgba(15, 23, 42, 0.11);
+  --delta-good: #00672e;
+  --delta-bad: #b70021;
+  --radius-control: 8px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 14px;
+  --button-silver: linear-gradient(var(--glass-raised), var(--glass-control));
+  --shadow-btn-light: inset 0 0 0 1px var(--glass-edge), 0 1px 3px rgba(23, 37, 63, 0.16);
+  --shadow-btn-dark: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 1px 3px rgba(23, 37, 63, 0.3);
+}
+
+:is(.cos-page, .os-page, .os-quiz-page, .os-transition-screen)::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background: var(--glass-backdrop);
+}
+
+/* Overscroll shows the backdrop colour, not white */
+html:has(:is(.cos-page, .os-page, .os-quiz-page, .os-transition-screen)),
+body:has(:is(.cos-page, .os-page, .os-quiz-page, .os-transition-screen)) {
+  background: var(--glass-base);
+}
+
+/* These two were dark panels, and their markup asks for on-dark ink by name */
+.os-code-vault,
+.os-transition-screen {
+  --ink-on-dark: #0a0a0a;
+  --ink-on-dark-muted: var(--ink-muted);
+}
+
+/* ── Blurred layers ────────────────────────────────────────────────────────── */
+
+.cos-header,
+.os-microbar {
+  background: var(--glass-bar);
+  border-bottom: 1px solid var(--glass-edge);
+  box-shadow: 0 8px 24px -18px rgba(23, 37, 63, 0.4);
+  backdrop-filter: var(--glass-blur);
+}
+
+.cos-stage-backdrop,
+.cos-footer {
+  background: var(--glass-rail);
+  border: 1px solid var(--glass-edge);
+  backdrop-filter: var(--glass-blur);
+}
+
+.cos-footer {
+  border-width: 1px 0 0;
+}
+
+.cos-stage-backdrop {
+  box-shadow: var(--glass-shadow);
+}
+
+.cos-step-list,
+.cos-table-wrap,
+.cos-faq-list,
+.os-surface-card,
+.os-code-vault,
+.os-transition-inner,
+.rp-sheet {
+  background: var(--glass-card);
+  border: 1px solid var(--glass-edge);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: var(--glass-blur);
+}
+
+/* The redeemed pill carries mint text inline, meant for the old dark panel */
+.os-code-vault .os-pill-emerald {
+  background: var(--status-green-bg) !important;
+  color: var(--status-green-ink) !important;
+}
