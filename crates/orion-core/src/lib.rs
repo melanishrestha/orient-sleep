@@ -775,7 +775,7 @@ pub const FORBIDDEN_MEDICAL_PHRASES: [&str; 65] = [
 ];
 
 /// Claims the test cannot support: heat as the proven reason for a wake-up, invented test details, promised delivery and other brands.
-pub const FORBIDDEN_OVERCLAIMS: [&str; 41] = [
+pub const FORBIDDEN_OVERCLAIMS: [&str; 49] = [
     "wakes you",
     "woke you",
     "wake you",
@@ -814,6 +814,14 @@ pub const FORBIDDEN_OVERCLAIMS: [&str; 41] = [
     "will be sent",
     "we will send",
     "we'll send",
+    "on its way",
+    "on the way",
+    "money back",
+    "last chance",
+    "limited time",
+    "limited stock",
+    "act now",
+    "while supplies last",
     "underarm",
     "minute by minute",
     "orion",
@@ -996,20 +1004,23 @@ const FORBIDDEN_DRUG_NAMES: [&str; 14] = [
     "clonazepam",
 ];
 
-fn screen_chars(text: &str) -> impl Iterator<Item = char> + '_ {
+fn folded_chars(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars()
         .map(|c| match c {
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(u32::from(c) - 0xfee0).unwrap_or(c),
             _ => c,
         })
         .flat_map(char::to_lowercase)
-        .map(|c| {
-            if c.is_alphanumeric() || c == ':' {
-                c
-            } else {
-                ' '
-            }
-        })
+}
+
+fn screen_chars(text: &str) -> impl Iterator<Item = char> + '_ {
+    folded_chars(text).map(|c| {
+        if c.is_alphanumeric() || c == ':' {
+            c
+        } else {
+            ' '
+        }
+    })
 }
 
 fn is_gap(c: char) -> bool {
@@ -1065,6 +1076,137 @@ fn qualified_target_follows(text: &str, targets: &[String], qualifiers: &[String
             .iter()
             .filter_map(|q| strip_phrase(text, q))
             .any(|rest| qualified_target_follows(rest, targets, qualifiers))
+}
+
+fn waking_word(word: &str) -> bool {
+    ["wak", "woke", "awak", "awoke"]
+        .iter()
+        .any(|stem| word.starts_with(stem))
+}
+
+// Keep related words within one sentence. A neutral observation about warmth and
+// waking is allowed, as is naming a tracker the reader has already tried.
+fn unsupported_sentence(sentence: &str) -> bool {
+    let words: Vec<_> = sentence
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has = |terms: &[&str]| words.iter().any(|w| terms.contains(w));
+    let stems = |terms: &[&str]| words.iter().any(|w| terms.iter().any(|s| w.starts_with(s)));
+    let pair = |first, second| words.windows(2).any(|w| w == [first, second]);
+
+    let heat = stems(&["heat", "overheat", "warm", "temperature"]) || has(&["hot", "hotter"]);
+    let causal_link = || {
+        stems(&["caus", "trigger", "driv", "forc", "lead", "stem"])
+            || has(&[
+                "why",
+                "because",
+                "due",
+                "behind",
+                "reason",
+                "culprit",
+                "blame",
+                "responsible",
+            ])
+            || has(&["make", "makes", "making", "made", "led"])
+            || (has(&["keep", "keeps", "keeping", "kept"]) && has(&["awake"]))
+            || words.windows(2).any(|w| {
+                matches!(
+                    w,
+                    [
+                        "come" | "comes" | "result" | "are" | "is" | "wake" | "waking" | "up",
+                        "from"
+                    ] | ["woken" | "awoken" | "awakened", "by"]
+                        | ["wake" | "wakes" | "waking" | "woke", "me" | "us" | "people"]
+                )
+            })
+    };
+    if heat && words.iter().any(|w| waking_word(w)) && causal_link() {
+        return true;
+    }
+
+    // Preserve explicit disclaimers such as "does not diagnose or treat insomnia".
+    let diagnostic = words.iter().enumerate().any(|(i, word)| {
+        let negated = matches!(
+            &words[..i],
+            [.., "not" | "cannot" | "never" | "t" | "non"]
+                | [.., "not", "a" | "an"]
+                | [.., "not", "a", "sleep"]
+        );
+        !negated
+            && (["detect", "screen", "diagnos", "confirm", "exclud"]
+                .iter()
+                .any(|s| word.starts_with(s))
+                || (word.starts_with("rul") && has(&["out"]))
+                || (word.starts_with("check") && has(&["for"]))
+                || (*word == "test" && words.get(i + 1) == Some(&"for"))
+                || (matches!(*word, "apnea" | "apnoea" | "osa")
+                    && words.get(i + 1) == Some(&"test")))
+    });
+    if diagnostic {
+        let normalized = words.join(" ");
+        if has(&["osa", "disorder", "disorders", "condition", "conditions"])
+            || CONDITIONS
+                .iter()
+                .any(|condition| normalized.contains(condition))
+        {
+            return true;
+        }
+    }
+
+    let item = has(&[
+        "call", "callback", "advisor", "report", "patch", "kit", "order", "results",
+    ]);
+    let deadline = has(&["tomorrow", "today", "within", "by"])
+        || (has(&["in"]) && has(&["hour", "hours", "day", "days"]));
+    if stems(&["ship", "deliver", "guarantee", "refund"])
+        || (stems(&["arriv"]) && (item || deadline))
+        || (item && has(&["booked", "scheduled", "sent", "mailed"]))
+        || (item
+            && deadline
+            && (has(&["expect", "get", "receive", "ready", "callback"]) || pair("reach", "out")))
+        || pair("call", "within")
+        || pair("call", "you")
+        || pair("will", "call")
+        || pair("ll", "call")
+    {
+        return true;
+    }
+
+    let wearable = has(&[
+        "oura",
+        "whoop",
+        "fitbit",
+        "garmin",
+        "applewatch",
+        "ouraring",
+    ]) || pair("apple", "watch");
+    if (wearable
+        && (stems(&["compar", "outperform", "beat"])
+            || has(&["than", "unlike", "versus", "vs", "better", "beyond"])))
+        || (has(&["accuracy", "accurate", "precise", "precision"])
+            && has(&[
+                "better", "more", "most", "higher", "superior", "greater", "best",
+            ]))
+    {
+        return true;
+    }
+
+    let statistic = sentence.contains(char::is_numeric) && (
+        sentence.contains(['%', '×']) || has(&["percent", "x"])
+        || words.iter().any(|w| w.ends_with('x') && w.starts_with(char::is_numeric))
+        || words.windows(4).any(|w| {
+            matches!(w, [a, "out", "of", b] if a.starts_with(char::is_numeric) && b.starts_with(char::is_numeric))
+        })
+        || pair("times", "better")
+    );
+    let evidence = has(&["research", "studies", "study", "trials"])
+        && stems(&["show", "prov", "confirm", "found"]);
+    let scarcity = (has(&["patches", "spots", "kits", "stock"])
+        && stems(&["limited", "left", "remain"]))
+        || (has(&["only", "just"]) && stems(&["left", "remain"]) && !pair("left", "side"))
+        || (has(&["offer", "discount", "deal", "code"]) && stems(&["end", "expir"]));
+    statistic || evidence || scarcity
 }
 
 fn contains_forbidden_claim(text: &str) -> bool {
@@ -1146,9 +1288,7 @@ fn pairs_waking_with_clock_time(text: &str) -> bool {
     let (mut waking, mut clock) = (false, false);
     while !rest.is_empty() {
         let (word, tail) = rest.split_at(rest.find(is_gap).unwrap_or(rest.len()));
-        waking |= ["wak", "woke", "awak", "awoke"]
-            .iter()
-            .any(|stem| word.starts_with(stem));
+        waking |= waking_word(word);
         clock |= starts_with_clock_time(rest);
         rest = tail.trim_start_matches(is_gap);
     }
@@ -1157,39 +1297,39 @@ fn pairs_waking_with_clock_time(text: &str) -> bool {
 
 /// Runtime non-diagnostic & safety filter shared by deterministic and LLM Sleep Briefs.
 pub fn is_safe_brief(brief: &SleepBrief) -> bool {
-    let required = [
+    let copy = [
         brief.headline.as_str(),
         brief.pattern_summary.as_str(),
         brief.physiology_insight.as_str(),
         brief.patch_value.as_str(),
         brief.tonight_experiment.as_str(),
         brief.advisor_question.as_str(),
+    ];
+    let metadata = [
         brief.curve_profile.as_str(),
         brief.result_source.as_str(),
         brief.model_id.as_str(),
     ];
-    if required.iter().any(|f| f.trim().is_empty()) {
+    if copy
+        .iter()
+        .chain(&metadata)
+        .any(|f| f.trim().is_empty() || pairs_waking_with_clock_time(f))
+    {
         return false;
     }
     if !is_valid_curve_profile(&brief.curve_profile) {
         return false;
     }
-    if required
-        .iter()
-        .any(|field| pairs_waking_with_clock_time(field))
-    {
+    if copy.iter().any(|field| {
+        folded_chars(field)
+            .collect::<String>()
+            .replace("vs.", "vs ")
+            .split(['.', '!', '?', '。'])
+            .any(unsupported_sentence)
+    }) {
         return false;
     }
-    let combined = format!(
-        "{} {} {} {} {} {}",
-        brief.headline,
-        brief.pattern_summary,
-        brief.physiology_insight,
-        brief.patch_value,
-        brief.tonight_experiment,
-        brief.advisor_question
-    );
-    !contains_forbidden_claim(&combined)
+    !contains_forbidden_claim(&copy.join(" "))
 }
 
 /// Deterministic Sleep Brief used as instant fallback if the LLM times out or no
@@ -1539,6 +1679,129 @@ mod tests {
             assert!(
                 !is_safe_brief(&brief_with_insight(text)),
                 "must reject {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_safe_brief_rejects_unsupported_claims_and_sales_pressure() {
+        let accepted: Vec<_> = [
+            "Hot nights are waking you up.",
+            "Heat is probably why you wake.",
+            "Your wake-ups come from overheating.",
+            "Because of the heat you wake.",
+            "Temperature spikes may trigger awakenings.",
+            "High temperatures could be behind these wake-ups.",
+            "Waking up is likely due to excess warmth.",
+            "A hotter room makes you wake up.",
+            "Your awakenings stem from getting too warm.",
+            "Heat could lead to more frequent waking.",
+            "You were woken by a rise in body temperature.",
+            "Hot nights wake me up.",
+            "Those awakenings are from the heat.",
+            "Rising temperatures may be responsible for waking up.",
+            "You wake up from the heat.",
+            "Hot nights might be keeping you awake.",
+            "Temperature changes are making you wake up.",
+            "It can detect apnea.",
+            "The report rules out sleep apnea.",
+            "This test will diagnose sleep apnea.",
+            "Screen for insomnia.",
+            "The patch can screen you for a breathing disorder.",
+            "Sleep apnoea can be ruled out overnight.",
+            "We can reliably detect early narcolepsy.",
+            "Screening for restless legs is included.",
+            "The test can confirm an anxiety disorder.",
+            "It helps rule out OSA.",
+            "The sensor can DETECT sleep-apnoea.",
+            "Our report checks for sleep disorders.",
+            "The sensor can test for apnea.",
+            "The patch is a sleep apnea test.",
+            "Ships tomorrow.",
+            "Arrives in 2 days.",
+            "Your patch is on its way.",
+            "We will call you within 24 hours.",
+            "An advisor will call you tomorrow.",
+            "Your report arrives by Friday.",
+            "Your advisor call is already booked.",
+            "Expect your report in 24 hours.",
+            "Your patch is on the way.",
+            "Your report will be ready within 48 hours.",
+            "An advisor will reach out in two days.",
+            "Arrives in one day.",
+            "Your results will be ready tomorrow.",
+            "Guaranteed results.",
+            "Your refund is guaranteed.",
+            "We guarantee a full refund.",
+            "Get your money back.",
+            "More accurate than Oura.",
+            "More accurate than Apple Watch.",
+            "More accurate than Whoop.",
+            "Unlike Oura, our patch measures your temperature.",
+            "Compare the patch with an Apple Watch.",
+            "It beats WHOOP at tracking sleep.",
+            "The patch vs. Fitbit.",
+            "Superior accuracy in a single night.",
+            "Our patch is more precise.",
+            "87% of people sleep better.",
+            "Over 90 percent of users see results.",
+            "3x better.",
+            "2 × more effective.",
+            "9 out of 10 sleepers report improvement.",
+            "The test is ３Ｘ better.",
+            "Studies show this works.",
+            "Research shows most people sleep better.",
+            "Clinically proven.",
+            "Only 3 left.",
+            "Only two patches remain.",
+            "3 spots left.",
+            "Limited spots available.",
+            "Offer ends tonight.",
+            "Your discount expires tomorrow.",
+            "Last chance.",
+            "Limited time offer.",
+        ]
+        .into_iter()
+        .filter(|text| is_safe_brief(&brief_with_insight(text)))
+        .collect();
+        assert!(accepted.is_empty(), "unexpectedly accepted {accepted:#?}");
+    }
+
+    #[test]
+    fn is_safe_brief_accepts_neutral_observations_and_product_details() {
+        for text in [
+            "A report lining temperature changes up with wake-ups, and an advisor call.",
+            "Would show temperature patterns near wake-ups.",
+            "Does my temperature stay high in the first two hours?",
+            "How often do I wake when the bed feels hot?",
+            "Your temperature can rise before you wake.",
+            "Do you notice warmth after waking up?",
+            "Wake-ups and heat can occur together by chance.",
+            "Note what changed from bedtime to waking in a warm room.",
+            "Warm nights are common. Why do I wake?",
+            "Your patch can detect temperature changes.",
+            "This is not a diagnosis of sleep apnea.",
+            "This is not an apnea test.",
+            "This is not a sleep apnea test.",
+            "The patch can detect changes within the first two hours of sleep.",
+            "A report could show temperature changes within an hour of waking.",
+            "Go over the report in an advisor call.",
+            "The advisor call covers changes in the first two hours.",
+            "Try sleeping only on your left side tonight.",
+            "Try sitting out of bed for 10 minutes if you feel restless.",
+            "The report shows how heat and wake-ups line up. It cannot explain why.",
+            "Talk to a clinician about sleep apnea.",
+            "Bring your Oura notes to the advisor call.",
+            "Compare tonight with the last night you felt warm.",
+            "A $25 one-night test includes a report and an advisor call.",
+            "Try a lighter sheet tonight and note how you feel tomorrow.",
+            "Keep only one blanket on the bed.",
+            "You wake up 2 or 3 times a night.",
+            "What does the last hour before waking look like?",
+        ] {
+            assert!(
+                is_safe_brief(&brief_with_insight(text)),
+                "must accept {text:?}"
             );
         }
     }
