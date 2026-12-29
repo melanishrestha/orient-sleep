@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import type { PolicyPoint, Scope, TeamReport } from '../../api/types';
-import { displayTag, fmtInt, fmtPct, fmtPeople, fmtRate, fmtUsd, hasSample, liftReadable, missingPeople, RANDOM_GROUP, SMART_GROUP, subsetReadable } from '../../pages/team/shared';
+import { displayTag, fmtInt, fmtPct, fmtRate, fmtUsd, hasSample, liftReadable, missingPeople, RANDOM_GROUP, SMART_GROUP, subsetReadable } from '../../pages/team/shared';
 import type { AxisUnit } from './chartMath';
 import type { RankedRow } from './RankedBars';
 
@@ -131,7 +131,7 @@ export function buildMetrics(rep: TeamReport, scope: Scope): Metric[] {
       };
     }
     return compared ? {
-      kind: 'bar', title: 'Smart vs Random, Net Profit / Offer', unit: '$', format: usd,
+      kind: 'bar', title: 'Smart vs Random, Net Profit / Offer', unit: '$', format: usd, legend: [],
       points: [{ label: SMART_GROUP, n: bandit.mature_offers }, { label: RANDOM_GROUP, n: holdout.mature_offers }],
       series: [{
         id: 'arms', label: 'Net profit / offer', color: KPI_COLORS.green,
@@ -181,7 +181,7 @@ export function buildMetrics(rep: TeamReport, scope: Scope): Metric[] {
       id: 'conversion', label: hasMature ? 'Bought in 7 Days' : 'Bought So Far', color: KPI_COLORS.violet,
       icon: <><circle cx="8" cy="8" r="6.2" /><circle cx="8" cy="8" r="2.6" /></>,
       value: hasMature ? fmtRate(kpis.conv_rate_7d, kpis.mature_offers) : fmtRate(kpis.overall_conv_rate, kpis.total_offers),
-      note: kpis.total_offers > 0 ? `of ${fmtPeople(hasMature ? kpis.mature_offers : kpis.total_offers)}` : undefined,
+      note: kpis.total_offers > 0 ? `of ${fmtInt(hasMature ? kpis.mature_offers : kpis.total_offers)}` : undefined,
       chart: tiersReadable ? {
         kind: 'bar', title: 'Bought in 7 Days, by Discount', unit: '%', format: pct, points: tierPoints,
         series: [{
