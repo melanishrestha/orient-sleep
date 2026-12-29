@@ -18,10 +18,13 @@ export function ConfidenceWhisker({
   domainMin = -35,
   domainMax = 35,
 }: ConfidenceWhiskerProps) {
-  const lift = Number.isFinite(liftPp) ? liftPp : 0;
-  const low = Math.min(Number.isFinite(lowPp) ? lowPp : lift, Number.isFinite(highPp) ? highPp : lift);
-  const high = Math.max(Number.isFinite(lowPp) ? lowPp : lift, Number.isFinite(highPp) ? highPp : lift);
-  const span = Math.max(1, domainMax - domainMin);
+  if (![liftPp, lowPp, highPp, domainMin, domainMax].every(Number.isFinite) || domainMin >= domainMax || lowPp === highPp) {
+    return <span className="ci-muted">n/a</span>;
+  }
+
+  const low = Math.min(lowPp, highPp);
+  const high = Math.max(lowPp, highPp);
+  const span = domainMax - domainMin;
   const w = 148;
   const h = 18;
   const pad = 6;
@@ -35,15 +38,17 @@ export function ConfidenceWhisker({
   const zeroX = toX(0);
   const x1 = toX(low);
   const x2 = toX(high);
-  const xMid = toX(lift);
+  const xMid = toX(liftPp);
   const scaleLabel = `[${domainMin > 0 ? `+${domainMin}` : domainMin}, ${domainMax > 0 ? `+${domainMax}` : domainMax}] pp`;
 
   return (
     <div
       className="ci-whisker"
+      role="img"
+      aria-label={`Lift ${fmtSigned(liftPp)} percentage points, 95% confidence interval ${fmtSigned(low)} to ${fmtSigned(high)} percentage points`}
       title={`Unadjusted 95% CI: [${fmtSigned(low)}, ${fmtSigned(high)}] pp (scale ${scaleLabel}${clippedLow || clippedHigh ? '; clipped at edge' : ''})`}
     >
-      <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
+      <svg width="100%" viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
         <line x1={pad} y1={h / 2} x2={w - pad} y2={h / 2} stroke="var(--color-hairline-soft)" strokeWidth={1} />
         <line x1={zeroX} y1={2} x2={zeroX} y2={h - 2} stroke="var(--color-hairline)" strokeWidth={1} strokeDasharray="2 2" />
         <line x1={x1} y1={h / 2} x2={x2} y2={h / 2} stroke={stroke} strokeWidth={2} strokeLinecap="round" />
@@ -74,7 +79,7 @@ export function ConfidenceWhisker({
         <circle cx={xMid} cy={h / 2} r={3} fill={stroke} />
       </svg>
       <div className="ci-whisker-meta mono">
-        <span className={`ci-val-${tone}`}>{fmtSigned(lift)} pp</span>
+        <span className={`ci-val-${tone}`}>{fmtSigned(liftPp)} pp</span>
         <span className="ci-range">[{fmtSigned(low)}, {fmtSigned(high)}]</span>
       </div>
     </div>
