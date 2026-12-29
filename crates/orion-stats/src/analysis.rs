@@ -4,7 +4,9 @@ use crate::bandit::{
 };
 use crate::hot_leads::{score_hot_leads, train_hot_lead_model};
 use crate::{erfc_approx, wilson_95, CheckStatus, SrmCheck, SrmPromotionGate, PROMOTION_MIN_N};
-use causal_engine::{rank_probes_by_info_gain, ProbeCandidate, ProbeOptionDist};
+use causal_engine::{
+    rank_probes_by_info_gain, stable_order, stable_sort, ProbeCandidate, ProbeOptionDist,
+};
 use orion_core::{
     all_branch_keys, branch_key_for_q1, q2_for_branch, question_for_step, BANDIT_EXPLORE_FLOOR,
     DISCOUNT_TIERS_CENTS, ESTIMATED_COGS_CENTS, RANDOM_HOLDOUT_PROB, TEST_PRICE_CENTS,
@@ -120,6 +122,7 @@ pub struct TeamReport {
     pub funnel_dropoff: FunnelDropoff,
     pub ad_attribution: Vec<AdAttributionRow>,
     pub hot_leads: Vec<HotLeadRow>,
+    pub proof: crate::proof::ProofReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -561,6 +564,19 @@ pub fn compute_team_report(
         bandit_lift_cents,
     };
 
+    // 9. How close the randomized group is to proving which answers predict buying
+    let proof = crate::proof::compute_proof(
+        scope,
+        now_ms,
+        visits,
+        offers,
+        &|o| is_mature(o),
+        &|o| converted_7d(o).is_some(),
+        &intent_leaderboard,
+        &funnel_dropoff.steps,
+        srm.promotion_gate.status,
+    );
+
     TeamReport {
         scope: scope.to_string(),
         generated_at: now_ms,
@@ -573,6 +589,7 @@ pub fn compute_team_report(
         funnel_dropoff,
         ad_attribution,
         hot_leads,
+        proof,
     }
 }
 
@@ -884,7 +901,7 @@ fn segment_index(seg: SegmentKey) -> usize {
     }
 }
 
-fn tier_index(discount_cents: i64) -> Option<usize> {
+pub(crate) fn tier_index(discount_cents: i64) -> Option<usize> {
     DISCOUNT_TIERS_CENTS
         .iter()
         .position(|&d| d == discount_cents)
@@ -1323,7 +1340,7 @@ fn compute_off_policy_eval<'a>(
 
 /// MOVER-Wilson 95% confidence interval for an equally weighted stratified mean across discount tiers.
 /// Returns `(estimate, lower_95, upper_95)`.
-fn stratified_mover_wilson(tier_counts: &[(usize, usize)]) -> (f64, f64, f64) {
+pub(crate) fn stratified_mover_wilson(tier_counts: &[(usize, usize)]) -> (f64, f64, f64) {
     let populated_count = tier_counts.iter().filter(|&&(_, n)| n > 0).count();
     if populated_count == 0 {
         return (0.0, 0.0, 0.0);
@@ -1351,7 +1368,7 @@ fn stratified_mover_wilson(tier_counts: &[(usize, usize)]) -> (f64, f64, f64) {
 
 /// MOVER-Wilson 95% CI for difference `p1 - p0` given `(est, low, high)` for group 1 and group 0.
 /// Returns `(lift_pp, ci_low_pp, ci_high_pp)`.
-fn mover_diff_pp(g1: (f64, f64, f64), g0: (f64, f64, f64)) -> (f64, f64, f64) {
+pub(crate) fn mover_diff_pp(g1: (f64, f64, f64), g0: (f64, f64, f64)) -> (f64, f64, f64) {
     let (p1, l1, u1) = g1;
     let (p0, l0, u0) = g0;
     let diff = p1 - p0;
@@ -1364,9 +1381,13 @@ fn mover_diff_pp(g1: (f64, f64, f64), g0: (f64, f64, f64)) -> (f64, f64, f64) {
     )
 }
 
-/// Two-sided pooled stratified z-test p-value comparing group vs. complement across discount strata.
-fn stratified_two_sided_p(grp: &[(usize, usize)], comp: &[(usize, usize)]) -> f64 {
-    let mut active = 0_usize;
+/// Equally weighted difference in conversion across the discount strata both groups share, with
+/// its pooled null variance. `None` when no stratum is shared or nobody (or everybody) converted.
+pub(crate) fn stratified_diff(
+    grp: &[(usize, usize)],
+    comp: &[(usize, usize)],
+) -> Option<(f64, f64)> {
+    let mut active = 0.0_f64;
     let mut diff_sum = 0.0_f64;
     let mut var_sum = 0.0_f64;
 
@@ -1374,7 +1395,7 @@ fn stratified_two_sided_p(grp: &[(usize, usize)], comp: &[(usize, usize)]) -> f6
         if n1 == 0 || n0 == 0 {
             continue;
         }
-        active += 1;
+        active += 1.0;
         let p1 = k1 as f64 / n1 as f64;
         let p0 = k0 as f64 / n0 as f64;
         let p_pool = (k1 + k0) as f64 / (n1 + n0) as f64;
@@ -1382,16 +1403,25 @@ fn stratified_two_sided_p(grp: &[(usize, usize)], comp: &[(usize, usize)]) -> f6
         var_sum += p_pool * (1.0 - p_pool) * (1.0 / (n1 as f64) + 1.0 / (n0 as f64));
     }
 
-    if active == 0 || var_sum <= 1e-12 {
-        return 1.0;
+    if var_sum <= 1e-12 {
+        return None;
     }
-    let z = (diff_sum / var_sum.sqrt()).abs();
-    let p = erfc_approx(z / std::f64::consts::SQRT_2);
+    Some((diff_sum / active, var_sum / (active * active)))
+}
+
+/// Two-sided normal p-value for a z statistic.
+pub(crate) fn two_sided_p(z: f64) -> f64 {
+    let p = erfc_approx(z.abs() / std::f64::consts::SQRT_2);
     if p.is_finite() {
         p.clamp(0.0, 1.0)
     } else {
         1.0
     }
+}
+
+/// Two-sided pooled stratified z-test p-value comparing group vs. complement across discount strata.
+fn stratified_two_sided_p(grp: &[(usize, usize)], comp: &[(usize, usize)]) -> f64 {
+    stratified_diff(grp, comp).map_or(1.0, |(diff, var)| two_sided_p(diff / var.sqrt()))
 }
 
 /// Benjamini-Hochberg (1995) step-up FDR q-values over eligible tested rows
@@ -1585,10 +1615,10 @@ fn compute_intent_leaderboard<'a>(
     apply_benjamini_hochberg_fdr(&mut rows, &comp_random_ns);
 
     // Detect rank shifts between naive ordering and de-confounded ordering to flag confounded rows
-    let mut naive_order: Vec<usize> = (0..rows.len()).collect();
-    naive_order.sort_by(|&a, &b| rows[b].naive_rate.total_cmp(&rows[a].naive_rate));
-    let mut deconf_order: Vec<usize> = (0..rows.len()).collect();
-    deconf_order.sort_by(|&a, &b| {
+    let naive_order = stable_order(rows.len(), &|a, b| {
+        rows[b].naive_rate.total_cmp(&rows[a].naive_rate)
+    });
+    let deconf_order = stable_order(rows.len(), &|a, b| {
         rows[b]
             .deconfounded_rate
             .total_cmp(&rows[a].deconfounded_rate)
@@ -1634,7 +1664,7 @@ fn compute_intent_leaderboard<'a>(
     }
 
     // Sort leaderboard by de-confounded conversion rate descending (highest true buyer intent first)
-    rows.sort_by(|a, b| {
+    stable_sort(&mut rows, &|a, b| {
         b.deconfounded_rate
             .total_cmp(&a.deconfounded_rate)
             .then_with(|| b.lift_pp.total_cmp(&a.lift_pp))
@@ -1899,7 +1929,7 @@ fn compute_funnel_dropoff(
         } else {
             0.0
         };
-        let median_latency_ms = median_i64(&mut latencies);
+        let median_latency_ms = median_i64(&latencies);
         let probe_key = format!("{}:{}", q.step_index, q.branch_key);
         let info_gain_bits = *info_gain_by_key.get(probe_key.as_str()).unwrap_or(&0.0);
 
@@ -2044,16 +2074,16 @@ fn compute_funnel_dropoff(
             t.sum_latency_ms.min(DROP_IDLE_MS)
         }
     };
-    let mut completed_durations_ms: Vec<i64> = attempt_timings
+    let completed_durations_ms: Vec<i64> = attempt_timings
         .values()
         .filter(|t| t.completed)
         .map(attempt_duration_ms)
         .collect();
     let median_quiz_ms = if !completed_durations_ms.is_empty() {
-        median_i64(&mut completed_durations_ms)
+        median_i64(&completed_durations_ms)
     } else {
-        let mut any_ms: Vec<i64> = attempt_timings.values().map(attempt_duration_ms).collect();
-        median_i64(&mut any_ms)
+        let any_ms: Vec<i64> = attempt_timings.values().map(attempt_duration_ms).collect();
+        median_i64(&any_ms)
     };
     let median_quiz_seconds = (median_quiz_ms as f64 / 100.0).round() / 10.0;
 
@@ -2312,15 +2342,16 @@ fn compute_funnel_dropoff(
     }
 }
 
-fn median_i64(values: &mut [i64]) -> i64 {
+fn median_i64(values: &[i64]) -> i64 {
     let len = values.len();
     if len == 0 {
         return 0;
     }
     let mid = len / 2;
-    let (lower, &mut upper_mid, _) = values.select_nth_unstable(mid);
+    let order = stable_order(len, &|a, b| values[a].cmp(&values[b]));
+    let upper_mid = values[order[mid]];
     if len.is_multiple_of(2) {
-        let lower_mid = lower.iter().copied().max().unwrap_or(upper_mid);
+        let lower_mid = values[order[mid - 1]];
         lower_mid + (upper_mid.abs_diff(lower_mid) / 2) as i64
     } else {
         upper_mid
@@ -2529,7 +2560,7 @@ fn compute_ad_attribution(
     }
 
     // Sort by net revenue per visitor descending
-    rows.sort_by(|a, b| {
+    stable_sort(&mut rows, &|a, b| {
         b.net_rev_per_visitor_cents
             .total_cmp(&a.net_rev_per_visitor_cents)
     });
@@ -2543,29 +2574,29 @@ mod tests {
 
     #[test]
     fn median_i64_handles_empty_odd_even_and_extremes() {
-        let mut empty: [i64; 0] = [];
-        assert_eq!(median_i64(&mut empty), 0);
+        let empty: [i64; 0] = [];
+        assert_eq!(median_i64(&empty), 0);
 
-        let mut single = [42];
-        assert_eq!(median_i64(&mut single), 42);
+        let single = [42];
+        assert_eq!(median_i64(&single), 42);
 
-        let mut odd = [9, 1, 5, 3, 7];
-        assert_eq!(median_i64(&mut odd), 5);
+        let odd = [9, 1, 5, 3, 7];
+        assert_eq!(median_i64(&odd), 5);
 
-        let mut even = [100, 1, 50, 20];
-        assert_eq!(median_i64(&mut even), 35);
+        let even = [100, 1, 50, 20];
+        assert_eq!(median_i64(&even), 35);
 
-        let mut max_pair = [i64::MAX, i64::MAX];
-        assert_eq!(median_i64(&mut max_pair), i64::MAX);
+        let max_pair = [i64::MAX, i64::MAX];
+        assert_eq!(median_i64(&max_pair), i64::MAX);
 
-        let mut near_max = [i64::MAX, i64::MAX - 2];
-        assert_eq!(median_i64(&mut near_max), i64::MAX - 1);
+        let near_max = [i64::MAX, i64::MAX - 2];
+        assert_eq!(median_i64(&near_max), i64::MAX - 1);
 
-        let mut min_pair = [i64::MIN, i64::MIN];
-        assert_eq!(median_i64(&mut min_pair), i64::MIN);
+        let min_pair = [i64::MIN, i64::MIN];
+        assert_eq!(median_i64(&min_pair), i64::MIN);
 
-        let mut span = [i64::MAX, i64::MIN];
-        assert_eq!(median_i64(&mut span), -1);
+        let span = [i64::MAX, i64::MIN];
+        assert_eq!(median_i64(&span), -1);
     }
 
     #[test]

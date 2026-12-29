@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod bandit;
 pub mod hot_leads;
+pub mod proof;
 pub mod simulator;
 
 pub use analysis::{
@@ -25,8 +26,9 @@ pub use simulator::{
 
 pub use causal_engine::{
     benjamini_hochberg, erfc_approx, sample_beta, sample_gamma, sample_standard_normal,
-    srm_chi_square, wilson_95, CalibrationMetrics, CheckStatus, LogisticModel, PromotionDecision,
-    SparseExample, SrmCheck, SrmPromotionGate, WilsonInterval, PROMOTION_MIN_N, SRM_MIN_N,
+    srm_chi_square, stable_sort, wilson_95, CalibrationMetrics, CheckStatus, LogisticModel,
+    PromotionDecision, SparseExample, SrmCheck, SrmPromotionGate, WilsonInterval, PROMOTION_MIN_N,
+    SRM_MIN_N,
 };
 
 #[cfg(test)]

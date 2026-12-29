@@ -81,6 +81,33 @@ VALID_FRICTION_LABELS = frozenset(
 )
 
 
+def assert_proof_shape(proof: object, scope: str) -> None:
+    """`proof` is present, never shows a number before its sample is ready, and never prices symptoms."""
+    assert isinstance(proof, dict), f"[{scope}] missing proof: {proof!r}"
+    assert proof["min_sample"] == 20 and proof["randomization"] in ("pending", "passed", "failed")
+    gated = [proof["clock"], proof["shortest_quiz"]]
+    for key, size in (("answers", 40), ("discount_response", 16), ("group_pricing", 4), ("questions", 7)):
+        assert len(proof[key]) == size, f"[{scope}] proof.{key}: expected {size} rows, got {len(proof[key])}"
+        gated.extend(proof[key])
+    for row in gated:
+        assert isinstance(row["n"], int) and row["n"] >= 0
+        if row["status"] == "pending":
+            assert row["result"] is None and row["more_needed"] > 0, f"[{scope}] pending row shows numbers: {row}"
+        else:
+            assert row["status"] == "ready" and row["more_needed"] == 0, f"[{scope}] bad proof row: {row}"
+            assert row["result"] is not None or row is proof["shortest_quiz"], f"[{scope}] ready row is empty: {row}"
+    for row in proof["discount_response"] + proof["group_pricing"]:
+        assert row["question_key"][:2] in ("q3", "q5", "q6", "q7"), f"[{scope}] symptom used for pricing: {row}"
+    for row in proof["answers"] + proof["questions"]:
+        assert row["used_for_pricing"] is (row["question_key"][:2] in ("q3", "q5", "q6", "q7"))
+    combos = proof["combinations"]
+    assert combos["survived"] <= combos["tested"] and len(combos["top"]) <= 5
+    assert (combos["status"] == "ready") is (combos["tested"] > 0)
+    order = {"proven": 0, "likely": 1, "suggestive": 2}
+    ranks = [order[f["strength"]] for f in proof["findings"]]
+    assert ranks == sorted(ranks), f"[{scope}] proof findings are not ordered by strength"
+
+
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -795,6 +822,12 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and syn1["model_calibration"]["method"] == "l2_logistic_cv5_temp"
         ), f"Expected auto-calibrated l2_logistic_cv5_temp with AUC > 0.55, got: {syn1['model_calibration']}"
 
+        assert_proof_shape(syn1.get("proof"), "synthetic")
+        syn_clock = syn1["proof"]["clock"]["result"]
+        assert syn_clock and 0 < syn_clock["percent"] <= 100 and syn1["proof"]["findings"], (
+            f"Expected a running synthetic proof clock with findings, got: {syn1['proof']['clock']}"
+        )
+
         ad_rows = syn1.get("ad_attribution")
         assert isinstance(ad_rows, list) and len(ad_rows) >= 6, f"Expected >=6 ad_attribution rows: {ad_rows}"
         assert any(
@@ -1475,6 +1508,10 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             f"Expected exactly 1 real order, got {real_rep['kpis']['total_orders']}"
         )
         assert real_rep["kpis"]["total_net_revenue_cents"] == c1["final_price_cents"]
+        assert_proof_shape(real_rep.get("proof"), "real")
+        assert real_rep["proof"]["clock"]["status"] == "pending" and not real_rep["proof"]["findings"], (
+            f"Live proof must stay pending on fresh visitors: {real_rep['proof']['clock']}"
+        )
         assert any(
             s.get("branch_key") == "wake_3am" and s.get("answered", 0) >= 1
             for s in real_rep["funnel_dropoff"]["steps"]

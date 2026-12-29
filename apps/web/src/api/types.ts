@@ -369,6 +369,138 @@ export interface TeamReport {
   ad_attribution: AdAttributionRow[];
   hot_leads: HotLeadRow[];
   telemetry?: LiveTelemetry;
+  proof: ProofReport;
+}
+
+/** `result` is null, and `more_needed` above zero, until every compared group has `min_sample` people. */
+export interface ProofGate<T> {
+  status: 'pending' | 'ready';
+  n: number;
+  more_needed: number;
+  result: T | null;
+}
+
+export type ProofStabilityLabel = 'holds_up' | 'not_stable_yet';
+
+export interface ProofStability {
+  status: 'pending' | 'ready';
+  more_needed: number;
+  first_half_pp: number | null;
+  second_half_pp: number | null;
+  channels_checked: number;
+  channels_agreeing: number;
+  label: ProofStabilityLabel | null;
+}
+
+/** Random-price people only. Dates are ISO 8601 in UTC. */
+export interface ProofReport {
+  randomization: CheckStatus;
+  min_sample: number;
+  clock: ProofGate<{
+    percent: number;
+    expected_at: string | null;
+    with_q2_percent: number;
+    with_q2_expected_at: string | null;
+    answers_total: number;
+    answers_settled: number;
+    proven: number;
+    likely: number;
+    could_be_luck: number;
+    holdout_people_per_day: number;
+    waiting_to_mature: number;
+    planned_effect_pp: number;
+  }>;
+  answers: Array<ProofGate<{
+    lift_pp: number;
+    ci_low_pp: number;
+    ci_high_pp: number;
+    p_value: number;
+    q_value: number;
+    verdict: 'proven' | 'likely' | 'could_be_luck' | 'no_large_difference' | 'no_difference_yet';
+    daily_q_value: number;
+    daily_low_pp: number | null;
+    daily_high_pp: number | null;
+    faded: boolean;
+    settled: boolean;
+    progress_pct: number;
+    more_people: number;
+    expected_at: string | null;
+    more_people_at_current_effect: number | null;
+    stability: ProofStability;
+  }> & {
+    question_key: string;
+    branch_key: string;
+    answer_index: number;
+    subject: string;
+    used_for_pricing: boolean;
+  }>;
+  discount_response: Array<ProofGate<{
+    buy_rate_300: number;
+    buy_rate_600: number;
+    buy_rate_1000: number;
+    uplift_pp: number;
+    ci_low_pp: number;
+    ci_high_pp: number;
+    q_value: number;
+    need: 'needs_discount' | 'lift_not_worth_it' | 'buys_anyway' | 'rarely_buys' | 'not_clear_yet';
+    best_discount_cents: number;
+    best_is_clear: boolean;
+  }> & { question_key: string; answer_index: number; subject: string }>;
+  group_pricing: Array<ProofGate<{
+    one_price_cents_per_100_offers: number;
+    by_group_cents_per_100_offers: number;
+    gain_cents_per_100_offers: number;
+    ci_low_cents: number;
+    ci_high_cents: number;
+    gain_is_clear: boolean;
+  }> & { question_key: string }>;
+  questions: Array<ProofGate<{
+    unique_share_pct: number | null;
+    unique_low_pct: number | null;
+    unique_high_pct: number | null;
+    alone_share_pct: number | null;
+    q_value: number;
+    most_similar_question: string | null;
+    similarity_pct: number | null;
+    lost_pct: number | null;
+    loses_more_than_others: boolean;
+    verdict: 'keep' | 'shorten' | 'kept_for_pricing' | 'candidate_to_cut' | 'not_clear_yet';
+  }> & { question_key: string; used_for_pricing: boolean; people_reached: number; people_lost: number }>;
+  shortest_quiz: ProofGate<{ question_keys: string[]; signal_kept_pct: number }> & { target_pct: number };
+  combinations: {
+    status: 'pending' | 'ready';
+    n: number;
+    more_needed: number;
+    tested: number;
+    survived: number;
+    top: Array<{
+      subject: string;
+      n: number;
+      lift_pp: number;
+      ci_low_pp: number;
+      ci_high_pp: number;
+      best_single_pp: number;
+      q_value: number;
+      survives: boolean;
+      stability: ProofStability;
+    }>;
+  };
+  findings: Array<{
+    kind:
+      | 'answer_predicts_buying'
+      | 'needs_discount'
+      | 'group_pricing_gain'
+      | 'combination_predicts_buying'
+      | 'question_worth_keeping'
+      | 'shortest_quiz'
+      | 'question_to_cut';
+    subject: string;
+    effect: number;
+    unit: 'pp' | 'cents_per_100_offers' | 'pct_of_signal';
+    strength: 'proven' | 'likely' | 'suggestive';
+    n: number;
+    stability: ProofStabilityLabel | null;
+  }>;
 }
 
 export interface TeamAiMemoResponse {
