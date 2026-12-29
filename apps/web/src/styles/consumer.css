@@ -3203,3 +3203,136 @@ section[id] {
     animation: none;
   }
 }
+
+/* ==========================================================================
+   Streamlined $25 Sleep Test Landing Page
+   ========================================================================== */
+
+.os-store-brand {
+  gap: 8px;
+}
+
+.os-hero-dark {
+  background: radial-gradient(
+      900px 460px at 78% 12%,
+      rgba(125, 165, 200, 0.16),
+      transparent 65%
+    ),
+    linear-gradient(180deg, #0b0d12 0%, #11151d 100%);
+  color: var(--ink-on-dark);
+  padding: 56px 0 64px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.os-hero-sub {
+  margin: 16px 0 0;
+  font-size: 16.5px;
+  line-height: 1.6;
+  color: var(--ink-on-dark-muted);
+  max-width: 52ch;
+}
+
+.os-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  margin-top: 26px;
+}
+
+.os-btn-ghost-dark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 48px;
+  padding: 0 20px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: var(--ink-on-dark);
+  font-size: 14.5px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.os-btn-ghost-dark:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.36);
+}
+
+.os-hero-trust-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  font-size: 13px;
+  color: rgba(246, 244, 239, 0.72);
+}
+
+.os-hero-trust-row span::before {
+  content: '· ';
+  color: rgba(147, 197, 253, 0.75);
+}
+
+.os-hero-trust-row span:first-child::before {
+  content: '';
+}
+
+.os-curve-card {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 18px;
+  padding: 20px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+}
+
+.os-curve-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.os-badge-mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ink-on-dark);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.os-section-tinted {
+  background: #f2efe9;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.os-compare-wrap {
+  overflow-x: auto;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: #ffffff;
+}
+
+.os-compare-metric {
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.os-compare-orient {
+  color: var(--ink-primary);
+  font-weight: 500;
+}
+
+.os-compare-other {
+  color: var(--ink-muted);
+}
+
+.os-footer-bottom {
+  padding: 20px 0;
+}
+
