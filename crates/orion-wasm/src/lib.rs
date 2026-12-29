@@ -1146,7 +1146,7 @@ fn op_generate_code(payload: Value) -> String {
         let idx = rng.gen_range(0..CODE_ALPHABET.len());
         suffix.push(CODE_ALPHABET[idx] as char);
     }
-    let code = format!("ORION-{suffix}");
+    let code = format!("ORIENT-{suffix}");
     ok_json(&GeneratedCodeOutput { code })
 }
 
