@@ -393,6 +393,26 @@ try {
   assert.equal(stage(await report(), "checkout_started"), started + 1);
   pass("a checkout start still counts after 25,000 newer events");
 
+  // Declining reminders on a later claim withdraws the earlier opt-in; nothing re-enables it.
+  const consent = "consent@example.invalid";
+  const optIn = async () => (await one("SELECT reminder_opt_in FROM v2_people WHERE email_normalized = ?", consent)).reminder_opt_in;
+  const reclaim = (visit, body) => post("/api/offer/claim", { attempt_id: visit.attempt_id, email: consent, ...body });
+  const firstClaim = await claim(await quiz(), consent);
+  assert.equal(await optIn(), 1);
+  await reclaim(await quiz(), { reminder_opt_in: true });
+  assert.equal(await optIn(), 1);
+  await db.prepare(
+    `INSERT INTO v2_email_jobs (id, person_id, offer_id, job_type, status, idempotency_key, attempts, created_at)
+     SELECT 'consent-reminder', person_id, id, 'reminder_48h', 'queued', 'consent-reminder', 0, 1 FROM v2_offers WHERE id = ?`
+  ).bind(firstClaim.offer_id).run();
+  const declined = await reclaim(await quiz(), { reminder_opt_in: false });
+  assert.equal(declined.code, firstClaim.code);
+  assert.equal(await optIn(), 0);
+  assert.equal((await one("SELECT status FROM v2_email_jobs WHERE id = 'consent-reminder'")).status, "suppressed");
+  await reclaim(await quiz(), { reminder_opt_in: true });
+  assert.equal(await optIn(), 0, "a later opt-in never overrides an earlier answer");
+  pass("declining reminders on a retake stops them, and a retake cannot switch them back on");
+
   console.log(`ALL ${passed} FUNNEL RULE CHECKS PASSED`);
 } finally {
   await mf.dispose();

@@ -751,6 +751,17 @@ export async function claimOffer(
       );
     }
 
+    // Consent only ever narrows here: a later claim without the reminder opt-in withdraws
+    // the earlier one, and a later opt-in never overrides the first answer.
+    if (!reminderOptIn) {
+      writeStmts.push(
+        db.prepare("UPDATE v2_people SET reminder_opt_in = 0 WHERE id = ?1 AND reminder_opt_in = 1").bind(existing.person_id),
+        db
+          .prepare("UPDATE v2_email_jobs SET status = 'suppressed' WHERE person_id = ?1 AND job_type = 'reminder_48h' AND status = 'queued'")
+          .bind(existing.person_id)
+      );
+    }
+
     const [, , ...rest] = await db.batch([
       ...writeStmts,
       db
