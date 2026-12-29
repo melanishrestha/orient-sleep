@@ -1,8 +1,8 @@
-import { useId, useMemo, useRef, useState } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import '../styles/desktop-preview.css';
 
-export interface OrientDesktopPreviewProps {
+interface OrientDesktopPreviewProps {
   onStartQuiz: () => void;
   starting: boolean;
 }
@@ -28,7 +28,6 @@ interface SplineData {
 }
 
 interface PatternSpec {
-  id: PatternId;
   tabLabel: string;
   traceSubtitle: string;
   peakValue: string;
@@ -50,11 +49,8 @@ interface PatternSpec {
   briefAdvisorQuestion: string;
 }
 
-const VIEWBOX_W = 760;
-const VIEWBOX_H = 224;
-const PLOT_LEFT = 54;
-const PLOT_RIGHT = 736;
-const PLOT_WIDTH = PLOT_RIGHT - PLOT_LEFT;
+const PLOT_LEFT = 48;
+const RIGHT_MARGIN = 22;
 const PLOT_BOTTOM = 188;
 const ZERO_Y = 78; // 0.0°C bedtime baseline
 const PX_PER_DEG = 88; // 0.5°C = 44px
@@ -98,7 +94,6 @@ const PATTERN_ORDER: readonly PatternId[] = [
 
 const PATTERNS: Record<PatternId, PatternSpec> = {
   spike_314: {
-    id: 'spike_314',
     tabLabel: '3:14 AM Spike',
     traceSubtitle: 'Underarm core-proxy curve · 1-min resolution',
     peakValue: '+0.6°C',
@@ -137,7 +132,6 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
       'Did heat rise before my 3:14 AM wake-up, or did something else wake me?',
   },
   heat_trap: {
-    id: 'heat_trap',
     tabLabel: 'Heat Trap',
     traceSubtitle: 'Underarm core-proxy curve · microclimate buildup',
     peakValue: '+0.8°C',
@@ -175,7 +169,6 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
       'Is trapped bedding heat causing my 1:48 AM spike, or room drift?',
   },
   slow_drop: {
-    id: 'slow_drop',
     tabLabel: 'Slow Drop',
     traceSubtitle: 'Underarm core-proxy curve · delayed cooling onset',
     peakValue: '+65m lag',
@@ -212,7 +205,6 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
       'How fast did I cool after lights out, and what closes that 65-minute lag?',
   },
   shallow_trough: {
-    id: 'shallow_trough',
     tabLabel: 'Shallow Trough',
     traceSubtitle: 'Underarm core-proxy curve · flat recovery profile',
     peakValue: '-0.4°C min',
@@ -298,12 +290,8 @@ const WEARABLE_ROWS = [
   },
 ] as const;
 
-function hourToX(hour: number): number {
-  return PLOT_LEFT + (hour / 8) * PLOT_WIDTH;
-}
-
-function xToHour(x: number): number {
-  return Math.max(0, Math.min(8, ((x - PLOT_LEFT) / PLOT_WIDTH) * 8));
+function hourToX(hour: number, plotWidth: number): number {
+  return PLOT_LEFT + (hour / 8) * plotWidth;
 }
 
 function tempToY(deltaC: number): number {
@@ -339,9 +327,9 @@ function formatSignedTemp(deltaC: number): string {
  * Prevents overshoot at spike peaks and ensures exact alignment between
  * the rendered SVG cubic Bezier path and interactive hover evaluation.
  */
-function buildSpline(rawPoints: readonly RawPoint[]): SplineData {
+function buildSpline(rawPoints: readonly RawPoint[], plotWidth: number): SplineData {
   const points: CurvePoint[] = rawPoints.map((pt) => ({
-    x: hourToX(pt.hour),
+    x: hourToX(pt.hour, plotWidth),
     y: tempToY(pt.deltaC),
   }));
 
@@ -457,8 +445,6 @@ function evaluateSplineY(spline: SplineData, targetX: number): number {
 
   return last.y;
 }
-
-const IDEAL_SPLINE = buildSpline(IDEAL_RAW_POINTS);
 
 const VIEW_TITLES: Record<DesktopViewId, { title: string; badge: string }> = {
   trace: { title: 'Overnight Trace', badge: 'SAMPLE NIGHT' },
@@ -585,43 +571,44 @@ export function OrientDesktopPreview({
 
   const [activeView, setActiveView] = useState<DesktopViewId>('trace');
   const [activePattern, setActivePattern] = useState<PatternId>('spike_314');
+  const [chartWidth, setChartWidth] = useState(760);
   const [hoverX, setHoverX] = useState<number | null>(null);
 
   const pattern = PATTERNS[activePattern];
   const viewMeta = VIEW_TITLES[activeView];
+  const showPatterns = activeView === 'trace' || activeView === 'brief';
 
-  const spline = useMemo(() => buildSpline(pattern.points), [pattern]);
+  useLayoutEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const measure = () => {
+      const width = svg.clientWidth;
+      if (width > PLOT_LEFT + RIGHT_MARGIN) setChartWidth(width);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(svg);
+    return () => observer.disconnect();
+  }, [activeView]);
 
-  const markerPoint = spline.points[pattern.markerIndex] ?? {
-    x: hourToX(5.23),
-    y: tempToY(-0.32),
-  };
-
-  const windowStartX = hourToX(pattern.windowStartHour);
-  const windowEndX = hourToX(pattern.windowEndHour);
-  const windowWidth = Math.max(24, windowEndX - windowStartX);
-
-  const windowStartPct = Math.max(
-    4,
-    Math.min(92, ((windowStartX - PLOT_LEFT) / PLOT_WIDTH) * 100)
-  );
-  const windowEndPct = Math.max(
-    windowStartPct + 4,
-    Math.min(96, ((windowEndX - PLOT_LEFT) / PLOT_WIDTH) * 100)
-  );
-  const peakPct = Math.max(
-    windowStartPct,
-    Math.min(windowEndPct, ((markerPoint.x - PLOT_LEFT) / PLOT_WIDTH) * 100)
-  );
+  const plotRight = chartWidth - RIGHT_MARGIN;
+  const plotWidth = plotRight - PLOT_LEFT;
+  const tickStep = plotWidth < 200 ? 4 : plotWidth < 400 ? 2 : 1;
+  const spline = useMemo(() => buildSpline(pattern.points, plotWidth), [pattern, plotWidth]);
+  const ideal = useMemo(() => buildSpline(IDEAL_RAW_POINTS, plotWidth), [plotWidth]);
+  const markerPoint = spline.points[pattern.markerIndex]!;
+  const windowStartX = hourToX(pattern.windowStartHour, plotWidth);
+  const windowEndX = hourToX(pattern.windowEndHour, plotWidth);
+  const windowStartPct = (pattern.windowStartHour / 8) * 100;
+  const windowEndPct = (pattern.windowEndHour / 8) * 100;
   const leadCoolPct = Math.max(0, windowStartPct - 6);
   const trailCoolPct = Math.min(100, windowEndPct + 6);
 
-  // Spike callout pill coordinates (clamped cleanly inside viewBox)
-  const pillW = Math.max(128, Math.round(pattern.pillText.length * 6.3 + 30));
+  const pillW = Math.ceil(pattern.pillText.length * 7.3 + 30);
   const pillH = 23;
   const pillX = Math.max(
-    PLOT_LEFT + 6,
-    Math.min(PLOT_RIGHT - pillW - 6, markerPoint.x - pillW / 2)
+    PLOT_LEFT,
+    Math.min(chartWidth - pillW - 2, markerPoint.x - pillW / 2)
   );
   const pillY = Math.max(16, markerPoint.y - 46);
   const stemTopY = pillY + pillH;
@@ -629,9 +616,9 @@ export function OrientDesktopPreview({
   // Interactive hover telemetry point along the spline
   const hoverSample = useMemo(() => {
     if (hoverX === null) return null;
-    const clampedX = Math.max(PLOT_LEFT, Math.min(PLOT_RIGHT, hoverX));
+    const clampedX = Math.max(PLOT_LEFT, Math.min(plotRight, hoverX));
     const y = evaluateSplineY(spline, clampedX);
-    const hour = xToHour(clampedX);
+    const hour = ((clampedX - PLOT_LEFT) / plotWidth) * 8;
     const deltaC = yToTemp(y);
     const isWarm = clampedX >= windowStartX && clampedX <= windowEndX;
     return {
@@ -641,19 +628,11 @@ export function OrientDesktopPreview({
       tempLabel: formatSignedTemp(deltaC),
       isWarm,
     };
-  }, [hoverX, spline, windowStartX, windowEndX]);
+  }, [hoverX, spline, windowStartX, windowEndX, plotRight, plotWidth]);
 
   function handleChartPointerMove(e: ReactPointerEvent<SVGSVGElement>) {
-    const el = svgRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const scaledX = ((e.clientX - rect.left) / rect.width) * VIEWBOX_W;
-    if (scaledX < PLOT_LEFT - 12 || scaledX > PLOT_RIGHT + 12) {
-      setHoverX(null);
-      return;
-    }
-    setHoverX(Math.max(PLOT_LEFT, Math.min(PLOT_RIGHT, scaledX)));
+    const x = e.clientX - e.currentTarget.getBoundingClientRect().left;
+    setHoverX(x < PLOT_LEFT - 12 || x > plotRight + 12 ? null : x);
   }
 
   function handlePatternSelect(nextPattern: PatternId) {
@@ -701,20 +680,14 @@ export function OrientDesktopPreview({
             </span>
           </div>
 
-          <div className="cos-desk-mobile-cta">
-            <span className="cos-desk-kit-pill">
-              <span className="cos-desk-kit-dot" aria-hidden="true" />
-              $25 Kit
-            </span>
-            <button
-              type="button"
-              className="cos-desk-cta-btn"
-              onClick={onStartQuiz}
-              disabled={starting}
-            >
-              {starting ? 'Starting…' : '45s Quiz →'}
-            </button>
-          </div>
+          <button
+            type="button"
+            className="cos-desk-cta-btn cos-desk-mobile-cta"
+            onClick={onStartQuiz}
+            disabled={starting}
+          >
+            {starting ? 'Starting…' : '45s Quiz →'}
+          </button>
         </div>
 
         <nav className="cos-desk-nav" aria-label="Workspace views">
@@ -772,7 +745,7 @@ export function OrientDesktopPreview({
           </p>
           <button
             type="button"
-            className="cos-desk-cta-btn cos-desk-cta-full"
+            className="cos-desk-cta-btn"
             onClick={onStartQuiz}
             disabled={starting}
           >
@@ -789,7 +762,7 @@ export function OrientDesktopPreview({
             <span className="cos-desk-view-badge">{viewMeta.badge}</span>
           </div>
 
-          {activeView === 'trace' || activeView === 'brief' ? (
+          {showPatterns && (
             <div
               className="cos-desk-seg"
               role="tablist"
@@ -812,58 +785,46 @@ export function OrientDesktopPreview({
                 );
               })}
             </div>
-          ) : (
-            <button
-              type="button"
-              className="cos-desk-cta-btn"
-              onClick={onStartQuiz}
-              disabled={starting}
-            >
-              {starting ? 'Starting…' : 'Take 45s Quiz →'}
-            </button>
           )}
         </div>
 
         <div className="cos-desk-body">
+          {showPatterns && <PatternKpiStrip pattern={pattern} />}
           {/* VIEW 1: OVERNIGHT TRACE */}
           {activeView === 'trace' && (
             <>
-              <PatternKpiStrip pattern={pattern} />
-
               <div className="cos-desk-chart-card">
                 <div className="cos-desk-chart-head">
                   <span className="cos-desk-chart-title">
                     {pattern.traceSubtitle}
                   </span>
-                  <div className="cos-desk-chart-meta">
-                    {hoverSample ? (
-                      <span
-                        className={`cos-desk-hover-readout ${hoverSample.isWarm ? 'is-warm' : ''}`}
-                      >
-                        {hoverSample.timeLabel} · {hoverSample.tempLabel}
+                  {hoverSample ? (
+                    <span
+                      className={`cos-desk-hover-readout ${hoverSample.isWarm ? 'is-warm' : ''}`}
+                    >
+                      {hoverSample.timeLabel} · {hoverSample.tempLabel}
+                    </span>
+                  ) : (
+                    <div className="cos-desk-chart-legend">
+                      <span className="cos-desk-legend-item">
+                        <span className="cos-desk-swatch-cool" />
+                        Cool zone
                       </span>
-                    ) : (
-                      <div className="cos-desk-chart-legend">
-                        <span className="cos-desk-legend-item">
-                          <span className="cos-desk-swatch-cool" />
-                          Cool zone
-                        </span>
-                        <span className="cos-desk-legend-item">
-                          <span className="cos-desk-swatch-warm" />
-                          Heat spike
-                        </span>
-                        <span className="cos-desk-legend-item">
-                          <span className="cos-desk-swatch-ideal" />
-                          Ideal -1°C
-                        </span>
-                      </div>
-                    )}
-                  </div>
+                      <span className="cos-desk-legend-item">
+                        <span className="cos-desk-swatch-warm" />
+                        Heat spike
+                      </span>
+                      <span className="cos-desk-legend-item">
+                        <span className="cos-desk-swatch-ideal" />
+                        Ideal -1°C
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 <svg
                   ref={svgRef}
-                  viewBox={`0 0 ${VIEWBOX_W} ${VIEWBOX_H}`}
+                  height="224"
                   className="cos-desk-chart-svg"
                   role="img"
                   aria-label={`Overnight core-proxy temperature curve from 10 PM to 6 AM showing ${pattern.tabLabel}: ${pattern.peakValue} ${pattern.peakSub}`}
@@ -876,16 +837,15 @@ export function OrientDesktopPreview({
                       gradientUnits="userSpaceOnUse"
                       x1={PLOT_LEFT}
                       y1="0"
-                      x2={PLOT_RIGHT}
+                      x2={plotRight}
                       y2="0"
                     >
-                      <stop offset="0%" stopColor="#1874ce" />
-                      <stop offset={`${leadCoolPct.toFixed(1)}%`} stopColor="#1874ce" />
+                      <stop offset="0%" stopColor="var(--report-blue)" />
+                      <stop offset={`${leadCoolPct.toFixed(1)}%`} stopColor="var(--report-blue)" />
                       <stop offset={`${windowStartPct.toFixed(1)}%`} stopColor="#dc4a1f" />
-                      <stop offset={`${peakPct.toFixed(1)}%`} stopColor="#dc4a1f" />
                       <stop offset={`${windowEndPct.toFixed(1)}%`} stopColor="#dc4a1f" />
-                      <stop offset={`${trailCoolPct.toFixed(1)}%`} stopColor="#1874ce" />
-                      <stop offset="100%" stopColor="#1874ce" />
+                      <stop offset={`${trailCoolPct.toFixed(1)}%`} stopColor="var(--report-blue)" />
+                      <stop offset="100%" stopColor="var(--report-blue)" />
                     </linearGradient>
 
                     <linearGradient
@@ -895,8 +855,8 @@ export function OrientDesktopPreview({
                       x2="0%"
                       y2="100%"
                     >
-                      <stop offset="0%" stopColor="#1874ce" stopOpacity="0.11" />
-                      <stop offset="100%" stopColor="#1874ce" stopOpacity="0.01" />
+                      <stop offset="0%" stopColor="var(--report-blue)" stopOpacity="0.11" />
+                      <stop offset="100%" stopColor="var(--report-blue)" stopOpacity="0.01" />
                     </linearGradient>
 
                     <linearGradient
@@ -915,22 +875,11 @@ export function OrientDesktopPreview({
                   <rect
                     x={PLOT_LEFT}
                     y={coolBandY}
-                    width={PLOT_WIDTH}
+                    width={plotWidth}
                     height={coolBandH}
                     rx="3"
                     fill="rgba(24, 116, 206, 0.045)"
                   />
-                  <text
-                    x={PLOT_LEFT + 8}
-                    y={coolBandY + coolBandH - 7}
-                    fill="rgba(24, 116, 206, 0.65)"
-                    fontSize="8.5"
-                    fontFamily="var(--font-mono)"
-                    letterSpacing="0.07em"
-                  >
-                    IDEAL COOL ZONE (-1.0°C)
-                  </text>
-
                   {/* Subtle horizontal gridlines */}
                   {Y_TICKS.map((tick) => {
                     const y = tempToY(tick.deg);
@@ -939,7 +888,7 @@ export function OrientDesktopPreview({
                         <line
                           x1={PLOT_LEFT}
                           y1={y}
-                          x2={PLOT_RIGHT}
+                          x2={plotRight}
                           y2={y}
                           stroke={tick.deg === 0 ? '#ebebf0' : '#f4f4f6'}
                           strokeWidth="1"
@@ -948,8 +897,8 @@ export function OrientDesktopPreview({
                           x={PLOT_LEFT - 10}
                           y={y + 3.5}
                           textAnchor="end"
-                          fill="#8a8a8a"
-                          fontSize="10"
+                          fill="var(--color-muted)"
+                          fontSize="12"
                           fontFamily="var(--font-mono)"
                         >
                           {tick.label}
@@ -962,7 +911,7 @@ export function OrientDesktopPreview({
                   <line
                     x1={PLOT_LEFT}
                     y1={PLOT_BOTTOM}
-                    x2={PLOT_RIGHT}
+                    x2={plotRight}
                     y2={PLOT_BOTTOM}
                     stroke="#ececef"
                     strokeWidth="1"
@@ -970,7 +919,8 @@ export function OrientDesktopPreview({
 
                   {/* Subtle vertical hourly guides + 10 PM – 6 AM labels */}
                   {HOUR_TICKS.map((tick) => {
-                    const x = hourToX(tick.hour);
+                    if (tick.hour % tickStep !== 0) return null;
+                    const x = hourToX(tick.hour, plotWidth);
                     return (
                       <g key={tick.label}>
                         <line
@@ -993,8 +943,8 @@ export function OrientDesktopPreview({
                           x={x}
                           y="208"
                           textAnchor="middle"
-                          fill="#71717a"
-                          fontSize="10"
+                          fill="var(--color-muted)"
+                          fontSize="12"
                           fontFamily="var(--font-mono)"
                         >
                           {tick.label}
@@ -1007,7 +957,7 @@ export function OrientDesktopPreview({
                   <rect
                     x={windowStartX}
                     y="18"
-                    width={windowWidth}
+                    width={windowEndX - windowStartX}
                     height={PLOT_BOTTOM - 18}
                     rx="4"
                     fill={`url(#${windowGradId})`}
@@ -1018,10 +968,9 @@ export function OrientDesktopPreview({
 
                   {/* Dashed ideal -1°C circadian baseline */}
                   <path
-                    d={IDEAL_SPLINE.strokePath}
+                    d={ideal.strokePath}
                     fill="none"
-                    stroke="#94a3b8"
-                    strokeOpacity="0.65"
+                    stroke="var(--color-muted)"
                     strokeWidth="1.4"
                     strokeDasharray="4 4"
                     strokeLinecap="round"
@@ -1036,6 +985,18 @@ export function OrientDesktopPreview({
                     strokeLinecap="round"
                     strokeLinejoin="round"
                   />
+
+                  {plotWidth >= 730 && (
+                    <text
+                      x={PLOT_LEFT + 8}
+                      y={coolBandY + coolBandH - 7}
+                      fill="var(--status-blue-ink)"
+                      fontSize="12"
+                      fontFamily="var(--font-mono)"
+                    >
+                      IDEAL COOL ZONE (-1.0°C)
+                    </text>
+                  )}
 
                   {/* Vertical dotted drop from spike peak */}
                   <line
@@ -1061,7 +1022,7 @@ export function OrientDesktopPreview({
                     cy={markerPoint.y}
                     r="4.2"
                     fill="#dc4a1f"
-                    stroke="#ffffff"
+                    stroke="var(--color-canvas)"
                     strokeWidth="1.8"
                   />
 
@@ -1081,7 +1042,7 @@ export function OrientDesktopPreview({
                       width={pillW}
                       height={pillH}
                       rx="11.5"
-                      fill="#ffffff"
+                      fill="var(--color-canvas)"
                       stroke="rgba(220, 74, 31, 0.42)"
                       strokeWidth="1"
                     />
@@ -1094,8 +1055,8 @@ export function OrientDesktopPreview({
                     <text
                       x={pillX + 21}
                       y={pillY + 15}
-                      fill="#18181b"
-                      fontSize="10"
+                      fill="var(--color-app-strong)"
+                      fontSize="12"
                       fontFamily="var(--font-mono)"
                       fontWeight="600"
                     >
@@ -1111,7 +1072,7 @@ export function OrientDesktopPreview({
                         y1="18"
                         x2={hoverSample.x}
                         y2={PLOT_BOTTOM}
-                        stroke="#a1a1aa"
+                        stroke="var(--color-muted)"
                         strokeWidth="1"
                         strokeDasharray="2 2"
                       />
@@ -1120,7 +1081,7 @@ export function OrientDesktopPreview({
                         cy={hoverSample.y}
                         r="4.5"
                         fill={hoverSample.isWarm ? '#dc4a1f' : '#1874ce'}
-                        stroke="#ffffff"
+                        stroke="var(--color-canvas)"
                         strokeWidth="2"
                       />
                     </g>
@@ -1150,8 +1111,6 @@ export function OrientDesktopPreview({
           {/* VIEW 2: SLEEP BRIEF */}
           {activeView === 'brief' && (
             <div className="cos-desk-brief">
-              <PatternKpiStrip pattern={pattern} />
-
               <div className="cos-desk-brief-hero">
                 <span className="cos-desk-brief-kicker">
                   Sample · {pattern.tabLabel}
@@ -1309,5 +1268,3 @@ export function OrientDesktopPreview({
     </div>
   );
 }
-
-export default OrientDesktopPreview;
