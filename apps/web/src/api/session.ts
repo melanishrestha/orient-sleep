@@ -31,3 +31,25 @@ export const session = {
     }
   },
 };
+
+const ATTEMPT_KEY = 'orient_sleep_attempt_id';
+/** What the browser holds about one quiz attempt's result. */
+const ATTEMPT_RESULT_KEYS = [
+  'orient_sleep_brief',
+  'orient_sleep_answers',
+  'orient_sleep_branch_key',
+  'orient_sleep_step',
+];
+
+/**
+ * Make `attemptId` the current attempt. A result saved for a different attempt
+ * is dropped, so one attempt's code never sits beside another attempt's result;
+ * the result page then loads the right one from the server.
+ */
+export function adoptAttempt(attemptId: string): void {
+  if (!attemptId) return;
+  if (session.getItem(ATTEMPT_KEY)?.trim() !== attemptId) {
+    for (const key of ATTEMPT_RESULT_KEYS) session.removeItem(key);
+  }
+  session.setItem(ATTEMPT_KEY, attemptId);
+}

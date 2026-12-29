@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { session } from '../api/session';
+import { adoptAttempt, session } from '../api/session';
 import type { OfferSummary, SleepBrief } from '../api/types';
 import {
   flushPendingOnboardingEvents,
@@ -216,7 +216,7 @@ export function OfferPage() {
 
   useEffect(() => {
     if (queryAttempt) {
-      session.setItem(STORAGE_KEYS.attemptId, queryAttempt);
+      adoptAttempt(queryAttempt);
       flushPendingOnboardingEvents('', queryAttempt);
     }
 
@@ -281,7 +281,7 @@ export function OfferPage() {
           const hydratedAttemptId =
             typeof data.attempt_id === 'string' ? data.attempt_id.trim() : '';
           if (hydratedAttemptId) {
-            session.setItem(STORAGE_KEYS.attemptId, hydratedAttemptId);
+            adoptAttempt(hydratedAttemptId);
             flushPendingOnboardingEvents('', hydratedAttemptId);
           }
           setOffer(hydrated);

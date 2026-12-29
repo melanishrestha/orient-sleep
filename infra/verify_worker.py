@@ -407,6 +407,7 @@ def main(persist):
 
     subprocess.run(["node", os.path.join(repo, "infra", "verify_turnstile.mjs"), persist], cwd=worker_dir, check=True)
     subprocess.run(["node", os.path.join(repo, "infra", "verify_funnel_rules.mjs")], cwd=worker_dir, check=True)
+    subprocess.run(["node", os.path.join(repo, "infra", "verify_web_session.mjs")], cwd=repo, check=True)
     print("[PASS 11/11] Turnstile config, token limits, Siteverify failures, both hosts, stable codes, partial keys & funnel rules")
     print("\nALL 11/11 ISOLATED WORKER INVARIANT TESTS PASSED!")
 
