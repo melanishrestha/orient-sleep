@@ -1,5 +1,5 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { PointerEvent as ReactPointerEvent } from 'react';
+import type { KeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { trackOnboardingEvent } from '../api/track';
 import { OrientMark } from './OrientMark';
 import '../styles/desktop-preview.css';
@@ -31,12 +31,13 @@ interface SplineData {
 interface PatternSpec {
   id: PatternId;
   tabLabel: string;
-  peakValue: string;
-  peakSub: string;
+  leadLabel: string;
+  leadValue: string;
+  leadSub: string;
   coolZoneValue: string;
   coolZoneSub: string;
-  wakeSpikesValue: string;
-  wakeSpikesSub: string;
+  spikesValue: string;
+  spikesSub: string;
   points: readonly RawPoint[];
   markerIndex: number;
   windowStartHour: number;
@@ -56,14 +57,16 @@ interface ChartGeometry {
   zeroY: number;
   pxPerDeg: number;
   tickStep: number;
-  zoneLabel: string;
 }
 
 const PLOT_LEFT = 50;
 const RIGHT_MARGIN = 24;
 const LABEL_FONT_SIZE = 12;
 const PILL_HEIGHT = 28;
-const PILL_CHAR_WIDTH = 7.4;
+const PILL_CHAR_WIDTH = 7.2;
+// At or below this change from bedtime counts as the cool zone.
+const COOL_ZONE_TOP = -0.7;
+const COOL_ZONE_BOTTOM = -1.15;
 
 // One viewBox unit is one CSS pixel, so labels stay readable at every width.
 function chartGeometry(width: number): ChartGeometry {
@@ -71,7 +74,7 @@ function chartGeometry(width: number): ChartGeometry {
   const plotWidth = plotRight - PLOT_LEFT;
   return {
     viewBoxW: width,
-    viewBoxH: 236,
+    viewBoxH: 224,
     plotLeft: PLOT_LEFT,
     plotRight,
     plotWidth,
@@ -79,7 +82,6 @@ function chartGeometry(width: number): ChartGeometry {
     zeroY: 80,
     pxPerDeg: 90,
     tickStep: plotWidth < 200 ? 4 : plotWidth < 420 ? 2 : 1,
-    zoneLabel: plotWidth < 420 ? 'IDEAL -1°C ZONE' : 'IDEAL COOL ZONE (-1.0°C)',
   };
 }
 
@@ -120,16 +122,18 @@ const PATTERN_ORDER: readonly PatternId[] = [
   'shallow_trough',
 ];
 
+// Every number in a tile or callout is read off that pattern's own curve.
 const PATTERNS: Record<PatternId, PatternSpec> = {
   spike_314: {
     id: 'spike_314',
     tabLabel: '3:14 AM Spike',
-    peakValue: '+0.6°C',
-    peakSub: '3:14 AM · REM',
-    coolZoneValue: '4h 12m',
-    coolZoneSub: 'Target 5h+',
-    wakeSpikesValue: '2',
-    wakeSpikesSub: '2:55–3:35 AM',
+    leadLabel: 'Heat Rise',
+    leadValue: '+0.6°C',
+    leadSub: 'Since 1 AM',
+    coolZoneValue: '3h 49m',
+    coolZoneSub: 'Ideal 5h',
+    spikesValue: '1',
+    spikesSub: '3:14 AM',
     points: [
       { hour: 0.0, deltaC: 0.0 },
       { hour: 0.9, deltaC: -0.36 },
@@ -146,19 +150,20 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
     markerIndex: 6,
     windowStartHour: 4.45,
     windowEndHour: 5.9,
-    pillText: '3:14 AM · +0.6°C',
-    finding: 'Core temp jumped +0.6°C at 3:14 AM during REM.',
-    nextStep: 'Confirm bed heat caused the wake-up in one night.',
+    pillText: '3:14 AM · up 0.6°C',
+    finding: 'Body heat rose 0.6°C by 3:14 AM.',
+    nextStep: 'Test whether your bed is the cause.',
   },
   heat_trap: {
     id: 'heat_trap',
     tabLabel: 'Heat Trap',
-    peakValue: '+0.8°C',
-    peakSub: '1:48 AM · covers',
-    coolZoneValue: '2h 40m',
-    coolZoneSub: 'Cut after midnight',
-    wakeSpikesValue: '3',
-    wakeSpikesSub: '1:20–4:10 AM',
+    leadLabel: 'Heat Rise',
+    leadValue: '+0.8°C',
+    leadSub: 'Since midnight',
+    coolZoneValue: '0h 40m',
+    coolZoneSub: 'Until 12:26 AM',
+    spikesValue: '2',
+    spikesSub: '1:48, 4:09 AM',
     points: [
       { hour: 0.0, deltaC: 0.02 },
       { hour: 0.95, deltaC: -0.38 },
@@ -174,19 +179,20 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
     markerIndex: 4,
     windowStartHour: 3.1,
     windowEndHour: 4.55,
-    pillText: '1:48 AM · +0.8°C',
-    finding: 'Trapped cover heat spiked +0.8°C by 1:48 AM.',
-    nextStep: 'Log one night, then fix bedding or room temp first.',
+    pillText: '1:48 AM · up 0.8°C',
+    finding: 'Covers trapped heat until 1:48 AM.',
+    nextStep: 'Fix bedding or room temperature first.',
   },
   slow_drop: {
     id: 'slow_drop',
     tabLabel: 'Slow Drop',
-    peakValue: '+65m lag',
-    peakSub: '11:45 PM · onset',
-    coolZoneValue: '3h 35m',
-    coolZoneSub: 'Starts 1:15 AM',
-    wakeSpikesValue: '1',
-    wakeSpikesSub: 'Late cool-down',
+    leadLabel: 'Cooling Lag',
+    leadValue: '1h 27m',
+    leadSub: 'Behind ideal',
+    coolZoneValue: '3h 24m',
+    coolZoneSub: 'From 1:02 AM',
+    spikesValue: '0',
+    spikesSub: 'Just slow to cool',
     points: [
       { hour: 0.0, deltaC: 0.08 },
       { hour: 0.85, deltaC: 0.1 },
@@ -201,19 +207,20 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
     markerIndex: 2,
     windowStartHour: 0.5,
     windowEndHour: 2.35,
-    pillText: '11:45 PM · +65m lag',
-    finding: 'Core stayed warm past 11:45 PM, delaying deep sleep.',
-    nextStep: 'Measure cooling lag and dial in wind-down timing.',
+    pillText: '11:45 PM · warm',
+    finding: 'Still at bedtime temperature at 11:45 PM.',
+    nextStep: 'Start cooling down earlier.',
   },
   shallow_trough: {
     id: 'shallow_trough',
     tabLabel: 'Shallow Trough',
-    peakValue: '-0.4°C min',
-    peakSub: '3:10 AM · flat',
-    coolZoneValue: '0h 50m',
-    coolZoneSub: 'Missed -1.0°C',
-    wakeSpikesValue: '4',
-    wakeSpikesSub: 'Micro-arousals',
+    leadLabel: 'Lowest',
+    leadValue: '-0.4°C',
+    leadSub: 'Ideal -1.0°C',
+    coolZoneValue: '0h',
+    coolZoneSub: 'Never reached',
+    spikesValue: '2',
+    spikesSub: 'Both small',
     points: [
       { hour: 0.0, deltaC: -0.04 },
       { hour: 1.0, deltaC: -0.26 },
@@ -226,11 +233,11 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
       { hour: 6.95, deltaC: -0.34 },
       { hour: 8.0, deltaC: -0.16 },
     ],
-    markerIndex: 6,
-    windowStartHour: 4.15,
-    windowEndHour: 5.95,
-    pillText: '3:10 AM · -0.4°C',
-    finding: 'Never reached -1.0°C cool zone; sleep stayed shallow.',
+    markerIndex: 4,
+    windowStartHour: 1.6,
+    windowEndHour: 6.6,
+    pillText: '1:42 AM · -0.4°C',
+    finding: 'Never cooled enough all night.',
     nextStep: 'Rule heat in or out before buying gear.',
   },
 };
@@ -413,16 +420,22 @@ export function OrientDesktopPreview({
   ).toFixed(1);
   const winEndPct = (((winX2 - geom.plotLeft) / geom.plotWidth) * 100).toFixed(1);
 
-  const pillWidth = Math.min(
-    geom.plotWidth - 8,
-    Math.max(136, pattern.pillText.length * PILL_CHAR_WIDTH + 30)
-  );
-  const pillHeight = PILL_HEIGHT;
+  const pillWidth = pattern.pillText.length * PILL_CHAR_WIDTH + 24;
   const pillX = Math.min(
-    geom.plotRight - pillWidth - 4,
+    geom.plotRight - pillWidth - 2,
     Math.max(geom.plotLeft + 4, markerPoint.x - pillWidth / 2)
   );
-  const pillY = Math.max(8, markerPoint.y - pillHeight - 16);
+  // Sit above everything drawn across the callout's width, not just its own point.
+  let highestY = markerPoint.y;
+  for (let i = 0; i <= 24; i += 1) {
+    const x = pillX + (pillWidth * i) / 24;
+    highestY = Math.min(
+      highestY,
+      evaluateSplineY(activeSpline, x, geom.zeroY),
+      evaluateSplineY(idealSpline, x, geom.zeroY)
+    );
+  }
+  const pillY = Math.max(4, highestY - PILL_HEIGHT - 14);
 
   const scrub = useMemo(() => {
     if (hoverHour === null) return null;
@@ -439,6 +452,26 @@ export function OrientDesktopPreview({
       inSpikeWindow,
     };
   }, [hoverHour, geom, activeSpline, pattern.windowStartHour, pattern.windowEndHour]);
+
+  function selectPattern(next: PatternId) {
+    setPatternId(next);
+    setHoverHour(null);
+    trackOnboardingEvent('preview_pattern_tapped', { pattern: next });
+  }
+
+  function handleTabKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    const count = PATTERN_ORDER.length;
+    const current = PATTERN_ORDER.indexOf(patternId);
+    let target: number;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') target = (current + 1) % count;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') target = (current + count - 1) % count;
+    else if (e.key === 'Home') target = 0;
+    else if (e.key === 'End') target = count - 1;
+    else return;
+    e.preventDefault();
+    selectPattern(PATTERN_ORDER[target]!);
+    e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[target]?.focus();
+  }
 
   function updateScrubFromClientX(clientX: number, clearIfOutside: boolean) {
     const svg = svgRef.current;
@@ -488,8 +521,10 @@ export function OrientDesktopPreview({
     }
   }
 
+  // The browser took the touch over for scrolling, so it was never a reading.
   function handleSvgPointerCancel() {
     isScrubbingRef.current = false;
+    setHoverHour(null);
   }
 
   function handleSvgPointerLeave(e: ReactPointerEvent<SVGSVGElement>) {
@@ -499,11 +534,12 @@ export function OrientDesktopPreview({
     }
   }
 
+  const panelId = `orient-panel-${uid}`;
   const strokeGradId = `orient-stroke-${uid}`;
   const areaGradId = `orient-area-${uid}`;
   const spikeBandId = `orient-band-${uid}`;
-  const coolZoneTop = tempToY(-0.72, geom);
-  const coolZoneBottom = tempToY(-1.14, geom);
+  const coolZoneTop = tempToY(COOL_ZONE_TOP, geom);
+  const coolZoneBottom = tempToY(COOL_ZONE_BOTTOM, geom);
 
   return (
     <div
@@ -515,10 +551,14 @@ export function OrientDesktopPreview({
         <div className="or-report-brand">
           <OrientMark size={17} className="or-report-mark" />
           <span className="or-report-title">Sample Overnight Report</span>
-          <span className="or-report-tag">1-NIGHT PATCH · 1-MIN</span>
         </div>
 
-        <div className="or-report-tabs" role="tablist" aria-label="Sample sleep patterns">
+        <div
+          className="or-report-tabs"
+          role="tablist"
+          aria-label="Sample sleep patterns"
+          onKeyDown={handleTabKeyDown}
+        >
           {PATTERN_ORDER.map((pid) => {
             const spec = PATTERNS[pid];
             const selected = patternId === pid;
@@ -527,13 +567,12 @@ export function OrientDesktopPreview({
                 key={pid}
                 type="button"
                 role="tab"
+                id={`orient-tab-${uid}-${pid}`}
                 aria-selected={selected}
+                aria-controls={panelId}
+                tabIndex={selected ? 0 : -1}
                 className={`or-report-tab ${selected ? 'is-active' : ''}`}
-                onClick={() => {
-                  setPatternId(pid);
-                  setHoverHour(null);
-                  trackOnboardingEvent('preview_pattern_tapped', { pattern: pid });
-                }}
+                onClick={() => selectPattern(pid)}
               >
                 {spec.tabLabel}
               </button>
@@ -542,205 +581,222 @@ export function OrientDesktopPreview({
         </div>
       </div>
 
-      <div className="or-report-kpis">
-        <div className="or-kpi">
-          <span className="or-kpi-label">Peak</span>
-          <strong className="or-kpi-val is-warm">{pattern.peakValue}</strong>
-          <span className="or-kpi-sub">{pattern.peakSub}</span>
-        </div>
-        <div className="or-kpi">
-          <span className="or-kpi-label">Cool Zone</span>
-          <strong className="or-kpi-val is-cool">{pattern.coolZoneValue}</strong>
-          <span className="or-kpi-sub">{pattern.coolZoneSub}</span>
-        </div>
-        <div className="or-kpi">
-          <span className="or-kpi-label">Wake Spikes</span>
-          <strong className="or-kpi-val">{pattern.wakeSpikesValue}</strong>
-          <span className="or-kpi-sub">{pattern.wakeSpikesSub}</span>
-        </div>
-        <div className="or-kpi">
-          <span className="or-kpi-label">Test Kit</span>
-          <strong className="or-kpi-val">$25 once</strong>
-          <span className="or-kpi-sub">Before quiz credit</span>
-        </div>
-      </div>
-
-      <div className="or-chart-card">
-        <div className="or-chart-bar">
-          <span className="or-chart-caption">Core-proxy delta · 10 PM–6 AM</span>
-          <div className="or-chart-meta">
-            {scrub && (
-              <span className={`or-scrub-pill ${scrub.inSpikeWindow ? 'is-warm' : ''}`}>
-                {scrub.clock} · {scrub.deltaLabel}
-              </span>
-            )}
-            <div className="or-chart-legend" aria-hidden="true">
-              <span><i className="or-sw-cool" />Cool zone</span>
-              <span><i className="or-sw-warm" />Heat spike</span>
-              <span><i className="or-sw-ideal" />Ideal -1°C</span>
-            </div>
+      <div
+        className="or-report-panel"
+        role="tabpanel"
+        id={panelId}
+        aria-labelledby={`orient-tab-${uid}-${patternId}`}
+      >
+        <div className="or-report-kpis">
+          <div className="or-kpi">
+            <span className="or-kpi-label">{pattern.leadLabel}</span>
+            <strong className="or-kpi-val is-warm">{pattern.leadValue}</strong>
+            <span className="or-kpi-sub">{pattern.leadSub}</span>
+          </div>
+          <div className="or-kpi">
+            <span className="or-kpi-label">Cool Zone</span>
+            <strong className="or-kpi-val is-cool">{pattern.coolZoneValue}</strong>
+            <span className="or-kpi-sub">{pattern.coolZoneSub}</span>
+          </div>
+          <div className="or-kpi">
+            <span className="or-kpi-label">Heat Spikes</span>
+            <strong className="or-kpi-val">{pattern.spikesValue}</strong>
+            <span className="or-kpi-sub">{pattern.spikesSub}</span>
+          </div>
+          <div className="or-kpi">
+            <span className="or-kpi-label">Test Kit</span>
+            <strong className="or-kpi-val">$25 once</strong>
+            <span className="or-kpi-sub">Less with quiz</span>
           </div>
         </div>
 
-        <svg
-          ref={svgRef}
-          viewBox={`0 0 ${geom.viewBoxW} ${geom.viewBoxH}`}
-          className="or-chart-svg"
-          style={{ touchAction: 'pan-y' }}
-          role="img"
-          aria-label={`Overnight temperature curve: ${pattern.tabLabel}, ${pattern.pillText}`}
-          onPointerDown={handleSvgPointerDown}
-          onPointerMove={handleSvgPointerMove}
-          onPointerUp={handleSvgPointerUp}
-          onPointerCancel={handleSvgPointerCancel}
-          onPointerLeave={handleSvgPointerLeave}
-        >
-          <defs>
-            <linearGradient
-              id={strokeGradId}
-              x1={geom.plotLeft}
-              y1="0"
-              x2={geom.plotRight}
-              y2="0"
-              gradientUnits="userSpaceOnUse"
-            >
-              <stop offset="0%" stopColor="#1874ce" />
-              <stop offset={`${winStartPct}%`} stopColor="#1874ce" />
-              <stop offset={`${winMidStartPct}%`} stopColor="#dc4a1f" />
-              <stop offset={`${winMidEndPct}%`} stopColor="#dc4a1f" />
-              <stop offset={`${winEndPct}%`} stopColor="#1874ce" />
-              <stop offset="100%" stopColor="#1874ce" />
-            </linearGradient>
+        <div className="or-chart-card">
+          <div className="or-chart-bar">
+            {scrub ? (
+              <span className={`or-scrub-pill ${scrub.inSpikeWindow ? 'is-warm' : ''}`}>
+                {scrub.clock} · {scrub.deltaLabel}
+              </span>
+            ) : (
+              <span className="or-chart-caption">Estimated core temperature change</span>
+            )}
+            <div className="or-chart-legend" aria-hidden="true">
+              <span><i className="or-sw-cool" />Cool zone</span>
+              <span><i className="or-sw-warm" />Too warm</span>
+              <span><i className="or-sw-ideal" />Ideal</span>
+            </div>
+          </div>
 
-            <linearGradient id={areaGradId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#1874ce" stopOpacity="0.1" />
-              <stop offset="100%" stopColor="#1874ce" stopOpacity="0" />
-            </linearGradient>
-
-            <linearGradient id={spikeBandId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#dc4a1f" stopOpacity="0.12" />
-              <stop offset="100%" stopColor="#dc4a1f" stopOpacity="0.015" />
-            </linearGradient>
-          </defs>
-
-          {Y_TICKS.map((tick) => {
-            const y = tempToY(tick.deg, geom);
-            return (
-              <g key={tick.label}>
-                <line
-                  x1={geom.plotLeft}
-                  y1={y}
-                  x2={geom.plotRight}
-                  y2={y}
-                  stroke={tick.deg === 0 ? '#e6e6ea' : '#f4f4f6'}
-                  strokeWidth="1"
-                />
-                <text
-                  x={geom.plotLeft - 8}
-                  y={y + LABEL_FONT_SIZE * 0.35}
-                  textAnchor="end"
-                  fill="#71717a"
-                  fontSize={LABEL_FONT_SIZE}
-                  fontFamily="var(--font-mono)"
-                >
-                  {tick.label}
-                </text>
-              </g>
-            );
-          })}
-
-          <rect
-            x={geom.plotLeft}
-            y={coolZoneTop}
-            width={geom.plotWidth}
-            height={coolZoneBottom - coolZoneTop}
-            fill="#1874ce"
-            fillOpacity="0.045"
-          />
-          <text
-            x={geom.plotLeft + 8}
-            y={coolZoneBottom - 7}
-            fill="var(--status-blue-ink)"
-            fontSize={LABEL_FONT_SIZE}
-            fontWeight="600"
-            letterSpacing="0.04em"
-            fontFamily="var(--font-mono)"
+          <svg
+            ref={svgRef}
+            viewBox={`0 0 ${geom.viewBoxW} ${geom.viewBoxH}`}
+            className="or-chart-svg"
+            role="img"
+            aria-label={`Overnight temperature curve: ${pattern.tabLabel}, ${pattern.pillText}`}
+            onPointerDown={handleSvgPointerDown}
+            onPointerMove={handleSvgPointerMove}
+            onPointerUp={handleSvgPointerUp}
+            onPointerCancel={handleSvgPointerCancel}
+            onPointerLeave={handleSvgPointerLeave}
           >
-            {geom.zoneLabel}
-          </text>
+            <defs>
+              <linearGradient
+                id={strokeGradId}
+                x1={geom.plotLeft}
+                y1="0"
+                x2={geom.plotRight}
+                y2="0"
+                gradientUnits="userSpaceOnUse"
+              >
+                <stop offset="0%" stopColor="#1874ce" />
+                <stop offset={`${winStartPct}%`} stopColor="#1874ce" />
+                <stop offset={`${winMidStartPct}%`} stopColor="#dc4a1f" />
+                <stop offset={`${winMidEndPct}%`} stopColor="#dc4a1f" />
+                <stop offset={`${winEndPct}%`} stopColor="#1874ce" />
+                <stop offset="100%" stopColor="#1874ce" />
+              </linearGradient>
 
-          <rect
-            x={winX1}
-            y={10}
-            width={Math.max(20, winX2 - winX1)}
-            height={geom.plotBottom - 10}
-            fill={`url(#${spikeBandId})`}
-          />
+              <linearGradient id={areaGradId} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#1874ce" stopOpacity="0.1" />
+                <stop offset="100%" stopColor="#1874ce" stopOpacity="0" />
+              </linearGradient>
 
-          <path
-            d={idealSpline.strokePath}
-            fill="none"
-            stroke="var(--color-muted)"
-            strokeWidth="1.25"
-            strokeDasharray="4 4"
-          />
+              <linearGradient id={spikeBandId} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#dc4a1f" stopOpacity="0.12" />
+                <stop offset="100%" stopColor="#dc4a1f" stopOpacity="0.015" />
+              </linearGradient>
+            </defs>
 
-          <path d={activeSpline.areaPath} fill={`url(#${areaGradId})`} />
+            {Y_TICKS.map((tick) => {
+              const y = tempToY(tick.deg, geom);
+              return (
+                <g key={tick.label}>
+                  <line
+                    x1={geom.plotLeft}
+                    y1={y}
+                    x2={geom.plotRight}
+                    y2={y}
+                    stroke="var(--color-hairline-soft)"
+                    strokeWidth="1"
+                    shapeRendering="crispEdges"
+                  />
+                  <text
+                    x={geom.plotLeft - 8}
+                    y={y + LABEL_FONT_SIZE * 0.35}
+                    textAnchor="end"
+                    fill="var(--color-muted)"
+                    fontSize={LABEL_FONT_SIZE}
+                    fontFamily="var(--font-mono)"
+                  >
+                    {tick.label}
+                  </text>
+                </g>
+              );
+            })}
 
-          <path
-            d={activeSpline.strokePath}
-            fill="none"
-            stroke={`url(#${strokeGradId})`}
-            strokeWidth="2.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
+            <rect
+              x={geom.plotLeft}
+              y={coolZoneTop}
+              width={geom.plotWidth}
+              height={coolZoneBottom - coolZoneTop}
+              fill="#1874ce"
+              fillOpacity="0.1"
+              shapeRendering="crispEdges"
+            />
+            <rect
+              x={winX1}
+              y={10}
+              width={winX2 - winX1}
+              height={geom.plotBottom - 10}
+              fill={`url(#${spikeBandId})`}
+              shapeRendering="crispEdges"
+            />
 
-          <line
-            x1={markerPoint.x}
-            y1={pillY + pillHeight}
-            x2={markerPoint.x}
-            y2={markerPoint.y - 5}
-            stroke="#dc4a1f"
-            strokeWidth="1"
-            strokeOpacity="0.5"
-          />
-          <line
-            x1={markerPoint.x}
-            y1={markerPoint.y + 6}
-            x2={markerPoint.x}
-            y2={geom.plotBottom}
-            stroke="#dc4a1f"
-            strokeWidth="1"
-            strokeDasharray="2.5 3"
-            strokeOpacity="0.35"
-          />
+            <path
+              d={idealSpline.strokePath}
+              fill="none"
+              stroke="var(--color-muted)"
+              strokeWidth="1.25"
+              strokeDasharray="4 4"
+            />
 
-          <circle cx={markerPoint.x} cy={markerPoint.y} r="7.5" fill="#dc4a1f" fillOpacity="0.16" />
-          <circle
-            cx={markerPoint.x}
-            cy={markerPoint.y}
-            r="4.2"
-            fill="#dc4a1f"
-            stroke="#ffffff"
-            strokeWidth="2"
-          />
+            <path d={activeSpline.areaPath} fill={`url(#${areaGradId})`} />
 
-          <g>
+            <path
+              d={activeSpline.strokePath}
+              fill="none"
+              stroke={`url(#${strokeGradId})`}
+              strokeWidth="2.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+
+            <line
+              x1={markerPoint.x}
+              y1={pillY + PILL_HEIGHT}
+              x2={markerPoint.x}
+              y2={markerPoint.y - 5}
+              stroke="#dc4a1f"
+              strokeWidth="1"
+              strokeOpacity="0.5"
+            />
+            <line
+              x1={markerPoint.x}
+              y1={markerPoint.y + 6}
+              x2={markerPoint.x}
+              y2={geom.plotBottom}
+              stroke="#dc4a1f"
+              strokeWidth="1"
+              strokeDasharray="2.5 3"
+              strokeOpacity="0.35"
+            />
+
+            <circle cx={markerPoint.x} cy={markerPoint.y} r="7.5" fill="#dc4a1f" fillOpacity="0.16" />
+            <circle
+              cx={markerPoint.x}
+              cy={markerPoint.y}
+              r="4.2"
+              fill="#dc4a1f"
+              stroke="#ffffff"
+              strokeWidth="2"
+            />
+
+            {scrub && (
+              <g pointerEvents="none">
+                <line
+                  x1={scrub.x}
+                  y1={10}
+                  x2={scrub.x}
+                  y2={geom.plotBottom}
+                  stroke="#0a0a0a"
+                  strokeOpacity="0.22"
+                  strokeWidth="1"
+                  strokeDasharray="2 2"
+                />
+                <circle
+                  cx={scrub.x}
+                  cy={scrub.y}
+                  r="4.8"
+                  fill={scrub.inSpikeWindow ? '#dc4a1f' : '#1874ce'}
+                  stroke="#ffffff"
+                  strokeWidth="2"
+                />
+              </g>
+            )}
+
             <rect
               x={pillX}
               y={pillY}
               width={pillWidth}
-              height={pillHeight}
-              rx={pillHeight / 2}
+              height={PILL_HEIGHT}
+              rx={PILL_HEIGHT / 2}
               fill="#ffffff"
               stroke="rgba(220, 74, 31, 0.34)"
               strokeWidth="1"
             />
-            <circle cx={pillX + 12} cy={pillY + pillHeight / 2} r="3.2" fill="#dc4a1f" />
             <text
-              x={pillX + 22}
-              y={pillY + pillHeight * 0.65}
+              x={pillX + pillWidth / 2}
+              y={pillY + PILL_HEIGHT / 2 + LABEL_FONT_SIZE * 0.35}
+              textAnchor="middle"
               fill="#0a0a0a"
               fontSize={LABEL_FONT_SIZE}
               fontWeight="600"
@@ -748,76 +804,54 @@ export function OrientDesktopPreview({
             >
               {pattern.pillText}
             </text>
-          </g>
 
-          {scrub && (
-            <g pointerEvents="none">
-              <line
-                x1={scrub.x}
-                y1={10}
-                x2={scrub.x}
-                y2={geom.plotBottom}
-                stroke="#0a0a0a"
-                strokeOpacity="0.22"
-                strokeWidth="1"
-                strokeDasharray="2 2"
-              />
-              <circle
-                cx={scrub.x}
-                cy={scrub.y}
-                r="4.8"
-                fill={scrub.inSpikeWindow ? '#dc4a1f' : '#1874ce'}
-                stroke="#ffffff"
-                strokeWidth="2"
-              />
-            </g>
-          )}
-
-          {visibleHourTicks.map((tick) => {
-            const x = hourToX(tick.hour, geom);
-            return (
-              <g key={tick.label}>
-                <line
-                  x1={x}
-                  y1={geom.plotBottom}
-                  x2={x}
-                  y2={geom.plotBottom + 4}
-                  stroke="#d4d4d8"
-                  strokeWidth="1"
-                />
-                <text
-                  x={x}
-                  y={geom.plotBottom + 22}
-                  textAnchor="middle"
-                  fill="#71717a"
-                  fontSize={LABEL_FONT_SIZE}
-                  fontFamily="var(--font-mono)"
-                >
-                  {tick.label}
-                </text>
-              </g>
-            );
-          })}
-        </svg>
-      </div>
-
-      <div className="or-report-foot">
-        <div className="or-foot-item">
-          <span className="or-foot-label">FINDING</span>
-          <p className="or-foot-text">{pattern.finding}</p>
+            {visibleHourTicks.map((tick) => {
+              const x = hourToX(tick.hour, geom);
+              return (
+                <g key={tick.label}>
+                  <line
+                    x1={x}
+                    y1={geom.plotBottom}
+                    x2={x}
+                    y2={geom.plotBottom + 4}
+                    stroke="var(--color-hairline-soft)"
+                    strokeWidth="1"
+                    shapeRendering="crispEdges"
+                  />
+                  <text
+                    x={x}
+                    y={geom.plotBottom + 22}
+                    textAnchor="middle"
+                    fill="var(--color-muted)"
+                    fontSize={LABEL_FONT_SIZE}
+                    fontFamily="var(--font-mono)"
+                  >
+                    {tick.label}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
         </div>
-        <div className="or-foot-item">
-          <span className="or-foot-label">NEXT STEP</span>
-          <p className="or-foot-text">{pattern.nextStep}</p>
+
+        <div className="or-report-foot">
+          <div className="or-foot-item">
+            <span className="or-foot-label">FINDING</span>
+            <p className="or-foot-text">{pattern.finding}</p>
+          </div>
+          <div className="or-foot-item">
+            <span className="or-foot-label">NEXT STEP</span>
+            <p className="or-foot-text">{pattern.nextStep}</p>
+          </div>
+          <button
+            type="button"
+            className="or-foot-cta"
+            onClick={onStartQuiz}
+            disabled={starting}
+          >
+            {starting ? 'Starting…' : 'Take 45s Quiz →'}
+          </button>
         </div>
-        <button
-          type="button"
-          className="or-foot-cta"
-          onClick={onStartQuiz}
-          disabled={starting}
-        >
-          {starting ? 'Starting…' : 'Take 45s Quiz →'}
-        </button>
       </div>
     </div>
   );
