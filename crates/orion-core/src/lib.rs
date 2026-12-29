@@ -512,15 +512,15 @@ pub fn question_for_step(step_index: usize, q1_answer: Option<usize>) -> Option<
                 opt(0, "No, I sleep alone", "Solo sleeper"),
                 opt(
                     1,
-                    "Yes — we prefer different bed temperatures",
+                    "Yes, we prefer different bed temperatures",
                     "Opposite-temp couple",
                 ),
                 opt(
                     2,
-                    "Yes — restless sleep affects my partner",
+                    "Yes, restless sleep affects my partner",
                     "Partner impacted",
                 ),
-                opt(3, "Yes — we prefer the same temperature", "Aligned couple"),
+                opt(3, "Yes, we prefer the same temperature", "Aligned couple"),
             ],
         }),
         3 => Some(QuizQuestion {
@@ -764,7 +764,87 @@ pub const FORBIDDEN_MEDICAL_PHRASES: [&str; 65] = [
     "lower your dose",
 ];
 
-const CONDITION_CLAIMS: [&str; 45] = [
+/// Claims the test cannot support: heat as the proven reason for a wake-up, and extras Orient does not offer.
+pub const FORBIDDEN_OVERCLAIMS: [&str; 33] = [
+    "wakes you",
+    "woke you",
+    "wake you",
+    "waking you",
+    "awakens you",
+    "awakened you",
+    "snaps you awake",
+    "snap you awake",
+    "jolts you awake",
+    "jolt you awake",
+    "is the cause",
+    "are the cause",
+    "is the culprit",
+    "is to blame",
+    "is behind your",
+    "the cause of your",
+    "the reason you wake",
+    "causes your",
+    "caused your",
+    "causing your",
+    "cause your",
+    "triggers your",
+    "due to heat",
+    "due to bed heat",
+    "because of heat",
+    "because of bed heat",
+    "driven by heat",
+    "driven by bed heat",
+    "sleep advisor",
+    "advisor call",
+    "underarm",
+    "minute by minute",
+    "orion",
+];
+
+const HEAT_SUBJECTS: [&str; 10] = [
+    "heat",
+    "heat spike",
+    "heat spikes",
+    "warmth",
+    "overheating",
+    "temperature",
+    "temperature rise",
+    "warm bed",
+    "hot bed",
+    "warm bedding",
+];
+
+const HEAT_EFFECT_VERBS: [&str; 19] = [
+    "keeps you",
+    "wakes",
+    "woke",
+    "waking",
+    "causes",
+    "caused",
+    "causing",
+    "triggers",
+    "triggered",
+    "triggering",
+    "breaks",
+    "breaking",
+    "disrupts",
+    "disrupting",
+    "interrupts",
+    "ruins",
+    "forces",
+    "ends",
+    "cuts",
+];
+
+const HEAT_VERB_LINKS: [&str; 7] = ["is", "are", "that", "which", "often", "likely", "probably"];
+
+const CONDITION_CLAIMS: [&str; 51] = [
+    "signs of",
+    "sign of",
+    "symptoms of",
+    "symptom of",
+    "caused by",
+    "linked to",
     "you have",
     "you've got",
     "you have got",
@@ -920,6 +1000,9 @@ fn is_gap(c: char) -> bool {
 
 struct ClaimScreen {
     phrases: Vec<String>,
+    heat_subjects: Vec<String>,
+    heat_effect_verbs: Vec<String>,
+    heat_verb_links: Vec<String>,
     condition_claims: Vec<String>,
     conditions: Vec<String>,
     medication_directives: Vec<String>,
@@ -928,7 +1011,10 @@ struct ClaimScreen {
 }
 
 static CLAIM_SCREEN: LazyLock<ClaimScreen> = LazyLock::new(|| ClaimScreen {
-    phrases: compact_all(&FORBIDDEN_MEDICAL_PHRASES),
+    phrases: compact_all(&[&FORBIDDEN_MEDICAL_PHRASES[..], &FORBIDDEN_OVERCLAIMS[..]].concat()),
+    heat_subjects: compact_all(&HEAT_SUBJECTS),
+    heat_effect_verbs: compact_all(&HEAT_EFFECT_VERBS),
+    heat_verb_links: compact_all(&HEAT_VERB_LINKS),
     condition_claims: compact_all(&CONDITION_CLAIMS),
     conditions: compact_all(&CONDITIONS),
     medication_directives: compact_all(&MEDICATION_DIRECTIVES),
@@ -965,11 +1051,11 @@ fn qualified_target_follows(text: &str, targets: &[String], qualifiers: &[String
 
 fn contains_forbidden_claim(text: &str) -> bool {
     let screen = &*CLAIM_SCREEN;
-    let claim_follows = |text: &str, claims: &[String], targets: &[String]| {
+    let claim_follows = |text: &str, claims: &[String], targets: &[String], links: &[String]| {
         claims
             .iter()
             .filter_map(|c| strip_phrase(text, c))
-            .any(|rest| qualified_target_follows(rest, targets, &screen.qualifiers))
+            .any(|rest| qualified_target_follows(rest, targets, links))
     };
     let screened: String = screen_chars(text).collect();
     let mut rest = screened.trim_start_matches(is_gap);
@@ -981,8 +1067,24 @@ fn contains_forbidden_claim(text: &str) -> bool {
                 .phrases
                 .iter()
                 .any(|p| strip_phrase(rest, p).is_some())
-            || claim_follows(rest, &screen.condition_claims, &screen.conditions)
-            || claim_follows(rest, &screen.medication_directives, &screen.medications)
+            || claim_follows(
+                rest,
+                &screen.condition_claims,
+                &screen.conditions,
+                &screen.qualifiers,
+            )
+            || claim_follows(
+                rest,
+                &screen.medication_directives,
+                &screen.medications,
+                &screen.qualifiers,
+            )
+            || claim_follows(
+                rest,
+                &screen.heat_subjects,
+                &screen.heat_effect_verbs,
+                &screen.heat_verb_links,
+            )
         {
             return true;
         }
@@ -1032,52 +1134,52 @@ pub fn deterministic_sleep_brief(answers: &BTreeMap<usize, usize>) -> SleepBrief
 
     let (headline, curve_profile, physiology, tonight, advisor) = match q1 {
         0 => (
-            "Trapped mattress heat breaks deep sleep",
+            "Your answers suggest warm nights",
             "heat_spike",
             if q2 == 3 {
-                "Deep sleep needs an 87–95°F skin zone; sudden heat waves break REM. If night sweats persist, share patterns with a clinician."
+                "Body temperature usually dips overnight, and sweats have many possible reasons. If they persist, talk to a clinician."
             } else {
-                "Deep sleep needs an 87–95°F skin zone. Trapped mattress heat during late REM forces a wake-up to dump heat."
+                "Body temperature usually dips overnight. Warm bedding can slow that dip."
             },
             "Drop bedroom temp 2°F before bed and note when you kick covers off.",
-            "Does my core temperature climb right before I kick the covers off?",
+            "Does my temperature change around the times I feel hot?",
         ),
         1 => (
-            "Bed heat wakes you around 3 AM",
+            "Your answers point to night wake-ups",
             "rem_3am",
-            "Core temperature bottoms 2–3 hours before waking during long REM. Sweating pauses in REM, so slight bed warmth snaps you awake.",
+            "Body temperature usually reaches its low a few hours before morning, when sleep is often lighter.",
             "Keep a light sheet nearby tonight and check if the bed feels warm.",
-            "Do my 2–4 AM wake-ups match a temperature rebound during REM?",
+            "Do temperature changes line up with my wake-ups?",
         ),
         2 => (
-            "Slow core cooling delays falling asleep",
+            "Your answers point to slow sleep onset",
             "delayed_onset",
-            "Sleep onset needs a ~1°C core drop via warm hands and feet. A stuffy bed or cold feet stalls that cooling.",
+            "Body temperature usually starts to drop before sleep. Warm hands and feet help release heat.",
             if q2 == 1 {
                 "Warm your feet 10 minutes before bed while keeping your bedroom cool."
             } else {
-                "Fold your duvet back 20 minutes before bed so trapped daytime heat escapes."
+                "Fold your duvet back 20 minutes before bed so it can cool."
             },
-            "How fast did my core drop during my first hour in bed?",
+            "How fast does my temperature drop in my first hour in bed?",
         ),
         _ => (
-            "Shallow cooling is draining your mornings",
+            "Your answers point to tired mornings",
             "flat_recovery",
-            "Silent heat swings can fragment deep sleep without full wake-ups. If fatigue persists, share your sleep data with a clinician.",
+            "Temperature is one of many things that can shape a night. If fatigue persists, talk to a clinician.",
             "Rate morning and 2 PM energy tomorrow alongside how warm your bed felt.",
-            "Did silent overnight heat swings break my deep sleep without waking me?",
+            "How much does my temperature change across the night?",
         ),
     };
 
     let core_pattern = match (q1, q2) {
-        (0, 0) => "early-night overheating",
-        (0, 1) => "mid-night overheating",
-        (0, 2) => "pre-wake overheating",
+        (0, 0) => "feeling warm early in the night",
+        (0, 1) => "feeling warm mid-night",
+        (0, 2) => "feeling warm before waking",
         (0, 3) => "sudden night sweats",
-        (0, _) => "overnight overheating",
-        (1, 0) => "warm-bed wake-ups",
+        (0, _) => "feeling warm overnight",
+        (1, 0) => "wake-ups in a bed that feels warm",
         (1, 1) => "wake-ups with a racing mind",
-        (1, 2) => "wake-ups from partner heat",
+        (1, 2) => "wake-ups when a partner moves or feels warm",
         (1, 3) => "unexplained night wake-ups",
         (1, _) => "night wake-ups",
         (2, 0) => "slow onset in a warm bed",
@@ -1094,23 +1196,20 @@ pub fn deterministic_sleep_brief(answers: &BTreeMap<usize, usize>) -> SleepBrief
 
     let context_tail = match (q5, q3) {
         (0, 1) => " despite cooling sheets, plus clashing temps",
-        (0, 2) => " despite cooling sheets, disrupting shared sleep",
+        (0, 2) => " despite cooling sheets, with a partner affected",
         (0, _) => " despite cooling sheets, fans, or AC",
-        (1, 1) => ", beyond wearables, plus clashing bed temps",
-        (1, 2) => ", beyond wearables, disrupting shared sleep",
-        (1, _) => ", beyond wrist or ring tracker data",
+        (1, 1) => " despite a sleep tracker, plus clashing temps",
+        (1, 2) => " despite a sleep tracker, with a partner affected",
+        (1, _) => " despite using a sleep tracker",
         (2, 1) => " despite mattress upgrades, plus clashing temps",
-        (2, 2) => " despite mattress upgrades, disrupting shared sleep",
+        (2, 2) => " despite mattress upgrades, with a partner affected",
         (2, _) => " despite mattress or topper changes",
         (_, 1) => ", plus clashing bed temps",
-        (_, 2) => ", disrupting a shared bed",
+        (_, 2) => ", with a partner affected",
         _ => ", before trying any fixes",
     };
 
-    let patch_value = match q5 {
-        1 => "Unlike wrist or ring guesses, Orient's $25 underarm patch logs core-proxy temperature plus a 30-minute advisor call.",
-        _ => "Wrist and ring trackers guess; Orient's $25 underarm patch logs core-proxy temperature plus a 30-minute advisor call.",
-    };
+    let patch_value = "A one-night recording would show temperature patterns and where changes line up with wake-ups.";
 
     SleepBrief {
         headline: headline.to_string(),
@@ -1236,7 +1335,10 @@ mod tests {
 
     #[test]
     fn is_safe_brief_ascii_case_folding_and_field_invariants() {
-        for phrase in FORBIDDEN_MEDICAL_PHRASES {
+        for phrase in FORBIDDEN_MEDICAL_PHRASES
+            .into_iter()
+            .chain(FORBIDDEN_OVERCLAIMS)
+        {
             assert!(
                 phrase.is_ascii(),
                 "forbidden phrase '{phrase}' must be ASCII"
@@ -1255,7 +1357,10 @@ mod tests {
         assert!(is_safe_brief(&base));
 
         // Every forbidden phrase is rejected in uppercase and mixed-case alongside Unicode text.
-        for phrase in FORBIDDEN_MEDICAL_PHRASES {
+        for phrase in FORBIDDEN_MEDICAL_PHRASES
+            .into_iter()
+            .chain(FORBIDDEN_OVERCLAIMS)
+        {
             let upper = phrase.to_ascii_uppercase();
             let mut mixed = String::with_capacity(phrase.len());
             let mut upper_next = true;
@@ -1329,7 +1434,10 @@ mod tests {
             "\u{2013}", "\u{2014}", "\u{2015}", "\u{202f}", "\u{2060}", "\u{2212}", "\u{3000}",
             "\u{feff}", "\u{fe63}", "\u{ff0d}", ", ", "... ", ": ", "/", "_", " **", "",
         ];
-        for phrase in FORBIDDEN_MEDICAL_PHRASES {
+        for phrase in FORBIDDEN_MEDICAL_PHRASES
+            .into_iter()
+            .chain(FORBIDDEN_OVERCLAIMS)
+        {
             let words: Vec<&str> = phrase.split([' ', '-']).collect();
             for sep in separators {
                 let joined = words.join(sep);
@@ -1399,6 +1507,30 @@ mod tests {
     }
 
     #[test]
+    fn is_safe_brief_rejects_heat_as_cause_and_promised_extras() {
+        for text in [
+            "Bed heat wakes you around 3 AM",
+            "Heat is the cause.",
+            "A heat spike wakes you.",
+            "Trapped mattress heat breaks deep sleep",
+            "Warmth is likely disrupting your sleep.",
+            "Slight bed warmth snaps you awake.",
+            "Your wake-ups are due to heat.",
+            "This pattern is driven by bed heat.",
+            "These are signs of sleep apnea.",
+            "Fatigue caused by insomnia.",
+            "Bring this to your 30-minute advisor call.",
+            "The underarm patch logs a minute-by-minute graph.",
+            "Orion will explain your night.",
+        ] {
+            assert!(
+                !is_safe_brief(&brief_with_insight(text)),
+                "must reject {text:?}"
+            );
+        }
+    }
+
+    #[test]
     fn is_safe_brief_accepts_honest_non_diagnostic_copy() {
         for text in [
             "This is not a medical diagnosis. Share your graph with a doctor if needed.",
@@ -1419,7 +1551,9 @@ mod tests {
             "You have restless nights when the bed runs warm.",
             "You have a warm bed and a racing mind.",
             "Your sleep onset slows when your hands and feet stay cold.",
-            "This suggests a sleep pattern driven by bed heat.",
+            "This suggests a sleep pattern with warm hours.",
+            "A recording would show where changes line up with wake-ups.",
+            "Heat and wake-ups can line up by chance.",
             "Try a lighter sheet and start your fan an hour before bed.",
             "Consider a cooler bedroom and reduce your bedding.",
             "Your core temperature dips \u{2248}1\u{b0}C: that drop starts sleep.",

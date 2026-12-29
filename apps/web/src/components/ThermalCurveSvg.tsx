@@ -44,10 +44,10 @@ const PROFILES: Record<ThermalCurveProfile, ProfileSpec> = {
     markerY: 84,
     windowStartX: 258,
     windowWidth: 62,
-    callout: 'Heat spike',
+    callout: 'Warmer',
   },
   heat_spike: {
-    title: 'Trapped bed heat',
+    title: 'Warm-night pattern',
     path: 'M 48 62 C 80 68, 106 116, 142 126 C 172 134, 192 104, 210 78 C 216 69, 221 64, 228 65 C 244 68, 258 106, 284 114 C 322 125, 368 108, 416 72',
     areaPath:
       'M 48 62 C 80 68, 106 116, 142 126 C 172 134, 192 104, 210 78 C 216 69, 221 64, 228 65 C 244 68, 258 106, 284 114 C 322 125, 368 108, 416 72 L 416 164 L 48 164 Z',
@@ -55,10 +55,10 @@ const PROFILES: Record<ThermalCurveProfile, ProfileSpec> = {
     markerY: 65,
     windowStartX: 194,
     windowWidth: 64,
-    callout: 'Heat spike',
+    callout: 'Warmer',
   },
   rem_3am: {
-    title: 'Warm wake-up',
+    title: 'Late-night rise',
     path: 'M 48 64 C 86 68, 112 130, 158 140 C 204 150, 238 144, 260 116 C 272 100, 280 78, 289 78 C 301 78, 314 108, 336 122 C 364 138, 388 102, 416 74',
     areaPath:
       'M 48 64 C 86 68, 112 130, 158 140 C 204 150, 238 144, 260 116 C 272 100, 280 78, 289 78 C 301 78, 314 108, 336 122 C 364 138, 388 102, 416 74 L 416 164 L 48 164 Z',
@@ -66,7 +66,7 @@ const PROFILES: Record<ThermalCurveProfile, ProfileSpec> = {
     markerY: 78,
     windowStartX: 258,
     windowWidth: 62,
-    callout: 'Wake-up risk',
+    callout: 'Warmer',
   },
   delayed_onset: {
     title: 'Slow cool-down',
@@ -88,7 +88,7 @@ const PROFILES: Record<ThermalCurveProfile, ProfileSpec> = {
     markerY: 104,
     windowStartX: 236,
     windowWidth: 96,
-    callout: 'Stays too warm',
+    callout: 'Stays warmer',
   },
 };
 
@@ -161,7 +161,7 @@ export function ThermalCurveSvg({
           </span>
           <span className="os-curve-legend-item">
             <span className="os-curve-swatch-ideal" aria-hidden="true" />
-            Ideal
+            Reference
           </span>
         </span>
       </div>

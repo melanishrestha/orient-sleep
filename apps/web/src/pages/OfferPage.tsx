@@ -136,7 +136,7 @@ function CopyButton({
       try {
         await navigator.share({
           title: 'Orient 45-Second Sleep Check',
-          text: 'Check if overnight bed heat is behind your wake-ups (45s quiz).',
+          text: 'A 45-second quiz about warmth and sleep.',
           url: value,
         });
         finish('shared');
@@ -386,8 +386,8 @@ export function OfferPage() {
                 {offer.redeemed
                   ? 'Code already used.'
                   : offer.discount_cents > 0
-                    ? `${formatWholeDollars(offer.discount_cents)} off your ${formatWholeDollars(offer.list_price_cents)} kit.`
-                    : `Your ${formatWholeDollars(offer.list_price_cents)} kit code.`}
+                    ? `${formatWholeDollars(offer.discount_cents)} off your ${formatWholeDollars(offer.list_price_cents)} test.`
+                    : `Your ${formatWholeDollars(offer.list_price_cents)} test code.`}
               </h1>
 
               <div className="os-code-row">
@@ -438,7 +438,7 @@ export function OfferPage() {
               <section className="os-surface-card" aria-label="Order">
                 <div className="os-price-rows">
                   <div className="os-price-row">
-                    <span>Sleep test kit</span>
+                    <span>One-night sleep test</span>
                     <span className="mono">{formatDollars(offer.list_price_cents)}</span>
                   </div>
                   <div className="os-price-row os-price-row-discount">
@@ -459,7 +459,7 @@ export function OfferPage() {
                   Checkout →
                 </Link>
 
-                <p className="os-offer-note">Stripe test mode · No charge</p>
+                <p className="os-offer-note">Test-mode demo. No charge, nothing ships.</p>
 
                 {(isEmailSent || isEmailFailed || emailPreviewHtml) && (
                   <div className="os-email-status-bar">

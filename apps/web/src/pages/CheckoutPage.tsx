@@ -340,8 +340,8 @@ export function CheckoutPage() {
         <section className="os-surface-card os-checkout-card" aria-label="Your order">
           <div className="os-price-row os-checkout-item">
             <span>
-              <strong>Sleep test kit</strong>
-              <small>One-night patch, heat curve, 30-min call</small>
+              <strong>One-night sleep test</strong>
+              <small>Overnight temperature patterns</small>
             </span>
             <span className="mono">{formatDollars(listPriceCents)}</span>
           </div>
@@ -354,7 +354,7 @@ export function CheckoutPage() {
               aria-invalid={codeProblem ? true : undefined}
               aria-describedby="os-code-status"
               className="os-input os-input-mono"
-              placeholder="ORION-XXXXXX"
+              placeholder="Your code"
               value={codeInput}
               maxLength={40}
               readOnly={applying || paying}
