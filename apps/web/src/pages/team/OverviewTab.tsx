@@ -5,8 +5,9 @@ import { FunnelShape } from '../../components/insights/FunnelShape';
 import { MetricChart } from '../../components/insights/MetricChart';
 import { buildMetrics } from '../../components/insights/metrics';
 import { MetricTiles } from '../../components/insights/MetricTiles';
-import { RankedBars, type RankedRow } from '../../components/insights/RankedBars';
 import { SignalBars, signalKey } from '../../components/insights/SignalBars';
+import { Verdict } from '../../components/insights/Verdict';
+import type { Evidence, VerdictLists } from '../../components/insights/verdictData';
 import { Details, NeedMore } from './Plain';
 import {
   adVerdict,
@@ -20,7 +21,7 @@ import {
   fmtRate,
   fmtUsd,
   hasSample,
-  liftReadable,
+  needMore,
   onboardingFindings,
   RANDOM_GROUP,
   TOO_EARLY,
@@ -67,10 +68,9 @@ export function OverviewTab({
   const [expanded, setExpanded] = useState(false);
   const signalsPane = useRef<HTMLElement>(null);
   const [metricId, setMetricId] = useState('profit');
+  const [showStats, setShowStats] = useState(false);
   const { intent_leaderboard: signals, kpis, bandit_comparison: comparison } = rep;
   const { random_holdout: holdout } = comparison;
-  const liftCents = kpis.bandit_lift_cents;
-  const hasLift = liftReadable(rep) && Number.isFinite(liftCents);
 
   const questionGroups = new Map<string, { label: string; n: number }>();
   for (const row of signals) {
@@ -110,50 +110,53 @@ export function OverviewTab({
   const topSignals = rankedSignals.slice(0, PREVIEW_ROWS).sort((a, b) => b.lift_pp - a.lift_pp);
   const topSig = rankedSignals.find((row) => row.lift_pp > 0);
 
-  const { leak, highName, lowName } = onboardingFindings(rep);
+  const { leak, lowName } = onboardingFindings(rep);
   const worst = worstQuestion(rep);
   const topAd = topPaidAd(rep);
   const pauseAd = rep.ad_attribution.find((a) => adVerdict(rep, a) === 'pause');
   const perVisit = (a: AdAttributionRow) => `${fmtUsd(a.max_cac_cents ?? NaN)}/visit`;
-
-  const workingHeadline = topSig
-    ? `“${topSig.short_tag}” buys more often (${fmtPoints(topSig.lift_pp)} points)`
-    : kpis.total_orders > 0
-      ? `${fmtInt(kpis.total_orders)} ${scope === 'real' ? 'live' : 'simulated'} ${kpis.total_orders === 1 ? 'order' : 'orders'} (${fmtUsd(kpis.total_net_revenue_cents)})`
-      : TOO_EARLY;
-
-  const leakHeadline = worst
-    ? `${worst.name} (${fmtInt(worst.dropped)} lost)`
-    : hasSample(kpis.total_visits) ? 'No drop-off leak yet' : TOO_EARLY;
-  const pauseSource = pauseAd && channelName(pauseAd.source);
-  const nextHeadline = pauseAd
-    ? `Pause ${pauseSource} (${displayTag(pauseAd.campaign)})`
-    : lowName
-      ? `Simplify ${lowName}`
-      : !highName
-        ? 'Wait for 7-day results'
-        : hasLift && liftCents > 0
-          ? 'Keep smart pricing live'
-          : hasLift && liftCents < 0
-            ? 'Hold discounts, gather more data'
-            : 'Grow free partner referrals';
 
   const { stages } = rep.funnel_dropoff;
   const hasVisits = kpis.total_visits > 0;
   const metrics = buildMetrics(rep, scope);
   const metric = metrics.find((m) => m.id === metricId && m.chart) ?? metrics.find((m) => m.chart);
 
-  const leakCue: RankedRow[] = worst
-    ? [
-        { label: 'Reached it', value: worst.reached },
-        { label: 'Answered', value: worst.reached - worst.dropped, hot: true },
-      ]
-    : [];
-  const nextCue: RankedRow[] = pauseAd && topAd && pauseAd !== topAd && pauseAd.max_cac_cents != null
-    ? [topAd, pauseAd].map((ad) => ({
-        label: channelName(ad.source), value: ad.max_cac_cents ?? 0, text: perVisit(ad), hot: ad === pauseAd,
-      }))
-    : [];
+  // What the lead card says when the agent cannot be reached: findings the report already carries, and no overall call.
+  const line = (id: string, text: string, evidence: Partial<Evidence> = {}) =>
+    ({ id, text, evidence: { notes: [], bars: [], points: null, rows: [], ...evidence } });
+  const signalLine = topSig && line(
+    'signal',
+    `“${topSig.short_tag}” buys more often (${fmtPoints(topSig.lift_pp)} points)${topSig.fdr_significant ? '' : ' · Could be luck'}`,
+    {
+      points: { significant: topSig.fdr_significant, liftPp: topSig.lift_pp, lowPp: topSig.ci_low_pp, highPp: topSig.ci_high_pp },
+      notes: ['This predicts buying; it does not show the answer causes it.'],
+    },
+  );
+  const fallback: VerdictLists = {
+    working: signalLine && topSig.fdr_significant ? [signalLine] : [],
+    notWorking: worst
+      ? [line('leak', `Biggest Leak: ${worst.name} (${fmtInt(worst.dropped)} lost)`, {
+          bars: [
+            { label: 'Reached it', value: worst.reached },
+            { label: 'Answered', value: worst.reached - worst.dropped, hot: true },
+          ],
+        })]
+      : [],
+    uncertain: signalLine
+      ? topSig.fdr_significant ? [] : [signalLine]
+      : [line('signal', TOO_EARLY, { notes: [needMore([holdout.mature_offers])] })],
+    next: [
+      pauseAd
+        ? line('next', `Pause ${channelName(pauseAd.source)} (${displayTag(pauseAd.campaign)})`, {
+            bars: topAd && pauseAd !== topAd && pauseAd.max_cac_cents != null
+              ? [topAd, pauseAd].map((ad) => ({
+                  label: channelName(ad.source), value: ad.max_cac_cents ?? 0, text: perVisit(ad), hot: ad === pauseAd,
+                }))
+              : [],
+          })
+        : line('next', lowName ? `Simplify ${lowName}` : 'Wait for 7-day results'),
+    ],
+  };
 
   // Closing the long list from its end would otherwise leave the reader somewhere further down the page.
   const toggleSignals = () => {
@@ -163,194 +166,28 @@ export function OverviewTab({
 
   return (
     <div className="ix">
-      <MetricTiles metrics={metrics} selected={metric?.id ?? null} onSelect={setMetricId} />
-
-      <section className="ix-section" aria-label={metric?.chart?.title ?? 'Visits'}>
-        {metric?.chart
-          ? <MetricChart key={metric.id} metric={metric} chart={metric.chart} simulated={scope === 'synthetic'} />
-          : <div className="ix-empty" role="status">{scope === 'real' ? 'No live visits yet' : 'No visits yet'}</div>}
-        <div className="ci-signals-footer">
-          <button
-            type="button"
-            className="ci-btn-silver"
-            aria-disabled={blocked}
-            aria-busy={busyAction}
-            onClick={() => { if (!blocked) void (scope === 'synthetic' ? handleSimulateStep() : handleManualRefit()); }}
-          >
-            {scope === 'synthetic'
-              ? busyAction ? 'Simulating…' : '+ Simulate 500'
-              : busyAction ? 'Updating…' : 'Update Live Pricing'}
-          </button>
-        </div>
-      </section>
-
-      {hasVisits && (
-        <section className="ix-section" aria-label="Funnel">
-          <div className="ix-head"><h2>Funnel</h2></div>
-          <FunnelShape stages={stages} leakLabel={leak?.label} />
-        </section>
-      )}
-
-      {hasVisits && (
-        <section ref={signalsPane} className="ix-section ci-signals" aria-label="Quiz Answers vs Buying">
-          <div className="ix-head">
-            <h2>Quiz Answers vs Buying</h2>
-            {topSignals.length > 0 && !expanded && (
-              <span className="ix-legend">
-                <span><i data-tone="good" /><i data-tone="bad" />Strong evidence</span>
-                <span><i />Could be luck</span>
-                <span><i data-range />Likely range</span>
-              </span>
-            )}
-            {topSignals.length > 0 && !expanded && <span className="ix-reading">Points vs other answers</span>}
-          </div>
-          <div id="ci-quiz-signals">
-            {expanded ? (
-              <>
-                <div className="ci-controls ix-filters">
-                  <select
-                    className="ci-select"
-                    value={qFilter}
-                    aria-label="Filter by question"
-                    onChange={(e) => setQFilter(e.target.value)}
-                  >
-                    <option value="all">All Questions ({signals.length})</option>
-                    {Array.from(questionGroups, ([k, { label }]) => (
-                      <option key={k} value={k}>{label}</option>
-                    ))}
-                  </select>
-                  <select
-                    className="ci-select"
-                    value={intentSort}
-                    aria-label="Sort signals"
-                    onChange={(e) => setIntentSort(e.target.value as IntentSort)}
-                  >
-                    <option value="lift">Sort: Points vs other answers</option>
-                    <option value="deconf">Sort: Buying rate</option>
-                    <option value="n">Sort: Most people</option>
-                  </select>
-                  <button
-                    type="button"
-                    className="ci-btn-silver"
-                    data-active={onlyMisleading}
-                    aria-pressed={onlyMisleading}
-                    title="Show only answers whose buying rate is skewed by the discount people got"
-                    onClick={() => setOnlyMisleading((v) => !v)}
-                  >
-                    Skewed by discount ({misleadingRows.length})
-                  </button>
-                </div>
-                <div className="ci-table-wrap">
-                  {filteredIntent.length === 0 ? (
-                    <div className="ci-empty-state" role="status">No matching answers</div>
-                  ) : (
-                    <table className="ci-table">
-                      <thead>
-                        <tr>
-                          <th>Answer</th>
-                          <th className="ci-num">Bought, everyone</th>
-                          <th className="ci-num">Bought, random discount</th>
-                          <th>Points vs other answers</th>
-                          <th>Evidence</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {filteredIntent.map((row) => (
-                          <tr key={signalKey(row)}>
-                            <td>
-                              <div style={{ fontWeight: 500, color: 'var(--color-ink)' }}>{row.short_tag}</div>
-                              <div className="ci-muted" style={{ fontSize: 11.5 }}>
-                                {row.step_index === 1
-                                  ? `Q2 ${BRANCH_LABELS[row.branch_key] ?? row.branch_key}`
-                                  : `Q${row.step_index + 1}`}
-                              </div>
-                            </td>
-                            <td className="ci-num ci-muted" data-label="Bought, everyone">
-                              {fmtRate(row.naive_rate, row.sample_n)}
-                              <div className="ci-sample">{fmtPeople(row.sample_n)}</div>
-                            </td>
-                            <td className="ci-num" data-label="Bought, random discount">
-                              <strong>{fmtRate(row.deconfounded_rate, row.mature_random_n)}</strong>
-                              <div className="ci-sample">{fmtPeople(row.mature_random_n)}</div>
-                            </td>
-                            <td className="ci-signal-lift">
-                              {canCompare(row) ? (
-                                <ConfidenceWhisker significant={row.fdr_significant} liftPp={row.lift_pp} lowPp={row.ci_low_pp} highPp={row.ci_high_pp} />
-                              ) : <span className="ci-muted">n/a</span>}
-                            </td>
-                            <td className="ci-signal-status">
-                              <div className="ci-chips">
-                                {!canCompare(row) ? (
-                                  <span className="ci-pill ci-pill-neutral">{TOO_EARLY}</span>
-                                ) : row.fdr_significant ? (
-                                  <span className="ci-pill ci-pill-green">Strong evidence</span>
-                                ) : (
-                                  <span className="ci-pill ci-pill-neutral">Could be luck</span>
-                                )}
-                                {canCompare(row) && row.naive_misleading && (
-                                  <span className="ci-pill ci-pill-amber">Skewed by discount</span>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  )}
-                </div>
-              </>
-            ) : topSignals.length > 0 ? (
-              <SignalBars rows={topSignals} />
-            ) : (
-              <div className="ix-empty"><NeedMore counts={[holdout.mature_offers]} /></div>
-            )}
-          </div>
-          {(expanded ? filteredIntent : topSignals).length > 0 && (
-            <Details
-              rows={(expanded ? filteredIntent : topSignals).map((row) => [
-                `Q${row.step_index + 1} ${row.short_tag}`,
-                canCompare(row)
-                  ? `${row.lift_pp.toFixed(1)} pp, 95% CI ${row.ci_low_pp.toFixed(1)} to ${row.ci_high_pp.toFixed(1)} · BH-FDR ${fmtP(row.fdr_q_value, 'q')} · n=${fmtInt(row.mature_random_n)}`
-                  : `n=${fmtInt(row.mature_random_n)}`,
-              ])}
-              note={`${RANDOM_GROUP} group only, discounts weighted equally. Strong evidence means q ≤ 0.05. This predicts buying; it does not show the answer causes it.`}
-            />
-          )}
-          <div className="ci-signals-footer">
-            <button
-              type="button"
-              className="ci-btn-silver"
-              aria-controls="ci-quiz-signals"
-              aria-expanded={expanded}
-              onClick={toggleSignals}
-            >
-              {expanded ? 'Show fewer' : `Show all ${signals.length}`}
-            </button>
-          </div>
-        </section>
-      )}
-
-      <section className="ix-moves" aria-label="What to know">
-        <article>
-          <span>What’s Working{topSig && !topSig.fdr_significant && ' · Could be luck'}</span>
-          <strong>{workingHeadline}</strong>
-          {topSig && (
-            <ConfidenceWhisker significant={topSig.fdr_significant} liftPp={topSig.lift_pp} lowPp={topSig.ci_low_pp} highPp={topSig.ci_high_pp} />
-          )}
-        </article>
-        <article>
-          <span>Biggest Leak</span>
-          <strong>{leakHeadline}</strong>
-          {leakCue.length > 0 && <RankedBars rows={leakCue} label={leakHeadline} />}
-        </article>
-        <article>
-          <span>What To Do Next</span>
-          <strong>{nextHeadline}</strong>
-          {nextCue.length > 0 && <RankedBars rows={nextCue} label={nextHeadline} />}
-        </article>
-      </section>
+      <Verdict key={scope} rep={rep} fallback={fallback} />
 
       <div className="ci-controls ix-actions">
+        <button
+          type="button"
+          className="ci-btn-silver ci-btn-xs"
+          aria-expanded={showStats}
+          onClick={() => setShowStats(!showStats)}
+        >
+          Details
+        </button>
+        <button
+          type="button"
+          className="ci-btn-silver ci-btn-xs"
+          aria-disabled={blocked}
+          aria-busy={busyAction}
+          onClick={() => { if (!blocked) void (scope === 'synthetic' ? handleSimulateStep() : handleManualRefit()); }}
+        >
+          {scope === 'synthetic'
+            ? busyAction ? 'Simulating…' : '+ Simulate 500'
+            : busyAction ? 'Updating…' : 'Update Live Pricing'}
+        </button>
         <button type="button" className="ci-btn-ink ci-btn-xs" onClick={() => setTab('pricing')}>
           Pricing →
         </button>
@@ -361,6 +198,164 @@ export function OverviewTab({
           {topAd ? `Top Paid Channel: ${channelName(topAd.source)} (${perVisit(topAd)})` : 'Funnel & Ads →'}
         </button>
       </div>
+
+      {showStats && (
+        <>
+          <MetricTiles metrics={metrics} selected={metric?.id ?? null} onSelect={setMetricId} />
+
+          <section className="ix-section" aria-label={metric?.chart?.title ?? 'Visits'}>
+            {metric?.chart
+              ? <MetricChart key={metric.id} metric={metric} chart={metric.chart} simulated={scope === 'synthetic'} />
+              : <div className="ix-empty" role="status">{scope === 'real' ? 'No live visits yet' : 'No visits yet'}</div>}
+          </section>
+
+          {hasVisits && (
+            <section className="ix-section" aria-label="Funnel">
+              <div className="ix-head"><h2>Funnel</h2></div>
+              <FunnelShape stages={stages} leakLabel={leak?.label} />
+            </section>
+          )}
+
+          {hasVisits && (
+            <section ref={signalsPane} className="ix-section ci-signals" aria-label="Quiz Answers vs Buying">
+              <div className="ix-head">
+                <h2>Quiz Answers vs Buying</h2>
+                {topSignals.length > 0 && !expanded && (
+                  <span className="ix-legend">
+                    <span><i data-tone="good" /><i data-tone="bad" />Strong evidence</span>
+                    <span><i />Could be luck</span>
+                    <span><i data-range />Likely range</span>
+                  </span>
+                )}
+                {topSignals.length > 0 && !expanded && <span className="ix-reading">Points vs other answers</span>}
+              </div>
+              <div id="ci-quiz-signals">
+                {expanded ? (
+                  <>
+                    <div className="ci-controls ix-filters">
+                      <select
+                        className="ci-select"
+                        value={qFilter}
+                        aria-label="Filter by question"
+                        onChange={(e) => setQFilter(e.target.value)}
+                      >
+                        <option value="all">All Questions ({signals.length})</option>
+                        {Array.from(questionGroups, ([k, { label }]) => (
+                          <option key={k} value={k}>{label}</option>
+                        ))}
+                      </select>
+                      <select
+                        className="ci-select"
+                        value={intentSort}
+                        aria-label="Sort signals"
+                        onChange={(e) => setIntentSort(e.target.value as IntentSort)}
+                      >
+                        <option value="lift">Sort: Points vs other answers</option>
+                        <option value="deconf">Sort: Buying rate</option>
+                        <option value="n">Sort: Most people</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="ci-btn-silver"
+                        data-active={onlyMisleading}
+                        aria-pressed={onlyMisleading}
+                        title="Show only answers whose buying rate is skewed by the discount people got"
+                        onClick={() => setOnlyMisleading((v) => !v)}
+                      >
+                        Skewed by discount ({misleadingRows.length})
+                      </button>
+                    </div>
+                    <div className="ci-table-wrap">
+                      {filteredIntent.length === 0 ? (
+                        <div className="ci-empty-state" role="status">No matching answers</div>
+                      ) : (
+                        <table className="ci-table">
+                          <thead>
+                            <tr>
+                              <th>Answer</th>
+                              <th className="ci-num">Bought, everyone</th>
+                              <th className="ci-num">Bought, random discount</th>
+                              <th>Points vs other answers</th>
+                              <th>Evidence</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {filteredIntent.map((row) => (
+                              <tr key={signalKey(row)}>
+                                <td>
+                                  <div style={{ fontWeight: 500, color: 'var(--color-ink)' }}>{row.short_tag}</div>
+                                  <div className="ci-muted" style={{ fontSize: 11.5 }}>
+                                    {row.step_index === 1
+                                      ? `Q2 ${BRANCH_LABELS[row.branch_key] ?? row.branch_key}`
+                                      : `Q${row.step_index + 1}`}
+                                  </div>
+                                </td>
+                                <td className="ci-num ci-muted" data-label="Bought, everyone">
+                                  {fmtRate(row.naive_rate, row.sample_n)}
+                                  <div className="ci-sample">{fmtPeople(row.sample_n)}</div>
+                                </td>
+                                <td className="ci-num" data-label="Bought, random discount">
+                                  <strong>{fmtRate(row.deconfounded_rate, row.mature_random_n)}</strong>
+                                  <div className="ci-sample">{fmtPeople(row.mature_random_n)}</div>
+                                </td>
+                                <td className="ci-signal-lift">
+                                  {canCompare(row) ? (
+                                    <ConfidenceWhisker significant={row.fdr_significant} liftPp={row.lift_pp} lowPp={row.ci_low_pp} highPp={row.ci_high_pp} />
+                                  ) : <span className="ci-muted">n/a</span>}
+                                </td>
+                                <td className="ci-signal-status">
+                                  <div className="ci-chips">
+                                    {!canCompare(row) ? (
+                                      <span className="ci-pill ci-pill-neutral">{TOO_EARLY}</span>
+                                    ) : row.fdr_significant ? (
+                                      <span className="ci-pill ci-pill-green">Strong evidence</span>
+                                    ) : (
+                                      <span className="ci-pill ci-pill-neutral">Could be luck</span>
+                                    )}
+                                    {canCompare(row) && row.naive_misleading && (
+                                      <span className="ci-pill ci-pill-amber">Skewed by discount</span>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  </>
+                ) : topSignals.length > 0 ? (
+                  <SignalBars rows={topSignals} />
+                ) : (
+                  <div className="ix-empty"><NeedMore counts={[holdout.mature_offers]} /></div>
+                )}
+              </div>
+              {(expanded ? filteredIntent : topSignals).length > 0 && (
+                <Details
+                  rows={(expanded ? filteredIntent : topSignals).map((row) => [
+                    `Q${row.step_index + 1} ${row.short_tag}`,
+                    canCompare(row)
+                      ? `${row.lift_pp.toFixed(1)} pp, 95% CI ${row.ci_low_pp.toFixed(1)} to ${row.ci_high_pp.toFixed(1)} · BH-FDR ${fmtP(row.fdr_q_value, 'q')} · n=${fmtInt(row.mature_random_n)}`
+                      : `n=${fmtInt(row.mature_random_n)}`,
+                  ])}
+                  note={`${RANDOM_GROUP} group only, discounts weighted equally. Strong evidence means q ≤ 0.05. This predicts buying; it does not show the answer causes it.`}
+                />
+              )}
+              <div className="ci-signals-footer">
+                <button
+                  type="button"
+                  className="ci-btn-silver"
+                  aria-controls="ci-quiz-signals"
+                  aria-expanded={expanded}
+                  onClick={toggleSignals}
+                >
+                  {expanded ? 'Show fewer' : `Show all ${signals.length}`}
+                </button>
+              </div>
+            </section>
+          )}
+        </>
+      )}
     </div>
   );
 }
