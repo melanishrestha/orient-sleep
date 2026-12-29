@@ -57,7 +57,7 @@ struct AdProfile {
     system_upgrade_prob: f64,
 }
 
-const AD_PROFILES: [AdProfile; 5] = [
+const AD_PROFILES: [AdProfile; 6] = [
     // 1. Google Search: high urgency, lower price sensitivity, high wearable ownership
     AdProfile {
         source: "google",
@@ -65,7 +65,7 @@ const AD_PROFILES: [AdProfile; 5] = [
         campaign: "sleep-disruption-test",
         content: "exact-overnight-temp-test",
         ad_id: "search-hsat-01",
-        traffic_weight: 0.20,
+        traffic_weight: 0.17,
         quiz_start_prob: 0.91,
         offer_claim_mult: 1.08,
         q1_probs: [0.30, 0.34, 0.14, 0.22],
@@ -113,7 +113,7 @@ const AD_PROFILES: [AdProfile; 5] = [
         campaign: "menopause-relief",
         content: "night-sweat-carousel",
         ad_id: "carousel-02",
-        traffic_weight: 0.16,
+        traffic_weight: 0.14,
         quiz_start_prob: 0.88,
         offer_claim_mult: 1.06,
         q1_probs: [0.68, 0.18, 0.06, 0.08],
@@ -161,7 +161,7 @@ const AD_PROFILES: [AdProfile; 5] = [
         campaign: "wearable-vs-patch",
         content: "oura-whoop-temp-review",
         ad_id: "review-01",
-        traffic_weight: 0.16,
+        traffic_weight: 0.13,
         quiz_start_prob: 0.90,
         offer_claim_mult: 1.10,
         q1_probs: [0.28, 0.32, 0.14, 0.26],
@@ -177,6 +177,30 @@ const AD_PROFILES: [AdProfile; 5] = [
         ad_logit_shift: 0.20,
         advisor_call_prob: 0.78,
         system_upgrade_prob: 0.36,
+    },
+    // 6. Zero-CAC Partner Referral: shared-bed couples & warm word-of-mouth ($0 CAC)
+    AdProfile {
+        source: "referral",
+        medium: "partner_share",
+        campaign: "partner_share",
+        content: "result-partner-link",
+        ad_id: "share_rem_3am",
+        traffic_weight: 0.08,
+        quiz_start_prob: 0.93,
+        offer_claim_mult: 1.12,
+        q1_probs: [0.42, 0.36, 0.10, 0.12],
+        q2_heat_probs: [0.20, 0.42, 0.16, 0.22],
+        q2_wake_probs: [0.52, 0.18, 0.16, 0.14],
+        q2_onset_probs: [0.42, 0.24, 0.20, 0.14],
+        q2_fog_probs: [0.24, 0.20, 0.30, 0.26],
+        q3_partner_probs: [0.14, 0.52, 0.22, 0.12],
+        q4_freq_probs: [0.04, 0.18, 0.36, 0.42],
+        q5_tried_probs: [0.34, 0.34, 0.24, 0.08],
+        q6_barrier_probs: [0.08, 0.24, 0.14, 0.54],
+        q7_readiness_probs: [0.34, 0.36, 0.20, 0.10],
+        ad_logit_shift: 0.26,
+        advisor_call_prob: 0.80,
+        system_upgrade_prob: 0.38,
     },
 ];
 
@@ -213,12 +237,13 @@ fn sample_categorical<R: Rng>(rng: &mut R, probs: &[f64]) -> usize {
 }
 
 fn pick_ad_profile<R: Rng>(rng: &mut R) -> &'static AdProfile {
-    const WEIGHTS: [f64; 5] = [
+    const WEIGHTS: [f64; 6] = [
         AD_PROFILES[0].traffic_weight,
         AD_PROFILES[1].traffic_weight,
         AD_PROFILES[2].traffic_weight,
         AD_PROFILES[3].traffic_weight,
         AD_PROFILES[4].traffic_weight,
+        AD_PROFILES[5].traffic_weight,
     ];
     let idx = sample_categorical(rng, &WEIGHTS);
     &AD_PROFILES[idx]
@@ -856,8 +881,8 @@ fn collect_mature_observations(
 /// Generate a deterministic 30-day structural causal synthetic dataset (default `n_visitors = 3600`).
 ///
 /// Includes:
-/// - 5 distinct ad links (`google`, `instagram/cooler-nights`, `instagram/menopause-relief`,
-///   `tiktok`, `youtube`) with realistic audience & elasticity profiles
+/// - 6 distinct acquisition channels (`google`, `instagram/cooler-nights`, `instagram/menopause-relief`,
+///   `tiktok`, `youtube`, and zero-CAC `referral/partner_share`) with realistic audience & elasticity profiles
 /// - Weekly bandit refitting across Day 1 → Day 30 with `policy_history` snapshots
 /// - Deliberate realistic price-confounding on the bandit arm (exposed by de-confounded leaderboard)
 /// - ~18+ realistic unpurchased leads from TODAY so Today's Hot Leads is rich immediately.

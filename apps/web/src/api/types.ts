@@ -245,6 +245,9 @@ export interface AdAttributionRow {
   net_revenue_cents: number;
   net_rev_per_visitor_cents: number;
   intent_index: number;
+  max_cac_cents?: number;
+  is_zero_cac?: boolean;
+  channel_action?: 'scale' | 'hold' | 'pause' | 'organic';
 }
 
 export interface HotLeadRow {

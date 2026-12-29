@@ -87,13 +87,18 @@ export function OfferPage() {
   const [hydrating, setHydrating] = useState<boolean>(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
+  const [shareCopied, setShareCopied] = useState<boolean>(false);
   const [showPreview, setShowPreview] = useState<boolean>(false);
   const copyTimerRef = useRef<number | null>(null);
+  const shareTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+      }
+      if (shareTimerRef.current !== null) {
+        window.clearTimeout(shareTimerRef.current);
       }
     };
   }, []);
@@ -220,6 +225,31 @@ export function OfferPage() {
       window.clearTimeout(copyTimerRef.current);
     }
     copyTimerRef.current = window.setTimeout(() => setCopied(false), 2000);
+  }
+
+  async function handleCopyShareLink() {
+    const shareUrl = `${window.location.origin}/?utm_source=referral&utm_medium=offer_share&utm_campaign=partner_invite&ad_id=offer_share`;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setShareCopied(true);
+    } catch {
+      const el = document.createElement('textarea');
+      el.value = shareUrl;
+      el.style.position = 'fixed';
+      el.style.opacity = '0';
+      document.body.appendChild(el);
+      el.select();
+      document.execCommand('copy');
+      document.body.removeChild(el);
+      setShareCopied(true);
+    }
+    if (shareTimerRef.current !== null) {
+      window.clearTimeout(shareTimerRef.current);
+    }
+    shareTimerRef.current = window.setTimeout(
+      () => setShareCopied(false),
+      2000
+    );
   }
 
   function handleProceedToCheckout() {
@@ -370,6 +400,35 @@ export function OfferPage() {
                   ? 'This single-use Night Audit credit has already been redeemed on a completed order and cannot be applied again.'
                   : 'Auto-applied at checkout — or copy to save for later.'}
               </p>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                  paddingTop: 12,
+                  borderTop: '1px solid rgba(255, 255, 255, 0.1)',
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: 12.5,
+                    color: 'var(--ink-on-dark-muted)',
+                  }}
+                >
+                  Know someone waking up hot? Share the 45s check
+                </span>
+                <button
+                  type="button"
+                  className={`os-copy-btn ${shareCopied ? 'is-copied' : ''}`}
+                  style={{ padding: '5px 11px', fontSize: 12 }}
+                  onClick={handleCopyShareLink}
+                >
+                  {shareCopied ? 'Copied ✓' : 'Copy link'}
+                </button>
+              </div>
             </section>
 
             {/* Transparent Pricing Math & Checkout CTA */}

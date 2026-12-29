@@ -55,6 +55,43 @@ const srmIsAlert = (s: SrmCheck) => {
   return s.is_alert ?? (!s.passed && totalN >= 20);
 };
 
+type ChannelAction = 'organic' | 'scale' | 'hold' | 'pause';
+
+const adMaxCacCents = (a: AdAttributionRow): number => {
+  if (typeof a.max_cac_cents === 'number' && Number.isFinite(a.max_cac_cents)) {
+    return Math.max(0, Math.round(a.max_cac_cents));
+  }
+  const fallback = Number.isFinite(a.net_rev_per_visitor_cents) ? a.net_rev_per_visitor_cents : 0;
+  return Math.max(0, Math.round(fallback));
+};
+
+const adIsZeroCac = (a: AdAttributionRow): boolean => {
+  if (typeof a.is_zero_cac === 'boolean') return a.is_zero_cac;
+  const src = a.source.trim().toLowerCase();
+  return src === 'referral' || src === 'direct' || src === 'organic';
+};
+
+const adChannelAction = (a: AdAttributionRow): ChannelAction => {
+  if (
+    a.channel_action === 'organic' ||
+    a.channel_action === 'scale' ||
+    a.channel_action === 'hold' ||
+    a.channel_action === 'pause'
+  ) {
+    return a.channel_action;
+  }
+  if (adIsZeroCac(a)) return 'organic';
+  if (a.visits >= 40 && a.net_rev_per_visitor_cents < 50) return 'pause';
+  return 'hold';
+};
+
+const CHANNEL_ACTION_META: Record<ChannelAction, { label: string; cls: string }> = {
+  organic: { label: 'ZERO-CAC', cls: 'is-organic' },
+  scale: { label: 'SCALE', cls: 'is-scale' },
+  hold: { label: 'HOLD', cls: 'is-hold' },
+  pause: { label: 'PAUSE', cls: 'is-pause' },
+};
+
 const BRANCH_LABELS: Record<string, string> = {
   heat_trap: 'Heat Trap',
   wake_3am: '3 AM Wake',
@@ -590,10 +627,11 @@ export function TeamPage() {
   const sortedAds = useMemo(() => {
     if (!report) return [];
     return [...report.ad_attribution].sort((a, b) => {
+      if (adSort === 'max_cac_cents') return adMaxCacCents(b) - adMaxCacCents(a);
       const av = a[adSort];
       const bv = b[adSort];
       if (typeof av === 'string' && typeof bv === 'string') return av.localeCompare(bv);
-      return Number(bv) - Number(av);
+      return Number(bv ?? 0) - Number(av ?? 0);
     });
   }, [report, adSort]);
 
@@ -1189,8 +1227,79 @@ export function TeamPage() {
 
           case 'acquisition': {
             const q2Branches = rep.funnel_dropoff.steps.filter((s) => s.step_index === 1);
+            const ads = rep.ad_attribution;
+            const totalAdVisits = ads.reduce((sum, a) => sum + (Number.isFinite(a.visits) ? a.visits : 0), 0);
+            const zeroCacRows = ads.filter(adIsZeroCac);
+            const zeroCacVisits = zeroCacRows.reduce((sum, a) => sum + (Number.isFinite(a.visits) ? a.visits : 0), 0);
+            const zeroCacOrders = zeroCacRows.reduce((sum, a) => sum + (Number.isFinite(a.orders) ? a.orders : 0), 0);
+            const zeroCacShare = totalAdVisits > 0 ? zeroCacVisits / totalAdVisits : 0;
+
+            const paidAds = ads.filter((a) => !adIsZeroCac(a));
+            let topPaidAd: AdAttributionRow | null = null;
+            for (const a of paidAds) {
+              if (!topPaidAd || adMaxCacCents(a) > adMaxCacCents(topPaidAd)) {
+                topPaidAd = a;
+              }
+            }
+            const topPaidActionMeta = topPaidAd ? CHANNEL_ACTION_META[adChannelAction(topPaidAd)] : null;
+            const pauseAds = ads.filter((a) => adChannelAction(a) === 'pause');
+            const pauseVisits = pauseAds.reduce((sum, a) => sum + (Number.isFinite(a.visits) ? a.visits : 0), 0);
+            const scaleCount = ads.filter((a) => adChannelAction(a) === 'scale').length;
+
             return (
               <>
+                <section className="ci-cac-strip" aria-label="CAC-to-Zero Control Strip">
+                  <article className="ci-kpi">
+                    <span className="ci-kpi-label">Zero-CAC Organic/Referral Share</span>
+                    <div className="ci-kpi-row">
+                      <span className={`ci-kpi-val ${zeroCacShare >= 0.1 ? 'good' : ''}`}>
+                        {totalAdVisits > 0 ? fmtPct(zeroCacShare) : '—'}
+                      </span>
+                      <span className="ci-act-pill is-organic">ZERO-CAC</span>
+                    </div>
+                    <span className="ci-kpi-sub">
+                      {fmtInt(zeroCacVisits)}/{fmtInt(totalAdVisits)} visits · {fmtInt(zeroCacOrders)}{' '}
+                      {zeroCacOrders === 1 ? 'order' : 'orders'} from referral/organic
+                    </span>
+                  </article>
+
+                  <article className="ci-kpi">
+                    <span className="ci-kpi-label">Top Paid Break-Even Max CPA</span>
+                    <div className="ci-kpi-row">
+                      <span className="ci-kpi-val">
+                        {topPaidAd ? fmtUsd(adMaxCacCents(topPaidAd)) : '—'}
+                      </span>
+                      {topPaidActionMeta && (
+                        <span className={`ci-act-pill ${topPaidActionMeta.cls}`}>{topPaidActionMeta.label}</span>
+                      )}
+                    </div>
+                    <span className="ci-kpi-sub">
+                      {topPaidAd
+                        ? `${topPaidAd.source} · ${topPaidAd.campaign} (${scaleCount} ready to scale)`
+                        : 'No paid ad traffic recorded yet'}
+                    </span>
+                  </article>
+
+                  <article className="ci-kpi">
+                    <span className="ci-kpi-label">Channels Flagged to Pause</span>
+                    <div className="ci-kpi-row">
+                      <span className={`ci-kpi-val ${pauseAds.length > 0 ? 'bad' : 'good'}`}>
+                        {fmtInt(pauseAds.length)}
+                      </span>
+                      {pauseAds.length > 0 ? (
+                        <span className="ci-act-pill is-pause">PAUSE</span>
+                      ) : (
+                        <span className="ci-pill ci-pill-green">Clean</span>
+                      )}
+                    </div>
+                    <span className="ci-kpi-sub">
+                      {pauseAds.length > 0
+                        ? `${fmtInt(pauseVisits)} low-yield paid visits (<$0.50/vis, n≥40)`
+                        : 'No paid channels below $0.50/vis (n≥40)'}
+                    </span>
+                  </article>
+                </section>
+
                 <section className="ci-card">
                   <div className="ci-card-head">
                     <div>
@@ -1303,6 +1412,7 @@ export function TeamPage() {
                     </div>
                     <select className="ci-select" value={adSort} onChange={(e) => setAdSort(e.target.value as keyof AdAttributionRow)} aria-label="Sort ads">
                       <option value="net_rev_per_visitor_cents">Sort: Net Rev / Visitor</option>
+                      <option value="max_cac_cents">Sort: Max CPA</option>
                       <option value="intent_index">Sort: Intent Index</option>
                       <option value="orders">Sort: Orders</option>
                       <option value="visits">Sort: Visits</option>
@@ -1318,31 +1428,40 @@ export function TeamPage() {
                           <th className="ci-num">Orders</th>
                           <th className="ci-num">Net Rev</th>
                           <th className="ci-num">Rev / Vis</th>
+                          <th className="ci-num">Max CPA</th>
                           <th className="ci-num">Intent Index</th>
+                          <th>Action</th>
                         </tr>
                       </thead>
                       <tbody>
                         {sortedAds.length === 0 ? (
-                          <tr><td colSpan={7} className="ci-empty-state">No attributed ad links recorded yet.</td></tr>
+                          <tr><td colSpan={9} className="ci-empty-state">No attributed ad links recorded yet.</td></tr>
                         ) : (
-                          sortedAds.map((a) => (
-                            <tr key={`${a.source}-${a.campaign}-${a.ad_id}`}>
-                              <td>
-                                <span style={{ fontWeight: 600 }}>{a.source}</span>
-                                <span className="ci-muted mono" style={{ fontSize: 11.5 }}> · {a.campaign} · {a.ad_id}</span>
-                              </td>
-                              <td className="ci-num">{fmtInt(a.visits)}</td>
-                              <td className="ci-num">{fmtInt(a.offers)}</td>
-                              <td className="ci-num" style={{ fontWeight: 600 }}>{fmtInt(a.orders)}</td>
-                              <td className="ci-num">{fmtUsd(a.net_revenue_cents)}</td>
-                              <td className="ci-num" style={{ fontWeight: 600 }}>{fmtUsd(a.net_rev_per_visitor_cents)}</td>
-                              <td className="ci-num">
-                                <span className={`ci-pill mono ${a.intent_index >= 105 ? 'ci-pill-green' : a.intent_index < 90 ? 'ci-pill-amber' : 'ci-pill-neutral'}`}>
-                                  {a.intent_index.toFixed(0)}
-                                </span>
-                              </td>
-                            </tr>
-                          ))
+                          sortedAds.map((a) => {
+                            const actionMeta = CHANNEL_ACTION_META[adChannelAction(a)];
+                            return (
+                              <tr key={`${a.source}-${a.campaign}-${a.ad_id}`}>
+                                <td>
+                                  <span style={{ fontWeight: 600 }}>{a.source}</span>
+                                  <span className="ci-muted mono" style={{ fontSize: 11.5 }}> · {a.campaign} · {a.ad_id}</span>
+                                </td>
+                                <td className="ci-num">{fmtInt(a.visits)}</td>
+                                <td className="ci-num">{fmtInt(a.offers)}</td>
+                                <td className="ci-num" style={{ fontWeight: 600 }}>{fmtInt(a.orders)}</td>
+                                <td className="ci-num">{fmtUsd(a.net_revenue_cents)}</td>
+                                <td className="ci-num" style={{ fontWeight: 600 }}>{fmtUsd(a.net_rev_per_visitor_cents)}</td>
+                                <td className="ci-num" style={{ fontWeight: 600 }}>{fmtUsd(adMaxCacCents(a))}</td>
+                                <td className="ci-num">
+                                  <span className={`ci-pill mono ${a.intent_index >= 105 ? 'ci-pill-green' : a.intent_index < 90 ? 'ci-pill-amber' : 'ci-pill-neutral'}`}>
+                                    {a.intent_index.toFixed(0)}
+                                  </span>
+                                </td>
+                                <td>
+                                  <span className={`ci-act-pill ${actionMeta.cls}`}>{actionMeta.label}</span>
+                                </td>
+                              </tr>
+                            );
+                          })
                         )}
                       </tbody>
                     </table>

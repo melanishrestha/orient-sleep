@@ -41,6 +41,7 @@ interface DriverItem {
 
 interface ComputedProfile {
   signatureKey: string;
+  profileKey: SleepBrief['curve_profile'];
   thermalMatchPct: number;
   thermalTier: MatchTier;
   thermalMatchSub: string;
@@ -625,8 +626,18 @@ function computeSleepProfile(
     },
   ];
 
+  const profileKey: SleepBrief['curve_profile'] =
+    q1 === 0
+      ? 'heat_spike'
+      : q1 === 1
+        ? 'rem_3am'
+        : q1 === 2
+          ? 'delayed_onset'
+          : 'flat_recovery';
+
   return {
     signatureKey: `${q1}-${q2}-${q3}-${q4}-${q5}-${q6}-${q7}`,
+    profileKey,
     thermalMatchPct,
     thermalTier,
     thermalMatchSub,
@@ -664,6 +675,44 @@ function loadLabelColor(level: HeatLevel): string {
   return '#1565b8';
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === 'function'
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy selection copy
+    }
+  }
+
+  if (typeof document === 'undefined' || !document.body) {
+    return false;
+  }
+
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.left = '-9999px';
+  textarea.style.top = '0';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+
+  try {
+    textarea.focus();
+    textarea.select();
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+}
+
 export function PersonalSleepProfileChart({
   answers,
   branchKey,
@@ -675,13 +724,71 @@ export function PersonalSleepProfileChart({
   );
 
   const [activeSlotIdx, setActiveSlotIdx] = useState<number>(profile.peakSlotIdx);
+  const [shareStatus, setShareStatus] = useState<'idle' | 'copied' | 'shared'>('idle');
   const cellRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const shareTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setActiveSlotIdx(profile.peakSlotIdx);
+    setShareStatus('idle');
+    if (shareTimerRef.current !== null) {
+      window.clearTimeout(shareTimerRef.current);
+      shareTimerRef.current = null;
+    }
   }, [profile.peakSlotIdx, profile.signatureKey]);
 
+  useEffect(() => {
+    return () => {
+      if (shareTimerRef.current !== null) {
+        window.clearTimeout(shareTimerRef.current);
+      }
+    };
+  }, []);
+
   const activeSlot = profile.slots[activeSlotIdx] ?? profile.slots[profile.peakSlotIdx] ?? profile.slots[0];
+
+  function markShareFeedback(status: 'copied' | 'shared') {
+    setShareStatus(status);
+    if (shareTimerRef.current !== null) {
+      window.clearTimeout(shareTimerRef.current);
+    }
+    shareTimerRef.current = window.setTimeout(() => {
+      setShareStatus('idle');
+      shareTimerRef.current = null;
+    }, 2600);
+  }
+
+  async function handleSharePartnerLink() {
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const shareUrl = `${origin}/?utm_source=referral&utm_medium=profile_share&utm_campaign=${profile.profileKey}&ad_id=share_${profile.profileKey}`;
+
+    const isTouchDevice =
+      typeof window !== 'undefined' &&
+      ((typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) ||
+        (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0));
+
+    if (isTouchDevice && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'Orient 45-Second Sleep Check',
+          text: 'Check if overnight bed heat is behind your wake-ups (45s quiz).',
+          url: shareUrl,
+        });
+        markShareFeedback('shared');
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          return;
+        }
+        // Fall through to clipboard copy if Web Share API fails or is unavailable
+      }
+    }
+
+    const copied = await copyTextToClipboard(shareUrl);
+    if (copied) {
+      markShareFeedback('copied');
+    }
+  }
 
   function handleCellKeyDown(event: KeyboardEvent<HTMLButtonElement>, idx: number) {
     let nextIdx: number | null = null;
@@ -867,6 +974,39 @@ export function PersonalSleepProfileChart({
             <span className="rp-driver-note">{driver.note}</span>
           </div>
         ))}
+      </div>
+
+      {/* Band 4: Zero-PII Partner / Friend Viral Share Bar */}
+      <div className="rp-share-bar">
+        <div className="rp-share-copy">
+          <strong>Share with a partner or hot sleeper</strong>
+          <span>Send this 45s sleep check — no personal info included.</span>
+        </div>
+        <button
+          type="button"
+          className={`rp-share-btn${shareStatus !== 'idle' ? ' is-copied' : ''}`}
+          onClick={() => {
+            void handleSharePartnerLink();
+          }}
+          aria-live="polite"
+        >
+          {shareStatus === 'idle' && (
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M10.5 2.5h3v3M13.2 2.8L7.5 8.5M12.5 8.8v3.7a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3.7"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          )}
+          {shareStatus === 'copied'
+            ? 'Copied partner link ✓'
+            : shareStatus === 'shared'
+              ? 'Shared partner link ✓'
+              : 'Copy partner link'}
+        </button>
       </div>
     </section>
   );

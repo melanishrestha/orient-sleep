@@ -120,6 +120,8 @@ def main():
         st, syn1 = req("GET", "/api/team/report?scope=synthetic", headers=hdr)
         cold_ms = (time.monotonic() - t0) * 1000
         assert st == 200 and syn1["scope"] == "synthetic" and len(syn1["intent_leaderboard"]) == 40
+        assert any(r.get("is_zero_cac") is True and r.get("channel_action") == "organic" for r in syn1["ad_attribution"]), "Expected zero-CAC organic/referral row in synthetic ad_attribution"
+        assert all("max_cac_cents" in r and r.get("channel_action") in ("organic", "scale", "hold", "pause") for r in syn1["ad_attribution"]), "Expected max_cac_cents and valid channel_action on all synthetic ad_attribution rows"
         t1 = time.monotonic()
         st, syn2 = req("GET", "/api/team/report?scope=synthetic", headers=hdr)
         warm_ms = (time.monotonic() - t1) * 1000
@@ -135,7 +137,7 @@ def main():
         st, sx = req("GET", f"/api/team/visitor/{urllib.parse.quote(lead_email, safe='')}?scope=synthetic", headers=hdr)
         xr_ms = (time.monotonic() - t_xr) * 1000
         assert st == 200 and sx["email"] == lead_email and len(sx["exposures"]) >= 7 and sx["ai_result"]["headline"] and xr_ms < 80, f"Expected cached xray <80ms, got {xr_ms:.1f}ms"
-        print(f"[PASS 3/10] TEAM_KEY enforced (401/200), synthetic cache {cold_ms:.0f}ms -> {warm_ms:.1f}ms, visitors {vis_ms:.1f}ms, X-Ray {xr_ms:.1f}ms, CSV OK")
+        print(f"[PASS 3/10] TEAM_KEY enforced (401/200), synthetic cache {cold_ms:.0f}ms -> {warm_ms:.1f}ms, visitors {vis_ms:.1f}ms, X-Ray {xr_ms:.1f}ms, CAC-to-Zero verdicts & CSV OK")
 
         # 4. Zero-answer lockout & Q1 branch-switch regression
         st, v = req("POST", "/api/visit/start", {"attribution": {"utm_source": "google", "utm_campaign": "sleep-test", "ad_id": "ad-1"}})

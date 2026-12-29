@@ -377,8 +377,8 @@ mod tests {
             assert!(row.median_latency_ms > 0);
         }
 
-        // Ad attribution: all 5 ad links present with distinct intent indices
-        assert_eq!(report.ad_attribution.len(), 5);
+        // Ad attribution: all 6 ad/referral channels present with distinct intent indices
+        assert_eq!(report.ad_attribution.len(), 6);
         let find_ad = |ad_id: &str| {
             report
                 .ad_attribution
@@ -1612,5 +1612,130 @@ mod tests {
                 assert!(p.lift_vs_best_static_cents.abs() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn regression_cac_to_zero_ad_attribution_verdicts() {
+        let ds = generate_synthetic_dataset(TEST_NOW_MS, 3600, 2026);
+        let report = compute_team_report(
+            "synthetic",
+            TEST_NOW_MS,
+            &ds.visits,
+            &ds.exposures,
+            &ds.offers,
+            &ds.orders,
+            &ds.events,
+            &ds.policy_history,
+        );
+
+        assert!(
+            report.ad_attribution.len() >= 2,
+            "expected both zero-CAC referral and paid attribution rows"
+        );
+
+        let mut referral_zero_cac_rows = 0_usize;
+        let mut paid_rows = 0_usize;
+        for row in &report.ad_attribution {
+            assert!(
+                row.max_cac_cents >= 0,
+                "max_cac_cents must be non-negative for {}/{}: got {}",
+                row.source,
+                row.ad_id,
+                row.max_cac_cents
+            );
+            assert!(
+                matches!(
+                    row.channel_action.as_str(),
+                    "organic" | "scale" | "hold" | "pause"
+                ),
+                "unexpected channel_action '{}' for {}/{}",
+                row.channel_action,
+                row.source,
+                row.ad_id
+            );
+
+            if row.is_zero_cac {
+                assert_eq!(
+                    row.channel_action, "organic",
+                    "zero-CAC row {}/{} must have channel_action == \"organic\"",
+                    row.source, row.ad_id
+                );
+                if row.source.eq_ignore_ascii_case("referral") && row.visits > 0 {
+                    referral_zero_cac_rows += 1;
+                }
+            } else {
+                assert_ne!(
+                    row.channel_action, "organic",
+                    "paid row {}/{} must not have channel_action == \"organic\"",
+                    row.source, row.ad_id
+                );
+                paid_rows += 1;
+            }
+        }
+
+        assert!(
+            referral_zero_cac_rows >= 1,
+            "expected at least one zero-CAC referral row with visits > 0"
+        );
+        assert!(
+            paid_rows >= 1,
+            "expected at least one paid (is_zero_cac == false) ad attribution row"
+        );
+
+        // Lock case-insensitive zero-CAC classification ("referral", "direct", "organic", default)
+        // alongside a paid source on a minimal real-scope cohort.
+        let mk_visit = |id: &str, src: Option<&str>| RecordVisit {
+            visit_id: format!("cac-vis-{id}"),
+            visitor_id: format!("cac-v-{id}"),
+            started_at: TEST_NOW_MS - 3_600_000,
+            utm_source: src.map(str::to_string),
+            utm_medium: None,
+            utm_campaign: Some(format!("camp-{id}")),
+            utm_content: None,
+            ad_id: Some(format!("ad-{id}")),
+            referrer: None,
+            is_synthetic: false,
+        };
+        let real_visits = [
+            mk_visit("ref", Some("Referral")),
+            mk_visit("dir", Some("DIRECT")),
+            mk_visit("org", Some("Organic")),
+            mk_visit("none", None),
+            mk_visit("paid", Some("Google")),
+        ];
+        let real_report =
+            compute_team_report("real", TEST_NOW_MS, &real_visits, &[], &[], &[], &[], &[]);
+
+        let mut real_zero_cac_visits = 0_usize;
+        let mut real_paid_rows = 0_usize;
+        for row in &real_report.ad_attribution {
+            assert!(row.max_cac_cents >= 0);
+            assert!(matches!(
+                row.channel_action.as_str(),
+                "organic" | "scale" | "hold" | "pause"
+            ));
+            if row.source.eq_ignore_ascii_case("referral")
+                || row.source.eq_ignore_ascii_case("direct")
+                || row.source.eq_ignore_ascii_case("organic")
+            {
+                assert!(
+                    row.is_zero_cac,
+                    "source '{}' must classify as is_zero_cac == true",
+                    row.source
+                );
+                assert_eq!(row.channel_action, "organic");
+                real_zero_cac_visits += row.visits;
+            } else {
+                assert!(
+                    !row.is_zero_cac,
+                    "paid source '{}' must classify as is_zero_cac == false",
+                    row.source
+                );
+                assert_eq!(row.channel_action, "hold");
+                real_paid_rows += 1;
+            }
+        }
+        assert_eq!(real_zero_cac_visits, 4);
+        assert_eq!(real_paid_rows, 1);
     }
 }

@@ -913,6 +913,48 @@ mod tests {
             .unwrap()
             .is_empty());
 
+        // CAC-to-Zero attribution fields & zero-CAC partner referral channel
+        let ad_rows = synth_val["data"]["ad_attribution"].as_array().unwrap();
+        assert!(!ad_rows.is_empty());
+        let mut saw_zero_cac_referral = false;
+        let mut saw_paid_channel = false;
+        for row in ad_rows {
+            let max_cac = row["max_cac_cents"].as_i64().unwrap();
+            assert!(max_cac >= 0, "max_cac_cents must be non-negative");
+            let is_zero_cac = row["is_zero_cac"].as_bool().unwrap();
+            let action = row["channel_action"].as_str().unwrap();
+            assert!(
+                ["organic", "scale", "hold", "pause"].contains(&action),
+                "unexpected channel_action: {action}"
+            );
+            if is_zero_cac {
+                assert_eq!(action, "organic");
+            } else {
+                assert_ne!(action, "organic");
+                saw_paid_channel = true;
+            }
+            if row["source"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("referral"))
+            {
+                assert!(
+                    is_zero_cac,
+                    "referral channel must have is_zero_cac == true"
+                );
+                assert_eq!(action, "organic");
+                assert!(row["visits"].as_u64().unwrap() > 0);
+                saw_zero_cac_referral = true;
+            }
+        }
+        assert!(
+            saw_zero_cac_referral,
+            "synthetic_report ad_attribution must include a zero-CAC referral channel"
+        );
+        assert!(
+            saw_paid_channel,
+            "synthetic_report ad_attribution must also include paid channels"
+        );
+
         // Email validation rejects malformed/injection inputs
         for bad in [
             "a@b@c.com",

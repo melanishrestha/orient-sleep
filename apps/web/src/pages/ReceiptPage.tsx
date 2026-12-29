@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import '../styles/consumer.css';
 
@@ -73,6 +73,14 @@ const SESSION_KEYS = [
 
 function formatDollars(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
+}
+
+function formatShortOrder(orderId: string): string {
+  const cleaned = orderId
+    .trim()
+    .replace(/^ord[-_]/i, '')
+    .replace(/[^a-zA-Z0-9]/g, '');
+  return (cleaned.slice(0, 8) || 'anon').toLowerCase();
 }
 
 function safeSetSessionItem(key: string, value: string): void {
@@ -374,6 +382,54 @@ export function ReceiptPage() {
   const attributionPill = [sourceLabel, campaignLabel, adLabel]
     .filter((part) => part.length > 0 && part !== 'none')
     .join(' · ');
+
+  const [shareCopied, setShareCopied] = useState<boolean>(false);
+  const shareTimerRef = useRef<number | null>(null);
+  const activeOrderId = activeReceipt?.order_id ?? '';
+
+  useEffect(() => {
+    setShareCopied(false);
+    return () => {
+      if (shareTimerRef.current !== null) {
+        window.clearTimeout(shareTimerRef.current);
+        shareTimerRef.current = null;
+      }
+    };
+  }, [activeOrderId]);
+
+  async function handleSharePartnerLink(): Promise<void> {
+    if (!activeReceipt) return;
+    const shortOrder = formatShortOrder(activeReceipt.order_id);
+    const shareUrl = `${window.location.origin}/?utm_source=referral&utm_medium=buyer_share&utm_campaign=post_order&ad_id=buyer_${shortOrder}`;
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(shareUrl);
+    } catch {
+      try {
+        const el = document.createElement('textarea');
+        el.value = shareUrl;
+        el.setAttribute('readonly', '');
+        el.style.position = 'fixed';
+        el.style.opacity = '0';
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand('copy');
+        document.body.removeChild(el);
+      } catch {
+        // ignore fallback copy errors
+      }
+    }
+    setShareCopied(true);
+    if (shareTimerRef.current !== null) {
+      window.clearTimeout(shareTimerRef.current);
+    }
+    shareTimerRef.current = window.setTimeout(() => {
+      setShareCopied(false);
+      shareTimerRef.current = null;
+    }, 2400);
+  }
 
   return (
     <div className="os-page">
@@ -716,12 +772,50 @@ export function ReceiptPage() {
             <div className="os-price-divider" />
 
             <div className="os-actions-stack">
-              <Link to={teamHref} className="os-btn-primary">
-                Inspect Live Trace in /team →
-              </Link>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'stretch',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <Link
+                  to={teamHref}
+                  className="os-btn-primary"
+                  style={{ flex: '1 1 220px' }}
+                >
+                  Inspect Live Trace in /team →
+                </Link>
+                <button
+                  type="button"
+                  className="os-btn-secondary"
+                  onClick={() => {
+                    void handleSharePartnerLink();
+                  }}
+                  aria-live="polite"
+                  style={{
+                    flex: '1 1 200px',
+                    minHeight: 46,
+                    ...(shareCopied
+                      ? {
+                          background: 'var(--status-green-bg)',
+                          borderColor: 'rgba(34, 100, 70, 0.3)',
+                          color: 'var(--status-green-ink)',
+                          boxShadow: 'none',
+                        }
+                      : {}),
+                  }}
+                >
+                  {shareCopied
+                    ? 'Partner Link Copied ✓'
+                    : 'Share Partner Link ($0 CAC)'}
+                </button>
+              </div>
               <button
                 type="button"
-                className="os-btn-secondary"
+                className="os-btn-ghost"
+                style={{ justifyContent: 'center' }}
                 onClick={handleStartNewVisit}
               >
                 Start a New Visit

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { OrientDesktopPreview } from '../components/OrientDesktopPreview';
 import '../styles/consumer.css';
@@ -24,6 +24,7 @@ const STORAGE_KEYS = {
   answers: 'orient_sleep_answers',
   step: 'orient_sleep_step',
   brief: 'orient_sleep_brief',
+  schemaCache: 'orient_sleep_schema_cache',
 };
 
 const KIT_STEPS = [
@@ -173,11 +174,34 @@ function getStoredAttribution(): AttributionPayload {
   };
 }
 
+function resolveIntentPill(attribution: AttributionPayload | null): string | null {
+  if (!attribution) return null;
+  const source = attribution.utm_source?.toLowerCase() ?? '';
+  const campaign = attribution.utm_campaign ?? '';
+
+  if (source === 'referral') {
+    return 'Shared by a partner · 45-second sleep check';
+  }
+  if (/3am|wake/i.test(campaign)) {
+    return 'Waking at 3 AM? See if bed heat is the cause';
+  }
+  if (/wearable|oura|whoop/i.test(campaign)) {
+    return 'Wearable missing it? Measure overnight core heat';
+  }
+  return null;
+}
+
 export function LandingPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const intentPill = useMemo(() => {
+    const active =
+      readAttributionFromLocation(location.search) ?? readStoredAttribution();
+    return resolveIntentPill(active);
+  }, [location.search]);
 
   useEffect(() => {
     const incoming = readAttributionFromLocation(location.search);
@@ -208,6 +232,40 @@ export function LandingPage() {
       );
     }
   }, [location.search]);
+
+  useEffect(() => {
+    try {
+      if (sessionStorage.getItem(STORAGE_KEYS.schemaCache)) {
+        return;
+      }
+    } catch {
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const res = await fetch('/api/quiz/schema', {
+          signal: controller.signal,
+        });
+        if (!res.ok || cancelled) return;
+        const text = await res.text();
+        if (!text || cancelled) return;
+        const parsed: unknown = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object' || cancelled) return;
+        sessionStorage.setItem(STORAGE_KEYS.schemaCache, text);
+      } catch {
+        // Silent prefetch; QuizPage fetches directly if cache is absent
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, []);
 
   async function handleStartAudit() {
     if (starting) return;
@@ -289,6 +347,14 @@ export function LandingPage() {
       <main className="cos-main">
         {/* Exact cosene.ai White Architectural Hero */}
         <section className="cos-hero">
+          {intentPill && (
+            <div className="cos-intent-pill">
+              <svg width="6" height="6" viewBox="0 0 6 6" fill="none" aria-hidden="true">
+                <circle cx="3" cy="3" r="3" fill="currentColor" />
+              </svg>
+              <span>{intentPill}</span>
+            </div>
+          )}
           <h1 className="cos-hero-h1" style={{ maxWidth: 780 }}>
             Orient is the $25 overnight sleep test that shows if heat is waking you up.
           </h1>

@@ -33,6 +33,7 @@ Live traffic is persisted in D1 with `is_synthetic = 0` (every analytical table 
 - **Price Elasticity & Counterfactual Policy Value:** Unbiased conversion and post-COGS net contribution at \$22, \$19, and \$15, plus 2-fold cross-fitted **IPS, SNIPS, and Doubly Robust (AIPW)** off-policy estimates with 95% Wald CIs and Kish effective sample size (subject to the adaptive/half-sample OPE caveat below).
 - **Bandit Profit Lift & Experiment Integrity:** Whether the 70% bandit outperforms uniform random on net contribution per claimant, audited continuously by chi-square SRM checks on both the 30/70 arm split and 1/3–1/3–1/3 price split.
 - **Funnel Friction & Ad Link ROI:** Exact per-question/branch drop-off, median step latency, and full-funnel net revenue per visitor by `Source · Campaign · Ad`.
+- **CAC-to-Zero Engine:** Drives blended CAC toward \$0 across four levers: (1) zero-PII partner referral share loops on `/result`, `/offer`, `/receipt`, and the email footer (`utm_source=referral`, tracked end-to-end as `is_zero_cac` / `ZERO-CAC`); (2) per-ad break-even `max_cac_cents` (post-COGS net revenue per visitor) with Wilson-gated `SCALE` / `HOLD` / `PAUSE` / `ZERO-CAC` verdicts in `orion-stats`; (3) 0ms prefetched `/api/quiz/schema` (`sessionStorage`) plus UTM/referral intent mirroring on `/` to eliminate landing-to-Q1 bounce waste; and (4) Claude CAC-waste diagnosis in `POST /api/team/ai-memo` flagging which paid channel to pause, which to scale, and current zero-CAC share.
 
 ---
 

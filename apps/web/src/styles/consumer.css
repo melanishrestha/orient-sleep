@@ -1352,6 +1352,23 @@
   padding: 52px var(--gutter) 0;
 }
 
+.cos-intent-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin: 0 0 14px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #eef6ff;
+  border: 1px solid #cfe3fb;
+  color: #1565b8;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
 .cos-hero-h1 {
   margin: 0 0 14px;
   font-family: var(--font-sans);

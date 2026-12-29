@@ -326,6 +326,9 @@ pub struct AdAttributionRow {
     pub simulated_advisor_calls: usize,
     pub simulated_system_orders: usize,
     pub simulated_system_rev_cents: i64,
+    pub max_cac_cents: i64,
+    pub is_zero_cac: bool,
+    pub channel_action: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1909,6 +1912,27 @@ fn compute_ad_attribution(
         } else {
             100.0
         };
+        let max_cac_cents = if net_rev_per_visitor_cents.is_finite() {
+            net_rev_per_visitor_cents.round().max(0.0) as i64
+        } else {
+            0
+        };
+        let source_trimmed = source.trim();
+        let is_zero_cac = source_trimmed.eq_ignore_ascii_case("referral")
+            || source_trimmed.eq_ignore_ascii_case("direct")
+            || source_trimmed.eq_ignore_ascii_case("organic");
+        let conv_ci_low =
+            wilson_95(bucket.orders.min(bucket.visits), bucket.visits).map_or(0.0, |w| w.low);
+        let channel_action = if is_zero_cac {
+            "organic"
+        } else if bucket.visits >= 30 && net_rev_per_visitor_cents >= 150.0 && conv_ci_low >= 0.06 {
+            "scale"
+        } else if bucket.visits >= 40 && net_rev_per_visitor_cents < 50.0 {
+            "pause"
+        } else {
+            "hold"
+        }
+        .to_string();
 
         rows.push(AdAttributionRow {
             source: source.to_string(),
@@ -1925,6 +1949,9 @@ fn compute_ad_attribution(
             simulated_advisor_calls: bucket.advisor_calls,
             simulated_system_orders: bucket.system_orders,
             simulated_system_rev_cents: bucket.system_revenue_cents,
+            max_cac_cents,
+            is_zero_cac,
+            channel_action,
         });
     }
 

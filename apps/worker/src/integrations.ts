@@ -84,18 +84,19 @@ Output ONLY one valid JSON object (no markdown fences, no commentary) with these
 - "advisor_question": 1 sharp question for their 30-min call (max 16 words)
 - "curve_profile": exactly one of "heat_spike", "rem_3am", "delayed_onset", "flat_recovery"`;
 
-const TEAM_MEMO_SYSTEM_PROMPT = `You write blunt, zero-fluff executive funnel readouts for Orient Sleep's growth team (Cosene voice).
+const TEAM_MEMO_SYSTEM_PROMPT = `You write blunt, zero-fluff executive funnel & CAC readouts for Orient Sleep's growth team (Cosene voice).
 Product: $25 one-night underarm thermal sleep test + 30-min advisor call, with bandit-assigned $3/$6/$10 single-use discount codes and a 30% random holdout.
 
 Rules:
 - Cite ONLY numbers present in the JSON payload. Never invent metrics.
+- Whenever ad/CAC fields are present, explicitly name which paid channel to PAUSE (worst_ad / wasted CAC), which channel to SCALE (best_ad / highest break-even Max CPA), and how referral/organic share (zero_cac_share_pct) drives blended CAC toward $0.
 - Distinguish FDR-significant signals from directional ones. If srm_passed is false, lead with the SRM failure and warn against trusting lift or promoting policy.
 - Plain English, crisp operator tone, zero exclamation marks, zero AI clichés.
 
 Output ONLY one valid JSON object (no markdown fences, no commentary) with these exact keys:
 - "headline": 5–10 words max, blunt executive verdict
-- "bullets": JSON array of EXACTLY 3 concise strings (max 22 words each): (1) funnel volume, conversion, and net revenue reality, (2) strongest deconfounded signal vs. biggest drop-off leak, (3) bandit lift vs. random holdout and SRM/data-integrity status
-- "next_action": 1 concrete highest-leverage move (max 22 words)`;
+- "bullets": JSON array of EXACTLY 3 concise strings (max 24 words each): (1) funnel volume, conversion, net revenue, and bandit lift vs. random holdout + SRM status, (2) strongest deconfounded answer signal vs. biggest quiz drop-off leak, (3) CAC-to-Zero readout naming worst_ad to PAUSE, best_ad to SCALE (with break-even Max CPA), and zero_cac_share_pct pulling blended CAC toward $0
+- "next_action": 1 concrete highest-leverage move (max 24 words)`;
 
 function formatUsd(cents: number): string {
   const dollars = Math.floor(Math.max(0, cents) / 100);
@@ -144,6 +145,7 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
   const origin = sanitizePublicOrigin(publicOrigin);
   const checkoutUrl = `${origin}/checkout?code=${encodeURIComponent(email.code)}`;
   const unsubUrl = `${origin}/unsubscribe/${encodeURIComponent(email.unsubscribe_token)}`;
+  const partnerShareUrl = `${origin}/?utm_source=referral&utm_medium=email_forward&utm_campaign=partner_invite&ad_id=email_share`;
   const listPrice = formatUsd(email.list_price_cents ?? TEST_PRICE_CENTS);
   const discountStr = formatUsd(email.discount_cents);
   const finalPrice = formatUsd(email.final_price_cents);
@@ -216,6 +218,10 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
           </tr>
           <tr>
             <td style="padding:18px 32px 24px 32px;background-color:#fafafa;border-top:1px solid #e4e4e7;font-size:11.5px;line-height:1.6;color:#818181;">
+              <p style="margin:0 0 8px 0;color:#2c2c2c;">
+                Know a hot sleeper?
+                <a href="${htmlEscape(partnerShareUrl)}" style="color:#1565b8;text-decoration:underline;font-weight:500;">Share the 45s sleep check</a>
+              </p>
               <p style="margin:0 0 6px 0;">This is an automated no-reply address; replies are not monitored. Orient Sleep insights are educational and non-diagnostic.</p>
               <p style="margin:0;">
                 Orient Sleep · San Francisco, CA &middot;
@@ -235,6 +241,7 @@ export function renderEmailPlainText(email: OutboundEmail, publicOrigin: string)
   const origin = sanitizePublicOrigin(publicOrigin);
   const checkoutUrl = `${origin}/checkout?code=${encodeURIComponent(email.code)}`;
   const unsubUrl = `${origin}/unsubscribe/${encodeURIComponent(email.unsubscribe_token)}`;
+  const partnerShareUrl = `${origin}/?utm_source=referral&utm_medium=email_forward&utm_campaign=partner_invite&ad_id=email_share`;
   const listPrice = formatUsd(email.list_price_cents ?? TEST_PRICE_CENTS);
   const intro = email.is_reminder
     ? "Your single-use Orient Sleep Test code is still open."
@@ -258,6 +265,9 @@ List price: ${listPrice} | Your credit: -${formatUsd(email.discount_cents)} | To
 
 Apply credit at checkout:
 ${checkoutUrl}
+
+Know a hot sleeper? Share the 45s sleep check:
+${partnerShareUrl}
 
 Automated no-reply address (replies are not monitored). Non-diagnostic educational insight.
 Unsubscribe from reminders: ${unsubUrl}
@@ -372,6 +382,12 @@ export class UpstreamHttpError extends Error {
   }
 }
 
+export interface TeamExecutiveMemoAdChannel {
+  label: string;
+  max_cac_cents: number;
+  action: string;
+}
+
 export interface TeamExecutiveMemoInput {
   scope: string;
   kpis: Record<string, unknown>;
@@ -379,6 +395,9 @@ export interface TeamExecutiveMemoInput {
   bandit_lift_cents: number;
   srm_passed: boolean;
   top_drop_step: string;
+  zero_cac_share_pct?: number;
+  best_ad?: TeamExecutiveMemoAdChannel | null;
+  worst_ad?: TeamExecutiveMemoAdChannel | null;
 }
 
 export interface TeamExecutiveMemoResult {
@@ -617,6 +636,24 @@ export async function writeSleepBrief(
   }
 }
 
+function formatMaxCpa(cents: number): string {
+  const safe = Number.isFinite(cents) ? Math.max(0, cents) : 0;
+  return `$${(safe / 100).toFixed(2)}`;
+}
+
+function normalizeAdChannel(
+  channel: TeamExecutiveMemoAdChannel | null | undefined
+): { label: string; maxCacCents: number; action: string } | null {
+  if (!channel || typeof channel.label !== "string") return null;
+  const label = channel.label.trim();
+  if (!label) return null;
+  return {
+    label,
+    maxCacCents: Number.isFinite(channel.max_cac_cents) ? Math.max(0, Math.round(channel.max_cac_cents)) : 0,
+    action: typeof channel.action === "string" ? channel.action.trim().toLowerCase() : "",
+  };
+}
+
 function buildTeamMemoFallback(input: TeamExecutiveMemoInput): TeamExecutiveMemoResult {
   const scopeLabel = input.scope.trim().toLowerCase() === "real" ? "Live" : "Synthetic";
   const visits = Math.max(0, Math.round(readFiniteNumber(input.kpis, "total_visits")));
@@ -635,9 +672,27 @@ function buildTeamMemoFallback(input: TeamExecutiveMemoInput): TeamExecutiveMemo
   const liftRounded = Math.round(safeLiftCents);
   const liftStr = formatSignedDollars(safeLiftCents);
 
+  const zeroCacPct =
+    typeof input.zero_cac_share_pct === "number" && Number.isFinite(input.zero_cac_share_pct)
+      ? Math.max(0, Math.min(100, input.zero_cac_share_pct))
+      : null;
+  const bestAd = normalizeAdChannel(input.best_ad);
+  const worstAd = normalizeAdChannel(input.worst_ad);
+  const hasCacData = zeroCacPct !== null || bestAd !== null || worstAd !== null;
+
+  const banditSummary = !input.srm_passed
+    ? `SRM FAILED — do not trust ${liftStr}/claimant lift`
+    : liftRounded > 0
+      ? `bandit ${liftStr}/claimant vs holdout (SRM passed)`
+      : liftRounded < 0
+        ? `bandit ${liftStr}/claimant vs holdout (SRM passed)`
+        : `bandit flat (${liftStr}/claimant) vs holdout (SRM passed)`;
+
   const bullet1 =
     visits > 0
-      ? `${scopeLabel} funnel: ${visits} visits, ${quizCompleted} quiz finishes (${quizPct}%), ${offers} codes, ${orders} orders (${convPct}% conv, ${formatUsd(netRevCents)} net rev).`
+      ? hasCacData
+        ? `${scopeLabel} funnel: ${visits} visits, ${quizCompleted} finishes (${quizPct}%), ${orders} orders (${convPct}% conv, ${formatUsd(netRevCents)} net rev); ${banditSummary}.`
+        : `${scopeLabel} funnel: ${visits} visits, ${quizCompleted} quiz finishes (${quizPct}%), ${offers} codes, ${orders} orders (${convPct}% conv, ${formatUsd(netRevCents)} net rev).`
       : `${scopeLabel} funnel has 0 recorded visits so far; run a live quiz pass or inspect Synthetic Replay.`;
 
   const signals = Array.isArray(input.top_signals) ? [...input.top_signals] : [];
@@ -658,27 +713,54 @@ function buildTeamMemoFallback(input: TeamExecutiveMemoInput): TeamExecutiveMemo
     bullet2 = `No mature deconfounded answer signals yet; biggest observed funnel leak is at ${dropStep}.`;
   }
 
-  const bullet3 = !input.srm_passed
-    ? `SRM check FAILED — traffic split drift blocks policy promotion; do not trust ${liftStr}/claimant bandit lift yet.`
-    : liftRounded > 0
-      ? `SRM passed; contextual bandit beats random holdout by ${liftStr}/claimant while holding the $25 kit margin floor.`
-      : liftRounded < 0
-        ? `SRM passed; bandit trails random holdout by ${liftStr}/claimant — keep holdout exploration running until outcomes mature.`
-        : `SRM passed; bandit and random holdout are flat (${liftStr}/claimant) pending more mature 7-day outcomes.`;
+  let bullet3: string;
+  if (hasCacData) {
+    const cacParts: string[] = [];
+    if (worstAd) {
+      const verb = worstAd.action === "pause" ? "PAUSE" : "Trim";
+      cacParts.push(
+        `${verb} "${worstAd.label}" (${formatMaxCpa(worstAd.maxCacCents)} break-even Max CPA — wasted CAC)`
+      );
+    }
+    if (bestAd) {
+      const verb = bestAd.action === "organic" ? "Expand $0-CAC" : "SCALE";
+      cacParts.push(`${verb} "${bestAd.label}" (${formatMaxCpa(bestAd.maxCacCents)} Max CPA)`);
+    }
+    if (zeroCacPct !== null) {
+      cacParts.push(`${zeroCacPct.toFixed(1)}% zero-CAC referral/organic share drives blended CAC toward $0`);
+    }
+    bullet3 = `${cacParts.join("; ")}.`;
+  } else {
+    bullet3 = !input.srm_passed
+      ? `SRM check FAILED — traffic split drift blocks policy promotion; do not trust ${liftStr}/claimant bandit lift yet.`
+      : liftRounded > 0
+        ? `SRM passed; contextual bandit beats random holdout by ${liftStr}/claimant while holding the $25 kit margin floor.`
+        : liftRounded < 0
+          ? `SRM passed; bandit trails random holdout by ${liftStr}/claimant — keep holdout exploration running until outcomes mature.`
+          : `SRM passed; bandit and random holdout are flat (${liftStr}/claimant) pending more mature 7-day outcomes.`;
+  }
 
   const headline = !input.srm_passed
     ? `SRM alert blocks ${scopeLabel.toLowerCase()} policy promotion`
     : visits === 0
       ? `${scopeLabel} funnel awaiting initial quiz traffic`
-      : liftRounded > 0
-        ? `Bandit adds ${liftStr}/claimant; plug ${dropStep}`
-        : `Tighten ${dropStep} while outcomes mature`;
+      : worstAd && worstAd.action === "pause"
+        ? `Pause ${worstAd.label} CAC waste; push $0-CAC referrals`
+        : liftRounded > 0
+          ? `Bandit adds ${liftStr}/claimant; plug ${dropStep}`
+          : `Tighten ${dropStep} while outcomes mature`;
 
   const next_action = !input.srm_passed
     ? "Audit holdout assignment and event logging before refitting or promoting any discount policy."
-    : input.top_drop_step.trim()
-      ? `Cut friction at ${dropStep} first, then re-check 7-day conversion and FDR-significant answer signals.`
-      : "Collect more mature 7-day holdout outcomes before tightening bandit discount tiers.";
+    : worstAd && worstAd.action === "pause" && bestAd
+      ? `Pause "${worstAd.label}" (${formatMaxCpa(worstAd.maxCacCents)} Max CPA), shift spend to "${bestAd.label}" (${formatMaxCpa(bestAd.maxCacCents)} Max CPA), and grow partner referrals toward $0 CAC.`
+      : worstAd && worstAd.action === "pause"
+        ? `Pause "${worstAd.label}" (${formatMaxCpa(worstAd.maxCacCents)} break-even Max CPA) to cut wasted CAC and tighten ${dropStep}.`
+        : bestAd
+          ? `Scale "${bestAd.label}" (${formatMaxCpa(bestAd.maxCacCents)} break-even Max CPA), grow $0-CAC partner referrals, and tighten ${dropStep}.`
+          : input.top_drop_step.trim()
+            ? `Cut friction at ${dropStep} first, then re-check 7-day conversion and FDR-significant answer signals.`
+            : "Collect more mature 7-day holdout outcomes before tightening bandit discount tiers.";
 
   return {
     source: "fallback",
@@ -709,6 +791,12 @@ export async function writeTeamExecutiveMemo(
     bandit_lift_cents: input.bandit_lift_cents,
     srm_passed: input.srm_passed,
     top_drop_step: input.top_drop_step,
+    zero_cac_share_pct:
+      typeof input.zero_cac_share_pct === "number" && Number.isFinite(input.zero_cac_share_pct)
+        ? Number(Math.max(0, Math.min(100, input.zero_cac_share_pct)).toFixed(1))
+        : null,
+    best_ad: input.best_ad ?? null,
+    worst_ad: input.worst_ad ?? null,
   };
 
   const model = env.ANTHROPIC_MODEL?.trim() || DEFAULT_ANTHROPIC_MODEL;

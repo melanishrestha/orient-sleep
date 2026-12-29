@@ -340,6 +340,109 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     }
   }
 
+  type ParsedAdRow = {
+    label: string;
+    visits: number;
+    max_cac_cents: number;
+    is_zero_cac: boolean;
+    action: string;
+  };
+  const rawAds = report["ad_attribution"];
+  const adRows = Array.isArray(rawAds) ? rawAds : [];
+  let totalAdVisits = 0;
+  let zeroCacVisits = 0;
+  const parsedAds: ParsedAdRow[] = [];
+  for (const row of adRows) {
+    if (!isRecord(row)) continue;
+    const rawSource = row["source"];
+    const source = typeof rawSource === "string" ? rawSource.trim() : "";
+    const rawCampaign = row["campaign"];
+    const campaign = typeof rawCampaign === "string" ? rawCampaign.trim() : "";
+    const rawAdId = row["ad_id"];
+    const adId = typeof rawAdId === "string" ? rawAdId.trim() : "";
+
+    const rawVisitsVal = row["visits"] !== undefined ? row["visits"] : row["visitors"];
+    const visits =
+      typeof rawVisitsVal === "number" && Number.isFinite(rawVisitsVal) && rawVisitsVal > 0
+        ? rawVisitsVal
+        : 0;
+
+    const sourceLower = source.toLowerCase();
+    const rawIsZeroCac = row["is_zero_cac"];
+    const is_zero_cac =
+      typeof rawIsZeroCac === "boolean"
+        ? rawIsZeroCac
+        : sourceLower === "referral" || sourceLower === "direct" || sourceLower === "organic";
+
+    const rawMaxCac = row["max_cac_cents"];
+    const rawNetRevPerVis = row["net_rev_per_visitor_cents"];
+    const max_cac_cents =
+      typeof rawMaxCac === "number" && Number.isFinite(rawMaxCac)
+        ? Math.max(0, Math.round(rawMaxCac))
+        : typeof rawNetRevPerVis === "number" && Number.isFinite(rawNetRevPerVis)
+          ? Math.max(0, Math.round(rawNetRevPerVis))
+          : 0;
+
+    const rawAction = row["channel_action"];
+    const action =
+      typeof rawAction === "string" && rawAction.trim()
+        ? rawAction.trim().toLowerCase()
+        : is_zero_cac
+          ? "organic"
+          : "hold";
+
+    totalAdVisits += visits;
+    if (is_zero_cac) zeroCacVisits += visits;
+
+    const labelParts: string[] = [];
+    if (source) labelParts.push(source);
+    if (campaign && campaign.toLowerCase() !== "none") {
+      labelParts.push(campaign);
+    } else if (adId && adId.toLowerCase() !== "none") {
+      labelParts.push(adId);
+    }
+    const label = labelParts.join(" / ") || "direct";
+
+    parsedAds.push({ label, visits, max_cac_cents, is_zero_cac, action });
+  }
+
+  const zero_cac_share_pct =
+    totalAdVisits > 0 ? Math.round((zeroCacVisits / totalAdVisits) * 1000) / 10 : 0;
+
+  let bestRow: ParsedAdRow | null = null;
+  for (const ad of parsedAds) {
+    if (ad.visits <= 0) continue;
+    if (
+      bestRow === null ||
+      ad.max_cac_cents > bestRow.max_cac_cents ||
+      (ad.max_cac_cents === bestRow.max_cac_cents && ad.visits > bestRow.visits)
+    ) {
+      bestRow = ad;
+    }
+  }
+  const best_ad: { label: string; max_cac_cents: number; action: string } | null = bestRow
+    ? { label: bestRow.label, max_cac_cents: bestRow.max_cac_cents, action: bestRow.action }
+    : null;
+
+  let worstRow: ParsedAdRow | null = null;
+  for (const ad of parsedAds) {
+    if (ad.is_zero_cac || ad.action === "organic") continue;
+    if (ad.visits < 20 && ad.action !== "pause") continue;
+    if (
+      worstRow === null ||
+      ad.max_cac_cents < worstRow.max_cac_cents ||
+      (ad.max_cac_cents === worstRow.max_cac_cents &&
+        ((ad.action === "pause" && worstRow.action !== "pause") ||
+          (ad.action === worstRow.action && ad.visits > worstRow.visits)))
+    ) {
+      worstRow = ad;
+    }
+  }
+  const worst_ad: { label: string; max_cac_cents: number; action: string } | null =
+    worstRow && (worstRow.action === "pause" || worstRow !== bestRow)
+      ? { label: worstRow.label, max_cac_cents: worstRow.max_cac_cents, action: worstRow.action }
+      : null;
+
   return {
     scope,
     kpis,
@@ -347,6 +450,9 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     bandit_lift_cents,
     srm_passed,
     top_drop_step,
+    zero_cac_share_pct,
+    best_ad,
+    worst_ad,
   };
 }
 

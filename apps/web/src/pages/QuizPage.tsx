@@ -36,6 +36,7 @@ const STORAGE_KEYS = {
   branchKey: 'orient_sleep_branch_key',
   step: 'orient_sleep_step',
   brief: 'orient_sleep_brief',
+  schemaCache: 'orient_sleep_schema_cache',
 };
 
 const DEFAULT_TOTAL_STEPS = 7;
@@ -116,6 +117,38 @@ function loadStoredStep(): number {
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
 }
 
+function loadCachedSchema(): QuizSchemaResponse | null {
+  try {
+    const raw = sessionStorage.getItem(STORAGE_KEYS.schemaCache);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<QuizSchemaResponse> | null;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.total_steps !== 'number' ||
+      parsed.total_steps <= 0 ||
+      !parsed.q1 ||
+      !Array.isArray(parsed.q1.options) ||
+      !parsed.q2_branches ||
+      typeof parsed.q2_branches !== 'object' ||
+      !Array.isArray(parsed.shared_questions)
+    ) {
+      return null;
+    }
+    return parsed as QuizSchemaResponse;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedSchema(schema: QuizSchemaResponse): void {
+  try {
+    sessionStorage.setItem(STORAGE_KEYS.schemaCache, JSON.stringify(schema));
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}
+
 function extractAttribution() {
   const params = new URLSearchParams(window.location.search);
   const utm_source = params.get('utm_source');
@@ -190,17 +223,32 @@ async function readErrorPayload(res: Response): Promise<ApiErrorPayload> {
 export function QuizPage() {
   const navigate = useNavigate();
 
-  const [schema, setSchema] = useState<QuizSchemaResponse | null>(null);
+  const initialSchemaRef = useRef<QuizSchemaResponse | null | undefined>(
+    undefined
+  );
+  if (initialSchemaRef.current === undefined) {
+    initialSchemaRef.current = loadCachedSchema();
+  }
+  const initialSchema = initialSchemaRef.current;
+
+  const [schema, setSchema] = useState<QuizSchemaResponse | null>(
+    initialSchema
+  );
   const [attemptId, setAttemptId] = useState<string | null>(() =>
     sessionStorage.getItem(STORAGE_KEYS.attemptId)
   );
   const [answers, setAnswers] = useState<Record<number, number>>(loadStoredAnswers);
-  const [stepIndex, setStepIndex] = useState<number>(loadStoredStep);
+  const [stepIndex, setStepIndex] = useState<number>(() => {
+    const stored = loadStoredStep();
+    return initialSchema
+      ? Math.min(Math.max(stored, 0), Math.max(0, initialSchema.total_steps - 1))
+      : stored;
+  });
   const [navDirection, setNavDirection] = useState<NavDirection>('forward');
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
   const [isConfirming, setIsConfirming] = useState(false);
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState<boolean>(initialSchema === null);
   const [error, setError] = useState<string | null>(null);
 
   // Labor illusion transition state
@@ -274,25 +322,34 @@ export function QuizPage() {
 
   useEffect(() => {
     let cancelled = false;
+    const hasCachedSchema = Boolean(initialSchemaRef.current);
 
     async function init() {
-      setLoading(true);
+      if (!hasCachedSchema) {
+        setLoading(true);
+      }
       setError(null);
       if (Object.keys(answersRef.current).length === 0) {
         sessionStorage.removeItem(STORAGE_KEYS.answers);
         sessionStorage.removeItem(STORAGE_KEYS.branchKey);
       }
       try {
-        const [loadedSchema] = await Promise.all([
-          api.getQuizSchema(),
-          ensureAttempt(),
-        ]);
+        if (hasCachedSchema) {
+          await ensureAttempt();
+        } else {
+          const [loadedSchema] = await Promise.all([
+            api.getQuizSchema(),
+            ensureAttempt(),
+          ]);
 
-        if (!cancelled) {
-          setSchema(loadedSchema);
-          setStepIndex((prev) =>
-            Math.min(Math.max(prev, 0), Math.max(0, loadedSchema.total_steps - 1))
-          );
+          saveCachedSchema(loadedSchema);
+          if (!cancelled) {
+            initialSchemaRef.current = loadedSchema;
+            setSchema(loadedSchema);
+            setStepIndex((prev) =>
+              Math.min(Math.max(prev, 0), Math.max(0, loadedSchema.total_steps - 1))
+            );
+          }
         }
       } catch (err) {
         if (!cancelled) {
