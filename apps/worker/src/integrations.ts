@@ -11,6 +11,8 @@ export interface SleepBrief {
   curve_profile: string;
   result_source: "claude" | "rules_fallback";
   model_id: string;
+  /** Set only at read time, when the saved brief failed today's safety check and this one stands in for it. */
+  substituted?: true;
 }
 
 export interface OutboundEmail {

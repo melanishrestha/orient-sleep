@@ -42,6 +42,8 @@ export interface SleepBrief {
   curve_profile: 'heat_spike' | 'rem_3am' | 'delayed_onset' | 'flat_recovery';
   result_source: 'claude' | 'rules_fallback';
   model_id: string;
+  /** The saved brief failed today's safety check, so this rule-based one is shown instead. */
+  substituted?: true;
 }
 
 export interface QuizResultResponse {

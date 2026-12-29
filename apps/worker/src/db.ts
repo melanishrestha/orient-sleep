@@ -534,12 +534,42 @@ export async function recordAnswer(
   throw new HttpError(409, "Quiz answers changed concurrently; please retry.", "conflict");
 }
 
+type SavedBriefRow = Omit<SleepBrief, "substituted"> & { created_at: number; answers_json: string };
+
+const SAVED_BRIEF_SELECT = `SELECT r.headline, r.pattern_summary, r.physiology_insight, r.patch_value,
+            r.tonight_experiment, r.advisor_question, r.curve_profile, r.result_source, r.model_id, r.created_at, a.answers_json
+     FROM v2_ai_results r JOIN v2_quiz_attempts a ON a.id = r.attempt_id
+     WHERE r.attempt_id = ?1`;
+
+/**
+ * The only way a saved brief leaves the database. One that fails today's safety check is swapped for the
+ * rule-based brief for the same answers, or null when answers are missing. The saved row is never changed.
+ */
+function readSavedBrief(result: D1Result | undefined): SleepBrief | null {
+  const row = result?.results?.[0] as SavedBriefRow | undefined;
+  if (!row) return null;
+  const { created_at: _createdAt, answers_json, ...brief } = row;
+  if (wrapWasm<{ safe: boolean }>("check_safe_brief", { brief }).safe) return brief;
+  const answers = parseAnswersMap(answers_json);
+  if (Object.keys(answers).length < TOTAL_QUIZ_STEPS) return null;
+  return { ...wrapWasm<{ brief: SleepBrief }>("deterministic_brief", { answers }).brief, substituted: true };
+}
+
+/** Email copy from a saved brief, or the neutral wording when there is none to show. */
+function briefEmailFields(result: D1Result | undefined) {
+  const brief = readSavedBrief(result);
+  return {
+    brief_headline: brief?.headline || "Your Orient Sleep Brief & Personal Code",
+    brief_summary: brief?.pattern_summary ?? null,
+    brief_insight: brief?.physiology_insight ?? null,
+    brief_experiment: brief?.tonight_experiment ?? null,
+    brief_advisor_question: brief?.advisor_question ?? null,
+  };
+}
+
 export async function generateOrGetResult(db: D1Database, env: IntegrationSecrets, attemptId: string) {
   const readBrief = db.prepare(
-    `SELECT headline, pattern_summary, physiology_insight, patch_value,
-            tonight_experiment, advisor_question, curve_profile, result_source, model_id, created_at
-     FROM v2_ai_results r JOIN v2_quiz_attempts a ON a.id = r.attempt_id
-     WHERE r.attempt_id = ?1 AND r.is_synthetic = 0 AND (?2 IS NULL OR a.answers_json = ?2)`
+    `${SAVED_BRIEF_SELECT} AND r.is_synthetic = 0 AND (?2 IS NULL OR a.answers_json = ?2)`
   );
   const [attRes, cachedRes] = await db.batch([
     db
@@ -558,17 +588,10 @@ export async function generateOrGetResult(db: D1Database, env: IntegrationSecret
     throw new HttpError(400, "Complete all 7 quiz questions before generating your Sleep Brief.", "quiz_incomplete");
   }
 
-  const cached = cachedRes?.results?.[0] as (SleepBrief & { created_at: number }) | undefined;
+  const cached = readSavedBrief(cachedRes);
   if (cached) {
-    const { created_at, ...brief } = cached;
-    if (wrapWasm<{ safe: boolean }>("check_safe_brief", { brief }).safe) {
-      return { attempt_id: attempt.id, branch_key: attempt.branch_key || "heat_trap", cached: true, answers, brief, created_at };
-    }
-    // Saved before the current safety rules: remove it so the new brief can take its place.
-    await db
-      .prepare("DELETE FROM v2_ai_results WHERE attempt_id = ?1 AND created_at = ?2 AND is_synthetic = 0")
-      .bind(attempt.id, created_at)
-      .run();
+    const { created_at } = cachedRes?.results?.[0] as SavedBriefRow;
+    return { attempt_id: attempt.id, branch_key: attempt.branch_key || "heat_trap", cached: true, answers, brief: cached, created_at };
   }
 
   const { branch_key, brief } = await writeSleepBrief(env, answers);
@@ -611,9 +634,9 @@ export async function generateOrGetResult(db: D1Database, env: IntegrationSecret
     readBrief.bind(attempt.id, attempt.answers_json),
   ]);
 
-  const winner = stored?.results?.[0] as (SleepBrief & { created_at: number }) | undefined;
-  if (!winner) throw new HttpError(409, "Quiz answers changed concurrently; please retry.", "conflict");
-  const { created_at, ...storedBrief } = winner;
+  const storedBrief = readSavedBrief(stored);
+  if (!storedBrief) throw new HttpError(409, "Quiz answers changed concurrently; please retry.", "conflict");
+  const { created_at } = stored?.results?.[0] as SavedBriefRow;
   return { attempt_id: attempt.id, branch_key, cached: insert?.meta.changes !== 1, answers, brief: storedBrief, created_at };
 }
 
@@ -628,14 +651,6 @@ interface ExistingOfferRow {
   propensity_score: number;
   unsubscribe_token: string;
   first_attempt_id: string;
-}
-
-interface BriefEmailFields {
-  headline: string;
-  pattern_summary: string;
-  physiology_insight: string;
-  tonight_experiment: string;
-  advisor_question: string;
 }
 
 async function loadRealPolicy(db: D1Database): Promise<unknown> {
@@ -679,12 +694,7 @@ export async function claimOffer(
     db
       .prepare("SELECT email_normalized FROM v2_offers WHERE first_attempt_id = ?1 AND is_synthetic = 0")
       .bind(req.attempt_id),
-    db
-      .prepare(
-        `SELECT headline, pattern_summary, physiology_insight, tonight_experiment, advisor_question
-         FROM v2_ai_results WHERE attempt_id = ?1`
-      )
-      .bind(req.attempt_id),
+    db.prepare(SAVED_BRIEF_SELECT).bind(req.attempt_id),
   ]);
 
   const attempt = attRes?.results?.[0] as
@@ -774,18 +784,12 @@ export async function claimOffer(
       db
         .prepare("SELECT status FROM v2_email_jobs WHERE offer_id = ?1 AND job_type = 'welcome_code' ORDER BY created_at DESC LIMIT 1")
         .bind(existing.id),
-      db
-        .prepare(
-          `SELECT headline, pattern_summary, physiology_insight, tonight_experiment, advisor_question
-           FROM v2_ai_results WHERE attempt_id = ?1`
-        )
-        .bind(existing.first_attempt_id),
+      db.prepare(SAVED_BRIEF_SELECT).bind(existing.first_attempt_id),
     ]);
     const tail = rest.slice(-4);
     const person = tail[0]?.results?.[0] as { reminder_opt_in: number; unsubscribed_at: number | null; retake_count: number };
     const redeemedRow = tail[1]?.results?.[0] as { id: string } | undefined;
     const lastJob = tail[2]?.results?.[0] as { status: string } | undefined;
-    const origBrief = tail[3]?.results?.[0] as BriefEmailFields | undefined;
 
     const finalPrice = Math.max(0, existing.list_price_cents - existing.discount_cents);
     const outbound = {
@@ -795,11 +799,7 @@ export async function claimOffer(
       discount_cents: existing.discount_cents,
       final_price_cents: finalPrice,
       unsubscribe_token: existing.unsubscribe_token,
-      brief_headline: origBrief?.headline || "Your Orient Sleep Brief & Personal Code",
-      brief_summary: origBrief?.pattern_summary ?? null,
-      brief_insight: origBrief?.physiology_insight ?? null,
-      brief_experiment: origBrief?.tonight_experiment ?? null,
-      brief_advisor_question: origBrief?.advisor_question ?? null,
+      ...briefEmailFields(tail[3]),
       is_reminder: false,
     };
 
@@ -983,7 +983,6 @@ export async function claimOffer(
     throw err;
   }
 
-  const briefRow = briefRes?.results?.[0] as BriefEmailFields | undefined;
   const finalPrice = Math.max(0, TEST_PRICE_CENTS - decision.discount_cents);
   const sendRes = await sendOfferEmail(
     env,
@@ -995,11 +994,7 @@ export async function claimOffer(
       discount_cents: decision.discount_cents,
       final_price_cents: finalPrice,
       unsubscribe_token: unsubToken,
-      brief_headline: briefRow?.headline || "Your Orient Sleep Brief & Personal Code",
-      brief_summary: briefRow?.pattern_summary ?? null,
-      brief_insight: briefRow?.physiology_insight ?? null,
-      brief_experiment: briefRow?.tonight_experiment ?? null,
-      brief_advisor_question: briefRow?.advisor_question ?? null,
+      ...briefEmailFields(briefRes),
       is_reminder: false,
     },
     idemKey
@@ -1705,11 +1700,9 @@ export async function sendDueReminders(
     ? await db
         .prepare(
           `SELECT o.id AS offer_id, o.person_id, o.email_normalized, o.first_attempt_id, o.first_visitor_id,
-                  o.code, o.list_price_cents, o.discount_cents, o.unsubscribe_token,
-                  COALESCE(ar.headline, 'Your Orient Sleep Test Code Is Ready') AS headline
+                  o.code, o.list_price_cents, o.discount_cents, o.unsubscribe_token
            FROM v2_offers o
            JOIN v2_people p ON p.id = o.person_id
-           LEFT JOIN v2_ai_results ar ON ar.attempt_id = o.first_attempt_id
            WHERE o.is_synthetic = 0 AND o.email_normalized = ?1
              AND p.reminder_opt_in = 1 AND p.unsubscribed_at IS NULL
              AND NOT EXISTS (SELECT 1 FROM v2_orders ord WHERE ord.offer_id = o.id)`
@@ -1719,11 +1712,9 @@ export async function sendDueReminders(
     : await db
         .prepare(
           `SELECT o.id AS offer_id, o.person_id, o.email_normalized, o.first_attempt_id, o.first_visitor_id,
-                  o.code, o.list_price_cents, o.discount_cents, o.unsubscribe_token,
-                  COALESCE(ar.headline, 'Your Orient Sleep Test Code Is Ready') AS headline
+                  o.code, o.list_price_cents, o.discount_cents, o.unsubscribe_token
            FROM v2_offers o
            JOIN v2_people p ON p.id = o.person_id
-           LEFT JOIN v2_ai_results ar ON ar.attempt_id = o.first_attempt_id
            WHERE o.is_synthetic = 0 AND p.reminder_opt_in = 1 AND p.unsubscribed_at IS NULL
              AND o.issued_at <= ?1
              AND NOT EXISTS (SELECT 1 FROM v2_orders ord WHERE ord.offer_id = o.id)
@@ -1752,7 +1743,6 @@ export async function sendDueReminders(
     list_price_cents: number;
     discount_cents: number;
     unsubscribe_token: string;
-    headline: string;
   }>;
 
   let sent = 0;
@@ -1840,7 +1830,7 @@ export async function sendDueReminders(
         discount_cents: row.discount_cents,
         final_price_cents: finalPrice,
         unsubscribe_token: row.unsubscribe_token,
-        brief_headline: row.headline,
+        brief_headline: "Your Orient Sleep Test Code Is Ready",
         is_reminder: true,
       },
       idemKey
@@ -2484,13 +2474,7 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
   if (attemptId) {
     batchStmts.push(
       db.prepare("SELECT id, answers_json, branch_key FROM v2_quiz_attempts WHERE id = ?1").bind(attemptId),
-      db
-        .prepare(
-          `SELECT headline, pattern_summary, physiology_insight, patch_value,
-                  tonight_experiment, advisor_question, curve_profile, result_source, model_id
-           FROM v2_ai_results WHERE attempt_id = ?1`
-        )
-        .bind(attemptId),
+      db.prepare(SAVED_BRIEF_SELECT).bind(attemptId),
       db
         .prepare("SELECT step_index, question_key, branch_key, answer_index, latency_ms FROM v2_question_exposures WHERE attempt_id = ?1 AND state = 'answered' ORDER BY step_index ASC")
         .bind(attemptId)
@@ -2503,7 +2487,7 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
     | undefined;
 
   const attempt = attRes?.results?.[0] as { id: string; answers_json: string; branch_key: string | null } | undefined;
-  const aiResult = (aiRes?.results?.[0] as SleepBrief | undefined) ?? null;
+  const aiResult = readSavedBrief(aiRes);
   const exposures = (expRes?.results ?? []) as Array<{
     step_index: number;
     question_key: string;
