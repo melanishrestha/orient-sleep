@@ -1,7 +1,7 @@
 import type { Scope, TeamReport } from '../../api/types';
 import { ElasticityCurve } from '../../components/ElasticityCurve';
 import { PolicyEvolutionChart } from '../../components/PolicyEvolutionChart';
-import { collecting, fmtInt, fmtPct, fmtUsd, hasSample, srmGate } from './shared';
+import { collecting, fmtInt, fmtPct, fmtRate, fmtUsd, hasSample, srmGate } from './shared';
 
 interface Props {
   rep: TeamReport;
@@ -137,17 +137,17 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
             </thead>
             <tbody>
               {elasticity_segments.map((seg) => {
-                const observed = seg.recommended_discount_cents > 0;
-                const ready = observed && hasSample(Math.floor(seg.mature_random_offers / price_tiers.length));
+                const [n300, n600, n1000] = seg.random_tier_offers;
+                const ready = seg.recommended_discount_cents > 0 && hasSample(...seg.random_tier_offers);
                 return (
                   <tr key={seg.segment}>
                     <td>
                       <strong>{seg.segment_label}</strong>
                       <div className="ci-muted">{seg.archetype}</div>
                     </td>
-                    <td className="ci-num" data-label="$22 (-$3)">{observed ? fmtPct(seg.conv_300) : 'n/a'}</td>
-                    <td className="ci-num" data-label="$19 (-$6)">{observed ? fmtPct(seg.conv_600) : 'n/a'}</td>
-                    <td className="ci-num" data-label="$15 (-$10)">{observed ? fmtPct(seg.conv_1000) : 'n/a'}</td>
+                    <td className="ci-num" data-label="$22 (-$3)">{fmtRate(seg.conv_300, n300)}</td>
+                    <td className="ci-num" data-label="$19 (-$6)">{fmtRate(seg.conv_600, n600)}</td>
+                    <td className="ci-num" data-label="$15 (-$10)">{fmtRate(seg.conv_1000, n1000)}</td>
                     <td data-label="Bandit Mix">
                       {hasSample(seg.mature_bandit_offers) ? (
                         <DiscountMix shares={[seg.bandit_share_300, seg.bandit_share_600, seg.bandit_share_1000]} />

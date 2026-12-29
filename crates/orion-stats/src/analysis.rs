@@ -258,6 +258,7 @@ pub struct ElasticitySegment {
     pub archetype: String,
     pub description: String,
     pub mature_random_offers: usize,
+    pub random_tier_offers: [usize; 3],
     pub mature_bandit_offers: usize,
     pub conv_300: f64,
     pub conv_600: f64,
@@ -326,6 +327,7 @@ pub struct AdAttributionRow {
     pub visits: usize,
     pub quiz_completed: usize,
     pub offers: usize,
+    pub mature_offers: usize,
     pub orders: usize,
     pub avg_discount_cents: f64,
     pub net_revenue_cents: i64,
@@ -441,7 +443,14 @@ pub fn compute_team_report(
     let hot_lead_model = train_hot_lead_model(now_ms, visits, offers, orders);
 
     // 6. Ad Attribution with deconfounded intent_index
-    let ad_attribution = compute_ad_attribution(visits, exposures, offers, orders, &hot_lead_model);
+    let ad_attribution = compute_ad_attribution(
+        visits,
+        exposures,
+        offers,
+        orders,
+        &hot_lead_model,
+        &is_mature,
+    );
 
     // 7. Ranked Today's Hot Leads (unpurchased, non-unsubscribed, offered in last 24h)
     let hot_leads = score_hot_leads(now_ms, visits, offers, orders, events, &hot_lead_model);
@@ -789,6 +798,7 @@ fn compute_bandit_comparison<'a>(
             archetype: seg.archetype().to_string(),
             description: seg.description().to_string(),
             mature_random_offers: r_total,
+            random_tier_offers: r_n_tier,
             mature_bandit_offers: b_total,
             conv_300,
             conv_600,
@@ -1809,6 +1819,7 @@ struct AdBucket {
     visits: usize,
     quiz_completed: usize,
     offers: usize,
+    mature_offers: usize,
     discount_sum: i64,
     intent_sum: f64,
     orders: usize,
@@ -1825,6 +1836,7 @@ fn compute_ad_attribution(
     offers: &[RecordOffer],
     orders: &[RecordOrder],
     hot_lead_model: &crate::hot_leads::HotLeadModel,
+    is_mature: &impl Fn(&RecordOffer) -> bool,
 ) -> Vec<AdAttributionRow> {
     const DEFAULT_AD_KEY: (&str, &str, &str) = ("direct", "organic", "none");
 
@@ -1878,6 +1890,7 @@ fn compute_ad_attribution(
             .unwrap_or(DEFAULT_AD_KEY);
         if let Some(bucket) = buckets.get_mut(&key) {
             bucket.offers += 1;
+            bucket.mature_offers += usize::from(is_mature(o));
             bucket.discount_sum = bucket.discount_sum.saturating_add(o.discount_cents);
             bucket.intent_sum += quiz_prob;
         }
@@ -1964,6 +1977,7 @@ fn compute_ad_attribution(
             visits: bucket.visits,
             quiz_completed: bucket.quiz_completed,
             offers: bucket.offers,
+            mature_offers: bucket.mature_offers,
             orders: bucket.orders,
             avg_discount_cents,
             net_revenue_cents: bucket.net_revenue_cents,

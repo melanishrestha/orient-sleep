@@ -41,7 +41,8 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
   const unpaidVisits = unpaid.reduce((sum, a) => sum + a.visits, 0);
   const unpaidOrders = unpaid.reduce((sum, a) => sum + a.orders, 0);
   const paidAds = ads.filter((a) => !adIsZeroCac(a));
-  const topPaidAd = paidAds.reduce<AdAttributionRow | undefined>((top, a) =>
+  const readablePaid = paidAds.filter((a) => adReadable(rep, a));
+  const topPaidAd = (readablePaid.length ? readablePaid : paidAds).reduce<AdAttributionRow | undefined>((top, a) =>
     a.visits > 0 && (a.max_cac_cents ?? -1) > (top?.max_cac_cents ?? -1) ? a : top, undefined);
   const eligible = paidAds.filter((a) =>
     a.visits >= 40 && adReadable(rep, a) && a.channel_action && a.channel_action !== 'organic'

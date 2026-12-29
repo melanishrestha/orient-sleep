@@ -151,7 +151,7 @@ def main(persist):
         assert len(sv["matches"]) == 50
         lead_email = syn1["hot_leads"][0]["email"]
         t_xr = time.monotonic()
-        st, sx = req("GET", f"/api/team/visitor/{urllib.parse.quote(lead_email, safe='')}?scope=synthetic", headers=hdr)
+        st, sx = req("POST", "/api/team/visitor", {"email": lead_email, "scope": "synthetic"}, headers=hdr)
         xr_ms = (time.monotonic() - t_xr) * 1000
         assert st == 200 and sx["email"] == lead_email and len(sx["exposures"]) >= 7 and sx["ai_result"]["headline"] and xr_ms < 80, f"Expected cached xray <80ms, got {xr_ms:.1f}ms"
         print(f"[PASS 3/11] TEAM_KEY enforced (401/200), synthetic cache {cold_ms:.0f}ms -> {warm_ms:.1f}ms, visitors {vis_ms:.1f}ms, X-Ray {xr_ms:.1f}ms, CAC-to-Zero verdicts & CSV OK")
@@ -216,7 +216,7 @@ def main(persist):
         assert st == 200 and real_rep["kpis"]["total_orders"] == 1 and real_rep["kpis"]["total_net_revenue_cents"] == c1["final_price_cents"]
         assert any(s["branch_key"] == "wake_3am" and s["answered"] == 1 for s in real_rep["funnel_dropoff"]["steps"])
         assert "telemetry" in real_rep
-        st, xray = req("GET", f"/api/team/visitor/{urllib.parse.quote(email.lower())}?scope=real", headers=hdr)
+        st, xray = req("POST", "/api/team/visitor", {"email": email.lower(), "scope": "real"}, headers=hdr)
         assert st == 200 and xray["visitor_id"] and xray["order"]["payment_mode"] == "stripe_test"
         for check, min_n in (("arm_split", 20), ("random_price_split", 20), ("promotion_gate", 30)):
             gate = real_rep["srm"][check]
@@ -265,7 +265,7 @@ def main(persist):
         ).stdout)[-1]["results"]
         stored = {r["id"]: r for r in rows}
         clean = stored[leaked["visitor_id"]]
-        assert clean["utm_source"] == "direct" and not any(clean[k] for k in keys[1:]) and "b.co" not in clean["detail_json"], f"Email leaked into attribution: {clean}"
+        assert all(clean[k] == "redacted" for k in keys) and "b.co" not in clean["detail_json"], f"Email leaked into attribution: {clean}"
         assert all(0 < len(stored[long_visit["visitor_id"]][k]) <= 240 for k in keys)
         st, live = req("GET", "/api/team/visitors?scope=real&q=", headers=hdr)
         assert st == 200 and live["total"] == 2101 and len(live["matches"]) == 50

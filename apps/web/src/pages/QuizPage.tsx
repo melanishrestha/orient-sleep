@@ -629,6 +629,7 @@ export function QuizPage() {
 
   const persistAnswerOptimistic = useCallback(
     (committedStep: number, committedOption: number, latencyMs: number) => {
+      answerTimedOutRef.current = false;
       unsyncedStepsRef.current.add(committedStep);
       answerLatenciesRef.current[committedStep] = latencyMs;
 

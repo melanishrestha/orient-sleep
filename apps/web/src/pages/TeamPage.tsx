@@ -363,7 +363,7 @@ export function TeamPage() {
       window.clearTimeout(t);
       visitorsReqRef.current += 1;
     };
-  }, [tab, scope, searchQ, loadVisitors, state.kind]);
+  }, [tab, scope, searchQ, loadVisitors, state.kind, report?.generated_at]);
 
   useEffect(() => {
     if (!selectedEmail) {
@@ -378,9 +378,11 @@ export function TeamPage() {
     const current = () => !cancelled && epoch === scopeEpoch.current;
     setXrayLoading(true);
     setXrayError(null);
-    fetch(`/api/team/visitor/${encodeURIComponent(selectedEmail)}?scope=${scope}`, {
+    fetch('/api/team/visitor', {
+      method: 'POST',
       cache: 'no-store',
-      headers: headers(),
+      headers: headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ email: selectedEmail, scope }),
     })
       .then(async (r) => {
         if (r.status === 401) {
@@ -405,7 +407,7 @@ export function TeamPage() {
     return () => {
       cancelled = true;
     };
-  }, [tab, scope, selectedEmail, headers, handleUnauthorized, state.kind, xrayRetryNonce]);
+  }, [tab, scope, selectedEmail, headers, handleUnauthorized, state.kind, xrayRetryNonce, report?.generated_at]);
 
   const handleSimulateStep = async () => {
     const epoch = scopeEpoch.current;

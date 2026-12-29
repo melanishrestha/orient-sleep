@@ -46,7 +46,7 @@ export function subsetReadable(subset: number, ...groups: number[]) {
   return omitted >= 0 && hasSample(...groups.map(n => n - omitted));
 }
 
-export const adReadable = (_rep: TeamReport, ad: AdAttributionRow) => hasSample(ad.offers);
+export const adReadable = (_rep: TeamReport, ad: AdAttributionRow) => hasSample(ad.mature_offers);
 
 function split(name: string, check: SrmCheck, mature: number[]) {
   const total = check.total_n ?? check.observed.reduce((a, b) => a + b, 0);

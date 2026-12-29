@@ -191,7 +191,8 @@ function readOptionalNullableString(body: Record<string, unknown>, key: string):
 
 function readAttributionField(body: Record<string, unknown>, key: string, maxLength: number): string | null {
   const val = readOptionalNullableString(body, key);
-  return val === null || containsEmailMarker(val) ? null : val.trim().slice(0, maxLength);
+  if (val === null) return null;
+  return containsEmailMarker(val) ? "redacted" : val.trim().slice(0, maxLength);
 }
 
 function readRequiredNonNegativeInt(body: Record<string, unknown>, key: string): number {
@@ -279,17 +280,26 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+const MIN_SAMPLE = 20;
+
+const MEMO_MIN_SAMPLE = 20;
+
 function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string, unknown>) {
   const rawKpis = report["kpis"];
   const kpis: Record<string, unknown> = isRecord(rawKpis) ? rawKpis : {};
 
   const rawLeaderboard = report["intent_leaderboard"];
   const leaderboard = Array.isArray(rawLeaderboard) ? rawLeaderboard : [];
+  const groupN = new Map<string, number>();
+  const groupKey = (row: Record<string, unknown>) => `${row["question_key"]}:${row["branch_key"]}`;
+  for (const item of leaderboard) {
+    if (isRecord(item)) groupN.set(groupKey(item), (groupN.get(groupKey(item)) ?? 0) + Number(item["mature_random_n"]));
+  }
   const parsedSignals: Array<{ label: string; lift_pp: number; significant: boolean }> = [];
   for (const item of leaderboard) {
     if (!isRecord(item)) continue;
-    const rawMatureN = item["mature_random_n"];
-    if (typeof rawMatureN === "number" && (!Number.isFinite(rawMatureN) || rawMatureN <= 0)) continue;
+    const matureN = Number(item["mature_random_n"]);
+    if (!(matureN >= MEMO_MIN_SAMPLE && (groupN.get(groupKey(item)) ?? 0) - matureN >= MEMO_MIN_SAMPLE)) continue;
     const rawShortTag = item["short_tag"];
     const rawAnswerLabel = item["answer_label"];
     const rawQuestionKey = item["question_key"];
@@ -311,6 +321,11 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
 
   const rawKpiLift = kpis["bandit_lift_cents"];
   const bandit_lift_cents = typeof rawKpiLift === "number" && Number.isFinite(rawKpiLift) ? rawKpiLift : 0;
+  const comparison = isRecord(report["bandit_comparison"]) ? report["bandit_comparison"] : {};
+  const lift_readable = ["bandit", "random_holdout"].every((arm) => {
+    const metrics = comparison[arm];
+    return isRecord(metrics) && Number(metrics["mature_offers"]) >= MEMO_MIN_SAMPLE;
+  });
   const rawSrm = report["srm"];
   const srmState = (key: string): SrmState => {
     const split = isRecord(rawSrm) ? rawSrm[key] : null;
@@ -356,6 +371,7 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     max_cac_cents: number;
     is_zero_cac: boolean;
     action: string;
+    mature: boolean;
   };
   const rawAds = report["ad_attribution"];
   const adRows = Array.isArray(rawAds) ? rawAds : [];
@@ -410,7 +426,8 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     }
     const label = sanitizeChannelLabel(labelParts.join(" / ") || "direct");
 
-    parsedAds.push({ label, visits, max_cac_cents, is_zero_cac, action });
+    const mature = Number(row["mature_offers"]) >= MIN_SAMPLE;
+    parsedAds.push({ label, visits, max_cac_cents, is_zero_cac, action, mature });
   }
 
   const zero_cac_share_pct =
@@ -418,7 +435,7 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
 
   let bestRow: ParsedAdRow | null = null;
   for (const ad of parsedAds) {
-    if (ad.visits <= 0 || ad.max_cac_cents <= 0 || (ad.action !== "scale" && ad.action !== "organic")) continue;
+    if (!ad.mature || ad.visits <= 0 || ad.max_cac_cents <= 0 || (ad.action !== "scale" && ad.action !== "organic")) continue;
     if (
       bestRow === null ||
       ad.max_cac_cents > bestRow.max_cac_cents ||
@@ -433,7 +450,7 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
 
   let worstRow: ParsedAdRow | null = null;
   for (const ad of parsedAds) {
-    if (ad.action !== "pause") continue;
+    if (!ad.mature || ad.action !== "pause") continue;
     if (
       worstRow === null ||
       ad.max_cac_cents < worstRow.max_cac_cents ||
@@ -451,6 +468,7 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     kpis,
     top_signals,
     bandit_lift_cents,
+    lift_readable,
     srm,
     top_drop_step,
     zero_cac_share_pct,
@@ -897,10 +915,11 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     return jsonResponse(callWasm("synthetic_visitors", { now_ms: bucketMs, extra_batches: extraBatches, query: q }));
   }
 
-  if (path.startsWith("/api/team/visitor/") && method === "GET") {
+  if (path === "/api/team/visitor" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
-    const email = decodeUriParam(path.slice("/api/team/visitor/".length));
-    const scope = url.searchParams.get("scope") === "synthetic" ? "synthetic" : "real";
+    const body = await readJsonObject(request);
+    const email = readRequiredString(body, "email");
+    const scope = readOptionalString(body, "scope") === "synthetic" ? "synthetic" : "real";
     if (scope === "synthetic") {
       const extraBatches = await getSyntheticExtraBatches(env.DB);
       const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;

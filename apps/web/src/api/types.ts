@@ -160,6 +160,7 @@ export interface ElasticitySegment {
   archetype: string;
   description: string;
   mature_random_offers: number;
+  random_tier_offers: [number, number, number];
   mature_bandit_offers: number;
   conv_300: number;
   conv_600: number;
@@ -244,6 +245,7 @@ export interface AdAttributionRow {
   visits: number;
   quiz_completed: number;
   offers: number;
+  mature_offers: number;
   orders: number;
   avg_discount_cents: number;
   net_revenue_cents: number;

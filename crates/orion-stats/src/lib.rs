@@ -1834,4 +1834,25 @@ mod tests {
         }
         assert_eq!(verdict(39, 20, 500).channel_action, "hold");
     }
+
+    #[test]
+    fn ad_and_segment_rows_report_mature_counts() {
+        let ds = generate_synthetic_dataset(TEST_NOW_MS, 3600, 2026);
+        let report = compute_team_report(
+            "synthetic",
+            TEST_NOW_MS,
+            &ds.visits,
+            &ds.exposures,
+            &ds.offers,
+            &ds.orders,
+            &ds.events,
+            &ds.policy_history,
+        );
+        let mature: usize = report.ad_attribution.iter().map(|a| a.mature_offers).sum();
+        assert_eq!(mature, report.kpis.mature_offers);
+        assert!(report
+            .ad_attribution
+            .iter()
+            .all(|a| a.mature_offers < a.offers));
+    }
 }
