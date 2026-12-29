@@ -341,7 +341,7 @@ export function CheckoutPage() {
           <div className="os-price-row os-checkout-item">
             <span>
               <strong>One-night sleep test</strong>
-              <small>Overnight temperature patterns</small>
+              <small>Sensor patch, report and advisor call</small>
             </span>
             <span className="mono">{formatDollars(listPriceCents)}</span>
           </div>

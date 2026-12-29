@@ -65,6 +65,7 @@ const mf = new Miniflare(convertV4MiniflareOptions({
   workers: [
     worker("main"),
     worker("mailer", { MAIL_MODE: "resend", RESEND_API_KEY: "stub", MAIL_FROM: "noreply@orientsleep.com" }),
+    worker("writer", { RESULT_WRITER: "claude", ANTHROPIC_API_KEY: "stub" }),
     worker("typo", { CHECKOUT_MODE: "stripe_test" }),
     worker("race", {}, [{ type: "ESModule", path: "race.js", contents: interposer }]),
   ],
@@ -391,16 +392,98 @@ try {
   assert.deepEqual([weights.bandit_net_contribution_cents, weights.random_net_contribution_cents], [0, 0]);
   pass("an order in the other scope never marks a real offer as bought or trains live pricing");
 
-  // A brief saved under older safety rules is replaced, not shown.
-  const read = await quiz();
-  const brief = () => post("/api/quiz/result", { attempt_id: read.attempt_id });
-  const fresh = await brief();
-  assert.equal((await brief()).cached, true);
-  await db.prepare("UPDATE v2_ai_results SET physiology_insight = 'This will cure your insomnia.' WHERE attempt_id = ?").bind(read.attempt_id).run();
-  const replaced = await brief();
-  assert.deepEqual([replaced.cached, replaced.brief], [false, fresh.brief]);
-  assert.equal((await brief()).cached, true);
-  pass("an unsafe saved Sleep Brief is regenerated before anyone sees it");
+  // A brief saved under older safety rules is never shown, and never changed. A valid one is shown as saved.
+  const COPY = ["headline", "pattern_summary", "physiology_insight", "patch_value", "tonight_experiment", "advisor_question"];
+  const MAILED = COPY.filter((key) => key !== "patch_value");
+  const NEUTRAL = "Your Orient Sleep Brief & Personal Code";
+  const UNSAFE = {
+    headline: "Bed heat wakes you around 3 AM", pattern_summary: "OLD-COPY: heat is the cause of your wake-ups.",
+    physiology_insight: "OLD-COPY: this will cure your insomnia.", patch_value: "OLD-COPY: includes a sleep advisor call.",
+    tonight_experiment: "OLD-COPY: stop your medication tonight.", advisor_question: "OLD-COPY: does heat cause your insomnia?",
+  };
+  const CLAUDE = {
+    headline: "Your answers suggest restless warm nights", pattern_summary: "You wake hot most nights, even after cooling sheets.",
+    physiology_insight: "Body temperature usually dips overnight.", patch_value: "A $25 one-night test would show temperature patterns near wake-ups.",
+    tonight_experiment: "Fold the duvet to your waist before lights out.", advisor_question: "When does my temperature start climbing?",
+    curve_profile: "heat_spike", result_source: "claude", model_id: "claude-haiku-4-5-20251001",
+  };
+  const plain = (text) => text.replace(/&(amp|quot|#39|#x27|lt|gt);/g, (_, e) => ({ amp: "&", quot: '"', lt: "<", gt: ">" })[e] ?? "'");
+  const savedRow = (visit) => one("SELECT * FROM v2_ai_results WHERE attempt_id = ?", visit.attempt_id);
+  const save = (visit, fields) => db.prepare(`UPDATE v2_ai_results SET ${Object.keys(fields).map((key) => key + " = ?").join(", ")} WHERE attempt_id = ?`)
+    .bind(...Object.values(fields), visit.attempt_id).run();
+  const readResult = (visit, app) => post("/api/quiz/result", { attempt_id: visit.attempt_id }, { app });
+
+  // Everything outside the database that a saved brief can reach, for one new claimant.
+  async function everyPath(visit, email) {
+    let modelCalls = 0;
+    outbound = () => { modelCalls++; return new Response(null, { status: 500 }); };
+    const result = await readResult(visit, "writer");
+    assert.equal(modelCalls, 0, "reading a saved brief never calls the model");
+    const mails = [];
+    const mailWith = (status) => async (request) => { mails.push(await request.json()); return Response.json({ id: "re_" + email }, { status }); };
+    outbound = mailWith(500);
+    const claimed = await claim(visit, email, { app: "mailer" }); // welcome, refused by the mail service
+    outbound = mailWith(200);
+    const resent = await claim(visit, email, { app: "mailer" }); // welcome, sent again
+    const again = await claim(visit, email); // preview of the same welcome
+    assert.deepEqual([claimed.email_status, resent.email_status, mails.length], ["failed", "sent", 2]);
+    const welcomes = [...mails.flatMap((m) => [m.html, m.text]), ...[claimed, resent, again].flatMap((c) => [c.email_preview_html, c.email_preview_text])].map(plain);
+    assert.deepEqual(await outcome(email), ["sent", null]);
+    const person = await xray(email);
+    const exports = [];
+    for (const format of ["csv", "json"]) exports.push(await team("GET", "/api/team/export?scope=real&dataset=visitors&format=" + format));
+    assert.ok(exports.every((file) => JSON.stringify(file).includes(email)));
+    return { result, welcomes, reminder: plain(mails[2].html + mails[2].text), person, exports };
+  }
+  const noOldCopy = (seen) => {
+    const text = plain(JSON.stringify(seen));
+    for (const old of ["OLD-COPY", UNSAFE.headline]) assert.ok(!text.includes(old), `showed "${old}"`);
+  };
+
+  const old = await quiz();
+  const { brief: ruleBrief } = await readResult(old);
+  await save(old, { ...UNSAFE, result_source: "claude", model_id: CLAUDE.model_id });
+  const oldRow = await savedRow(old);
+  const oldSeen = await everyPath(old, "old-brief@example.invalid");
+  assert.deepEqual(await savedRow(old), oldRow);
+  noOldCopy(oldSeen);
+  const standIn = { ...ruleBrief, substituted: true };
+  assert.deepEqual([oldSeen.result.cached, oldSeen.result.brief, oldSeen.person.ai_result], [true, standIn, standIn]);
+  for (const mail of oldSeen.welcomes) for (const key of MAILED) assert.ok(mail.includes(ruleBrief[key]), key);
+  for (const key of COPY) { // one bad field is enough
+    await save(old, { ...ruleBrief, [key]: UNSAFE[key] });
+    const row = await savedRow(old);
+    assert.deepEqual((await readResult(old)).brief, standIn, key);
+    assert.deepEqual(await savedRow(old), row);
+  }
+  await save(old, { ...UNSAFE, result_source: "claude", model_id: CLAUDE.model_id });
+  pass("an unsafe saved Sleep Brief reaches no result, email, reminder, visitor view or export, and its row is unchanged");
+
+  // Without the answers there is no rule-based brief to show, so the text is left out.
+  await db.prepare("UPDATE v2_quiz_attempts SET answers_json = '{}' WHERE id = ?").bind(old.attempt_id).run();
+  const bare = await claim(old, "old-brief@example.invalid");
+  const bareView = await xray("old-brief@example.invalid");
+  noOldCopy([bare, bareView]);
+  assert.equal(bareView.ai_result, null);
+  for (const mail of [bare.email_preview_html, bare.email_preview_text].map(plain)) {
+    assert.ok(mail.includes(NEUTRAL) && !mail.includes("Background:"));
+  }
+  assert.deepEqual(await savedRow(old), oldRow);
+  pass("an unsafe saved Sleep Brief with no answers left is omitted, not shown");
+
+  for (const [name, fields] of [["rules", null], ["claude", CLAUDE]]) {
+    const visit = await quiz();
+    const { brief: written } = await readResult(visit);
+    if (fields) await save(visit, fields);
+    const row = await savedRow(visit);
+    const seen = await everyPath(visit, `valid-${name}@example.invalid`);
+    const expected = fields ?? written;
+    assert.deepEqual([seen.result.cached, seen.result.brief, seen.person.ai_result], [true, expected, expected]);
+    for (const mail of seen.welcomes) for (const key of MAILED) assert.ok(mail.includes(expected[key]), key);
+    assert.ok(seen.reminder.includes("Your code is still ready") && !seen.reminder.includes(expected.headline));
+    assert.deepEqual(await savedRow(visit), row);
+  }
+  pass("a valid saved Sleep Brief, rule-based or Claude-written, is shown exactly as saved");
 
   // An abandoned checkout stays in the funnel however many events follow.
   const { id: offerId, first_visitor_id: visitorId } = await one("SELECT * FROM v2_offers WHERE email_normalized = 'moving@example.invalid'");
@@ -412,6 +495,53 @@ try {
   ).bind(visitorId, Date.now()).run();
   assert.equal(stage(await report(), "checkout_started"), started + 1);
   pass("a checkout start still counts after 25,000 newer events");
+
+  // Declining reminders on a later claim withdraws the earlier opt-in; nothing re-enables it.
+  const consent = "consent@example.invalid";
+  const optIn = async () => (await one("SELECT reminder_opt_in FROM v2_people WHERE email_normalized = ?", consent)).reminder_opt_in;
+  const reclaim = (visit, body) => post("/api/offer/claim", { attempt_id: visit.attempt_id, email: consent, ...body });
+  const firstClaim = await claim(await quiz(), consent);
+  assert.equal(await optIn(), 1);
+  await reclaim(await quiz(), { reminder_opt_in: true });
+  assert.equal(await optIn(), 1);
+  await db.prepare(
+    `INSERT INTO v2_email_jobs (id, person_id, offer_id, job_type, status, idempotency_key, attempts, created_at)
+     SELECT 'consent-reminder', person_id, id, 'reminder_48h', 'queued', 'consent-reminder', 0, 1 FROM v2_offers WHERE id = ?`
+  ).bind(firstClaim.offer_id).run();
+  const declined = await reclaim(await quiz(), { reminder_opt_in: false });
+  assert.equal(declined.code, firstClaim.code);
+  assert.equal(await optIn(), 0);
+  assert.equal((await one("SELECT status FROM v2_email_jobs WHERE id = 'consent-reminder'")).status, "suppressed");
+  await reclaim(await quiz(), { reminder_opt_in: true });
+  assert.equal(await optIn(), 0, "a later opt-in never overrides an earlier answer");
+  pass("declining reminders on a retake stops them, and a retake cannot switch them back on");
+
+  // Team controls refuse what they cannot read instead of acting on a guess.
+  const jobs = async () => (await one("SELECT COUNT(*) AS n FROM v2_email_jobs WHERE job_type = 'reminder_48h'")).n;
+  await db.prepare("UPDATE v2_offers SET issued_at = issued_at - ?").bind(3 * DAY).run();
+  const jobsBefore = await jobs();
+  for (const body of [{}, { email: "" }, { email: "   " }, { email: null }]) {
+    await team("POST", "/api/team/trigger-reminder", body, { status: 400 });
+  }
+  assert.equal(await jobs(), jobsBefore, "a reminder with no named person reaches nobody");
+  pass("a reminder request with a blank address is refused instead of reaching everyone who is due");
+
+  const simulated = async () => (await team("GET", "/api/team/report?scope=synthetic")).kpis.total_visits;
+  const policies = async () => (await one("SELECT COUNT(*) AS n FROM v2_policy_snapshots")).n;
+  const [visitsBefore, policiesBefore] = [await simulated(), await policies()];
+  await team("POST", "/api/team/simulate-step", "{", { status: 400 });
+  await team("POST", "/api/team/refit", "{", { status: 400 });
+  assert.deepEqual([await simulated(), await policies()], [visitsBefore, policiesBefore]);
+  pass("an unreadable request body changes neither the simulation nor live pricing");
+
+  await team("GET", "/api/team/report?scope=invalid", undefined, { status: 400 });
+  await team("GET", "/api/team/export?scope=invalid&dataset=intent&format=csv", undefined, { status: 400 });
+  for (const path of ["/api/team/visitors", "/api/team/ai-memo", "/api/team/verdict"]) {
+    await team("POST", path, { scope: "invalid" }, { status: 400 });
+  }
+  await team("POST", "/api/team/visitor", { email: "moving@example.invalid", scope: "invalid" }, { status: 400 });
+  await team("POST", "/api/team/visitor", { email: "moving@example.invalid" }, { status: 400 });
+  pass("an unknown scope is refused on every team route, and a person lookup must name one");
 
   console.log(`ALL ${passed} FUNNEL RULE CHECKS PASSED`);
 } finally {

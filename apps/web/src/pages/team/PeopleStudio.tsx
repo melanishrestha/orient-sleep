@@ -417,7 +417,7 @@ function personDetails(xray: VisitorXRay, summary: string): Array<[string, strin
     ['Pricing version', offer?.policy_version],
     ['Quiz retakes', offer && fmtInt(offer.retake_count)],
     ['Reminder opt-in', xray.reminder_opt_in ? 'Yes' : 'No'],
-    ['Brief written by', brief && `${brief.result_source} · ${brief.model_id}`],
+    ['Brief written by', brief && `${brief.result_source} · ${brief.model_id}${brief.substituted ? ' · replaces an outdated saved brief' : ''}`],
     ['Payment ref', order?.payment_ref],
     ['Order ID', order?.order_id],
     ['Offer ID', offer?.offer_id],

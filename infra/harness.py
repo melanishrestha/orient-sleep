@@ -830,8 +830,9 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             ("GET", "/api/team/export?scope=synthetic&dataset=intent&format=csv", None),
             ("POST", "/api/team/refit", {}),
             ("POST", "/api/team/ai-memo", {"scope": "synthetic"}),
+            ("POST", "/api/team/verdict", {"scope": "synthetic"}),
             ("POST", "/api/team/simulate-step", {}),
-            ("POST", "/api/team/trigger-reminder", {}),
+            ("POST", "/api/team/trigger-reminder", {"email": "test@example.invalid"}),
         ]
         bad_hdr = {"Authorization": "Bearer wrong-team-key"}
         for method, route, payload in team_routes:
@@ -1703,14 +1704,9 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and rem_b2.get("sent") == 0
             and rem_b2.get("skipped_already_queued") == 1
         ), f"2nd reminder trigger for Bob must be idempotent: {st} {rem_b2}"
-        st, rem_batch = client.req("POST", "/api/team/trigger-reminder", body={}, headers=hdr)
-        assert (
-            st == 200
-            and isinstance(rem_batch, dict)
-            and rem_batch.get("checked_eligible") == 0
-            and rem_batch.get("sent") == 0
-            and rem_batch.get("preview") == 0
-        ), f"Batch 48h reminder check should find 0 mature leads: {st} {rem_batch}"
+        for blank in ({}, {"email": ""}, {"email": "   "}):
+            st, rem_batch = client.req("POST", "/api/team/trigger-reminder", body=blank, headers=hdr)
+            assert st == 400, f"A reminder with no named person must be refused, not sent to everyone: {st} {rem_batch}"
 
         # Resend Svix HMAC webhook matrix (missing/bad/stale/non-numeric -> 401; delivered & bounced -> 200 + auto-suppression).
         bob_msg_id = "re_harness_bob_001"

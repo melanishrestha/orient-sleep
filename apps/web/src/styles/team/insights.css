@@ -14,9 +14,9 @@
 /* Each direct child is one pane, as wide as the cards on the other tabs. The .ci-shell prefix
    outranks glass.css, whose panes reach past sections that had no padding of their own. */
 
-.ix > :is(.ix-chart, .ix-section, .ix-moves, .ix-empty) { padding: 14px 16px; }
+.ix > :is(.ix-chart, .ix-section, .ix-empty) { padding: 14px 16px; }
 
-.ci-shell .ix > :is(.ix-tiles, .ix-chart, .ix-section, .ix-moves, .ix-empty)::before { inset: 0; }
+.ci-shell .ix > :is(.ix-tiles, .ix-chart, .ix-section, .ix-empty)::before { inset: 0; }
 
 .ci-shell .ix-section .ix-chart::before { content: none; }
 
@@ -468,49 +468,6 @@
   font: 400 11px/18px var(--font-ui);
 }
 
-/* Headline moves */
-
-.ix-moves {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 24px;
-}
-
-.ix-moves article {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.ix-moves article > span {
-  color: var(--color-muted);
-  font-size: 12px;
-}
-
-.ix-moves article > strong {
-  margin-bottom: auto;
-  color: #1b1c22;
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 20px;
-}
-
-.ix-moves .ix-rank {
-  margin-top: 6px;
-  row-gap: 0;
-}
-
-.ix-moves .ix-rank li { min-height: 24px; font-size: 12px; }
-.ix-moves .ix-rank-track i { height: 10px; }
-
-.ix-moves .ci-whisker {
-  margin-top: 10px;
-}
-
-.ix-moves .ci-whisker svg { width: 100%; max-height: 40px; }
-.ix-moves .ci-whisker-meta { display: none; }
-
 .ix-filters { margin-bottom: 10px; }
 
 .ix-empty {
@@ -523,10 +480,6 @@
 
 @container ix (max-width: 860px) {
   .ix-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
-
-@container ix (max-width: 640px) {
-  .ix-moves { grid-template-columns: minmax(0, 1fr); gap: 18px; }
 }
 
 @container ix (max-width: 520px) {

@@ -9,7 +9,7 @@
    tooltip inside them can still blur the page behind it. */
 .ci-topbar::before,
 .ix-tiles::before,
-:is(.ix-chart, .ix-section, .ix-moves, .ix > .ix-empty)::before {
+:is(.ix-chart, .ix-section, .ix > .ix-empty)::before {
   content: '';
   position: absolute;
   inset: 0;
@@ -35,7 +35,7 @@
 .ci-kpi,
 .ci-auth-card,
 .ix-tiles::before,
-:is(.ix-chart, .ix-section, .ix-moves, .ix > .ix-empty)::before {
+:is(.ix-chart, .ix-section, .ix > .ix-empty)::before {
   background: var(--glass-card);
   border: 1px solid var(--glass-edge);
   box-shadow: var(--glass-shadow);
@@ -56,13 +56,13 @@
 }
 
 .ix-tiles,
-:is(.ix-chart, .ix-section, .ix-moves, .ix > .ix-empty) {
+:is(.ix-chart, .ix-section, .ix > .ix-empty) {
   position: relative;
   isolation: isolate;
 }
 
 .ix-tiles::before,
-:is(.ix-chart, .ix-section, .ix-moves, .ix > .ix-empty)::before {
+:is(.ix-chart, .ix-section, .ix > .ix-empty)::before {
   inset: -10px -14px;
   border-radius: var(--radius-lg);
 }
@@ -99,7 +99,7 @@
   }
 
   .ix-tiles::before,
-  :is(.ix-chart, .ix-section, .ix-moves, .ix > .ix-empty)::before {
+  :is(.ix-chart, .ix-section, .ix > .ix-empty)::before {
     inset-inline: -10px;
   }
 }
