@@ -32,9 +32,9 @@
 
 .os-microbar-inner {
   width: 100%;
-  max-width: 1120px;
+  max-width: 680px;
   margin: 0 auto;
-  padding: 0 24px;
+  padding: 0 20px;
   height: 58px;
   display: flex;
   align-items: center;
@@ -42,17 +42,16 @@
   gap: 16px;
 }
 
-.os-microbar-narrow .os-microbar-inner {
-  max-width: 680px;
-  padding: 0 20px;
-}
-
-.os-brand-mark {
+.os-brand-mark,
+.cos-brand {
   display: inline-flex;
   align-items: center;
   gap: 8px;
   text-decoration: none;
   color: var(--ink-primary);
+}
+
+.os-brand-mark {
   font-family: var(--font-display);
   font-weight: 600;
   font-size: 15px;
@@ -60,17 +59,17 @@
   white-space: nowrap;
 }
 
-.os-brand-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--ink-primary);
+.cos-brand {
   flex-shrink: 0;
 }
 
-.os-brand-name {
-  font-weight: 600;
-  color: var(--ink-primary);
+.cos-wordmark {
+  font-family: var(--font-sans);
+  font-size: 20px;
+  font-weight: 500;
+  letter-spacing: var(--tracking-tight-4);
+  line-height: 1;
+  color: var(--color-ink);
 }
 
 .os-brand-sep {
@@ -93,7 +92,8 @@
   transition: background 0.15s ease, color 0.15s ease;
 }
 
-.os-team-link:hover {
+.os-team-link:hover,
+.os-btn-ghost:hover {
   background: var(--color-chrome);
   color: var(--ink-primary);
 }
@@ -114,47 +114,56 @@
   color: var(--ink-on-dark-muted);
 }
 
-.os-serif-lg {
-  margin: 0;
-  font-family: var(--font-serif);
-  font-weight: 400;
-  font-size: clamp(1.85rem, 3.2vw, 2.55rem);
-  line-height: 1.1;
-  letter-spacing: -0.015em;
-  color: var(--ink-primary);
-}
-
+.os-serif-lg,
 .os-serif-md {
   margin: 0;
   font-family: var(--font-serif);
   font-weight: 400;
+  color: var(--ink-primary);
+}
+
+.os-serif-lg {
+  font-size: clamp(1.85rem, 3.2vw, 2.55rem);
+  line-height: 1.1;
+  letter-spacing: -0.015em;
+}
+
+.os-serif-md {
   font-size: clamp(1.45rem, 2.4vw, 1.9rem);
   line-height: 1.16;
   letter-spacing: -0.01em;
-  color: var(--ink-primary);
 }
 
 /* ── Cosene-Style Tactile Buttons ──────────────────────────────────────────── */
 
-.os-btn-primary {
+.os-btn-primary,
+.os-btn-secondary,
+.os-btn-ghost {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 8px;
-  min-height: 46px;
-  padding: 10px 20px;
-  border-radius: var(--radius-md);
-  border: 1px solid #18181b;
-  background: var(--button-ink);
-  color: #ffffff;
   font-family: var(--font-sans);
-  font-size: 14.5px;
   font-weight: 500;
-  line-height: 1.3;
-  letter-spacing: -0.01em;
-  text-align: center;
   text-decoration: none;
   cursor: pointer;
+}
+
+.os-btn-primary,
+.os-btn-secondary {
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 20px;
+  border-radius: var(--radius-md);
+  line-height: 1.3;
+  text-align: center;
+}
+
+.os-btn-primary {
+  min-height: 46px;
+  border: 1px solid #18181b;
+  background: var(--button-ink);
+  color: var(--color-canvas);
+  font-size: 14.5px;
+  letter-spacing: -0.01em;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 3px rgba(0, 0, 0, 0.14);
   transition: transform 0.15s var(--ease-serene), box-shadow 0.15s ease, opacity 0.15s ease;
 }
@@ -174,52 +183,29 @@
 }
 
 .os-btn-secondary {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
   min-height: 44px;
-  padding: 10px 20px;
-  border-radius: var(--radius-md);
   border: 1px solid var(--color-hairline);
   background: var(--button-silver);
   color: var(--ink-primary);
-  font-family: var(--font-sans);
   font-size: 14px;
-  font-weight: 500;
-  line-height: 1.3;
-  text-align: center;
-  text-decoration: none;
-  cursor: pointer;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), inset 0 1px 0 #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), inset 0 1px 0 var(--color-canvas);
   transition: border-color 0.15s ease, transform 0.15s var(--ease-serene);
 }
 
 .os-btn-secondary:hover:not(:disabled) {
-  border-color: #a1a1aa;
+  border-color: var(--ink-on-dark-muted);
   transform: translateY(-1px);
 }
 
 .os-btn-ghost {
-  display: inline-flex;
-  align-items: center;
   gap: 6px;
   padding: 8px 12px;
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-nav);
-  font-family: var(--font-sans);
   font-size: 13.5px;
-  font-weight: 500;
-  text-decoration: none;
-  cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease;
-}
-
-.os-btn-ghost:hover {
-  background: var(--color-chrome);
-  color: var(--ink-primary);
 }
 
 @keyframes osSlideIn {
@@ -269,7 +255,6 @@
   color: var(--ink-primary);
   font-family: var(--font-sans);
   font-size: 14.5px;
-  outline: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
@@ -278,7 +263,20 @@
   box-shadow: 0 0 0 3px rgba(10, 10, 10, 0.08);
 }
 
+.os-page .os-checkbox-row {
+  min-height: 44px;
+  align-items: center;
+}
+
+.os-checkbox-row input[type='checkbox'] {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+}
+
 .os-banner {
+  overflow-wrap: anywhere;
   padding: 12px 14px;
   border-radius: var(--radius-md);
   font-size: 13.5px;
@@ -370,14 +368,25 @@
 /* ── Responsive Mobile Rules ───────────────────────────────────────────────── */
 
 @media (max-width: 720px) {
-  .os-input {
+  .os-page input {
     font-size: 16px;
   }
 }
 
 @media (max-width: 520px) {
-  .os-microbar-inner,
-  .os-microbar-narrow .os-microbar-inner {
+  .os-team-link {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .os-brand-mark,
+  a.cos-brand,
+  .os-team-link,
+  .os-btn-ghost {
+    min-height: 44px;
+  }
+
+  .os-microbar-inner {
     padding: 0 16px;
   }
 
@@ -395,37 +404,26 @@
   }
 }
 
-.cos-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  text-decoration: none;
-  color: var(--color-ink);
-  flex-shrink: 0;
-}
-
-.cos-wordmark {
-  font-family: var(--font-sans);
-  font-size: 20px;
-  font-weight: 500;
-  letter-spacing: var(--tracking-tight-4);
-  line-height: 1;
-  color: var(--color-ink);
-}
-
 /* ── Accessible Keyboard Focus Rings (.os-* & .cos-*) ──────────────────────── */
 
-.os-brand-mark:focus-visible,
-.os-team-link:focus-visible,
-.os-btn-primary:focus-visible,
-.os-btn-secondary:focus-visible,
-.os-btn-ghost:focus-visible,
-.cos-brand:focus-visible {
+.cos-page :is(a, button, summary):focus-visible,
+:is(.os-page, .os-quiz-page, .os-transition-screen) :focus-visible,
+.os-checkbox-row:has(:focus-visible) {
   outline: 2px solid var(--color-ink);
   outline-offset: 2px;
 }
 
-.os-input:focus-visible {
-  outline: 2px solid var(--color-ink);
-  outline-offset: 1px;
+@media (prefers-reduced-motion: reduce) {
+  #root > :is(.cos-page, .os-page, .os-quiz-page, .os-transition-screen) {
+    *,
+    ::before,
+    ::after {
+      animation: none;
+      transition: none;
+    }
+
+    .os-curve-path-animated {
+      stroke-dashoffset: 0;
+    }
+  }
 }
