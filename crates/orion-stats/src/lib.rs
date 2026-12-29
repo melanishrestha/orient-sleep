@@ -1027,4 +1027,192 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn exhaustive_ethical_pricing_invariant_all_16384_answer_paths() {
+        // Exhaustively prove across ALL 4^7 = 16,384 answer combinations that clinical symptoms
+        // (Q1=0, Q2=1, Q4=3) NEVER affect SegmentKey (commercial context Q3=2, Q5=4, Q6=5, Q7=6 only).
+        for q3 in 0..4 {
+            for q5 in 0..4 {
+                for q6 in 0..4 {
+                    for q7 in 0..4 {
+                        let mut base = BTreeMap::new();
+                        base.insert(0, 0);
+                        base.insert(1, 0);
+                        base.insert(2, q3);
+                        base.insert(3, 0);
+                        base.insert(4, q5);
+                        base.insert(5, q6);
+                        base.insert(6, q7);
+                        let expected = SegmentKey::from_answers(&base);
+                        for q1 in 0..4 {
+                            for q2 in 0..4 {
+                                for q4 in 0..4 {
+                                    let mut alt = base.clone();
+                                    alt.insert(0, q1);
+                                    alt.insert(1, q2);
+                                    alt.insert(3, q4);
+                                    assert_eq!(SegmentKey::from_answers(&alt), expected);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn regression_realtime_kpis_bounced_leads_checkout_dedup_and_zero_sample_elasticity() {
+        // Day-1 immature real order must appear in total_orders/revenue while mature_offers stays 0,
+        // checkout_started across visit_id + order.offer_id must NOT double-count,
+        // email_bounced must be suppressed from hot_leads, and 0-sample elasticity recommends 0.
+        let now = TEST_NOW_MS;
+        let mut ans = BTreeMap::new();
+        for s in 0..7 {
+            ans.insert(s, 0);
+        }
+        let visits = vec![
+            RecordVisit {
+                visit_id: "att_buy".into(),
+                visitor_id: "vis_buy".into(),
+                started_at: now - 3_600_000,
+                utm_source: Some("Google".into()),
+                utm_medium: None,
+                utm_campaign: Some("c1".into()),
+                utm_content: None,
+                ad_id: Some("a1".into()),
+                referrer: None,
+                is_synthetic: false,
+            },
+            RecordVisit {
+                visit_id: "att_bounced".into(),
+                visitor_id: "vis_bounced".into(),
+                started_at: now - 1_800_000,
+                utm_source: Some("Instagram".into()),
+                utm_medium: None,
+                utm_campaign: None,
+                utm_content: None,
+                ad_id: None,
+                referrer: None,
+                is_synthetic: false,
+            },
+            RecordVisit {
+                visit_id: "att_hot".into(),
+                visitor_id: "vis_hot".into(),
+                started_at: now - 1_200_000,
+                utm_source: Some("YouTube".into()),
+                utm_medium: None,
+                utm_campaign: None,
+                utm_content: None,
+                ad_id: None,
+                referrer: None,
+                is_synthetic: false,
+            },
+        ];
+        let mk_offer =
+            |id: &str, att: &str, pid: &str, email: &str, arm: &str, disc: i64| RecordOffer {
+                offer_id: id.into(),
+                attempt_id: att.into(),
+                visit_id: att.into(),
+                person_id: pid.into(),
+                email: email.into(),
+                offer_code: format!("CODE-{id}"),
+                arm: arm.into(),
+                discount_cents: disc,
+                list_price_cents: 2500,
+                final_price_cents: 2500 - disc,
+                propensity_score: 0.3333,
+                policy_version: "v1".into(),
+                segment_key: SegmentKey::from_answers(&ans),
+                answers: ans.clone(),
+                offered_at: now - 600_000,
+                reminder_opt_in: true,
+                unsubscribed: false,
+                reminder_status: "opted_in".into(),
+                is_retake_return: false,
+                is_synthetic: false,
+            };
+        let offers = vec![
+            mk_offer("off_buy", "att_buy", "per_buy", "buy@x.test", "bandit", 600),
+            mk_offer(
+                "off_bounced",
+                "att_bounced",
+                "per_bounced",
+                "b@x.test",
+                "bandit",
+                600,
+            ),
+            mk_offer(
+                "off_hot",
+                "att_hot",
+                "per_hot",
+                "hot@x.test",
+                "random_holdout",
+                300,
+            ),
+        ];
+        let orders = vec![RecordOrder {
+            order_id: "ord_1".into(),
+            offer_id: "off_buy".into(),
+            person_id: "per_buy".into(),
+            visit_id: "att_buy".into(),
+            offer_code: "CODE-off_buy".into(),
+            list_price_cents: 2500,
+            discount_cents: 600,
+            net_paid_cents: 1900,
+            cogs_cents: 1100,
+            ordered_at: now - 300_000,
+            advisor_call_booked: false,
+            system_ordered: false,
+            system_revenue_cents: 0,
+            is_synthetic: false,
+        }];
+        let events = vec![
+            RecordEvent {
+                event_id: "e1".into(),
+                person_id: Some("per_buy".into()),
+                visit_id: Some("att_buy".into()),
+                offer_id: None,
+                event_type: "checkout_started".into(),
+                occurred_at: now - 400_000,
+                is_synthetic: false,
+            },
+            RecordEvent {
+                event_id: "e2".into(),
+                person_id: Some("per_bounced".into()),
+                visit_id: Some("att_bounced".into()),
+                offer_id: None,
+                event_type: "email_bounced".into(),
+                occurred_at: now - 500_000,
+                is_synthetic: false,
+            },
+        ];
+
+        let report = compute_team_report("real", now, &visits, &[], &offers, &orders, &events, &[]);
+        assert_eq!(report.kpis.total_orders, 1);
+        assert_eq!(report.kpis.total_net_revenue_cents, 1900);
+        assert_eq!(report.kpis.total_net_contribution_cents, 800);
+        assert_eq!(report.kpis.mature_offers, 0);
+        assert_eq!(report.kpis.immature_offers, 3);
+        let co_stage = report
+            .funnel_dropoff
+            .stages
+            .iter()
+            .find(|s| s.stage_key == "checkout_started")
+            .unwrap();
+        assert_eq!(
+            co_stage.count, 1,
+            "checkout_started must not double-count buyer"
+        );
+        for seg in &report.bandit_comparison.elasticity_segments {
+            assert_eq!(seg.recommended_discount_cents, 0);
+        }
+        assert_eq!(report.hot_leads.len(), 1);
+        assert_eq!(report.hot_leads[0].person_id, "per_hot");
+        assert_eq!(report.hot_leads[0].arm, "random_holdout");
+        assert_eq!(report.hot_leads[0].source, "youtube");
+        assert!(report.hot_leads[0].expected_test_margin_cents <= 1_400.0);
+        assert_eq!(report.policy_summary.len(), SegmentKey::all().len());
+    }
 }

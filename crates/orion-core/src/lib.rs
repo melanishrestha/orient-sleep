@@ -472,26 +472,30 @@ pub fn all_branch_keys() -> [&'static str; 4] {
     ["heat_trap", "wake_3am", "sleep_onset", "morning_fog"]
 }
 
+pub fn q1_question() -> QuizQuestion {
+    QuizQuestion {
+        step_index: 0,
+        key: "q1_disruption".into(),
+        branch_key: "core".into(),
+        eyebrow: "SLEEP PATTERN".into(),
+        title: "What is disrupting your sleep most right now?".into(),
+        subtitle: Some("Your answer selects the next follow-up question.".into()),
+        options: vec![
+            opt(0, "Waking up hot or sweating", "Waking hot"),
+            opt(1, "Waking up during the night", "Night wake-ups"),
+            opt(2, "Taking too long to fall asleep", "Slow onset"),
+            opt(
+                3,
+                "Waking up tired after a full night",
+                "Unrefreshed mornings",
+            ),
+        ],
+    }
+}
+
 pub fn question_for_step(step_index: usize, q1_answer: Option<usize>) -> Option<QuizQuestion> {
     match step_index {
-        0 => Some(QuizQuestion {
-            step_index: 0,
-            key: "q1_disruption".into(),
-            branch_key: "core".into(),
-            eyebrow: "SLEEP PATTERN".into(),
-            title: "What is disrupting your sleep most right now?".into(),
-            subtitle: Some("Your answer selects the next follow-up question.".into()),
-            options: vec![
-                opt(0, "Waking up hot or sweating", "Waking hot"),
-                opt(1, "Waking up during the night", "Night wake-ups"),
-                opt(2, "Taking too long to fall asleep", "Slow onset"),
-                opt(
-                    3,
-                    "Waking up tired after a full night",
-                    "Unrefreshed mornings",
-                ),
-            ],
-        }),
+        0 => Some(q1_question()),
         1 => {
             let b = branch_key_for_q1(q1_answer.unwrap_or(0));
             Some(q2_for_branch(b))
@@ -664,7 +668,7 @@ pub fn quiz_schema() -> QuizSchemaResponse {
         total_steps: TOTAL_QUIZ_STEPS,
         list_price_cents: TEST_PRICE_CENTS,
         discount_tiers_cents: DISCOUNT_TIERS_CENTS.to_vec(),
-        q1: question_for_step(0, None).unwrap(),
+        q1: q1_question(),
         q2_branches,
         shared_questions,
     }

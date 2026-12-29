@@ -2,7 +2,6 @@
 members = [
     "orion-core",
     "orion-stats",
-    "orion-server",
     "orion-wasm",
 ]
 resolver = "2"
@@ -12,22 +11,18 @@ version = "0.1.0"
 edition = "2021"
 
 [workspace.dependencies]
-axum = { version = "0.8", features = ["macros"] }
-chrono = { version = "0.4", features = ["serde"] }
-hex = "0.4"
-hmac = "0.12"
-rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rand = { version = "0.8", default-features = false, features = ["alloc", "std_rng"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
-sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate", "chrono"] }
-thiserror = "2"
-tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.6", features = ["cors", "trace", "set-header", "fs"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-uuid = { version = "1", features = ["v4", "serde"] }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+wildcard_enum_match_arm = "deny"
+undocumented_unsafe_blocks = "deny"
 
 [profile.wasm-release]
 inherits = "release"
@@ -35,3 +30,7 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 strip = "symbols"
+
+[profile.gate-test]
+inherits = "test"
+opt-level = 2

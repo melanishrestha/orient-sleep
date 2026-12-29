@@ -1,39 +1,75 @@
 :root {
-  /* Architectural Warm Linen + Nocturnal Obsidian Palette */
-  --bg-linen: #f7f5f0;
+  /* Cosene Studio & Insights Core Palette */
+  --color-canvas: #ffffff;
+  --color-chrome: #f7f7f7;
+  --color-zinc-50: #fafafa;
+  --color-hairline-soft: #e4e4e7;
+  --color-hairline: #d4d4d8;
+  --color-ink: #0a0a0a;
+  --color-app-strong: #1a1a1a;
+  --color-app-text: #2c2c2c;
+  --color-app-label: #8a8a8a;
+  --color-muted: #818181;
+  --color-nav: #44444b;
+
+  /* Cosene Signature Tactile Controls */
+  --button-ink: linear-gradient(171deg, #2b2b2b 14.644%, #131313 50%, #000000 85.356%);
+  --button-silver: linear-gradient(180deg, #fefefe 0%, #f6f7f8 55%, #eef0f2 100%);
+  --nav-surface: radial-gradient(ellipse 150% 82% at 0% 0%, rgba(255, 255, 255, 0.56), transparent),
+    linear-gradient(165deg, rgba(250, 249, 247, 0.96), rgba(244, 245, 248, 0.96));
+  --nav-selection: rgba(45, 49, 60, 0.08);
+  --section-edge: 1px solid rgba(30, 36, 50, 0.08);
+
+  /* Semantic Deltas & Status Tints */
+  --delta-good: #00803b;
+  --delta-bad: #dc0026;
+  --status-green-bg: #e4f3e9;
+  --status-green-ink: #226446;
+  --status-amber-bg: #fff0d4;
+  --status-amber-ink: #815016;
+  --status-red-bg: #fbe7eb;
+  --status-red-ink: #993e4b;
+  --status-blue-bg: #e4edf9;
+  --status-blue-ink: #284f83;
+  --status-teal-bg: #dff1ef;
+  --status-teal-ink: #175e67;
+
+  /* Spectral Chart Accents */
+  --report-blue: #1874ce;
+  --report-teal: #078eac;
+  --report-slate: #6099be;
+  --report-rose: #cc457f;
+
+  /* Consumer Storefront Aliases (Unified) */
+  --bg-linen: #fafafa;
   --bg-surface: #ffffff;
-  --bg-obsidian: #0d1117;
-  --bg-obsidian-elevated: #151b24;
-
-  --ink-primary: #14171c;
-  --ink-secondary: #525965;
-  --ink-muted: #7b8391;
-  --ink-on-dark: #f2efe9;
-  --ink-on-dark-muted: #9aa3b2;
-
-  --border-stone: #e4e0d7;
-  --border-dark: rgba(255, 255, 255, 0.11);
-
-  /* Orion Thermoregulation Physics Accents */
-  --accent-glacier: #4a8bc7;
-  --accent-glacier-soft: rgba(74, 139, 199, 0.12);
-  --accent-ember: #d47e52;
-  --accent-ember-soft: rgba(212, 126, 82, 0.14);
-  --accent-emerald: #1f8a5b;
-  --accent-emerald-soft: rgba(31, 138, 91, 0.12);
+  --bg-obsidian: #0b0d12;
+  --bg-obsidian-elevated: #14171f;
+  --ink-primary: #0a0a0a;
+  --ink-secondary: #44444b;
+  --ink-muted: #818181;
+  --ink-on-dark: #f7f7f7;
+  --ink-on-dark-muted: #a1a1aa;
+  --border-stone: #e4e4e7;
+  --border-dark: rgba(255, 255, 255, 0.12);
+  --accent-glacier: #1874ce;
+  --accent-glacier-soft: rgba(24, 116, 206, 0.1);
+  --accent-ember: #c86432;
+  --accent-ember-soft: rgba(200, 100, 50, 0.12);
+  --accent-emerald: #00803b;
+  --accent-emerald-soft: rgba(0, 128, 59, 0.1);
 
   /* Typography */
+  --font-display: 'Outfit', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-serif: 'Instrument Serif', Georgia, serif;
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  /* Motion */
-  --ease-serene: cubic-bezier(0.22, 1, 0.36, 1);
-
-  /* Radii */
-  --radius-sm: 10px;
-  --radius-md: 16px;
-  --radius-lg: 24px;
+  /* Motion & Radii */
+  --ease-serene: cubic-bezier(0.23, 1, 0.32, 1);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
   --radius-pill: 999px;
 }
 
@@ -47,8 +83,8 @@ html,
 body {
   margin: 0;
   padding: 0;
-  background: var(--bg-linen);
-  color: var(--ink-primary);
+  background: var(--color-canvas);
+  color: var(--color-ink);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   overflow-x: clip;

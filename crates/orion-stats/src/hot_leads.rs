@@ -149,7 +149,8 @@ impl HotLeadModel {
             }
         }
         if let Some(src) = utm_source {
-            if let Some((w, _)) = self.ad_source_weights.get(src) {
+            let key = src.to_lowercase();
+            if let Some((w, _)) = self.ad_source_weights.get(&key) {
                 z += w;
             }
         }
@@ -417,7 +418,7 @@ pub fn score_hot_leads(
     for ev in events {
         let is_unsub_ev = matches!(
             ev.event_type.as_str(),
-            "unsubscribe" | "unsubscribed" | "email_complained"
+            "unsubscribe" | "unsubscribed" | "email_complained" | "email_bounced"
         );
         if is_unsub_ev {
             if let Some(ref pid) = ev.person_id {
@@ -551,9 +552,6 @@ pub fn score_hot_leads(
 
         let buy_probability = sigmoid(total_logit).clamp(0.01, 0.99);
 
-        // X-style Multi-Action Expected Value (cents):
-        // P(buy_test) * net_test_margin + P(advisor_call) * advisor_value
-        // + P(system_upgrade) * system_margin - P(unsub) * unsub_penalty
         let p_call_given_order = src_opt
             .and_then(|s| model.advisor_rate_by_source.get(s).copied())
             .unwrap_or(model.advisor_call_rate)
@@ -572,6 +570,8 @@ pub fn score_hot_leads(
             model.unsub_rate.clamp(0.0, 1.0)
         };
         let net_test_margin_cents = (offer.final_price_cents - ESTIMATED_COGS_CENTS).max(0) as f64;
+        let expected_test_margin_cents =
+            (buy_probability * net_test_margin_cents - p_unsub * UNSUB_PENALTY_CENTS).max(0.0);
         let system_margin_cents = (SYSTEM_PRICE_CENTS as f64) * SYSTEM_MARGIN_RATE;
         let expected_ltv_cents = (buy_probability * net_test_margin_cents
             + p_advisor * ADVISOR_CALL_VALUE_CENTS
@@ -579,8 +579,6 @@ pub fn score_hot_leads(
             - p_unsub * UNSUB_PENALTY_CENTS)
             .max(0.0);
 
-        // Compute leave-one-out marginal percentage-point contribution for each reason chip,
-        // clamping p_without identically to buy_probability so saturated leads never invert signs.
         let mut chips: Vec<LeadReasonChip> = contributors
             .into_iter()
             .map(|(label, w)| {
@@ -591,7 +589,6 @@ pub fn score_hot_leads(
             .filter(|c| c.delta_pp >= 1.0)
             .collect();
 
-        // Sort highest positive drivers first and keep top 4 concise plain-English chips
         chips.sort_by(|a, b| {
             b.delta_pp
                 .partial_cmp(&a.delta_pp)
@@ -610,8 +607,12 @@ pub fn score_hot_leads(
             person_id: offer.person_id.clone(),
             email: offer.email.clone(),
             offer_code: offer.offer_code.clone(),
+            arm: offer.arm.clone(),
+            source: src_opt.unwrap_or("direct").to_string(),
+            reminder_opt_in: offer.reminder_opt_in,
             discount_cents: offer.discount_cents,
             buy_probability,
+            expected_test_margin_cents,
             expected_ltv_cents,
             reasons: chips,
             offered_at: offer.offered_at,

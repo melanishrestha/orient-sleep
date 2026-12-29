@@ -72,9 +72,7 @@ export function OfferPage() {
   const [hydrating, setHydrating] = useState<boolean>(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
-  const [showPreview, setShowPreview] = useState<boolean>(() =>
-    Boolean(loadStoredOffer()?.email_preview_html?.trim())
-  );
+  const [showPreview, setShowPreview] = useState<boolean>(false);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -423,7 +421,7 @@ export function OfferPage() {
                 <div className="os-email-preview-box">
                   <div className="os-email-preview-meta">
                     <div className="os-email-preview-meta-top">
-                      <span>From: Orient Sleep &lt;brief@orientsleep.com&gt;</span>
+                      <span>From: Orient Sleep &lt;noreply@orientsleep.com&gt;</span>
                       {hasHtmlPreview && (
                         <span className="os-pill-neutral">Email Copy</span>
                       )}

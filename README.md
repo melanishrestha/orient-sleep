@@ -1,35 +1,31 @@
 # Orient Sleep
 
-Pure-Rust causal growth engine and React 19 storefront for an at-home overnight thermal sleep test ($25 list, $3 / $6 / $10 personalized credits, strictly test-mode checkout).
+Pure-Rust WASM causal pricing engine, Cloudflare Worker + D1 backend, and React 19 storefront for the $25 at-home overnight thermal sleep test (`https://orientsleep.com`, strictly test-mode checkout).
 
 ## Layout
-- [`crates/`](crates/README.md) — Rust workspace (`orion-core` adaptive quiz DAG & FSMs, `orion-stats` causal/bandit/IPS engine, `orion-server` Axum HTTP API & SQLite WAL).
-- [`apps/`](apps/README.md) — React 19 + TypeScript + Vite SPA (`apps/web/`: consumer funnel + `/team` command center).
-- [`infra/`](infra/README.md) — Multi-stage Rust Dockerfile, deployment runbook, and 8-suite adversarial E2E verifier (`verify_e2e.py`).
-- [`docs/`](docs/README.md) — One-page [`LEARNING_PLAN.md`](docs/LEARNING_PLAN.md), [`CUTS_AND_KNOWN_ISSUES.md`](docs/CUTS_AND_KNOWN_ISSUES.md), and [`DEMO_DEFENSE_PLAYBOOK.md`](docs/DEMO_DEFENSE_PLAYBOOK.md).
+- [`crates/`](crates/README.md) — Pure-Rust workspace (`orion-core` adaptive quiz DAG & FSMs, `orion-stats` causal/bandit/AIPW engine, `orion-wasm` `wasm32` cdylib).
+- [`apps/`](apps/README.md) — React 19 + TypeScript SPA (`apps/web/`) and Cloudflare Worker + D1 + static assets runtime (`apps/worker/`).
+- [`infra/`](infra/README.md) — Isolated 10-check Worker invariant & performance verifier (`verify_worker.py`).
+- [`docs/`](docs/README.md) — One-page [`LEARNING_PLAN.md`](docs/LEARNING_PLAN.md) and candid [`CUTS_AND_KNOWN_ISSUES.md`](docs/CUTS_AND_KNOWN_ISSUES.md).
 
-## Quickstart
+## Verification
 ```sh
-# 1. Verify Rust workspace (fmt, clippy -D warnings, all unit/property/fuzz tests)
+# 1. Pure Rust core, stats & WASM (strict Clippy + exhaustive 16,384-path proof + property tests)
 cargo fmt --manifest-path crates/Cargo.toml --check
-cargo clippy --manifest-path crates/Cargo.toml --workspace --all-targets -- -D warnings
-cargo test --manifest-path crates/Cargo.toml --workspace
+cargo clippy --manifest-path crates/Cargo.toml --profile gate-test --all-targets -- -D warnings
+cargo test --manifest-path crates/Cargo.toml --profile gate-test
 
-# 2. Build React SPA
-npm --prefix apps/web ci && npm --prefix apps/web run build
-
-# 3. Run unified Rust server serving API + apps/web/dist (test-mode only)
-cargo run --manifest-path crates/Cargo.toml -p orion-server
-
-# 4. Run 8-suite adversarial E2E verifier (includes 20-thread checkout race hammer)
-python3 infra/verify_e2e.py http://127.0.0.1:8080
+# 2. Strict TypeScript React SPA + Worker bundle + 10-check isolated D1 suite
+npm --prefix apps/web run build
+npm --prefix apps/worker run typecheck
+npm --prefix apps/worker run dry-run
+python3 infra/verify_worker.py
 ```
 
-## Environment
-- `RESEND_API_KEY` + `MAIL_FROM`: live email delivery to any address (falls back cleanly to HTML preview if unset).
-- `RESEND_WEBHOOK_SECRET`: Svix HMAC-SHA256 + ±300s replay verification for `/api/webhooks/resend` (required when live email is enabled).
-- `ANTHROPIC_API_KEY`: live grounded Sleep Brief via `claude-sonnet-4-6` (zero PII; falls back cleanly to deterministic thermoregulation rules if unset).
-- `TEAM_KEY`: optional Bearer / `X-Team-Key` token protecting `/api/team/*` (unset = open for local evaluation).
-- `PUBLIC_ORIGIN`, `DATABASE_URL`, `PORT` (defaults: `http://127.0.0.1:8080`, `sqlite://orient_sleep.db?mode=rwc`, `8080`).
+## Runtime Configuration (`apps/worker/wrangler.jsonc` + Secrets)
+- `CHECKOUT_MODE`: `"stripe-test"` (official Stripe Test-Mode Checkout, `sk_test_` / `livemode: false` only; built-in simulator blocked in prod).
+- `MAIL_MODE`: `"resend"` (delivers from `noreply@orientsleep.com`; inbound replies rejected by Worker `email()` handler) or `"preview"` locally.
+- `RESULT_WRITER`: `"claude"` (zero-PII Sleep Brief via `claude-sonnet-4-6` with deterministic fallback) or `"rules_fallback"`.
+- Secrets: `TEAM_KEY` (required Bearer/`X-Team-Key` for `/api/team/*`), `STRIPE_TEST_SECRET_KEY`, `STRIPE_TEST_WEBHOOK_SECRET`, `RESEND_API_KEY`, `ANTHROPIC_API_KEY`.
 
-See [`AGENTS.md`](AGENTS.md) for engineering invariants and verification gates.
+See [`AGENTS.md`](AGENTS.md) for invariants and engineering rules.

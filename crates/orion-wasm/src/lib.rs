@@ -502,9 +502,17 @@ fn op_synthetic_visitors(payload: Value) -> String {
         .offers
         .iter()
         .filter(|o| {
-            q.is_empty()
-                || o.email.to_lowercase().contains(&q)
+            if q.is_empty() {
+                return true;
+            }
+            let src = visit_by_id
+                .get(o.visit_id.as_str())
+                .and_then(|v| v.utm_source.as_deref())
+                .unwrap_or("direct")
+                .to_lowercase();
+            o.email.to_lowercase().contains(&q)
                 || o.offer_code.to_lowercase().contains(&q)
+                || src.contains(&q)
         })
         .map(|o| {
             let v = visit_by_id.get(o.visit_id.as_str());
@@ -587,7 +595,7 @@ fn op_synthetic_xray(payload: Value) -> String {
         "opened_at": offer.offered_at + 120_000,
         "clicked_at": if order.is_some() { Some(offer.offered_at + 180_000) } else { None },
     })];
-    if offer.reminder_status == "sent" {
+    if offer.reminder_status.starts_with("sent") {
         email_jobs.push(json!({
             "id": format!("sim-rem-{}", offer.offer_id),
             "job_type": "reminder_48h",
@@ -604,6 +612,7 @@ fn op_synthetic_xray(payload: Value) -> String {
     ok_json(&json!({
         "scope": "synthetic",
         "is_synthetic": true,
+        "visitor_id": visit.map(|v| v.visitor_id.as_str()).unwrap_or(""),
         "person_id": offer.person_id,
         "email": offer.email,
         "created_at": visit.map(|v| v.started_at).unwrap_or(offer.offered_at),
@@ -682,14 +691,21 @@ fn op_canonical_email(payload: Value) -> String {
     let normalized = input.email.trim().to_lowercase();
     let valid = normalized.len() >= 5
         && normalized.len() <= 254
-        && !normalized.contains(' ')
+        && !normalized
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        && normalized.matches('@').count() == 1
         && normalized
             .split_once('@')
             .map(|(local, domain)| {
                 !local.is_empty()
+                    && !local.starts_with('.')
+                    && !local.ends_with('.')
+                    && !local.contains("..")
                     && domain.contains('.')
                     && !domain.starts_with('.')
                     && !domain.ends_with('.')
+                    && !domain.contains("..")
             })
             .unwrap_or(false);
     if !valid {
@@ -755,5 +771,44 @@ mod tests {
                 .len(),
             40
         );
+        assert!(synth_val["data"]["kpis"]["total_orders"].as_u64().unwrap() > 0);
+        assert!(!synth_val["data"]["policy_summary"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        // Email validation rejects malformed/injection inputs
+        for bad in [
+            "a@b@c.com",
+            "a..b@c.com",
+            "a@b..com",
+            "a\nb@c.com",
+            ".a@b.com",
+        ] {
+            let r: Value = serde_json::from_str(&dispatch_json(
+                &json!({ "op": "canonical_email", "payload": { "email": bad } }).to_string(),
+            ))
+            .unwrap();
+            assert_eq!(r["ok"], false, "Must reject malformed email: {bad}");
+        }
+
+        // Synthetic search matches utm_source and X-Ray returns non-empty visitor_id
+        let vis_val: Value = serde_json::from_str(&dispatch_json(
+            r#"{"op":"synthetic_visitors","payload":{"now_ms":1798500000000,"extra_batches":0,"query":"google"}}"#,
+        ))
+        .unwrap();
+        let matches = vis_val["data"]["matches"].as_array().unwrap();
+        assert!(!matches.is_empty());
+        let first_email = matches[0]["email"].as_str().unwrap();
+        let xray_val: Value = serde_json::from_str(&dispatch_json(
+            &json!({
+                "op": "synthetic_xray",
+                "payload": { "now_ms": 1798500000000_i64, "extra_batches": 0, "email": first_email }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(xray_val["ok"], true);
+        assert!(!xray_val["data"]["visitor_id"].as_str().unwrap().is_empty());
     }
 }

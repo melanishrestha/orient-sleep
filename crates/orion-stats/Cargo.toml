@@ -5,5 +5,8 @@ edition.workspace = true
 
 [dependencies]
 orion-core = { path = "../orion-core" }
-rand = { version = "0.8", default-features = false, features = ["alloc", "std_rng"] }
+rand.workspace = true
 serde.workspace = true
+
+[lints]
+workspace = true

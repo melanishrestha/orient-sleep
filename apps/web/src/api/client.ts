@@ -1,4 +1,4 @@
-import type { ConfigResponse, QuizSchemaResponse } from './types';
+import type { QuizSchemaResponse } from './types';
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -16,6 +16,5 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getConfig: () => fetchJson<ConfigResponse>('/api/config'),
   getQuizSchema: () => fetchJson<QuizSchemaResponse>('/api/quiz/schema'),
 };

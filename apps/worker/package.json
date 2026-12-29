@@ -10,8 +10,7 @@
     "typecheck": "tsc --noEmit",
     "d1:migrate:local": "wrangler d1 migrations apply DB --local",
     "dev": "wrangler dev --local --port 8787",
-    "dry-run": "wrangler deploy --dry-run --outdir dist-dry-run",
-    "bundle": "node scripts/package-handoff.mjs"
+    "dry-run": "wrangler deploy --dry-run --outdir dist-dry-run"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260320.0",

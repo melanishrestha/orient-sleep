@@ -1,5 +1,6 @@
 use crate::bandit::{
-    policy_allocation_summary, refit_from_observations, BanditPolicy, OfferObservation, SegmentKey,
+    policy_allocation_summary, refit_from_observations, BanditPolicy, OfferObservation,
+    PolicySegmentAllocation, SegmentKey,
 };
 use crate::hot_leads::{score_hot_leads, train_hot_lead_model};
 use crate::{erfc_approx, srm_chi_square, wilson_95, SrmCheck};
@@ -113,6 +114,7 @@ pub struct TeamReport {
     pub srm: SrmReport,
     pub intent_leaderboard: Vec<IntentSignalRow>,
     pub bandit_comparison: BanditComparison,
+    pub policy_summary: Vec<PolicySegmentAllocation>,
     pub funnel_dropoff: FunnelDropoff,
     pub ad_attribution: Vec<AdAttributionRow>,
     pub hot_leads: Vec<HotLeadRow>,
@@ -123,6 +125,12 @@ pub struct TeamKpis {
     pub total_visits: usize,
     pub quiz_completed: usize,
     pub total_offers: usize,
+    pub total_orders: usize,
+    pub total_net_revenue_cents: i64,
+    pub total_net_contribution_cents: i64,
+    pub avg_discount_cents: f64,
+    pub unsubscribed_count: usize,
+    pub overall_conv_rate: f64,
     pub mature_offers: usize,
     pub immature_offers: usize,
     pub orders_7d: usize,
@@ -330,8 +338,12 @@ pub struct HotLeadRow {
     pub person_id: String,
     pub email: String,
     pub offer_code: String,
+    pub arm: String,
+    pub source: String,
+    pub reminder_opt_in: bool,
     pub discount_cents: i64,
     pub buy_probability: f64,
+    pub expected_test_margin_cents: f64,
     pub expected_ltv_cents: f64,
     pub reasons: Vec<LeadReasonChip>,
     pub offered_at: i64,
@@ -388,6 +400,23 @@ pub fn compute_team_report(
     let bandit_comparison =
         compute_bandit_comparison(offers, &is_mature, &converted_7d, policy_history);
 
+    // 2b. Live Thompson Sampling segment allocation summary from mature observations
+    let mature_obs: Vec<OfferObservation> = offers
+        .iter()
+        .filter(|o| is_mature(o))
+        .map(|o| OfferObservation {
+            segment: o.segment_key,
+            discount_cents: o.discount_cents,
+            converted_7d: converted_7d(o).is_some(),
+        })
+        .collect();
+    let latest_version = policy_history
+        .last()
+        .map(|p| p.policy_version.as_str())
+        .unwrap_or("v1-prior");
+    let fitted_policy = refit_from_observations(&mature_obs, latest_version);
+    let policy_summary = policy_allocation_summary(&fitted_policy);
+
     // 3. De-confounded Intent Leaderboard across all 7 questions & all 4 Q2 adaptive branches
     let intent_leaderboard = compute_intent_leaderboard(offers, &is_mature, &converted_7d);
 
@@ -397,16 +426,31 @@ pub fn compute_team_report(
     // 5. Train calibrated hot-lead propensity model from mature randomized cohort
     let hot_lead_model = train_hot_lead_model(now_ms, visits, offers, orders);
 
-    // 6. Ad Attribution with deconfounded intent_index and downstream Orion system economics
+    // 6. Ad Attribution with deconfounded intent_index
     let ad_attribution = compute_ad_attribution(visits, exposures, offers, orders, &hot_lead_model);
 
     // 7. Ranked Today's Hot Leads (unpurchased, non-unsubscribed, offered in last 24h)
     let hot_leads = score_hot_leads(now_ms, visits, offers, orders, events, &hot_lead_model);
 
-    // 8. Top-line KPIs
+    // 8. Top-line KPIs (both real-time operational totals and unbiased 7-day mature metrics)
     let total_visits = visits.len();
     let quiz_completed = count_completed_attempts(exposures);
     let total_offers = offers.len();
+    let total_orders = orders.len();
+    let total_net_revenue_cents: i64 = orders.iter().map(|o| o.net_paid_cents).sum();
+    let total_net_contribution_cents: i64 =
+        orders.iter().map(|o| o.net_paid_cents - o.cogs_cents).sum();
+    let avg_discount_cents = if total_offers > 0 {
+        offers.iter().map(|o| o.discount_cents).sum::<i64>() as f64 / total_offers as f64
+    } else {
+        0.0
+    };
+    let unsubscribed_count = offers.iter().filter(|o| o.unsubscribed).count();
+    let overall_conv_rate = if total_offers > 0 {
+        total_orders as f64 / total_offers as f64
+    } else {
+        0.0
+    };
     let mature_offers =
         bandit_comparison.bandit.mature_offers + bandit_comparison.random_holdout.mature_offers;
     let orders_7d = bandit_comparison.bandit.orders_7d + bandit_comparison.random_holdout.orders_7d;
@@ -415,10 +459,12 @@ pub fn compute_team_report(
     } else {
         0.0
     };
-    let total_net_contrib_cents = bandit_comparison.bandit.net_contribution_cents
+    let mature_net_contrib_cents = bandit_comparison.bandit.net_contribution_cents
         + bandit_comparison.random_holdout.net_contribution_cents;
     let net_contribution_per_claimant_cents = if mature_offers > 0 {
-        total_net_contrib_cents as f64 / mature_offers as f64
+        mature_net_contrib_cents as f64 / mature_offers as f64
+    } else if total_offers > 0 {
+        total_net_contribution_cents as f64 / total_offers as f64
     } else {
         0.0
     };
@@ -431,6 +477,12 @@ pub fn compute_team_report(
         total_visits,
         quiz_completed,
         total_offers,
+        total_orders,
+        total_net_revenue_cents,
+        total_net_contribution_cents,
+        avg_discount_cents,
+        unsubscribed_count,
+        overall_conv_rate,
         mature_offers,
         immature_offers: total_offers.saturating_sub(mature_offers),
         orders_7d,
@@ -446,6 +498,7 @@ pub fn compute_team_report(
         srm,
         intent_leaderboard,
         bandit_comparison,
+        policy_summary,
         funnel_dropoff,
         ad_attribution,
         hot_leads,
@@ -675,7 +728,9 @@ fn compute_bandit_comparison<'a>(
         let ev_600 = conv_600 * ((TEST_PRICE_CENTS - ESTIMATED_COGS_CENTS - 600) as f64);
         let ev_1000 = conv_1000 * ((TEST_PRICE_CENTS - ESTIMATED_COGS_CENTS - 1000) as f64);
 
-        let recommended_discount_cents = if ev_300 >= ev_600 && ev_300 >= ev_1000 {
+        let recommended_discount_cents = if r_total == 0 {
+            0
+        } else if ev_300 >= ev_600 && ev_300 >= ev_1000 {
             300
         } else if ev_600 >= ev_1000 {
             600
@@ -1444,13 +1499,32 @@ fn compute_funnel_dropoff(
     let quiz_completed = count_completed_attempts(exposures);
     let offer_claimed = offers.len();
 
+    let offer_by_visit: HashMap<&str, &str> = offers
+        .iter()
+        .map(|o| (o.visit_id.as_str(), o.offer_id.as_str()))
+        .collect();
+    let offer_by_person: HashMap<&str, &str> = offers
+        .iter()
+        .map(|o| (o.person_id.as_str(), o.offer_id.as_str()))
+        .collect();
+
     let mut checkout_started_set: HashSet<&str> = HashSet::new();
     for ev in events {
         if ev.event_type == "checkout_started" {
             if let Some(ref oid) = ev.offer_id {
                 checkout_started_set.insert(oid.as_str());
+            } else if let Some(oid) = ev
+                .person_id
+                .as_deref()
+                .and_then(|pid| offer_by_person.get(pid).copied())
+            {
+                checkout_started_set.insert(oid);
             } else if let Some(ref vid) = ev.visit_id {
-                checkout_started_set.insert(vid.as_str());
+                let key = offer_by_visit
+                    .get(vid.as_str())
+                    .copied()
+                    .unwrap_or(vid.as_str());
+                checkout_started_set.insert(key);
             }
         }
     }

@@ -222,16 +222,6 @@ export function ReceiptPage() {
                     ad · {adLabel}
                   </span>
                 </div>
-                <p
-                  className="mono"
-                  style={{
-                    margin: 0,
-                    fontSize: 11.5,
-                    color: 'var(--ink-muted)',
-                  }}
-                >
-                  {sourceLabel} · {campaignLabel} · {adLabel}
-                </p>
               </div>
 
               <div className="os-actions-stack">

@@ -1,8 +1,5 @@
 # infra/
 
-Container packaging, deployment runbook, and adversarial end-to-end verification (strictly test-mode checkout).
+Isolated verification harness for the Cloudflare Worker, D1 schema, and Rust WASM engine.
 
-- `Dockerfile` — Multi-stage non-root Rust release build (`orion-server`) with optional static SPA serving and `/api/health` check.
-- `.dockerignore` — Build context exclusions for Rust targets, local SQLite databases, and secrets.
-- `DEPLOY.md` — Local and cloud hosting runbook (`orientsleep.com` DNS, env vars, Resend/Claude wiring, test-mode boundary).
-- `verify_e2e.py` — Stdlib-only 8-suite adversarial E2E harness including a 20-thread concurrent checkout race hammer.
+- `verify_worker.py` — Stdlib-only 10-check isolated `wrangler dev` verifier covering `TEAM_KEY`, synthetic report caching, Q1 branch switching, stable codes, Stripe Test webhook guards, Day-1 real KPIs, prefetch-safe unsubscribe, policy refit, inbound `email()` rejection, and zero legacy copy leaks.

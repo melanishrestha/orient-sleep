@@ -1,46 +1,46 @@
 # Orient Sleep — 30-Day Learning Plan
 
-**Goal:** Turn the 45-second Night Audit quiz into a self-improving acquisition and pricing engine for the \$25 Overnight Thermal Sleep Test—learning which sleep profiles genuinely convert, how sensitive buyers are to price, and which ad links bring profitable customers without letting personalized discounts corrupt our measurement.
+**Objective:** Run a 45-second adaptive quiz for the \$25 Overnight Thermal Sleep Test that both assigns personalized credits (\$3, \$6, or \$10 off) and lets us prove after 30 days which quiz answers genuinely signal intent to buy—without letting discount personalization corrupt the answer.
 
 ---
 
 ## 1. How Discounts Are Assigned
 
-Every first-time email claim triggers a logged stochastic split locked immutably on the claimant's record:
+Every first-time email claim executes a logged stochastic policy inside our Rust WASM engine and locks the result immutably on the claimant's record (`UNIQUE(email_normalized)`):
 
-- **30% Uniform Random Holdout (Measurement Backbone):** Claimants receive \$3 off (\$22), \$6 off (\$19), or \$10 off (\$15) with exact uniform probability (`propensity = 1/3`). Because discount is independent of quiz answers here, this holdout is our unbiased truth set for intent ranking, price elasticity, and Sample Ratio Mismatch (SRM) health checks.
-- **70% Contextual Thompson-Sampling Bandit (Profit Optimization):** Optimizes expected **net contribution per claimant**, $\theta_d \cdot (\text{Price} - \text{COGS} - d)$ (\$25 list price, \$11 estimated COGS), rather than raw conversion rate—avoiding giving \$10 off to buyers who convert at \$3 off. A **10% internal exploration floor** keeps every arm sampled under seasonality and guarantees exact propensity support for off-policy evaluation.
-- **Ethical Pricing Guardrail:** Clinical sleep symptoms (`Q1` disruption, `Q2` adaptive branch details, `Q4` frequency) **never** raise price; only commercial context (`Q3`, `Q5`, `Q6`, `Q7`) informs discount allocation.
-- **Immutable First-Claim Lock:** Enforced by `UNIQUE(email_normalized)` on `offers` plus post-claim attempt locking. Retaking the quiz with the same email always returns the original code, discount, arm, and propensity.
+- **30% Uniform Random Holdout (`random_holdout`):** Assigns \$3 off (\$22), \$6 off (\$19), or \$10 off (\$15) with exact uniform probability (`propensity = 1/3`), independent of quiz answers. This is the unbiased ground truth for intent ranking, price elasticity, and Sample Ratio Mismatch (SRM) health checks.
+- **70% Contextual Thompson-Sampling Profit Bandit (`bandit`):** Maximizes expected **net contribution per claimant**, $\theta_d \cdot (\text{Price} - \text{COGS} - d)$ (\$25 list, \$11 estimated kit COGS), rather than raw conversion rate—avoiding giving \$10 off to buyers who convert at \$3 off. A **10% internal explore floor** maintains non-zero propensity support on every tier and tracks seasonality.
+- **Ethical Pricing Guardrail (Formally Proven):** Clinical sleep symptoms (`Q1` disruption, `Q2` adaptive branch, `Q4` frequency) **never** affect discount tier; only commercial context (`Q3`, `Q5`, `Q6`, `Q7`) informs allocation. Verified exhaustively across all $4^7 = 16,384$ answer paths in `orion-stats`.
+- **Anti-Gaming Lock:** Retakes with the same normalized email return the original code, discount, arm, and propensity (`is_retake_return = true`). Completing all 7 questions is enforced server-side before claiming, and one attempt cannot farm multiple emails (`409 Conflict`).
 
 ---
 
-## 2. What We Record (First-Party Event Log)
+## 2. What We Record (Cloudflare D1 First-Party Event Spine)
 
-Every table enforces an `is_synthetic` firewall (`0 = real`, `1 = seeded simulation`) inside SQLite WAL with `BEGIN IMMEDIATE` write locks:
+Every analytical table separates live traffic (`is_synthetic = 0`) from the seeded 30-day sandbox (`is_synthetic = 1`):
 
-1. **Ad Attribution (`visitors`):** First-touch `utm_source`, `utm_medium`, `utm_campaign`, `utm_content`, `ad_id`, and `referrer`.
-2. **Branch-Aware Exposures (`question_exposures`):** Logs `shown`, `answered`, or `bypassed_by_branch` plus latency for every step, isolating Q2's four branches (`heat_trap`, `wake_3am`, `sleep_onset`, `morning_fog`). A 30-minute idle threshold separates active sessions from drops.
-3. **Zero-PII AI Sleep Briefs (`ai_results`):** Stores the exact brief shown (Claude Sonnet 4.6 or deterministic thermoregulation fallback) after a runtime non-diagnostic filter. Zero email or contact PII ever leaves the server for the LLM.
-4. **Offer, Propensity & Policy Audit (`offers`, `policy_snapshots`):** Logs exact `code`, `discount_cents`, `arm`, `policy_version`, Monte Carlo `propensity_score`, exploration flag, and periodic bandit snapshots.
-5. **Email Outbox & Atomic Orders (`email_jobs`, `orders`, `events`):** Idempotent Resend jobs for welcome codes and opt-in 48-hour reminders (with Svix ±300s replay-checked webhooks and one-click RFC 8058 unsubscribe), single-use `UNIQUE(offer_id)` / `UNIQUE(email_normalized)` test-mode checkout, and append-only `events` for Visitor X-Ray.
+1. **Ad Attribution (`v2_visitors`):** First-touch `utm_source`, `utm_medium`, `utm_campaign`, `utm_content`, `ad_id`, and `referrer` carried intact through checkout.
+2. **Branch-Aware Funnel & Latency (`v2_question_exposures`):** Logs `shown`, `answered`, or `bypassed_by_branch` plus per-step latency for all 7 steps across Q2's four adaptive branches (`heat_trap`, `wake_3am`, `sleep_onset`, `morning_fog`). Switching Q1 via Back cleanly resets Q2's branch without corrupting drop-off counts.
+3. **Zero-PII Sleep Briefs (`v2_ai_results`):** Stores the exact personalized brief shown (Claude Sonnet 4.6 or deterministic thermoregulation rules) after runtime non-diagnostic screening (`is_safe_brief`). Zero email or PII is ever sent to any LLM.
+4. **Offers, Propensity & Policy Snapshots (`v2_offers`, `v2_policy_snapshots`):** Records code, discount, arm, policy version, exact Monte Carlo propensity score, exploration flag, and periodic bandit refit snapshots.
+5. **Email Outbox & Atomic Orders (`v2_email_jobs`, `v2_orders`, `v2_events`):** Welcome code emails (including the Sleep Brief) and opt-in 48-hour reminders sent via Resend from `noreply@orientsleep.com` (inbound replies rejected by the Worker `email()` handler; prefetch-safe `GET` / mutating `POST` one-click unsubscribe), plus atomic single-use Stripe Test-Mode orders (`UNIQUE(offer_id)`, `UNIQUE(email_normalized)`).
 
 ---
 
 ## 3. What We CAN Conclude After 30 Days
 
-- **De-Confounded Predictive Intent (BH-FDR Controlled):** Price-stratified 7-day conversion on the mature 30% holdout with 95% MOVER-Wilson CIs and **Benjamini-Hochberg FDR $q$-values** across all 40 options—flagging where naive overall conversion is distorted by the bandit.
-- **Price Elasticity & Counterfactual Policy Value:** Unbiased conversion and post-COGS net contribution across \$22, \$19, and \$15, plus 2-fold cross-fitted **IPS, SNIPS, and Doubly Robust (AIPW)** counterfactual policy evaluation with 95% CIs and Kish ESS.
-- **Bandit Profit Lift & Randomization Health:** Whether the 70% bandit beats uniform random on net contribution per claimant, audited by chi-square SRM checks on both the 30/70 arm split and 1/3–1/3–1/3 random price split.
-- **Exact Funnel, Branch & Ad Link Quality:** Per-question/branch drop-off, median latency, and full-funnel net revenue per visitor + buyer intent index per `Source · Campaign · Ad`.
+- **De-Confounded Intent Signals (BH-FDR Controlled):** Price-stratified 7-day conversion on the mature 30% holdout with 95% Wilson/MOVER confidence intervals and Benjamini-Hochberg FDR $q$-values across all 40 options—separating genuine intent from bandit-induced confounding.
+- **Price Elasticity & Counterfactual Policy Value:** Unbiased conversion and post-COGS net contribution at \$22, \$19, and \$15, plus 2-fold cross-fitted **IPS, SNIPS, and Doubly Robust (AIPW)** off-policy estimates with 95% CIs and Kish effective sample size.
+- **Bandit Profit Lift & Experiment Integrity:** Whether the 70% bandit outperforms uniform random on net contribution per claimant, audited continuously by chi-square SRM checks on both the 30/70 arm split and 1/3–1/3–1/3 price split.
+- **Funnel Friction & Ad Link ROI:** Exact per-question/branch drop-off, median step latency, and full-funnel net revenue per visitor by `Source · Campaign · Ad`.
 
 ---
 
-## 4. What We CANNOT Conclude After 30 Days — & Month-2 Fix Roadmap
+## 4. What We CANNOT Conclude After 30 Days (Month-2 Upgrades)
 
-| 30-Day Limit (Cannot Conclude Yet) | Why | Month-2 Upgrade Path |
+| Limit After 30 Days | Why | Month-2 Upgrade |
 | :--- | :--- | :--- |
-| **Predictive Intent ≠ Causal Copy Effect** | `"This week"` predicts purchase; nudging copy to get more clicks doesn't create demand. | Randomize `quiz_version` (A/B test copy/order) and measure end-to-end checkout lift. |
-| **No \$0 Full-Price or No-Quiz Control** | Every code gives \$3/\$6/\$10 off, so we measure relative pricing lift, not absolute quiz ROI. | Allocate 10% traffic to Direct-to-PDP (no quiz) and/or a \$0-discount full-price baseline cell. |
-| **Downstream \$2,495 System LTV** | Late-month buyers haven't finished patch wear → 30-min Advisor call → \$2,495 System purchase. | Ingest 5-day Advisor-call surrogate LTV + 90-day Kaplan-Meier right-censored survival tracking. |
-| **Sparse 3- & 4-Way Slices** | Deep ad × Q2 branch × frequency × price cells stay underpowered in Month 1. | Already live: **BH-FDR** + **Doubly Robust AIPW**; Month 2 upgrades discrete segments to regularized logistic Thompson Sampling. |
+| **Predictive ≠ Causal Copy Lift** | Knowing `"This week"` converts higher does not mean nudging copy to get more clicks creates demand. | Randomize `quiz_version` (copy/order A/B) and measure end-to-end checkout lift. |
+| **No \$0 Full-Price or No-Quiz Control** | Every claimed code carries a \$3/\$6/\$10 credit, so we measure relative discount elasticity, not absolute quiz incrementality. | Allocate 10% traffic to a direct-to-PDP (no quiz) or \$0-credit baseline cell. |
+| **Post-Test Retention & Follow-On LTV** | A 30-day window captures \$25 kit purchases, not patch completion, 30-min Advisor outcomes, or downstream follow-on sales. | Ingest Advisor-call completion webhooks and track 90-day right-censored conversion curves. |
+| **High-Order Interaction Slices** | Deep 3- or 4-way ad × branch × frequency × price cells stay underpowered in Month 1. | Upgrade discrete segment posteriors to regularized contextual logistic Thompson Sampling once sample size supports it. |

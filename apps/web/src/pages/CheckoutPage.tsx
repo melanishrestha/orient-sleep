@@ -285,17 +285,26 @@ export function CheckoutPage() {
     }
   }, [listPriceCents]);
 
-  const [checkoutMode, setCheckoutMode] = useState<'stripe-test' | 'test_builtin'>('test_builtin');
+  const [checkoutMode, setCheckoutMode] = useState<
+    'loading' | 'stripe-test' | 'test_builtin'
+  >('loading');
 
   useEffect(() => {
+    let cancelled = false;
     fetch('/api/config')
       .then((r) => (r.ok ? r.json() : null))
       .then((cfg: { checkout_mode?: string } | null) => {
-        if (cfg?.checkout_mode === 'stripe-test') {
-          setCheckoutMode('stripe-test');
-        }
+        if (cancelled) return;
+        setCheckoutMode(
+          cfg?.checkout_mode === 'test_builtin' ? 'test_builtin' : 'stripe-test'
+        );
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setCheckoutMode('stripe-test');
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -611,21 +620,29 @@ export function CheckoutPage() {
               }}
             >
               <p className="os-eyebrow">
-                {checkoutMode === 'stripe-test' ? 'STRIPE TEST CHECKOUT' : 'SIMULATED TEST CARD'}
+                {checkoutMode === 'loading'
+                  ? 'PREPARING CHECKOUT'
+                  : checkoutMode === 'stripe-test'
+                    ? 'STRIPE TEST CHECKOUT'
+                    : 'SIMULATED TEST CARD'}
               </p>
               <span className="os-pill-neutral">Test mode · No real charge</span>
             </div>
 
-            {checkoutMode === 'stripe-test' ? (
+            {checkoutMode === 'loading' ? (
+              <p style={{ margin: '12px 0 0', fontSize: 13.5, color: 'var(--ink-muted)' }}>
+                Loading checkout configuration…
+              </p>
+            ) : checkoutMode === 'stripe-test' ? (
               <form
                 onSubmit={handleCompleteCheckout}
                 style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 12 }}
               >
-                <p style={{ margin: 0, fontSize: 14, lineHeight: 1.55, color: 'var(--ink-muted)' }}>
-                  You&rsquo;ll be redirected to Stripe&rsquo;s official <strong>Test-Mode</strong>{' '}
-                  Checkout with your single-use credit pre-applied. Use Stripe test card{' '}
-                  <strong className="mono">4242 4242 4242 4242</strong> — no real money is charged
-                  and no kit is shipped. If you cancel or decline, your code stays valid.
+                <p style={{ margin: 0, fontSize: 14, lineHeight: 1.55, color: 'var(--ink-secondary)' }}>
+                  You&rsquo;ll continue to Stripe&rsquo;s official <strong>Test-Mode</strong>{' '}
+                  Checkout with your single-use credit pre-applied. Use test card{' '}
+                  <strong className="mono">4242 4242 4242 4242</strong> — no real charge is
+                  processed and canceling keeps your code valid.
                 </p>
 
                 {paymentError && (

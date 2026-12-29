@@ -16,10 +16,15 @@ export interface SleepBrief {
 export interface OutboundEmail {
   to: string;
   code: string;
+  list_price_cents?: number;
   discount_cents: number;
   final_price_cents: number;
   unsubscribe_token: string;
   brief_headline: string;
+  brief_summary?: string | null;
+  brief_insight?: string | null;
+  brief_experiment?: string | null;
+  brief_advisor_question?: string | null;
   is_reminder: boolean;
 }
 
@@ -27,6 +32,8 @@ export interface EmailSendResult {
   status: "sent" | "preview" | "failed";
   provider_message_id: string | null;
   preview_html: string;
+  preview_text: string;
+  subject: string;
   error: string | null;
 }
 
@@ -48,7 +55,7 @@ export interface IntegrationSecrets {
 }
 
 const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6";
-const CLAUDE_TIMEOUT_MS = 4500;
+const CLAUDE_TIMEOUT_MS = 8500;
 const TEST_PRICE_CENTS = 2500;
 
 const ORIENT_SYSTEM_PROMPT = `You are the sleep science editor for Orient Sleep.
@@ -63,7 +70,7 @@ Scientific facts you may ground your response in (never fabricate statistics or 
 
 Strict guardrails:
 - Strictly non-diagnostic: NEVER diagnose insomnia, sleep apnea, perimenopause, hormone disorders, or any medical condition. If persistent all-day fatigue is indicated, calmly mention sharing data with a clinician.
-- Voice: calm, crisp, Red-Dot editorial warmth. ZERO AI clichés ("delve", "unlock", "game-changer", "journey", "tapestry", "dive in", "transform your life") and zero exclamation-mark hype.
+- Voice: calm, crisp, editorial restraint. ZERO AI clichés ("delve", "unlock", "game-changer", "journey", "tapestry", "dive in", "transform your life") and zero exclamation-mark hype.
 - Respond with ONLY a valid JSON object (no markdown fences, no commentary) containing these exact string keys:
   "headline": 6-12 words, specific to their primary pattern
   "pattern_summary": 1-2 calm non-diagnostic sentences synthesizing their 7 answers
@@ -88,78 +95,93 @@ function htmlEscape(raw: string): string {
     .replaceAll("'", "&#39;");
 }
 
-function emailSubject(email: OutboundEmail): string {
+export function emailSubject(email: OutboundEmail): string {
   const discount = formatUsd(email.discount_cents);
   return email.is_reminder
     ? `Your ${discount} Orient Sleep Test code (${email.code}) is still ready`
-    : `Your Orient Night Audit + ${discount} off your Sleep Test`;
+    : `Your Orient Sleep Brief + ${discount} off your $25 Sleep Test`;
 }
 
 export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: string): string {
   const origin = publicOrigin.trim().replace(/\/+$/, "");
   const checkoutUrl = `${origin}/checkout?code=${encodeURIComponent(email.code)}`;
   const unsubUrl = `${origin}/unsubscribe/${encodeURIComponent(email.unsubscribe_token)}`;
-  const listPrice = formatUsd(TEST_PRICE_CENTS);
+  const listPrice = formatUsd(email.list_price_cents ?? TEST_PRICE_CENTS);
   const discountStr = formatUsd(email.discount_cents);
   const finalPrice = formatUsd(email.final_price_cents);
 
   const eyebrow = email.is_reminder
-    ? "ORIENT SLEEP &middot; 48-HOUR REMINDER"
-    : "ORIENT SLEEP &middot; YOUR NIGHT AUDIT";
+    ? "ORIENT SLEEP &middot; REMINDER"
+    : "ORIENT SLEEP &middot; SLEEP BRIEF";
   const leadCopy = email.is_reminder
-    ? "Your personal Orient Sleep Test code is still reserved for you. One wire-free night under the covers gives you a continuous core-proxy temperature curve plus a 30-minute 1:1 Sleep Advisor review."
-    : "Thank you for completing your Orient Night Audit. Below is your single-use code for the one-night core-proxy temperature test and 30-minute 1:1 Orient Sleep Advisor call.";
+    ? "Your single-use Orient Sleep Test credit is still reserved. One wire-free night gives you a minute-by-minute temperature curve plus a 30-minute 1:1 Sleep Advisor review."
+    : email.brief_summary
+      ? htmlEscape(email.brief_summary)
+      : "Here is your personal single-use credit for the one-night core-proxy temperature test and 30-minute 1:1 Orient Sleep Advisor review.";
   const ctaLabel = email.is_reminder
-    ? `Claim My ${finalPrice} Sleep Test`
-    : `Resume Checkout &mdash; ${finalPrice}`;
+    ? `Claim Your ${finalPrice} Sleep Test`
+    : `Apply Credit at Checkout &mdash; ${finalPrice}`;
+
+  const briefDetailsHtml =
+    !email.is_reminder && (email.brief_insight || email.brief_experiment || email.brief_advisor_question)
+      ? `<tr>
+            <td style="padding:20px 32px;border-bottom:1px solid #e4e4e7;background-color:#fafafa;">
+              ${email.brief_insight ? `<p style="margin:0 0 12px 0;font-size:13.5px;line-height:1.6;color:#2c2c2c;"><strong style="color:#0a0a0a;">Why it happens:</strong> ${htmlEscape(email.brief_insight)}</p>` : ""}
+              ${email.brief_experiment ? `<p style="margin:0 0 12px 0;font-size:13.5px;line-height:1.6;color:#2c2c2c;"><strong style="color:#0a0a0a;">Try tonight:</strong> ${htmlEscape(email.brief_experiment)}</p>` : ""}
+              ${email.brief_advisor_question ? `<p style="margin:0;font-size:13.5px;line-height:1.6;color:#2c2c2c;"><strong style="color:#0a0a0a;">Ask your advisor:</strong> &ldquo;${htmlEscape(email.brief_advisor_question)}&rdquo;</p>` : ""}
+            </td>
+          </tr>`
+      : "";
 
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Orient Sleep — Your Night Audit</title>
+  <title>${htmlEscape(emailSubject(email))}</title>
 </head>
-<body style="margin:0;padding:0;background-color:#f6f4ef;color:#141518;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f6f4ef;padding:32px 16px;">
+<body style="margin:0;padding:0;background-color:#f7f7f7;color:#0a0a0a;font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+  <div style="display:none;max-height:0;overflow:hidden;opacity:0;">${htmlEscape(email.code)} &mdash; ${discountStr} off your ${listPrice} Orient Sleep Test (${finalPrice} total).</div>
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f7f7f7;padding:32px 16px;">
     <tr>
       <td align="center">
-        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background-color:#ffffff;border:1px solid #e5e1d8;border-radius:16px;overflow:hidden;">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background-color:#ffffff;border:1px solid #e4e4e7;border-radius:12px;overflow:hidden;">
           <tr>
-            <td style="padding:32px 32px 24px 32px;border-bottom:1px solid #efeae0;">
-              <div style="font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:#6b675e;font-weight:600;">${eyebrow}</div>
-              <h1 style="margin:12px 0 0 0;font-size:24px;line-height:1.3;font-weight:600;color:#141518;">${htmlEscape(email.brief_headline)}</h1>
-              <p style="margin:14px 0 0 0;font-size:15px;line-height:1.6;color:#3d3b36;">${leadCopy}</p>
+            <td style="padding:28px 32px 22px 32px;border-bottom:1px solid #e4e4e7;">
+              <div style="font-size:11px;letter-spacing:0.1em;text-transform:uppercase;color:#818181;font-weight:600;">${eyebrow}</div>
+              <h1 style="margin:10px 0 0 0;font-size:22px;line-height:1.3;font-weight:600;color:#0a0a0a;letter-spacing:-0.02em;">${htmlEscape(email.brief_headline)}</h1>
+              <p style="margin:12px 0 0 0;font-size:14.5px;line-height:1.6;color:#2c2c2c;">${leadCopy}</p>
             </td>
           </tr>
+          ${briefDetailsHtml}
           <tr>
-            <td style="padding:28px 32px;">
-              <div style="background-color:#faf8f4;border:1px solid #e5e1d8;border-radius:12px;padding:20px;text-align:center;">
-                <div style="font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:#6b675e;font-weight:600;">YOUR PERSONAL SINGLE-USE CODE</div>
-                <div style="margin:10px 0 12px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:26px;font-weight:700;letter-spacing:0.08em;color:#141518;">${htmlEscape(email.code)}</div>
-                <div style="font-size:14px;color:#3d3b36;">
-                  <span style="text-decoration:line-through;color:#8a857b;">${listPrice}</span>
+            <td style="padding:26px 32px;">
+              <div style="background-color:#fafafa;border:1px solid #e4e4e7;border-radius:10px;padding:18px;text-align:center;">
+                <div style="font-size:10.5px;letter-spacing:0.1em;text-transform:uppercase;color:#818181;font-weight:600;">SINGLE-USE PERSONAL CODE</div>
+                <div style="margin:8px 0 10px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:24px;font-weight:700;letter-spacing:0.08em;color:#0a0a0a;">${htmlEscape(email.code)}</div>
+                <div style="font-size:13.5px;color:#2c2c2c;">
+                  <span style="text-decoration:line-through;color:#8a8a8a;">${listPrice}</span>
                   &nbsp;&middot;&nbsp;
-                  <strong style="color:#1b5e3c;">${discountStr} off</strong>
+                  <strong style="color:#00803b;">${discountStr} off</strong>
                   &nbsp;&middot;&nbsp;
-                  <strong style="color:#141518;">${finalPrice} total</strong>
+                  <strong style="color:#0a0a0a;">${finalPrice} total</strong>
                 </div>
               </div>
-              <div style="margin-top:24px;text-align:center;">
-                <a href="${htmlEscape(checkoutUrl)}" style="display:inline-block;background-color:#141518;color:#ffffff;text-decoration:none;font-size:15px;font-weight:600;padding:14px 28px;border-radius:999px;">${ctaLabel}</a>
+              <div style="margin-top:22px;text-align:center;">
+                <a href="${htmlEscape(checkoutUrl)}" style="display:inline-block;background-color:#0a0a0a;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:12px 24px;border-radius:8px;">${ctaLabel}</a>
               </div>
-              <p style="margin:20px 0 0 0;font-size:13px;line-height:1.55;color:#6b675e;text-align:center;">
-                Or copy this link into your browser:<br />
-                <a href="${htmlEscape(checkoutUrl)}" style="color:#3d3b36;word-break:break-all;">${htmlEscape(checkoutUrl)}</a>
+              <p style="margin:16px 0 0 0;font-size:12px;line-height:1.5;color:#818181;text-align:center;">
+                Direct checkout link:<br />
+                <a href="${htmlEscape(checkoutUrl)}" style="color:#2c2c2c;word-break:break-all;">${htmlEscape(checkoutUrl)}</a>
               </p>
             </td>
           </tr>
           <tr>
-            <td style="padding:20px 32px 28px 32px;background-color:#faf8f4;border-top:1px solid #efeae0;font-size:12px;line-height:1.6;color:#6b675e;">
-              <p style="margin:0 0 8px 0;">Orient Sleep Night Audit insights are educational and non-diagnostic. Your code is tied to your email and valid for one Sleep Test checkout.</p>
+            <td style="padding:18px 32px 24px 32px;background-color:#fafafa;border-top:1px solid #e4e4e7;font-size:11.5px;line-height:1.6;color:#818181;">
+              <p style="margin:0 0 6px 0;">This is an automated no-reply address; replies are not monitored. Orient Sleep insights are educational and non-diagnostic.</p>
               <p style="margin:0;">
-                Prefer not to receive reminders?
-                <a href="${htmlEscape(unsubUrl)}" style="color:#141518;text-decoration:underline;">Unsubscribe in one click</a>.
+                Orient Sleep · San Francisco, CA &middot;
+                <a href="${htmlEscape(unsubUrl)}" style="color:#0a0a0a;text-decoration:underline;">Unsubscribe from reminders</a>
               </p>
             </td>
           </tr>
@@ -171,25 +193,35 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
 </html>`;
 }
 
-function renderEmailPlainText(email: OutboundEmail, publicOrigin: string): string {
+export function renderEmailPlainText(email: OutboundEmail, publicOrigin: string): string {
   const origin = publicOrigin.trim().replace(/\/+$/, "");
   const checkoutUrl = `${origin}/checkout?code=${encodeURIComponent(email.code)}`;
   const unsubUrl = `${origin}/unsubscribe/${encodeURIComponent(email.unsubscribe_token)}`;
+  const listPrice = formatUsd(email.list_price_cents ?? TEST_PRICE_CENTS);
   const intro = email.is_reminder
-    ? "Friendly 48-hour reminder: your personal Orient Sleep Test code is still reserved for you."
-    : "Thank you for completing your Orient Night Audit.";
+    ? "Friendly reminder: your personal Orient Sleep Test code is still reserved for you."
+    : email.brief_summary || "Thank you for completing your Orient Sleep Quiz.";
+  const extras = !email.is_reminder
+    ? [
+        email.brief_insight ? `Why it happens: ${email.brief_insight}` : "",
+        email.brief_experiment ? `Try tonight: ${email.brief_experiment}` : "",
+        email.brief_advisor_question ? `Ask your advisor: "${email.brief_advisor_question}"` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n")
+    : "";
   return `ORIENT SLEEP
 ${email.brief_headline}
 
-${intro}
+${intro}${extras ? `\n\n${extras}` : ""}
 
 Personal single-use code: ${email.code}
-List price: ${formatUsd(TEST_PRICE_CENTS)} | Your discount: -${formatUsd(email.discount_cents)} | Total today: ${formatUsd(email.final_price_cents)}
+List price: ${listPrice} | Your credit: -${formatUsd(email.discount_cents)} | Total: ${formatUsd(email.final_price_cents)}
 
-Resume checkout directly:
+Apply credit at checkout:
 ${checkoutUrl}
 
-Non-diagnostic notice: Orient Sleep insights are educational and not a medical diagnosis.
+Automated no-reply address (replies are not monitored). Non-diagnostic educational insight.
 Unsubscribe from reminders: ${unsubUrl}
 `;
 }
@@ -216,27 +248,31 @@ export async function sendOfferEmail(
   email: OutboundEmail,
   idempotencyKey: string
 ): Promise<EmailSendResult> {
+  const subject = emailSubject(email);
   const html = renderEmailPreviewHtml(email, publicOrigin);
+  const text = renderEmailPlainText(email, publicOrigin);
   if (!isEmailLive(env)) {
     return {
       status: "preview",
       provider_message_id: null,
       preview_html: html,
+      preview_text: text,
+      subject,
       error: null,
     };
   }
 
   const origin = publicOrigin.trim().replace(/\/+$/, "");
   const unsubUrl = `${origin}/api/unsubscribe/${encodeURIComponent(email.unsubscribe_token)}`;
-  // Preserve Codex's verified no-reply sender with zero Reply-To redirect.
+  // Preserve verified noreply@orientsleep.com visible From address with no Reply-To redirect.
   const from = env.MAIL_FROM!.trim();
 
   const body = JSON.stringify({
     from,
     to: [email.to],
-    subject: emailSubject(email),
+    subject,
     html,
-    text: renderEmailPlainText(email, publicOrigin),
+    text,
     headers: {
       "List-Unsubscribe": `<${unsubUrl}>`,
       "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
@@ -252,7 +288,7 @@ export async function sendOfferEmail(
         "Idempotency-Key": idempotencyKey,
       },
       body,
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(6000),
     });
     if (res.ok) {
       const data = (await res.json().catch(() => ({}))) as { id?: string };
@@ -260,6 +296,8 @@ export async function sendOfferEmail(
         status: "sent",
         provider_message_id: data.id || null,
         preview_html: html,
+        preview_text: text,
+        subject,
         error: null,
       };
     }
@@ -268,6 +306,8 @@ export async function sendOfferEmail(
       status: "failed",
       provider_message_id: null,
       preview_html: html,
+      preview_text: text,
+      subject,
       error: `Resend HTTP ${res.status}: ${errText}`,
     };
   } catch (err) {
@@ -275,8 +315,22 @@ export async function sendOfferEmail(
       status: "failed",
       provider_message_id: null,
       preview_html: html,
+      preview_text: text,
+      subject,
       error: err instanceof Error ? err.message : "Resend request failed",
     };
+  }
+}
+
+const VALID_CURVES = new Set(["heat_spike", "rem_3am", "delayed_onset", "flat_recovery"]);
+
+export class UpstreamHttpError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, message: string, code = "upstream_error") {
+    super(message);
+    this.status = status;
+    this.code = code;
   }
 }
 
@@ -332,6 +386,7 @@ export async function writeSleepBrief(
       signal: AbortSignal.timeout(CLAUDE_TIMEOUT_MS),
     });
     if (!res.ok) {
+      console.warn(JSON.stringify({ event: "claude_brief_fallback", reason: `http_${res.status}`, model }));
       return fallback;
     }
     const data = (await res.json()) as {
@@ -340,6 +395,7 @@ export async function writeSleepBrief(
     const rawText = data.content?.find((c) => c.type === "text" && c.text)?.text ?? "";
     const trimmed = rawText.trim().replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/\s*```$/, "");
     const parsed = JSON.parse(trimmed) as Partial<SleepBrief>;
+    const rawCurve = (parsed.curve_profile || "").trim();
     const candidate: SleepBrief = {
       headline: (parsed.headline || "").trim(),
       pattern_summary: (parsed.pattern_summary || "").trim(),
@@ -347,7 +403,7 @@ export async function writeSleepBrief(
       patch_value: (parsed.patch_value || "").trim(),
       tonight_experiment: (parsed.tonight_experiment || "").trim(),
       advisor_question: (parsed.advisor_question || "").trim(),
-      curve_profile: (parsed.curve_profile || fallback.brief.curve_profile).trim(),
+      curve_profile: VALID_CURVES.has(rawCurve) ? rawCurve : fallback.brief.curve_profile,
       result_source: "claude",
       model_id: model,
     };
@@ -359,21 +415,28 @@ export async function writeSleepBrief(
       !candidate.tonight_experiment ||
       !candidate.advisor_question
     ) {
+      console.warn(JSON.stringify({ event: "claude_brief_fallback", reason: "incomplete_json", model }));
       return fallback;
     }
     const safety = callWasm<{ safe: boolean }>("check_safe_brief", { brief: candidate });
     if (!safety.safe) {
+      console.warn(JSON.stringify({ event: "claude_brief_fallback", reason: "safety_filter", model }));
       return fallback;
     }
     return { branch_key: fallback.branch_key, brief: candidate };
-  } catch {
+  } catch (err) {
+    console.warn(
+      JSON.stringify({
+        event: "claude_brief_fallback",
+        reason: err instanceof Error ? err.message.slice(0, 120) : "unknown",
+        model,
+      })
+    );
     return fallback;
   }
 }
 
-/**
- * Strictly test-mode-only checkout gateway. Never invokes live Stripe billing or physical fulfillment.
- */
+/** Strictly test-mode-only checkout gateway. Never invokes live Stripe billing or physical fulfillment. */
 export function processTestPayment(cardInput: string): PaymentChargeResult {
   const digits = cardInput.replace(/\D+/g, "");
   if (
@@ -404,20 +467,33 @@ export interface StripeTestSessionResult {
   payment_status: string;
   livemode: boolean;
   amount_total: number | null;
+  currency: string | null;
+  client_reference_id: string | null;
   customer_email: string | null;
   metadata: Record<string, string>;
 }
 
-/**
- * Strictly requires a Stripe test-mode secret key (`sk_test_...`).
- * Never reads or accepts `STRIPE_LIVE_SECRET_KEY` (`sk_live_...`).
- */
+/** Strictly requires a Stripe test-mode secret key (`sk_test_...`). Never accepts `sk_live_...`. */
 export function assertStripeTestKey(rawKey: string | undefined): string {
   const key = (rawKey || "").trim();
   if (!key || !key.startsWith("sk_test_")) {
-    throw new Error("Stripe test-mode key (sk_test_...) is required for stripe-test checkout.");
+    throw new UpstreamHttpError(
+      503,
+      "Stripe test-mode key (sk_test_...) is required for stripe-test checkout.",
+      "stripe_config_error"
+    );
   }
   return key;
+}
+
+async function safeParseJson<T>(res: Response): Promise<T | null> {
+  const text = await res.text().catch(() => "");
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
 }
 
 export async function createStripeTestCheckoutSession(
@@ -456,23 +532,28 @@ export async function createStripeTestCheckoutSession(
   form.set("metadata[code]", params.code);
   form.set("metadata[checkout_mode]", "stripe-test");
 
+  const idemBucket = Math.floor(Date.now() / 30_000);
   const res = await fetch("https://api.stripe.com/v1/checkout/sessions", {
     method: "POST",
     headers: {
       Authorization: `Bearer ${key}`,
       "Content-Type": "application/x-www-form-urlencoded",
+      "Idempotency-Key": `orient-sess-${params.offerId}-${idemBucket}`,
     },
     body: form.toString(),
     signal: AbortSignal.timeout(8000),
   });
-  const data = (await res.json()) as Partial<StripeTestSessionResult> & {
-    error?: { message?: string };
-  };
-  if (!res.ok || !data.id || !data.url) {
-    throw new Error(data.error?.message || `Stripe test session failed (HTTP ${res.status})`);
+  const data = await safeParseJson<Partial<StripeTestSessionResult> & { error?: { message?: string } }>(res);
+  if (!res.ok || !data?.id || !data.url) {
+    const status = res.status >= 400 && res.status < 500 ? 400 : 502;
+    throw new UpstreamHttpError(
+      status,
+      data?.error?.message || `Stripe test session failed (HTTP ${res.status})`,
+      "stripe_session_failed"
+    );
   }
   if (data.livemode !== false || !data.id.startsWith("cs_test_")) {
-    throw new Error("Refusing non-test Stripe Checkout session.");
+    throw new UpstreamHttpError(403, "Refusing non-test Stripe Checkout session.", "forbidden");
   }
   return {
     id: data.id,
@@ -480,6 +561,8 @@ export async function createStripeTestCheckoutSession(
     payment_status: data.payment_status || "unpaid",
     livemode: false,
     amount_total: data.amount_total ?? params.netCents,
+    currency: data.currency ?? "usd",
+    client_reference_id: data.client_reference_id ?? params.offerId,
     customer_email: data.customer_email ?? params.email,
     metadata: data.metadata ?? {},
   };
@@ -491,7 +574,7 @@ export async function fetchStripeTestCheckoutSession(
 ): Promise<StripeTestSessionResult> {
   const key = assertStripeTestKey(stripeTestKey);
   if (!sessionId.startsWith("cs_test_")) {
-    throw new Error("Only Stripe test sessions (cs_test_...) are permitted.");
+    throw new UpstreamHttpError(400, "Only Stripe test sessions (cs_test_...) are permitted.", "bad_request");
   }
   const res = await fetch(
     `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
@@ -501,14 +584,17 @@ export async function fetchStripeTestCheckoutSession(
       signal: AbortSignal.timeout(8000),
     }
   );
-  const data = (await res.json()) as Partial<StripeTestSessionResult> & {
-    error?: { message?: string };
-  };
-  if (!res.ok || !data.id) {
-    throw new Error(data.error?.message || `Stripe session lookup failed (HTTP ${res.status})`);
+  const data = await safeParseJson<Partial<StripeTestSessionResult> & { error?: { message?: string } }>(res);
+  if (!res.ok || !data?.id) {
+    const status = res.status === 404 ? 404 : res.status >= 400 && res.status < 500 ? 400 : 502;
+    throw new UpstreamHttpError(
+      status,
+      data?.error?.message || `Stripe session lookup failed (HTTP ${res.status})`,
+      status === 404 ? "not_found" : "stripe_lookup_failed"
+    );
   }
   if (data.livemode !== false || !data.id.startsWith("cs_test_")) {
-    throw new Error("Refusing non-test Stripe session.");
+    throw new UpstreamHttpError(403, "Refusing non-test Stripe session.", "forbidden");
   }
   return {
     id: data.id,
@@ -516,6 +602,8 @@ export async function fetchStripeTestCheckoutSession(
     payment_status: data.payment_status || "unpaid",
     livemode: false,
     amount_total: data.amount_total ?? null,
+    currency: data.currency ?? null,
+    client_reference_id: data.client_reference_id ?? null,
     customer_email: data.customer_email ?? null,
     metadata: data.metadata ?? {},
   };

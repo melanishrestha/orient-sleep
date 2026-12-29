@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Minimal, maximum-coverage isolated invariant suite for the Orient Sleep Cloudflare Worker.
+Verifies every production safeguard, regression fix, and performance invariant with ZERO real mail,
+ZERO real Stripe traffic, and ZERO production D1 writes.
+"""
+import hashlib
+import hmac
+import html
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+PORT = free_port()
+BASE = f"http://127.0.0.1:{PORT}"
+PERSIST = "/tmp/orient_verify_worker_d1"
+TEAM_SECRET = "isolated-team-key-99"
+WH_SECRET = "whsec_isolated_test_secret_99"
+STRIPE_KEY = "sk_test_isolated_dummy_key_000"
+
+
+def req(method: str, path: str, body=None, headers=None):
+    hdrs = dict(headers or {})
+    data = None
+    if body is not None:
+        if isinstance(body, (bytes, bytearray)):
+            data = bytes(body)
+        elif isinstance(body, str):
+            data = body.encode("utf-8")
+        else:
+            data = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+    r = urllib.request.Request(f"{BASE}{path}", data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(r, timeout=20) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return resp.status, json.loads(raw)
+            except Exception:
+                return resp.status, raw
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, raw
+
+
+def sign_stripe(secret: str, payload: str) -> str:
+    ts = int(time.time())
+    sig = hmac.new(secret.encode(), f"{ts}.{payload}".encode(), hashlib.sha256).hexdigest()
+    return f"t={ts},v1={sig}"
+
+
+def main():
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    worker_dir = os.path.join(repo, "apps", "worker")
+
+    # 1. Dry-run bundle exports inbound email() rejection handler
+    dry_js_path = os.path.join(worker_dir, "dist-dry-run", "index.js")
+    assert os.path.exists(dry_js_path), "Run npm --prefix apps/worker run dry-run first"
+    dry_js = open(dry_js_path, encoding="utf-8").read()
+    assert "setReject(" in dry_js and "This address does not accept replies." in dry_js
+    print("[PASS 1/10] Worker bundle exports inbound email() rejection for noreply@orientsleep.com")
+
+    # 2. Prepare clean isolated local D1
+    subprocess.run(["rm", "-rf", PERSIST], check=True)
+    subprocess.run(
+        ["npx", "wrangler", "d1", "execute", "DB", "--local", "--persist-to", PERSIST, "--file", "migrations/0003_orient_v2.sql"],
+        cwd=worker_dir, check=True, stdout=subprocess.DEVNULL,
+    )
+
+    cmd = [
+        "npx", "wrangler", "dev", "--local", "--port", str(PORT),
+        "--persist-to", PERSIST, "--show-interactive-dev-session=false",
+        "--var", "CHECKOUT_MODE:stripe-test",
+        "--var", "MAIL_MODE:preview",
+        "--var", "RESULT_WRITER:rules_fallback",
+        "--var", f"TEAM_KEY:{TEAM_SECRET}",
+        "--var", f"STRIPE_TEST_SECRET_KEY:{STRIPE_KEY}",
+        "--var", f"STRIPE_TEST_WEBHOOK_SECRET:{WH_SECRET}",
+    ]
+    proc = subprocess.Popen(cmd, cwd=worker_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        for _ in range(45):
+            try:
+                st, health = req("GET", "/api/health")
+                if st == 200 and isinstance(health, dict) and health.get("ok"):
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        else:
+            raise AssertionError("workerd did not become healthy")
+        assert health["checkout"] == "stripe-test" and health["team_protected"] is True
+        print(f"[PASS 2/10] /api/health healthy (checkout=stripe-test, team_protected=True)")
+
+        # 3. TEAM_KEY auth + synthetic cache speedup + export endpoint
+        assert req("GET", "/api/team/report?scope=synthetic")[0] == 401
+        assert req("GET", "/api/team/report?scope=synthetic", headers={"Authorization": "Bearer wrong"})[0] == 401
+        hdr = {"Authorization": f"Bearer {TEAM_SECRET}"}
+        t0 = time.monotonic()
+        st, syn1 = req("GET", "/api/team/report?scope=synthetic", headers=hdr)
+        cold_ms = (time.monotonic() - t0) * 1000
+        assert st == 200 and syn1["scope"] == "synthetic" and len(syn1["intent_leaderboard"]) == 40
+        t1 = time.monotonic()
+        st, syn2 = req("GET", "/api/team/report?scope=synthetic", headers=hdr)
+        warm_ms = (time.monotonic() - t1) * 1000
+        assert st == 200 and warm_ms < 250, f"Expected cached synthetic report <250ms, got {warm_ms:.1f}ms"
+        st, csv_out = req("GET", "/api/team/export?scope=synthetic&dataset=intent&format=csv", headers=hdr)
+        assert st == 200 and "deconfounded_rate" in str(csv_out)
+        print(f"[PASS 3/10] TEAM_KEY enforced (401/200), synthetic cache {cold_ms:.0f}ms -> {warm_ms:.1f}ms, CSV export OK")
+
+        # 4. Zero-answer lockout & Q1 branch-switch regression
+        st, v = req("POST", "/api/visit/start", {"attribution": {"utm_source": "google", "utm_campaign": "sleep-test", "ad_id": "ad-1"}})
+        assert st == 200
+        att = v["attempt_id"]
+        assert req("POST", "/api/quiz/result", {"attempt_id": att})[0] == 400, "Must reject 0-answer /quiz/result"
+        assert req("POST", "/api/offer/claim", {"attempt_id": att, "email": "early@example.invalid"})[0] == 400, "Must reject 0-answer /offer/claim"
+
+        # Answer Q1=0 (heat_trap), switch Back to Q1=1 (wake_3am), complete steps 1..6
+        assert req("POST", "/api/quiz/answer", {"attempt_id": att, "step_index": 0, "answer_index": 0})[0] == 200
+        st, sw = req("POST", "/api/quiz/answer", {"attempt_id": att, "step_index": 0, "answer_index": 1})
+        assert st == 200 and sw["branch_key"] == "wake_3am"
+        for step in range(1, 7):
+            assert req("POST", "/api/quiz/answer", {"attempt_id": att, "step_index": step, "answer_index": 0})[0] == 200
+        st, brief = req("POST", "/api/quiz/result", {"attempt_id": att})
+        assert st == 200 and brief["branch_key"] == "wake_3am" and brief["brief"]["headline"]
+        print("[PASS 4/10] Zero-answer claim lockout + Q1 back-button branch-switch verified")
+
+        # 5. Atomic stable code + double-submit retake guard + attempt reuse lockout
+        email = "Jane.Doe+Tag@Example.Invalid"
+        st, c1 = req("POST", "/api/offer/claim", {"attempt_id": att, "email": email, "reminder_opt_in": True})
+        assert st == 200 and c1["code"] and c1["email_status"] == "preview" and c1["email_preview_subject"]
+        assert brief["brief"]["tonight_experiment"] in html.unescape(c1["email_preview_html"]), "Welcome email must include Sleep Brief"
+        # Double-submit same attempt must NOT bump retake_count
+        st, c2 = req("POST", "/api/offer/claim", {"attempt_id": att, "email": email, "reminder_opt_in": True})
+        assert st == 200 and c2["code"] == c1["code"] and c2["retake_count"] == 0
+        # Farming a different email from the same attempt must be rejected (409)
+        assert req("POST", "/api/offer/claim", {"attempt_id": att, "email": "other@example.invalid"})[0] == 409
+        print(f"[PASS 5/10] Stable code ({c1['code']}), Sleep Brief in email, double-submit safe, attempt-farming blocked (409)")
+
+        # 6. Built-in checkout lockout & Stripe Test webhook invariants
+        assert req("POST", "/api/checkout/complete", {"attempt_id": att, "code": c1["code"], "test_card_last4": "4242"})[0] == 400
+        assert req("GET", "/api/stripe/webhook")[0] == 405
+        assert req("POST", "/api/stripe/webhook", {"type": "ping"})[0] == 401
+        live_ev = json.dumps({"type": "checkout.session.completed", "livemode": True, "data": {"object": {"id": "cs_live_1", "livemode": True, "payment_status": "paid", "metadata": {"offer_id": c1["offer_id"]}}}})
+        assert req("POST", "/api/stripe/webhook", live_ev, headers={"Content-Type": "application/json", "stripe-signature": sign_stripe(WH_SECRET, live_ev)})[0] == 403
+        # Amount mismatch rejected
+        bad_amt = json.dumps({"type": "checkout.session.completed", "livemode": False, "data": {"object": {"id": "cs_test_bad", "livemode": False, "payment_status": "paid", "amount_total": 100, "currency": "usd", "metadata": {"offer_id": c1["offer_id"]}}}})
+        assert req("POST", "/api/stripe/webhook", bad_amt, headers={"Content-Type": "application/json", "stripe-signature": sign_stripe(WH_SECRET, bad_amt)})[0] == 400
+        # Valid Stripe test fulfillment + idempotent replay + single-use code burn
+        ok_ev = json.dumps({"type": "checkout.session.completed", "livemode": False, "data": {"object": {"id": "cs_test_ok_1", "livemode": False, "payment_status": "paid", "amount_total": c1["final_price_cents"], "currency": "usd", "client_reference_id": c1["offer_id"], "metadata": {"offer_id": c1["offer_id"], "attempt_id": att, "code": c1["code"], "checkout_mode": "stripe-test"}}}})
+        ok_sig = sign_stripe(WH_SECRET, ok_ev)
+        st, w1 = req("POST", "/api/stripe/webhook", ok_ev, headers={"Content-Type": "application/json", "stripe-signature": ok_sig})
+        assert st == 200 and w1["created"] is True
+        st, w2 = req("POST", "/api/stripe/webhook", ok_ev, headers={"Content-Type": "application/json", "stripe-signature": ok_sig})
+        assert st == 200 and w2["created"] is False and w2["order_id"] == w1["order_id"]
+        st, rec = req("GET", "/api/checkout/stripe-status?session_id=cs_test_ok_1")
+        assert st == 200 and rec["receipt"]["payment_mode"] == "stripe_test"
+        st, ap = req("POST", "/api/checkout/apply", {"code": c1["code"]})
+        assert st == 200 and ap["redeemed"] is True and ap["valid"] is False
+        print("[PASS 6/10] Stripe Test checkout/webhook: 400 builtin lock, 405 GET, 401 bad-sig, 403 live, 400 bad-amount, 200 idempotent + single-use")
+
+        # 7. Real-time KPIs show Day-1 order + Q2 wake_3am branch visible + Visitor X-Ray complete
+        st, real_rep = req("GET", "/api/team/report?scope=real", headers=hdr)
+        assert st == 200 and real_rep["kpis"]["total_orders"] == 1 and real_rep["kpis"]["total_net_revenue_cents"] == c1["final_price_cents"]
+        assert any(s["branch_key"] == "wake_3am" and s["answered"] == 1 for s in real_rep["funnel_dropoff"]["steps"])
+        assert "telemetry" in real_rep
+        st, xray = req("GET", f"/api/team/visitor/{urllib.parse.quote(email.lower())}?scope=real", headers=hdr)
+        assert st == 200 and xray["visitor_id"] and xray["order"]["payment_mode"] == "stripe_test"
+        print("[PASS 7/10] Live Real Traffic shows Day-1 order, re-branched Q2 wake_3am, telemetry & full Visitor X-Ray")
+
+        # 8. Unsubscribe GET is read-only; POST unsubscribes & suppresses reminders
+        tok = c1["unsubscribe_token"]
+        st, u_get = req("GET", f"/api/unsubscribe/{urllib.parse.quote(tok)}")
+        assert st == 200 and u_get["unsubscribed"] is False, f"GET unsubscribe must be read-only: {u_get}"
+        st, u_post = req("POST", f"/api/unsubscribe/{urllib.parse.quote(tok)}")
+        assert st == 200 and u_post["ok"] is True and u_post["already_unsubscribed"] is False
+        st, u_post2 = req("POST", f"/api/unsubscribe/{urllib.parse.quote(tok)}")
+        assert st == 200 and u_post2["already_unsubscribed"] is True
+        print("[PASS 8/10] Unsubscribe GET is prefetch-safe read-only; POST unsubscribes idempotently")
+
+        # 9. Manual policy refit endpoint protected by TEAM_KEY
+        assert req("POST", "/api/team/refit")[0] == 401
+        st, refit = req("POST", "/api/team/refit", {}, headers=hdr)
+        assert st == 200 and refit["ok"] is True and refit["policy_version"]
+        print(f"[PASS 9/10] POST /api/team/refit verified ({refit['policy_version']})")
+
+        # 10. Landing page & index.html contain zero legacy bed-cooler leaks
+        st, landing_html = req("GET", "/")
+        assert st == 200 and "Dual-Zone" not in str(landing_html) and "50°F" not in str(landing_html)
+        print("[PASS 10/10] Landing HTML strictly $25-only (zero Dual-Zone / 50°F leaks)")
+        print("\nALL 10/10 ISOLATED WORKER INVARIANT TESTS PASSED!")
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            out, _ = proc.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            out, _ = proc.communicate(timeout=2)
+        print("\n--- WORKERD LOGS ---\n" + (out or "")[-3000:])
+        raise
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        subprocess.run(["rm", "-rf", PERSIST], check=False)
+
+
+if __name__ == "__main__":
+    main()

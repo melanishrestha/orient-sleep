@@ -428,7 +428,10 @@ fn simulate_visitor<R: Rng>(
         let q = if step == 1 {
             q2_for_branch(branch_key_for_q1(q1_answer))
         } else {
-            question_for_step(step, Some(q1_answer)).expect("valid step")
+            let Some(q) = question_for_step(step, Some(q1_answer)) else {
+                continue;
+            };
+            q
         };
 
         let shown_at = cursor_ts;

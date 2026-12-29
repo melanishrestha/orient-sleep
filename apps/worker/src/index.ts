@@ -10,6 +10,7 @@ import {
   claimOffer,
   completeCheckout,
   generateOrGetResult,
+  getLiveTelemetry,
   getOrderReceiptByStripeSession,
   getSyntheticExtraBatches,
   handleResendWebhook,
@@ -32,6 +33,7 @@ import {
   fetchStripeTestCheckoutSession,
   isAiLive,
   isEmailLive,
+  UpstreamHttpError,
 } from "./integrations";
 import { callWasm, WasmDispatchError } from "./wasm";
 
@@ -48,14 +50,7 @@ interface SecretBindings {
 }
 
 type WorkerEnv = Env & SecretBindings;
-
-function effectiveCheckoutMode(env: WorkerEnv): "stripe-test" | "test_builtin" {
-  const configured = String(env.CHECKOUT_MODE || "stripe-test").trim().toLowerCase();
-  if (configured === "stripe-test" && env.STRIPE_TEST_SECRET_KEY?.trim().startsWith("sk_test_")) {
-    return "stripe-test";
-  }
-  return "test_builtin";
-}
+type CheckoutMode = "stripe-test" | "test_builtin";
 
 const SECURITY_HEADERS: Record<string, string> = {
   "X-Robots-Tag": "noindex, nofollow, noarchive",
@@ -65,21 +60,37 @@ const SECURITY_HEADERS: Record<string, string> = {
   "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
 };
 
-function withSecurityHeaders(res: Response, extra?: Record<string, string>): Response {
-  const headers = new Headers(res.headers);
-  for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
-    headers.set(k, v);
-  }
-  if (extra) {
-    for (const [k, v] of Object.entries(extra)) {
-      headers.set(k, v);
-    }
-  }
-  return new Response(res.body, {
-    status: res.status,
-    statusText: res.statusText,
-    headers,
+// Bounded 2-entry isolate cache for deterministic synthetic WASM reports (5-min bucket, zero PII).
+const SYNTHETIC_CACHE = new Map<string, Record<string, unknown>>();
+const SYNTHETIC_BUCKET_MS = 5 * 60_000;
+
+function getCachedSyntheticReport(extraBatches: number): Record<string, unknown> {
+  const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
+  const key = `${bucketMs}:${extraBatches}`;
+  const hit = SYNTHETIC_CACHE.get(key);
+  if (hit) return hit;
+  const fresh = callWasm<Record<string, unknown>>("synthetic_report", {
+    now_ms: bucketMs,
+    extra_batches: extraBatches,
   });
+  if (SYNTHETIC_CACHE.size >= 2) {
+    const oldest = SYNTHETIC_CACHE.keys().next().value;
+    if (oldest !== undefined) SYNTHETIC_CACHE.delete(oldest);
+  }
+  SYNTHETIC_CACHE.set(key, fresh);
+  return fresh;
+}
+
+function effectiveCheckoutMode(env: WorkerEnv): CheckoutMode {
+  const configured = String(env.CHECKOUT_MODE || "stripe-test").trim().toLowerCase();
+  if (configured === "stripe-test") return "stripe-test";
+  return "test_builtin";
+}
+
+function withSecurityHeaders(res: Response): Response {
+  const headers = new Headers(res.headers);
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -93,7 +104,15 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-async function readJsonBody<T>(request: Request, maxBytes = 65_536): Promise<T> {
+function decodeUriParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new HttpError(400, "Malformed URL parameter encoding.", "bad_request");
+  }
+}
+
+async function readTextLimited(request: Request, maxBytes: number): Promise<string> {
   const contentLen = Number.parseInt(request.headers.get("Content-Length") || "0", 10);
   if (Number.isFinite(contentLen) && contentLen > maxBytes) {
     throw new HttpError(413, "Request payload too large.", "payload_too_large");
@@ -102,20 +121,43 @@ async function readJsonBody<T>(request: Request, maxBytes = 65_536): Promise<T> 
   if (text.length > maxBytes) {
     throw new HttpError(413, "Request payload too large.", "payload_too_large");
   }
+  return text;
+}
+
+async function readJsonObject<T extends Record<string, unknown>>(request: Request, maxBytes = 65_536): Promise<T> {
+  const text = await readTextLimited(request, maxBytes);
+  if (!text.trim()) return {} as T;
+  let parsed: unknown;
   try {
-    return (text.trim() ? JSON.parse(text) : {}) as T;
+    parsed = JSON.parse(text);
   } catch {
     throw new HttpError(400, "Invalid JSON request body.", "bad_request");
   }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new HttpError(400, "JSON body must be an object.", "bad_request");
+  }
+  return parsed as T;
 }
 
-async function verifyTeamAccess(request: Request, env: WorkerEnv): Promise<void> {
-  const expected = env.TEAM_KEY?.trim();
-  if (!expected) return;
+async function checkRateLimit(limiter: RateLimit | undefined, key: string, message: string): Promise<void> {
+  if (!limiter) return;
+  const { success } = await limiter.limit({ key });
+  if (!success) throw new HttpError(429, message, "rate_limited");
+}
+
+async function verifyTeamAccess(request: Request, env: WorkerEnv, clientIp: string): Promise<void> {
+  await checkRateLimit(env.REQUESTS, `team:${clientIp}`, "Too many team requests. Please wait a moment.");
+  const expected = env.TEAM_KEY?.trim() ?? "";
+  if (!expected) {
+    const origin = (env.PUBLIC_ORIGIN || "").trim().toLowerCase();
+    if (origin.startsWith("https://") && !origin.includes("localhost") && !origin.includes("127.0.0.1")) {
+      throw new HttpError(503, "TEAM_KEY is not configured in production.", "team_key_unconfigured");
+    }
+    return;
+  }
   const auth = request.headers.get("Authorization") || "";
   const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  const headerKey = (request.headers.get("X-Team-Key") || "").trim();
-  const supplied = bearer || headerKey;
+  const supplied = bearer || (request.headers.get("X-Team-Key") || "").trim();
   if (!(await timingSafeEqualStr(supplied, expected))) {
     throw new HttpError(401, "Valid TEAM_KEY Bearer token required.", "unauthorized");
   }
@@ -124,31 +166,26 @@ async function verifyTeamAccess(request: Request, env: WorkerEnv): Promise<void>
 function parseCookie(header: string | null, name: string): string | null {
   if (!header) return null;
   for (const part of header.split(";")) {
-    const trimmed = part.trim();
-    if (trimmed.startsWith(`${name}=`)) {
-      return trimmed.slice(name.length + 1);
-    }
+    const eq = part.indexOf("=");
+    if (eq > 0 && part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
   }
   return null;
 }
 
-async function checkRateLimit(
-  limiter: RateLimit | undefined,
-  key: string,
-  message: string
-): Promise<void> {
-  if (!limiter) return;
-  const res = await limiter.limit({ key });
-  if (!res.success) {
-    throw new HttpError(429, message, "rate_limited");
-  }
+function csvEscape(v: unknown): string {
+  const s = v === null || v === undefined ? "" : String(v);
+  return /[",\r\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
 }
 
-async function handleApi(
-  request: Request,
-  env: WorkerEnv,
-  url: URL
-): Promise<Response> {
+function toCsv(rows: Array<Record<string, unknown>>, cols: string[]): string {
+  const lines = [cols.join(",")];
+  for (const row of rows) {
+    lines.push(cols.map((c) => csvEscape(row[c])).join(","));
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Response> {
   const path = url.pathname;
   const method = request.method.toUpperCase();
   const publicOrigin = (env.PUBLIC_ORIGIN || url.origin).trim().replace(/\/+$/, "");
@@ -165,8 +202,7 @@ async function handleApi(
     }
     let wasmOk = false;
     try {
-      const c = callWasm<{ total_steps: number }>("constants");
-      wasmOk = c.total_steps === 7;
+      wasmOk = callWasm<{ total_steps: number }>("constants").total_steps === 7;
     } catch {
       wasmOk = false;
     }
@@ -180,7 +216,7 @@ async function handleApi(
         team_protected: Boolean(env.TEAM_KEY?.trim()),
         db_connected: dbOk,
         wasm_ready: wasmOk,
-        release: env.RELEASE_ID || "cf-wasm-v2",
+        release: env.RELEASE_ID || "orient-v2-wasm",
       },
       ok ? 200 : 503
     );
@@ -202,87 +238,41 @@ async function handleApi(
     return jsonResponse(callWasm("quiz_schema"));
   }
 
-  // Rate limit API mutations in production when Cloudflare RateLimit bindings are active.
   if (method === "POST" && path !== "/api/webhooks/resend" && path !== "/api/stripe/webhook") {
-    await checkRateLimit(
-      env.REQUESTS,
-      clientIp,
-      "Too many requests. Please wait a moment and try again."
-    );
+    await checkRateLimit(env.REQUESTS, clientIp, "Too many requests. Please wait a moment and try again.");
   }
 
   if (path === "/api/visit/start" && method === "POST") {
-    const body = await readJsonBody<{
-      visitor_id?: string | null;
-      attribution?: {
-        utm_source?: string | null;
-        utm_medium?: string | null;
-        utm_campaign?: string | null;
-        utm_content?: string | null;
-        ad_id?: string | null;
-        referrer?: string | null;
-      } | null;
-    }>(request);
-    const attr = { ...(body.attribution ?? {}) };
-    if (!attr.utm_source?.trim()) attr.utm_source = url.searchParams.get("utm_source");
-    if (!attr.utm_medium?.trim()) attr.utm_medium = url.searchParams.get("utm_medium");
-    if (!attr.utm_campaign?.trim()) attr.utm_campaign = url.searchParams.get("utm_campaign");
-    if (!attr.utm_content?.trim()) attr.utm_content = url.searchParams.get("utm_content");
-    if (!attr.ad_id?.trim()) attr.ad_id = url.searchParams.get("ad_id") || url.searchParams.get("ad");
-    return jsonResponse(await startVisit(env.DB, { visitor_id: body.visitor_id, attribution: attr }));
+    const body = await readJsonObject<{ visitor_id?: string | null; attribution?: Record<string, string | null> | null }>(request);
+    return jsonResponse(await startVisit(env.DB, body));
   }
 
   if (path === "/api/quiz/answer" && method === "POST") {
-    const body = await readJsonBody<{
-      attempt_id: string;
-      step_index: number;
-      answer_index: number;
-      latency_ms?: number | null;
-    }>(request);
+    const body = await readJsonObject<{ attempt_id: string; step_index: number; answer_index: number; latency_ms?: number | null }>(request);
     return jsonResponse(await recordAnswer(env.DB, body));
   }
 
   if (path === "/api/quiz/result" && method === "POST") {
-    const body = await readJsonBody<{ attempt_id: string }>(request);
-    return jsonResponse(await generateOrGetResult(env.DB, env, body.attempt_id));
+    const body = await readJsonObject<{ attempt_id: string }>(request);
+    return jsonResponse(await generateOrGetResult(env.DB, env, body.attempt_id || ""));
   }
 
   if (path === "/api/offer/claim" && method === "POST") {
-    await checkRateLimit(
-      env.CLAIMS,
-      clientIp,
-      "Please wait a minute before requesting another email."
-    );
-    const body = await readJsonBody<{
-      attempt_id: string;
-      email: string;
-      reminder_opt_in?: boolean;
-    }>(request);
+    await checkRateLimit(env.CLAIMS, clientIp, "Please wait a minute before requesting another email.");
+    const body = await readJsonObject<{ attempt_id: string; email: string; reminder_opt_in?: boolean }>(request);
     return jsonResponse(await claimOffer(env.DB, env, publicOrigin, body));
   }
 
   if (path === "/api/checkout/apply" && method === "POST") {
-    const body = await readJsonBody<{ attempt_id?: string; code: string }>(request);
+    const body = await readJsonObject<{ attempt_id?: string; code: string }>(request);
     return jsonResponse(await applyCode(env.DB, body.attempt_id || "", body.code || ""));
   }
 
   if (path === "/api/checkout/complete" && method === "POST") {
     if (checkoutMode === "stripe-test") {
-      throw new HttpError(
-        400,
-        "Stripe Test Checkout is active; use /api/checkout/stripe-session.",
-        "stripe_test_required"
-      );
+      throw new HttpError(400, "Stripe Test Checkout is active; use /api/checkout/stripe-session.", "stripe_test_required");
     }
-    const body = await readJsonBody<{
-      attempt_id?: string | null;
-      code: string;
-      test_card_last4?: string | null;
-      card_number?: string;
-      card_exp?: string;
-      card_cvc?: string;
-      cardholder_name?: string;
-    }>(request);
+    const body = await readJsonObject<{ attempt_id?: string | null; code: string; test_card_last4?: string | null; card_number?: string }>(request);
     return jsonResponse(await completeCheckout(env.DB, body));
   }
 
@@ -290,12 +280,12 @@ async function handleApi(
     if (checkoutMode !== "stripe-test") {
       throw new HttpError(400, "Stripe Test Checkout is not enabled in this environment.", "bad_request");
     }
-    const body = await readJsonBody<{ attempt_id?: string | null; code: string }>(request);
-    const offer = await prepareStripeCheckoutOffer(env.DB, body.code || "");
-    const session = await createStripeTestCheckoutSession(env.STRIPE_TEST_SECRET_KEY!, {
+    const body = await readJsonObject<{ attempt_id?: string | null; code: string }>(request);
+    const offer = await prepareStripeCheckoutOffer(env.DB, body.code || "", body.attempt_id);
+    const session = await createStripeTestCheckoutSession(env.STRIPE_TEST_SECRET_KEY ?? "", {
       publicOrigin,
       offerId: offer.id,
-      attemptId: body.attempt_id || offer.first_attempt_id,
+      attemptId: offer.attempt_id,
       code: offer.code,
       email: offer.email_normalized,
       netCents: offer.net_cents,
@@ -318,24 +308,21 @@ async function handleApi(
       throw new HttpError(400, "Valid Stripe test session_id (cs_test_...) is required.", "bad_request");
     }
     const existing = await getOrderReceiptByStripeSession(env.DB, sessionId);
-    if (existing) {
-      return jsonResponse({ ok: true, status: "paid", receipt: existing });
-    }
-    if (checkoutMode !== "stripe-test") {
-      throw new HttpError(404, "Order receipt not found.", "not_found");
-    }
-    const session = await fetchStripeTestCheckoutSession(env.STRIPE_TEST_SECRET_KEY!, sessionId);
+    if (existing) return jsonResponse({ ok: true, status: "paid", receipt: existing });
+    if (checkoutMode !== "stripe-test") throw new HttpError(404, "Order receipt not found.", "not_found");
+
+    const session = await fetchStripeTestCheckoutSession(env.STRIPE_TEST_SECRET_KEY ?? "", sessionId);
     if (session.payment_status !== "paid") {
       return jsonResponse({ ok: false, status: session.payment_status, receipt: null }, 202);
     }
-    const offerId = session.metadata.offer_id || "";
-    if (!offerId) {
-      throw new HttpError(400, "Stripe test session missing offer metadata.", "bad_request");
-    }
+    const offerId = session.metadata.offer_id || session.client_reference_id || "";
+    if (!offerId) throw new HttpError(400, "Stripe test session missing offer metadata.", "bad_request");
     const receipt = await recordStripeTestOrder(env.DB, {
       offerId,
       attemptId: session.metadata.attempt_id || null,
       stripeSessionId: session.id,
+      amountTotalCents: session.amount_total,
+      currency: session.currency,
     });
     return jsonResponse({ ok: true, status: "paid", receipt });
   }
@@ -344,18 +331,13 @@ async function handleApi(
     if (method !== "POST") {
       return jsonResponse({ error: "Method not allowed. Use POST.", code: "method_not_allowed" }, 405);
     }
-    const rawBody = await request.text();
+    const rawBody = await readTextLimited(request, 262_144);
     const secret = env.STRIPE_TEST_WEBHOOK_SECRET?.trim();
     if (!secret) {
       await bumpStripeWebhookHealth(env.DB, "missing_secret");
-      throw new HttpError(
-        401,
-        "STRIPE_TEST_WEBHOOK_SECRET must be configured.",
-        "unauthorized"
-      );
+      throw new HttpError(401, "STRIPE_TEST_WEBHOOK_SECRET must be configured.", "unauthorized");
     }
-    const sig = request.headers.get("stripe-signature") || "";
-    if (!(await verifyStripeWebhookSignature(secret, sig, rawBody))) {
+    if (!(await verifyStripeWebhookSignature(secret, request.headers.get("stripe-signature") || "", rawBody))) {
       await bumpStripeWebhookHealth(env.DB, "invalid_signature");
       throw new HttpError(401, "Invalid or expired Stripe webhook signature.", "unauthorized");
     }
@@ -367,6 +349,9 @@ async function handleApi(
           id?: string;
           payment_status?: string;
           livemode?: boolean;
+          amount_total?: number | null;
+          currency?: string | null;
+          client_reference_id?: string | null;
           metadata?: Record<string, string>;
         };
       };
@@ -376,18 +361,20 @@ async function handleApi(
     } catch {
       throw new HttpError(400, "Invalid Stripe webhook JSON.", "bad_request");
     }
-    if (evt.livemode === true || evt.data?.object?.livemode === true) {
+    if (evt.livemode !== false || (evt.data?.object && evt.data.object.livemode !== false)) {
       await bumpStripeWebhookHealth(env.DB, "rejected_livemode");
       throw new HttpError(403, "Live-mode Stripe events are forbidden on this test-only funnel.", "forbidden");
     }
     if (evt.type === "checkout.session.completed") {
       const obj = evt.data?.object;
-      const offerId = obj?.metadata?.offer_id || "";
+      const offerId = obj?.metadata?.offer_id || obj?.client_reference_id || "";
       if (obj?.id?.startsWith("cs_test_") && obj.payment_status === "paid" && offerId) {
         const res = await recordStripeTestOrder(env.DB, {
           offerId,
           attemptId: obj.metadata?.attempt_id || null,
           stripeSessionId: obj.id,
+          amountTotalCents: obj.amount_total ?? null,
+          currency: obj.currency ?? null,
         });
         await bumpStripeWebhookHealth(env.DB, res.created ? "fulfilled_v2" : "duplicate_ignored");
         return jsonResponse({ ok: true, received: true, order_id: res.order_id, created: res.created });
@@ -398,99 +385,146 @@ async function handleApi(
   }
 
   if (path.startsWith("/api/unsubscribe/") && (method === "GET" || method === "POST")) {
-    const token = decodeURIComponent(path.slice("/api/unsubscribe/".length));
-    return jsonResponse(await unsubscribeByToken(env.DB, token));
+    const token = decodeUriParam(path.slice("/api/unsubscribe/".length));
+    return jsonResponse(await unsubscribeByToken(env.DB, token, method === "POST" ? "apply" : "check"));
   }
 
   if (path === "/api/webhooks/resend" && method === "POST") {
-    const rawBody = await request.text();
+    const rawBody = await readTextLimited(request, 262_144);
     const secret = env.RESEND_WEBHOOK_SECRET?.trim();
-    if (secret) {
-      const valid = await verifySvixSignature(
-        secret,
-        request.headers.get("svix-id") || "",
-        request.headers.get("svix-timestamp") || "",
-        request.headers.get("svix-signature") || "",
-        rawBody
-      );
-      if (!valid) {
-        throw new HttpError(401, "Invalid or expired Resend webhook signature.", "unauthorized");
-      }
-    } else if (isEmailLive(env)) {
-      throw new HttpError(
-        401,
-        "RESEND_WEBHOOK_SECRET must be configured when live email delivery is enabled.",
-        "unauthorized"
-      );
+    if (!secret) {
+      throw new HttpError(401, "RESEND_WEBHOOK_SECRET must be configured.", "unauthorized");
     }
+    const valid = await verifySvixSignature(
+      secret,
+      request.headers.get("svix-id") || "",
+      request.headers.get("svix-timestamp") || "",
+      request.headers.get("svix-signature") || "",
+      rawBody
+    );
+    if (!valid) throw new HttpError(401, "Invalid or expired Resend webhook signature.", "unauthorized");
+
     let parsed: { type?: string; data?: { email_id?: string; id?: string } };
     try {
       parsed = JSON.parse(rawBody);
     } catch {
       throw new HttpError(400, "Invalid webhook JSON.", "bad_request");
     }
-    const msgId = parsed.data?.email_id || parsed.data?.id || "";
-    return jsonResponse(await handleResendWebhook(env.DB, parsed.type || "", msgId));
+    return jsonResponse(await handleResendWebhook(env.DB, parsed.type || "", parsed.data?.email_id || parsed.data?.id || ""));
   }
 
   if (path === "/api/team/report" && method === "GET") {
-    await verifyTeamAccess(request, env);
-    const scope = url.searchParams.get("scope") || "synthetic";
-    if (scope === "real") {
-      return jsonResponse(await buildRealReport(env.DB));
-    }
-    const extraBatches = await getSyntheticExtraBatches(env.DB);
-    return jsonResponse(
-      callWasm("synthetic_report", { now_ms: Date.now(), extra_batches: extraBatches })
-    );
+    await verifyTeamAccess(request, env, clientIp);
+    const scope = url.searchParams.get("scope") === "real" ? "real" : "synthetic";
+    if (scope === "real") return jsonResponse(await buildRealReport(env.DB));
+    const [extraBatches, telemetry] = await Promise.all([
+      getSyntheticExtraBatches(env.DB),
+      getLiveTelemetry(env.DB),
+    ]);
+    return jsonResponse({ ...getCachedSyntheticReport(extraBatches), telemetry });
   }
 
   if (path === "/api/team/visitors" && method === "GET") {
-    await verifyTeamAccess(request, env);
-    const scope = url.searchParams.get("scope") || "synthetic";
+    await verifyTeamAccess(request, env, clientIp);
+    const scope = url.searchParams.get("scope") === "real" ? "real" : "synthetic";
     const q = url.searchParams.get("q") || "";
-    if (scope === "real") {
-      return jsonResponse(await searchRealVisitors(env.DB, q));
-    }
+    if (scope === "real") return jsonResponse(await searchRealVisitors(env.DB, q));
     const extraBatches = await getSyntheticExtraBatches(env.DB);
-    return jsonResponse(
-      callWasm("synthetic_visitors", {
-        now_ms: Date.now(),
-        extra_batches: extraBatches,
-        query: q,
-      })
-    );
+    const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
+    return jsonResponse(callWasm("synthetic_visitors", { now_ms: bucketMs, extra_batches: extraBatches, query: q }));
   }
 
   if (path.startsWith("/api/team/visitor/") && method === "GET") {
-    await verifyTeamAccess(request, env);
-    const email = decodeURIComponent(path.slice("/api/team/visitor/".length));
-    const scope = url.searchParams.get("scope") || "real";
+    await verifyTeamAccess(request, env, clientIp);
+    const email = decodeUriParam(path.slice("/api/team/visitor/".length));
+    const scope = url.searchParams.get("scope") === "synthetic" ? "synthetic" : "real";
     if (scope === "synthetic") {
       const extraBatches = await getSyntheticExtraBatches(env.DB);
-      return jsonResponse(
-        callWasm("synthetic_xray", {
-          now_ms: Date.now(),
-          extra_batches: extraBatches,
-          email,
-        })
-      );
+      const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
+      return jsonResponse(callWasm("synthetic_xray", { now_ms: bucketMs, extra_batches: extraBatches, email }));
     }
     return jsonResponse(await realVisitorXRay(env.DB, email));
   }
 
   if (path === "/api/team/simulate-step" && method === "POST") {
-    await verifyTeamAccess(request, env);
-    const nextBatches = await incrementSyntheticExtraBatches(env.DB);
-    return jsonResponse(
-      callWasm("synthetic_report", { now_ms: Date.now(), extra_batches: nextBatches })
-    );
+    await verifyTeamAccess(request, env, clientIp);
+    const [nextBatches, telemetry] = await Promise.all([
+      incrementSyntheticExtraBatches(env.DB),
+      getLiveTelemetry(env.DB),
+    ]);
+    return jsonResponse({ ...getCachedSyntheticReport(nextBatches), telemetry });
+  }
+
+  if (path === "/api/team/refit" && method === "POST") {
+    await verifyTeamAccess(request, env, clientIp);
+    return jsonResponse(await refitAndPersistRealPolicy(env.DB, true));
   }
 
   if (path === "/api/team/trigger-reminder" && method === "POST") {
-    await verifyTeamAccess(request, env);
-    const body = await readJsonBody<{ email: string }>(request);
+    await verifyTeamAccess(request, env, clientIp);
+    const body = await readJsonObject<{ email?: string }>(request);
     return jsonResponse(await sendDueReminders(env.DB, env, publicOrigin, body.email || null));
+  }
+
+  if (path === "/api/team/export" && method === "GET") {
+    await verifyTeamAccess(request, env, clientIp);
+    const scope = url.searchParams.get("scope") === "real" ? "real" : "synthetic";
+    const dataset = url.searchParams.get("dataset") === "visitors" ? "visitors" : "intent";
+    const format = url.searchParams.get("format") === "json" ? "json" : "csv";
+
+    if (dataset === "visitors") {
+      const extraBatches = scope === "synthetic" ? await getSyntheticExtraBatches(env.DB) : 0;
+      const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
+      const res =
+        scope === "real"
+          ? await searchRealVisitors(env.DB, "")
+          : callWasm<{ matches: Array<Record<string, unknown>> }>("synthetic_visitors", {
+              now_ms: bucketMs,
+              extra_batches: extraBatches,
+              query: "",
+            });
+      if (format === "json") return jsonResponse(res);
+      const csv = toCsv(res.matches, ["email", "offer_code", "discount_cents", "arm", "purchased", "unsubscribed", "source", "campaign", "ad_id", "offered_at"]);
+      return new Response(csv, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": `attachment; filename="orient-${scope}-visitors.csv"`,
+          "Cache-Control": "private, no-store",
+          ...SECURITY_HEADERS,
+        },
+      });
+    }
+
+    const rep: Record<string, unknown> =
+      scope === "real"
+        ? await buildRealReport(env.DB)
+        : getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB));
+    const rows = (rep["intent_leaderboard"] as Array<Record<string, unknown>> | undefined) ?? [];
+    if (format === "json") return jsonResponse({ scope, intent_leaderboard: rows });
+    const csv = toCsv(rows, [
+      "question_key",
+      "branch_key",
+      "short_tag",
+      "naive_rate",
+      "deconfounded_rate",
+      "lift_pp",
+      "ci_low_pp",
+      "ci_high_pp",
+      "fdr_q_value",
+      "fdr_significant",
+      "mature_random_n",
+      "naive_misleading",
+    ]);
+    return new Response(csv, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/csv; charset=utf-8",
+        "Content-Disposition": `attachment; filename="orient-${scope}-intent.csv"`,
+        "Cache-Control": "private, no-store",
+        ...SECURITY_HEADERS,
+      },
+    });
   }
 
   return jsonResponse({ error: "API route not found.", code: "not_found" }, 404);
@@ -500,7 +534,6 @@ export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
     try {
-      // Preserve legacy Codex /health route for existing monitors.
       if (url.pathname === "/health" && (request.method === "GET" || request.method === "HEAD")) {
         return jsonResponse({
           ok: true,
@@ -508,49 +541,40 @@ export default {
           checkout: effectiveCheckoutMode(env),
           team_protected: Boolean(env.TEAM_KEY?.trim()),
           service: "orient-sleep-cf-wasm",
-          release: env.RELEASE_ID || "cf-wasm-v2",
+          release: env.RELEASE_ID || "orient-v2-wasm",
         });
       }
 
-      // Preserve legacy Codex /visit/<invite> invitation redirect if INVITE secret is set.
-      if (
-        url.pathname.startsWith("/visit/") &&
-        (request.method === "GET" || request.method === "HEAD") &&
-        env.INVITE
-      ) {
+      if (url.pathname.startsWith("/visit/") && (request.method === "GET" || request.method === "HEAD") && env.INVITE) {
         const candidate = url.pathname.slice("/visit/".length);
         if (await timingSafeEqualStr(candidate, env.INVITE)) {
           const dest = url.searchParams.get("view") === "team" ? "/team" : "/";
           url.searchParams.delete("view");
-          const qs = url.search ? url.search : "";
           return new Response(null, {
             status: 303,
             headers: {
               ...SECURITY_HEADERS,
-              Location: `${dest}${qs}`,
+              Location: `${dest}${url.search}`,
               "Set-Cookie": `__Host-orient=${env.INVITE}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=86400`,
             },
           });
         }
       }
 
-      // Optional invite-only mode only if SITE_ACCESS is explicitly set to "invite".
-      if (
-        String(env.SITE_ACCESS) === "invite" &&
-        env.INVITE &&
-        !url.pathname.startsWith("/api/unsubscribe/") &&
-        !url.pathname.startsWith("/unsubscribe/") &&
-        url.pathname !== "/api/health"
-      ) {
+      const webhookOrPublic =
+        url.pathname === "/api/health" ||
+        url.pathname === "/api/stripe/webhook" ||
+        url.pathname === "/api/webhooks/resend" ||
+        url.pathname.startsWith("/api/unsubscribe/") ||
+        url.pathname.startsWith("/unsubscribe/");
+
+      if (String(env.SITE_ACCESS) === "invite" && env.INVITE && !webhookOrPublic) {
         const cookieVal = parseCookie(request.headers.get("Cookie"), "__Host-orient") || "";
         if (!(await timingSafeEqualStr(cookieVal, env.INVITE))) {
-          return new Response(
-            "Private Orient Sleep preview. Open your invitation link to continue.",
-            {
-              status: 403,
-              headers: { ...SECURITY_HEADERS, "Content-Type": "text/plain; charset=utf-8" },
-            }
-          );
+          return new Response("Private Orient Sleep preview. Open your invitation link to continue.", {
+            status: 403,
+            headers: { ...SECURITY_HEADERS, "Content-Type": "text/plain; charset=utf-8" },
+          });
         }
       }
 
@@ -558,11 +582,9 @@ export default {
         return await handleApi(request, env, url);
       }
 
-      // Serve React SPA & static files via Cloudflare Workers Static Assets binding.
-      const assetRes = await env.ASSETS.fetch(request);
-      return withSecurityHeaders(assetRes);
+      return withSecurityHeaders(await env.ASSETS.fetch(request));
     } catch (err) {
-      if (err instanceof HttpError) {
+      if (err instanceof HttpError || err instanceof UpstreamHttpError) {
         return jsonResponse({ error: err.message, code: err.code }, err.status);
       }
       if (err instanceof WasmDispatchError) {
@@ -580,13 +602,10 @@ export default {
     }
   },
 
-  async email(message: ForwardableEmailMessage): Promise<void> {
-    console.log(
-      JSON.stringify({
-        event: "inbound_noreply_rejected",
-        to: message.to,
-      })
-    );
+  async email(message: ForwardableEmailMessage, env: WorkerEnv): Promise<void> {
+    const target = (message.to || "").trim().toLowerCase();
+    const expected = (env.MAIL_FROM || "noreply@orientsleep.com").trim().toLowerCase();
+    console.log(JSON.stringify({ event: "inbound_email_rejected", to: target, expected }));
     message.setReject("This address does not accept replies.");
   },
 
@@ -596,13 +615,14 @@ export default {
       (async () => {
         try {
           const rem = await sendDueReminders(env.DB, env, publicOrigin, null);
-          await refitAndPersistRealPolicy(env.DB);
+          const pol = await refitAndPersistRealPolicy(env.DB, false);
           console.log(
             JSON.stringify({
               event: "scheduled_maintenance_complete",
               reminders_checked: rem.checked_eligible,
               reminders_sent: rem.sent,
-              reminders_preview: rem.preview,
+              policy_version: pol.policy_version,
+              snapshot_saved: pol.snapshot_saved,
             })
           );
         } catch (err) {

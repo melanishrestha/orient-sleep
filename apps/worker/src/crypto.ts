@@ -17,7 +17,7 @@ export async function timingSafeEqualStr(a: string, b: string): Promise<boolean>
   }
   let diff = 0;
   for (let i = 0; i < xa.length; i++) {
-    diff |= xa[i] ^ xb[i];
+    diff |= (xa[i] ?? 0) ^ (xb[i] ?? 0);
   }
   return diff === 0;
 }
@@ -25,7 +25,7 @@ export async function timingSafeEqualStr(a: string, b: string): Promise<boolean>
 export function randomSeedPair(): { seed_lo: number; seed_hi: number } {
   const buf = new Uint32Array(2);
   crypto.getRandomValues(buf);
-  return { seed_lo: buf[0], seed_hi: buf[1] };
+  return { seed_lo: buf[0] ?? 0, seed_hi: buf[1] ?? 0 };
 }
 
 export function randomHex(bytesLen = 16): string {
@@ -50,7 +50,7 @@ function decodeBase64(b64: string): Uint8Array | null {
 function encodeBase64(bytes: Uint8Array): string {
   let bin = "";
   for (let i = 0; i < bytes.length; i++) {
-    bin += String.fromCharCode(bytes[i]);
+    bin += String.fromCharCode(bytes[i] ?? 0);
   }
   return btoa(bin);
 }
