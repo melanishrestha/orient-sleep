@@ -30,6 +30,34 @@ export interface QuizSchemaResponse {
   q1: QuizQuestion;
   q2_branches: Record<string, QuizQuestion>;
   shared_questions: QuizQuestion[];
+  /** Indexed by the Q1 answer, then the Q2 answer. */
+  night_profiles: NightProfile[][];
+}
+
+/** 0 low, 1 slight, 2 some, 3 high, 4 peak. */
+export type HeatLevel = 0 | 1 | 2 | 3 | 4;
+
+/** What the quiz answers suggest about the night. Inferred by the engine, never measured. */
+export interface NightProfile {
+  heat: 'likely' | 'possible' | 'unlikely';
+  match_label: string;
+  match_sub: string;
+  /** Percent, indexed by the Q3 answer, then the Q4 answer. */
+  match_pct: number[][];
+  /** Half-hour slots from 10 PM, `end` exclusive. Null when heat looks unlikely. */
+  window: { start: number; end: number; peak: number } | null;
+  window_label: string;
+  window_sub: string;
+  callout: string;
+  measure: string;
+  stages: Array<{
+    label: string;
+    kind: 'onset' | 'deep' | 'rem' | 'light';
+    start: number;
+    span: number;
+  }>;
+  slots: Array<{ time: string; level: HeatLevel; note: string }>;
+  drivers: Array<{ label: string; level: HeatLevel }>;
 }
 
 export interface SleepBrief {

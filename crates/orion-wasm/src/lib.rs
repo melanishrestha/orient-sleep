@@ -9,8 +9,8 @@ use orion_core::{
 use orion_stats::{
     append_synthetic_batch, assign_discount_for_context, compute_onboarding, compute_team_report,
     generate_synthetic_dataset, policy_allocation_summary, refit_from_observations,
-    simulate_answer_changes, stable_sort, AnswerChange, AssignmentDecision, BanditPolicy,
-    CheckoutStart, LandingSource, LandingViews, OfferObservation, OnboardingInput,
+    simulate_answer_changes, stable_sort, visitor_timeline, AnswerChange, AssignmentDecision,
+    BanditPolicy, CheckoutStart, LandingSource, LandingViews, OfferObservation, OnboardingInput,
     OnboardingReport, PolicyPoint, RecordEvent, RecordExposure, RecordOffer, RecordOrder,
     RecordVisit, SegmentKey, SrmCheck, SyntheticDataset, TeamReport,
 };
@@ -996,40 +996,40 @@ fn op_synthetic_xray(payload: Value) -> String {
         stable_sort(&mut event_idxs, &usize::cmp);
         event_idxs.dedup();
 
-        let mut unsub_event_ts: Option<i64> = None;
-        let mut events: Vec<XRayEvent<'_>> = Vec::with_capacity(event_idxs.len());
-        for idx in event_idxs {
-            if let Some(e) = ds.events.get(idx) {
-                if e.event_type == "unsubscribe" && unsub_event_ts.is_none() {
-                    unsub_event_ts = Some(e.occurred_at);
-                }
-                events.push(XRayEvent {
-                    id: e.event_id.as_str(),
-                    event_type: e.event_type.as_str(),
-                    detail: SyntheticEventDetail { synthetic: true },
-                    occurred_at: e.occurred_at,
-                });
-            }
-        }
-        stable_sort(&mut events, &|a, b| a.occurred_at.cmp(&b.occurred_at));
+        let recorded: Vec<&RecordEvent> = event_idxs
+            .iter()
+            .filter_map(|&idx| ds.events.get(idx))
+            .collect();
+        let event_ts = |kind: &str| {
+            recorded
+                .iter()
+                .filter(|e| e.event_type == kind)
+                .map(|e| e.occurred_at)
+                .min()
+        };
 
-        let mut exposures: Vec<XRayExposure<'_>> = xray_idx
+        let mut attempt_exposures: Vec<&RecordExposure> = xray_idx
             .exposure_idxs_by_attempt
             .get(offer.attempt_id.as_str())
             .map(|idxs| {
                 idxs.iter()
                     .filter_map(|&idx| ds.exposures.get(idx))
-                    .map(|e| XRayExposure {
-                        step_index: e.step_index,
-                        question_key: e.question_key.as_str(),
-                        branch_key: e.branch_key.as_str(),
-                        answer_index: e.answer_index,
-                        latency_ms: e.latency_ms,
-                    })
                     .collect()
             })
             .unwrap_or_default();
-        stable_sort(&mut exposures, &|a, b| a.step_index.cmp(&b.step_index));
+        stable_sort(&mut attempt_exposures, &|a, b| {
+            a.step_index.cmp(&b.step_index)
+        });
+        let exposures: Vec<XRayExposure<'_>> = attempt_exposures
+            .iter()
+            .map(|e| XRayExposure {
+                step_index: e.step_index,
+                question_key: e.question_key.as_str(),
+                branch_key: e.branch_key.as_str(),
+                answer_index: e.answer_index,
+                latency_ms: e.latency_ms,
+            })
+            .collect();
 
         let brief = deterministic_sleep_brief(&offer.answers);
         let branch_key = offer.answers.get(&0).map(|&q1| branch_key_for_q1(q1));
@@ -1037,12 +1037,9 @@ fn op_synthetic_xray(payload: Value) -> String {
         let welcome_created_at = offer.offered_at.min(input.now_ms);
         let welcome_sent_at = welcome_created_at.saturating_add(1_200).min(input.now_ms);
         let welcome_delivered_at = welcome_created_at.saturating_add(4_500).min(input.now_ms);
-        let welcome_opened_at = welcome_created_at.saturating_add(120_000).min(input.now_ms);
-        let welcome_clicked_at =
-            order.map(|_| welcome_created_at.saturating_add(180_000).min(input.now_ms));
         let unsubscribed_at = if offer.unsubscribed {
             Some(
-                unsub_event_ts
+                event_ts("unsubscribe")
                     .unwrap_or_else(|| offer.offered_at.saturating_add(3_600_000))
                     .clamp(welcome_created_at, input.now_ms),
             )
@@ -1058,16 +1055,17 @@ fn op_synthetic_xray(payload: Value) -> String {
             created_at: welcome_created_at,
             sent_at: welcome_sent_at,
             delivered_at: welcome_delivered_at,
-            opened_at: Some(welcome_opened_at),
-            clicked_at: welcome_clicked_at,
+            opened_at: event_ts("email_opened"),
+            clicked_at: event_ts("email_clicked"),
         }];
-        if offer.reminder_status.starts_with("sent") {
+        // A reminder goes out only while the code is still unused.
+        let reminder_due = offer.offered_at.saturating_add(48 * 3_600_000);
+        if offer.reminder_status.starts_with("sent")
+            && order.is_none_or(|o| o.ordered_at > reminder_due)
+        {
             let rem_floor = offer.offered_at.min(input.now_ms);
             let rem_cap = input.now_ms.saturating_sub(4_000).max(rem_floor);
-            let rem_created_at = offer
-                .offered_at
-                .saturating_add(48 * 3_600_000)
-                .clamp(rem_floor, rem_cap);
+            let rem_created_at = reminder_due.clamp(rem_floor, rem_cap);
             let rem_sent_at = rem_created_at.saturating_add(1_000).min(input.now_ms);
             let rem_delivered_at = rem_created_at.saturating_add(4_000).min(input.now_ms);
             email_jobs.push(XRayEmailJob {
@@ -1082,6 +1080,24 @@ fn op_synthetic_xray(payload: Value) -> String {
                 clicked_at: None,
             });
         }
+
+        let timeline = visitor_timeline(
+            visit,
+            &attempt_exposures,
+            offer,
+            order,
+            email_jobs.get(1).map(|j| j.sent_at),
+            &recorded,
+        );
+        let events = timeline
+            .iter()
+            .map(|e| XRayEvent {
+                id: e.event_id.as_str(),
+                event_type: e.event_type.as_str(),
+                detail: SyntheticEventDetail { synthetic: true },
+                occurred_at: e.occurred_at.min(input.now_ms),
+            })
+            .collect();
 
         ok_json(&SyntheticXRayOutput {
             scope: "synthetic",
@@ -1785,13 +1801,14 @@ mod tests {
                     let created = job["created_at"].as_i64().unwrap();
                     let sent = job["sent_at"].as_i64().unwrap();
                     let delivered = job["delivered_at"].as_i64().unwrap();
-                    let opened = job["opened_at"].as_i64().unwrap();
                     assert!(created <= sent);
                     assert!(sent <= delivered);
-                    assert!(delivered <= opened);
-                    assert!(opened <= now_ms);
+                    if let Some(opened) = job["opened_at"].as_i64() {
+                        assert!(delivered <= opened);
+                        assert!(opened <= now_ms);
+                    }
                     if let Some(clicked) = job["clicked_at"].as_i64() {
-                        assert!(opened <= clicked);
+                        assert!(job["opened_at"].as_i64().unwrap() <= clicked);
                         assert!(clicked <= now_ms);
                     }
                 }

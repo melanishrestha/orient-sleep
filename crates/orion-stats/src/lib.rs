@@ -26,8 +26,8 @@ pub use onboarding::{
     OnboardingReport,
 };
 pub use simulator::{
-    append_synthetic_batch, generate_synthetic_dataset, simulate_answer_changes, SyntheticDataset,
-    SYSTEM_PRICE_CENTS,
+    append_synthetic_batch, generate_synthetic_dataset, simulate_answer_changes, visitor_timeline,
+    SyntheticDataset, SYSTEM_PRICE_CENTS,
 };
 
 pub use causal_engine::{

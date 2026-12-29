@@ -136,6 +136,26 @@ try {
   assert.equal(onb.channels[0].steps[0].left.n, 0, "a fresh view cannot be a loss");
   pass("a retake by the same person adds no visit or completion");
 
+  // An edited quiz never gets its old result back.
+  const edited = await quiz();
+  const answer = (step_index, answer_index, status = 200) =>
+    post("/api/quiz/answer", { attempt_id: edited.attempt_id, step_index, answer_index }, { status });
+  const result = (status = 200) => post("/api/quiz/result", { attempt_id: edited.attempt_id }, { status });
+  const firstResult = await result();
+  assert.equal((await result()).cached, true);
+  await answer(1, 9, 400); // refused, so the saved answers and their result still stand together
+  const kept = await result();
+  assert.deepEqual([kept.answers, kept.brief], [firstResult.answers, firstResult.brief]);
+  await answer(1, 2);
+  const newResult = await result();
+  assert.deepEqual([newResult.cached, newResult.answers[1]], [false, 2]);
+  assert.notEqual(newResult.brief.headline, firstResult.brief.headline);
+  await answer(0, 1); // a new first answer drops the follow-up, so there is no result to show yet
+  assert.equal((await result(400)).code, "quiz_incomplete");
+  await answer(1, 1);
+  assert.notEqual((await result()).brief.headline, newResult.brief.headline);
+  pass("an edited, refused or half-edited quiz never returns the result of earlier answers as current");
+
   // A shared tab keeps two people apart.
   const alex = await quiz();
   await claim(alex, "first@example.invalid");

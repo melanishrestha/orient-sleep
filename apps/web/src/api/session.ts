@@ -33,10 +33,12 @@ export const session = {
 };
 
 const ATTEMPT_KEY = 'orient_sleep_attempt_id';
+const PENDING_KEY = 'orient_sleep_pending_answers';
 /** What the browser holds about one quiz attempt's result. */
 const ATTEMPT_RESULT_KEYS = [
   'orient_sleep_brief',
   'orient_sleep_answers',
+  PENDING_KEY,
   'orient_sleep_branch_key',
   'orient_sleep_step',
 ];
@@ -70,4 +72,14 @@ export function settleOffer(code: string, state: 'used' | 'unknown'): void {
   } catch {
     // An unreadable offer is never shown
   }
+}
+
+/** False once the browser has moved to another attempt, so a late reply must be ignored. */
+export function isCurrentAttempt(attemptId: string): boolean {
+  return Boolean(attemptId) && session.getItem(ATTEMPT_KEY)?.trim() === attemptId;
+}
+
+/** True while an answer has not reached the server, so the server's result is for older answers. */
+export function hasUnsavedAnswers(): boolean {
+  return Boolean(session.getItem(PENDING_KEY));
 }

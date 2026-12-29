@@ -9,13 +9,6 @@
   gap: 8px;
 }
 
-.os-curve-frame-dark {
-  background: var(--glass-smoke);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  box-shadow: var(--glass-shadow);
-  color: #f7f7f7;
-}
-
 .os-curve-frame-light {
   background: var(--glass-control);
   border: 1px solid var(--glass-edge);

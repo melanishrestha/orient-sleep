@@ -1,654 +1,37 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
-import type { SleepBrief } from '../api/types';
+import type { HeatLevel, NightProfile } from '../api/types';
 import { trackOnboardingEvent } from '../api/track';
 import '../styles/result-visual.css';
 
 export interface PersonalSleepProfileChartProps {
-  answers: Record<number, number> | null;
-  branchKey: string | null;
-  brief: SleepBrief;
-  hideShareBar?: boolean;
+  night: NightProfile;
+  answers: Record<number, number>;
 }
-
-type HeatLevel = 0 | 1 | 2 | 3 | 4;
-type StageKind = 'onset' | 'deep' | 'rem' | 'light';
-type MatchTier = 'High' | 'Moderate' | 'Mixed';
-
-interface StageSegment {
-  id: string;
-  label: string;
-  timeSpan: string;
-  kind: StageKind;
-  start: number;
-  span: number;
-}
-
-interface HeatSlot {
-  index: number;
-  timeRange: string;
-  stageLabel: string;
-  stageKind: StageKind;
-  level: HeatLevel;
-  loadLabel: string;
-  explanation: string;
-}
-
-interface DriverItem {
-  id: string;
-  label: string;
-  score: number;
-  note: string;
-}
-
-interface ComputedProfile {
-  signatureKey: string;
-  thermalMatchPct: number;
-  thermalTier: MatchTier;
-  thermalMatchSub: string;
-  peakWindowLabel: string;
-  peakWindowSub: string;
-  whatToMeasure: string;
-  whatToMeasureSub: string;
-  stages: StageSegment[];
-  slots: HeatSlot[];
-  peakSlotIdx: number;
-  drivers: DriverItem[];
-}
-
-interface PeakWindowSpec {
-  preferredPeakIdx: number;
-  windowLabel: string;
-  windowSub: string;
-  baseCurve: readonly number[];
-}
-
-const TIME_RANGES: readonly string[] = [
-  '10:00–10:30 PM',
-  '10:30–11:00 PM',
-  '11:00–11:30 PM',
-  '11:30 PM–12:00 AM',
-  '12:00–12:30 AM',
-  '12:30–1:00 AM',
-  '1:00–1:30 AM',
-  '1:30–2:00 AM',
-  '2:00–2:30 AM',
-  '2:30–3:00 AM',
-  '3:00–3:30 AM',
-  '3:30–4:00 AM',
-  '4:00–4:30 AM',
-  '4:30–5:00 AM',
-  '5:00–5:30 AM',
-  '5:30–6:00 AM',
-];
 
 const TIME_AXIS_TICKS: readonly string[] = ['10 PM', '12 AM', '2 AM', '4 AM', '6 AM'];
 
-const STANDARD_STAGES: readonly StageSegment[] = [
-  { id: 'onset', label: 'Onset', timeSpan: '10:00–11:00 PM', kind: 'onset', start: 0, span: 2 },
-  { id: 'deep-1', label: 'Deep 1', timeSpan: '11:00 PM–12:30 AM', kind: 'deep', start: 2, span: 3 },
-  { id: 'rem-1', label: 'REM 1', timeSpan: '12:30–1:30 AM', kind: 'rem', start: 5, span: 2 },
-  { id: 'deep-2', label: 'Deep 2', timeSpan: '1:30–2:30 AM', kind: 'deep', start: 7, span: 2 },
-  { id: 'rem-2', label: 'REM 2', timeSpan: '2:30–3:30 AM', kind: 'rem', start: 9, span: 2 },
-  { id: 'rem-3', label: 'REM 3', timeSpan: '3:30–5:00 AM', kind: 'rem', start: 11, span: 3 },
-  { id: 'light', label: 'Light', timeSpan: '5:00–6:00 AM', kind: 'light', start: 14, span: 2 },
-];
-
-const DELAYED_ONSET_STAGES: readonly StageSegment[] = [
-  { id: 'onset', label: 'Onset', timeSpan: '10:00–11:30 PM', kind: 'onset', start: 0, span: 3 },
-  { id: 'deep-1', label: 'Deep 1', timeSpan: '11:30 PM–1:00 AM', kind: 'deep', start: 3, span: 3 },
-  { id: 'rem-1', label: 'REM 1', timeSpan: '1:00–2:00 AM', kind: 'rem', start: 6, span: 2 },
-  { id: 'deep-2', label: 'Deep 2', timeSpan: '2:00–3:00 AM', kind: 'deep', start: 8, span: 2 },
-  { id: 'rem-2', label: 'REM 2', timeSpan: '3:00–4:00 AM', kind: 'rem', start: 10, span: 2 },
-  { id: 'rem-3', label: 'REM 3', timeSpan: '4:00–5:00 AM', kind: 'rem', start: 12, span: 2 },
-  { id: 'light', label: 'Light', timeSpan: '5:00–6:00 AM', kind: 'light', start: 14, span: 2 },
-];
-
-function clamp(val: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, val));
-}
-
-function readAnswer(answers: Record<number, number> | null, step: number): number | null {
-  if (!answers) return null;
-  const val = answers[step];
-  if (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= 3) {
-    return val;
-  }
-  return null;
-}
-
-function resolveQ1(
-  answers: Record<number, number> | null,
-  branchKey: string | null,
-  curveProfile: SleepBrief['curve_profile']
-): number {
-  const direct = readAnswer(answers, 0);
-  if (direct !== null) return direct;
-
-  switch (branchKey) {
-    case 'heat_trap':
-      return 0;
-    case 'wake_3am':
-      return 1;
-    case 'sleep_onset':
-      return 2;
-    case 'morning_fog':
-      return 3;
-    default:
-      break;
-  }
-
-  switch (curveProfile) {
-    case 'heat_spike':
-      return 0;
-    case 'rem_3am':
-      return 1;
-    case 'delayed_onset':
-      return 2;
-    case 'flat_recovery':
-      return 3;
-    default:
-      return 1;
-  }
-}
-
-function getPeakWindowSpec(q1: number, q2: number): PeakWindowSpec {
-  if (q1 === 0) {
-    switch (q2) {
-      case 0:
-        return {
-          preferredPeakIdx: 2,
-          windowLabel: '10:30 PM – 12:00 AM',
-          windowSub: 'Early-night warmth',
-          baseCurve: [2.4, 3.4, 4.0, 3.5, 2.7, 2.0, 1.5, 1.4, 1.6, 2.0, 2.3, 2.1, 1.7, 1.4, 1.1, 0.9],
-        };
-      case 2:
-        return {
-          preferredPeakIdx: 13,
-          windowLabel: '4:30 – 6:00 AM',
-          windowSub: 'Warmth before waking',
-          baseCurve: [0.4, 0.5, 0.7, 0.9, 1.1, 1.3, 1.5, 1.8, 2.1, 2.5, 2.9, 3.3, 3.7, 4.0, 3.6, 3.0],
-        };
-      case 3:
-        return {
-          preferredPeakIdx: 10,
-          windowLabel: '2:30 – 4:00 AM',
-          windowSub: 'Estimated from sweats',
-          baseCurve: [0.8, 1.2, 1.6, 1.4, 2.2, 3.3, 3.0, 2.0, 2.5, 3.5, 4.0, 3.6, 2.6, 3.2, 2.4, 1.5],
-        };
-      default:
-        return {
-          preferredPeakIdx: 7,
-          windowLabel: '1:00 – 2:30 AM',
-          windowSub: 'Mid-night warmth',
-          baseCurve: [0.6, 1.0, 1.5, 2.1, 2.6, 3.1, 3.6, 4.0, 3.7, 3.2, 2.8, 2.4, 2.0, 1.6, 1.2, 0.9],
-        };
-    }
-  }
-
-  if (q1 === 1) {
-    switch (q2) {
-      case 1:
-        return {
-          preferredPeakIdx: 11,
-          windowLabel: '3:00 – 4:30 AM',
-          windowSub: 'Estimated from wake-ups',
-          baseCurve: [0.7, 0.9, 0.8, 0.7, 0.9, 1.1, 1.4, 1.8, 2.3, 2.8, 3.2, 3.5, 3.1, 2.5, 1.9, 1.4],
-        };
-      case 2:
-        return {
-          preferredPeakIdx: 9,
-          windowLabel: '2:00 – 3:30 AM',
-          windowSub: 'Shared-bed warmth',
-          baseCurve: [0.6, 0.8, 1.2, 1.6, 1.9, 2.2, 2.5, 2.9, 3.5, 4.0, 3.7, 3.2, 2.7, 2.1, 1.5, 1.0],
-        };
-      case 3:
-        return {
-          preferredPeakIdx: 10,
-          windowLabel: '2:30 – 4:00 AM',
-          windowSub: 'Estimated from wake-ups',
-          baseCurve: [0.4, 0.5, 0.7, 0.9, 1.1, 1.3, 1.6, 2.0, 2.6, 3.2, 3.7, 3.4, 2.8, 2.2, 1.5, 1.0],
-        };
-      default:
-        return {
-          preferredPeakIdx: 10,
-          windowLabel: '2:30 – 4:00 AM',
-          windowSub: 'Estimated from wake-ups',
-          baseCurve: [0.5, 0.6, 0.8, 1.0, 1.2, 1.4, 1.7, 2.2, 2.8, 3.5, 4.0, 3.7, 3.1, 2.4, 1.6, 1.1],
-        };
-    }
-  }
-
-  if (q1 === 2) {
-    switch (q2) {
-      case 1:
-        return {
-          preferredPeakIdx: 2,
-          windowLabel: '10:30 PM – 12:00 AM',
-          windowSub: 'Slower cool-down',
-          baseCurve: [2.8, 3.5, 4.0, 3.4, 2.4, 1.5, 1.0, 0.8, 0.9, 1.2, 1.5, 1.6, 1.3, 1.0, 0.8, 0.6],
-        };
-      case 2:
-        return {
-          preferredPeakIdx: 1,
-          windowLabel: '10:00 – 11:30 PM',
-          windowSub: 'Slower cool-down',
-          baseCurve: [2.5, 3.1, 2.7, 1.9, 1.2, 0.8, 0.6, 0.5, 0.6, 0.9, 1.2, 1.3, 1.0, 0.8, 0.6, 0.5],
-        };
-      case 3:
-        return {
-          preferredPeakIdx: 2,
-          windowLabel: '10:30 PM – 12:00 AM',
-          windowSub: 'Slower cool-down',
-          baseCurve: [2.6, 3.2, 3.6, 2.9, 2.0, 1.4, 1.1, 1.0, 1.2, 1.6, 2.0, 2.1, 1.7, 1.3, 0.9, 0.7],
-        };
-      default:
-        return {
-          preferredPeakIdx: 1,
-          windowLabel: '10:00 – 11:30 PM',
-          windowSub: 'Slower cool-down',
-          baseCurve: [3.4, 4.0, 3.6, 2.9, 2.0, 1.4, 1.0, 0.9, 1.0, 1.3, 1.6, 1.7, 1.4, 1.1, 0.8, 0.6],
-        };
-    }
-  }
-
-  switch (q2) {
-    case 0:
-      return {
-        preferredPeakIdx: 13,
-        windowLabel: '4:00 – 5:30 AM',
-        windowSub: 'Estimated from fatigue',
-        baseCurve: [1.2, 1.5, 1.8, 2.0, 2.2, 2.3, 2.3, 2.4, 2.6, 2.9, 3.1, 3.3, 3.5, 3.8, 3.4, 2.9],
-      };
-    case 1:
-      return {
-        preferredPeakIdx: 8,
-        windowLabel: '1:30 – 3:00 AM',
-        windowSub: 'Estimated from fatigue',
-        baseCurve: [1.1, 1.5, 1.9, 2.3, 2.7, 3.0, 3.2, 3.4, 3.7, 3.3, 3.0, 2.7, 2.4, 2.1, 1.8, 1.5],
-      };
-    case 2:
-      return {
-        preferredPeakIdx: 7,
-        windowLabel: '1:00 – 2:30 AM',
-        windowSub: 'Estimated from fatigue',
-        baseCurve: [1.1, 1.6, 2.1, 2.5, 2.9, 3.2, 3.5, 3.8, 3.4, 3.0, 2.7, 2.4, 2.1, 1.8, 1.5, 1.2],
-      };
-    default:
-      return {
-        preferredPeakIdx: 10,
-        windowLabel: '2:30 – 4:00 AM',
-        windowSub: 'Estimated from fatigue',
-        baseCurve: [1.3, 1.7, 2.1, 2.4, 2.7, 2.9, 3.1, 3.2, 3.4, 3.7, 4.0, 3.6, 3.3, 3.0, 2.6, 2.2],
-      };
-  }
-}
-
-function quantizeHeatLevel(raw: number): HeatLevel {
-  if (raw >= 3.45) return 4;
-  if (raw >= 2.6) return 3;
-  if (raw >= 1.75) return 2;
-  if (raw >= 0.95) return 1;
-  return 0;
-}
-
 const HEAT_LABELS: Record<HeatLevel, string> = {
-  0: 'Cool',
-  1: 'Mild',
-  2: 'Warm',
-  3: 'Hot',
+  0: 'Low',
+  1: 'Slight',
+  2: 'Some',
+  3: 'High',
   4: 'Peak',
 };
 
 const HEAT_LEVELS: readonly HeatLevel[] = [0, 1, 2, 3, 4];
 
-function buildSlotExplanation(
-  stageKind: StageKind,
-  level: HeatLevel,
-  q1: number,
-  q2: number,
-  q3: number
-): string {
-  if (stageKind === 'onset') {
-    if (level >= 3) {
-      if (q1 === 2 && q2 === 1) {
-        return 'Cold feet can slow heat release before sleep.';
-      }
-      if (q1 === 0 && q2 === 0) {
-        return 'You said you feel warm early in the night.';
-      }
-      return 'Warm bedding can slow the usual cool-down before sleep.';
-    }
-    if (level === 2) {
-      return 'Some warmth is likely here, from your answers.';
-    }
-    return 'Likely cool here, from your answers.';
-  }
+const TIER_CLASS: Record<NightProfile['heat'], string> = {
+  likely: 'is-high',
+  possible: 'is-med',
+  unlikely: 'is-low',
+};
 
-  if (stageKind === 'deep') {
-    if (level >= 3) {
-      if (q3 === 1) {
-        return 'You and your partner prefer different temperatures.';
-      }
-      if (q1 === 3) {
-        return 'A recording would show how far you cool here.';
-      }
-      return 'Likely warm here, from your answers.';
-    }
-    if (level === 2) {
-      return 'Some warmth is likely here, from your answers.';
-    }
-    return 'Likely cool here, from your answers.';
-  }
-
-  if (stageKind === 'rem') {
-    if (level >= 3) {
-      if (q3 === 1 || q3 === 2) {
-        return 'A shared bed can feel warmer here.';
-      }
-      if (q1 === 0 && q2 === 3) {
-        return 'A recording would show when sudden warmth happens.';
-      }
-      if (q1 === 0 && q2 === 2) {
-        return 'You said you feel warm before waking.';
-      }
-      return 'Likely warm here, from your answers.';
-    }
-    if (level === 2) {
-      return 'Some warmth is likely here, from your answers.';
-    }
-    return 'Likely cool here, from your answers.';
-  }
-
-  if (level >= 3) {
-    return 'Likely warm here, from your answers.';
-  }
-  if (level === 2) {
-    return 'Some warmth is likely here, from your answers.';
-  }
-  return 'Body temperature usually starts rising before morning.';
+function clamp(val: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, val));
 }
 
-function findStageForSlot(stages: readonly StageSegment[], slotIdx: number): StageSegment {
-  for (const seg of stages) {
-    if (slotIdx >= seg.start && slotIdx < seg.start + seg.span) {
-      return seg;
-    }
-  }
-  return stages[0] ?? {
-    id: 'onset',
-    label: 'Onset',
-   
-    timeSpan: '10:00–11:00 PM',
-    kind: 'onset',
-    start: 0,
-    span: 2,
-  };
-}
-
-function computeSleepProfile(
-  answers: Record<number, number> | null,
-  branchKey: string | null,
-  brief: SleepBrief
-): ComputedProfile {
-  const q1 = resolveQ1(answers, branchKey, brief.curve_profile);
-  const q2 = readAnswer(answers, 1) ?? (q1 === 0 ? 1 : 0);
-  const q3 = readAnswer(answers, 2) ?? 0;
-  const q4 = readAnswer(answers, 3) ?? 2;
-  const q5 = readAnswer(answers, 4) ?? 3;
-  const q6 = readAnswer(answers, 5) ?? 1;
-
-  // 1. Overnight Heat Trap (0–100)
-  const heatBase = q1 === 0 ? 72 : q1 === 1 ? 54 : q1 === 2 ? 42 : 46;
-  let heatQ2 = 0;
-  if (q1 === 0) heatQ2 = q2 === 0 ? 8 : q2 === 1 ? 12 : q2 === 2 ? 6 : 14;
-  else if (q1 === 1) heatQ2 = q2 === 0 ? 22 : q2 === 1 ? -12 : q2 === 2 ? 18 : 2;
-  else if (q1 === 2) heatQ2 = q2 === 0 ? 26 : q2 === 1 ? 10 : q2 === 2 ? -14 : 0;
-  else heatQ2 = q2 === 0 ? 8 : q2 === 1 ? 4 : q2 === 2 ? 2 : 10;
-
-  const heatQ3 = q3 === 1 ? 14 : q3 === 2 ? 9 : q3 === 3 ? 5 : 0;
-  const heatQ4 = q4 === 0 ? -14 : q4 === 1 ? -2 : q4 === 2 ? 5 : 10;
-  const heatQ5 = q5 === 2 ? 9 : q5 === 0 ? 7 : q5 === 1 ? 2 : 0;
-  const heatTrapScore = clamp(heatBase + heatQ2 + heatQ3 + heatQ4 + heatQ5, 14, 96);
-
-  const heatTrapNote =
-    q3 === 1
-      ? 'Partner prefers another temp'
-      : q1 === 0 && q2 === 3
-        ? 'Sudden sweats'
-        : q5 === 2
-          ? 'After a mattress change'
-          : q5 === 0
-            ? 'After cooling sheets or AC'
-            : heatTrapScore >= 70
-              ? 'Strong warmth clues'
-              : heatTrapScore >= 45
-                ? 'Some warmth clues'
-                : 'Few warmth clues';
-
-  // 2. REM Wake Risk (0–100)
-  const remBase = q1 === 1 ? 76 : q1 === 0 ? 62 : q1 === 3 ? 58 : 34;
-  let remQ2 = 0;
-  if (q1 === 0) remQ2 = q2 === 0 ? -8 : q2 === 1 ? 14 : q2 === 2 ? 16 : 12;
-  else if (q1 === 1) remQ2 = q2 === 0 ? 12 : q2 === 1 ? -4 : q2 === 2 ? 8 : 6;
-  else if (q1 === 2) remQ2 = q2 === 0 ? 8 : q2 === 1 ? 2 : q2 === 2 ? -6 : 4;
-  else remQ2 = q2 === 0 ? 10 : q2 === 1 ? 6 : q2 === 2 ? 4 : 12;
-
-  const remQ3 = q3 === 2 ? 10 : q3 === 1 ? 6 : q3 === 3 ? 2 : 0;
-  const remQ4 = q4 === 0 ? -18 : q4 === 1 ? -4 : q4 === 2 ? 6 : 12;
-  const remWakeScore = clamp(remBase + remQ2 + remQ3 + remQ4, 14, 96);
-
-  const remWakeNote =
-    q1 === 1 && q2 === 0
-      ? 'Bed felt warm'
-      : q1 === 1 && q2 === 2
-        ? 'Partner moved or felt warm'
-        : q1 === 0 && q2 === 2
-          ? 'Warm before waking'
-          : q1 === 3
-            ? 'Tired after a full night'
-            : remWakeScore >= 70
-              ? 'Strong wake-up clues'
-              : remWakeScore >= 45
-                ? 'Some wake-up clues'
-                : 'Few wake-up clues';
-
-  // 3. Slow Cool-Down (0–100)
-  const coolBase = q1 === 2 ? 78 : q1 === 3 ? 52 : q1 === 0 ? 48 : 38;
-  let coolQ2 = 0;
-  if (q1 === 0) coolQ2 = q2 === 0 ? 24 : q2 === 1 ? 4 : q2 === 2 ? -8 : 6;
-  else if (q1 === 1) coolQ2 = q2 === 0 ? 8 : q2 === 1 ? 12 : q2 === 2 ? 4 : 2;
-  else if (q1 === 2) coolQ2 = q2 === 0 ? 12 : q2 === 1 ? 14 : q2 === 2 ? 4 : 6;
-  else coolQ2 = q2 === 0 ? 4 : q2 === 1 ? 8 : q2 === 2 ? 6 : 10;
-
-  const coolQ3 = q3 === 1 ? 6 : q3 === 2 ? 4 : q3 === 3 ? 2 : 0;
-  const coolQ4 = q4 === 0 ? -14 : q4 === 1 ? -3 : q4 === 2 ? 4 : 8;
-  const coolQ5 = q5 === 2 ? 6 : q5 === 0 ? 4 : 0;
-  const slowCooldownScore = clamp(coolBase + coolQ2 + coolQ3 + coolQ4 + coolQ5, 14, 96);
-
-  const slowCooldownNote =
-    q1 === 2 && q2 === 1
-      ? 'Cold feet at bedtime'
-      : q1 === 2 && q2 === 0
-        ? 'Warm bed at bedtime'
-        : q1 === 0 && q2 === 0
-          ? 'Warm early in the night'
-          : slowCooldownScore >= 70
-            ? 'Strong slow-cooling clues'
-            : slowCooldownScore >= 45
-              ? 'Some slow-cooling clues'
-              : 'Few slow-cooling clues';
-
-  // 4. Wearable Blind Spot (0–100)
-  const blindBase = q5 === 1 ? 86 : q5 === 2 ? 68 : q5 === 0 ? 62 : 54;
-  const blindQ1 = q1 === 3 ? 10 : q1 === 1 ? 6 : q1 === 0 ? 4 : 2;
-  const blindQ6 = q6 === 1 ? 6 : q6 === 3 ? 4 : q6 === 0 ? 2 : 0;
-  const blindQ4 = q4 === 0 ? -8 : q4 === 1 ? -2 : q4 === 2 ? 2 : 4;
-  const wearableBlindSpotScore = clamp(blindBase + blindQ1 + blindQ6 + blindQ4, 18, 96);
-
-  const wearableBlindSpotNote =
-    q5 === 1
-      ? 'Tracker tried'
-      : q5 === 2
-        ? 'Mattress change tried'
-        : q5 === 0
-          ? 'Cooling tried'
-          : q1 === 3
-            ? 'Tired after a full night'
-            : 'Nothing tried yet';
-
-  // Band 1 KPI 1: Thermal Match %
-  const thermalAxes = [heatTrapScore, remWakeScore, slowCooldownScore].sort((a, b) => b - a);
-  const top1 = thermalAxes[0] ?? 60;
-  const top2 = thermalAxes[1] ?? 50;
-  const topTwoAvg = (top1 + top2) / 2;
-
-  const specificityAdj =
-    q1 === 2 && q2 === 2
-      ? -14
-      : q1 === 1 && q2 === 1
-        ? -10
-        : q1 === 2 && q2 === 3
-          ? -6
-          : q1 === 1 && q2 === 3
-            ? -5
-            : q1 === 0
-              ? 4
-              : 0;
-  const thermalMatchPct = clamp(Math.round(topTwoAvg * 0.92 + specificityAdj), 34, 95);
-
-  const thermalTier: MatchTier =
-    thermalMatchPct >= 74 ? 'High' : thermalMatchPct >= 54 ? 'Moderate' : 'Mixed';
-
-  const thermalMatchSub =
-    thermalTier === 'High' && q4 === 3
-      ? '6–7 nights weekly'
-      : thermalTier === 'High' && q3 === 1
-        ? 'Shared bed mismatch'
-        : thermalTier === 'High'
-          ? 'Strong warmth clues'
-          : thermalTier === 'Moderate'
-            ? 'Some warmth clues'
-            : 'Few warmth clues';
-
-  // Band 1 KPI 2 & Band 2 Heatmap
-  const peakSpec = getPeakWindowSpec(q1, q2);
-  const stages = q1 === 2 ? DELAYED_ONSET_STAGES : STANDARD_STAGES;
-  const freqScale = q4 === 0 ? 0.72 : q4 === 1 ? 0.88 : q4 === 2 ? 1.0 : 1.14;
-
-  const rawValues: number[] = peakSpec.baseCurve.map((base, idx) => {
-    let partnerBoost = 0;
-    if (q3 === 1 && idx >= 3 && idx <= 13) partnerBoost = 0.45;
-    else if (q3 === 2 && idx >= 5 && idx <= 12) partnerBoost = 0.3;
-    else if (q3 === 3 && idx >= 4 && idx <= 12) partnerBoost = 0.15;
-
-    const distToPeak = Math.abs(idx - peakSpec.preferredPeakIdx);
-    const fixReinforcement = (q5 === 0 || q5 === 2) && distToPeak <= 2 ? 0.14 : 0;
-    const peakTieBreak = idx === peakSpec.preferredPeakIdx ? 0.04 : 0;
-
-    return (base + partnerBoost + fixReinforcement) * freqScale + peakTieBreak;
-  });
-
-  let peakSlotIdx = peakSpec.preferredPeakIdx;
-  let bestRaw = -1;
-  for (let i = 0; i < rawValues.length; i += 1) {
-    const val = rawValues[i] ?? 0;
-    if (val > bestRaw + 1e-6) {
-      bestRaw = val;
-      peakSlotIdx = i;
-    }
-  }
-
-  const slots: HeatSlot[] = TIME_RANGES.map((timeRange, idx) => {
-    const raw = rawValues[idx] ?? 0;
-    const level = quantizeHeatLevel(raw);
-    const stage = findStageForSlot(stages, idx);
-    return {
-      index: idx,
-      timeRange,
-      stageLabel: stage.label,
-      stageKind: stage.kind,
-      level,
-      loadLabel: HEAT_LABELS[level],
-      explanation: buildSlotExplanation(stage.kind, level, q1, q2, q3),
-    };
-  });
-
-  // Band 1 KPI 3: What to Measure
-  const whatToMeasure =
-    q5 === 1
-      ? 'Overnight curve'
-      : q1 === 0
-        ? 'Warm periods'
-        : q1 === 1
-          ? '2–4 AM changes'
-          : q1 === 2
-            ? 'Cool-down time'
-            : 'Lowest point';
-
-  const whatToMeasureSub = 'One-night recording';
-
-  const drivers: DriverItem[] = [
-    {
-      id: 'heat-trap',
-      label: 'Overnight Warmth',
-      score: heatTrapScore,
-      note: heatTrapNote,
-    },
-    {
-      id: 'rem-wake',
-      label: 'Night Wake-Ups',
-      score: remWakeScore,
-      note: remWakeNote,
-    },
-    {
-      id: 'slow-cooldown',
-      label: 'Slow Cool-Down',
-      score: slowCooldownScore,
-      note: slowCooldownNote,
-    },
-    {
-      id: 'wearable-blind-spot',
-      label: 'Worth Measuring',
-      score: wearableBlindSpotScore,
-      note: wearableBlindSpotNote,
-    },
-  ];
-
-  return {
-    signatureKey: `${q1}-${q2}-${q3}-${q4}-${q5}-${q6}`,
-    thermalMatchPct,
-    thermalTier,
-    thermalMatchSub,
-    peakWindowLabel: peakSpec.windowLabel,
-    peakWindowSub: peakSpec.windowSub,
-    whatToMeasure,
-    whatToMeasureSub,
-    stages: [...stages],
-    slots,
-    peakSlotIdx,
-    drivers,
-  };
-}
-
-function tierPillClass(tier: MatchTier): string {
-  switch (tier) {
-    case 'High':
-      return 'is-high';
-    case 'Moderate':
-      return 'is-med';
-    case 'Mixed':
-      return 'is-low';
-  }
-}
-
-function driverBarColor(score: number): string {
-  if (score >= 70) return '#dc4a1f';
-  if (score >= 45) return '#d97706';
-  return '#1874ce';
-}
-
-function loadLabelColor(level: HeatLevel): string {
+function levelColor(level: HeatLevel): string {
   if (level >= 3) return '#c23f18';
   if (level === 2) return '#a16207';
   return '#1565b8';
@@ -803,18 +186,12 @@ export function PartnerShareBar({ profileKey }: PartnerShareBarProps) {
   );
 }
 
-export function PersonalSleepProfileChart({
-  answers,
-  branchKey,
-  brief,
-  hideShareBar = false,
-}: PersonalSleepProfileChartProps) {
-  const profile = useMemo(
-    () => computeSleepProfile(answers, branchKey, brief),
-    [answers, branchKey, brief]
-  );
+export function PersonalSleepProfileChart({ night, answers }: PersonalSleepProfileChartProps) {
+  const matchPct = night.match_pct[answers[2] ?? 0]?.[answers[3] ?? 0];
+  const peakIdx = night.window?.peak ?? null;
+  const startIdx = peakIdx ?? 0;
 
-  const [activeSlotIdx, setActiveSlotIdx] = useState<number>(profile.peakSlotIdx);
+  const [activeSlotIdx, setActiveSlotIdx] = useState<number>(startIdx);
   const cellRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const timelineRef = useRef<HTMLDivElement>(null);
   const heatGridRef = useRef<HTMLDivElement | null>(null);
@@ -824,21 +201,24 @@ export function PersonalSleepProfileChart({
 
   useLayoutEffect(() => {
     const timeline = timelineRef.current;
-    const peak = cellRefs.current[profile.peakSlotIdx];
-    if (timeline && peak && timeline.scrollWidth > timeline.clientWidth) {
-      timeline.scrollLeft = peak.offsetLeft + (peak.offsetWidth - timeline.clientWidth) / 2;
+    const cell = cellRefs.current[startIdx];
+    if (timeline && cell && timeline.scrollWidth > timeline.clientWidth) {
+      timeline.scrollLeft = cell.offsetLeft + (cell.offsetWidth - timeline.clientWidth) / 2;
     }
-    setActiveSlotIdx(profile.peakSlotIdx);
+    setActiveSlotIdx(startIdx);
     scrubbingPointerRef.current = null;
     scrubStartSlotRef.current = null;
     didScrubRef.current = false;
-  }, [profile.peakSlotIdx, profile.signatureKey]);
+  }, [startIdx, night]);
 
-  const activeSlot = profile.slots[activeSlotIdx] ?? profile.slots[profile.peakSlotIdx] ?? profile.slots[0];
+  const stageAt = (idx: number) =>
+    night.stages.find((s) => idx >= s.start && idx < s.start + s.span);
+  const activeSlot = night.slots[activeSlotIdx];
+  const activeStage = stageAt(activeSlotIdx);
 
   function slotIndexFromClientX(clientX: number): number | null {
     const grid = heatGridRef.current;
-    const count = profile.slots.length;
+    const count = night.slots.length;
     if (!grid || count <= 0) return null;
     const rect = grid.getBoundingClientRect();
     if (rect.width <= 0) return null;
@@ -919,13 +299,13 @@ export function PersonalSleepProfileChart({
   function handleCellKeyDown(event: KeyboardEvent<HTMLButtonElement>, idx: number) {
     let nextIdx: number | null = null;
     if (event.key === 'ArrowRight') {
-      nextIdx = Math.min(profile.slots.length - 1, idx + 1);
+      nextIdx = Math.min(night.slots.length - 1, idx + 1);
     } else if (event.key === 'ArrowLeft') {
       nextIdx = Math.max(0, idx - 1);
     } else if (event.key === 'Home') {
       nextIdx = 0;
     } else if (event.key === 'End') {
-      nextIdx = profile.slots.length - 1;
+      nextIdx = night.slots.length - 1;
     }
 
     if (nextIdx !== null) {
@@ -942,33 +322,31 @@ export function PersonalSleepProfileChart({
         <div className="rp-sig">
           <span className="rp-sig-label">Warmth Score</span>
           <div className="rp-sig-val">
-            <span>{profile.thermalMatchPct}%</span>
-            <span className={`rp-sig-pill ${tierPillClass(profile.thermalTier)}`}>
-              {profile.thermalTier}
-            </span>
+            <span>{matchPct}%</span>
+            <span className={`rp-sig-pill ${TIER_CLASS[night.heat]}`}>{night.match_label}</span>
           </div>
-          <span className="rp-sig-sub">{profile.thermalMatchSub}</span>
+          <span className="rp-sig-sub">{night.match_sub}</span>
         </div>
 
         <div className="rp-sig">
-          <span className="rp-sig-label">Likely Warm Window</span>
-          <div className="rp-sig-val">{profile.peakWindowLabel}</div>
-          <span className="rp-sig-sub">{profile.peakWindowSub}</span>
+          <span className="rp-sig-label">Warm Window</span>
+          <div className="rp-sig-val">{night.window_label}</div>
+          <span className="rp-sig-sub">{night.window_sub}</span>
         </div>
 
         <div className="rp-sig">
           <span className="rp-sig-label">What to Record</span>
-          <div className="rp-sig-val">{profile.whatToMeasure}</div>
-          <span className="rp-sig-sub">{profile.whatToMeasureSub}</span>
+          <div className="rp-sig-val">{night.measure}</div>
+          <span className="rp-sig-sub">One-night recording</span>
         </div>
       </div>
 
-      {/* Band 2: Interactive 16-Slot 10 PM -> 6 AM Sleep-Stage x Bed-Heat Matrix */}
+      {/* Band 2: Interactive 16-Slot 10 PM -> 6 AM map of one example night */}
       <div className="rp-heatmap-card">
         <div className="rp-heatmap-head">
-          <h2 className="rp-heatmap-title">Your Likely Warm Hours</h2>
-          <div className="rp-heatmap-legend" role="img" aria-label="Estimated warmth scale, from cool to peak">
-            Cool
+          <h2 className="rp-heatmap-title">Example Night, From Your Answers</h2>
+          <div className="rp-heatmap-legend" role="img" aria-label="Estimated warmth scale, from low to peak">
+            Low
             <span className="rp-heat-ramp">
               {HEAT_LEVELS.map((level) => (
                 <span key={level} className="rp-heat-swatch" data-level={level} />
@@ -979,29 +357,26 @@ export function PersonalSleepProfileChart({
           <span className="rp-scroll-hint" aria-hidden="true">↔ Swipe</span>
         </div>
 
-        {activeSlot && (
+        {activeSlot && activeStage && (
           <div className="rp-slot-readout">
-            <span className="rp-slot-time">{activeSlot.timeRange}</span>
-            <span className={`rp-slot-stage is-${activeSlot.stageKind}`}>{activeSlot.stageLabel}</span>
-            <span
-              className="rp-slot-load"
-              style={{ color: loadLabelColor(activeSlot.level) }}
-            >
-              {activeSlot.loadLabel}
+            <span className="rp-slot-time">{activeSlot.time}</span>
+            <span className={`rp-slot-stage is-${activeStage.kind}`}>{activeStage.label}</span>
+            <span className="rp-slot-load" style={{ color: levelColor(activeSlot.level) }}>
+              {HEAT_LABELS[activeSlot.level]}
             </span>
-            <span className="rp-slot-note">{activeSlot.explanation}</span>
+            <span className="rp-slot-note">{activeSlot.note}</span>
           </div>
         )}
 
         <div className="rp-timeline" ref={timelineRef}>
           <span className="rp-track-label">STAGE</span>
-          <div className="rp-stage-grid" aria-label="Typical sleep stages from 10 PM to 6 AM">
-            {profile.stages.map((seg) => {
+          <div className="rp-stage-grid" aria-label="Typical sleep stages, example night from 10 PM to 6 AM">
+            {night.stages.map((seg) => {
               const containsActive =
                 activeSlotIdx >= seg.start && activeSlotIdx < seg.start + seg.span;
               return (
                 <div
-                  key={seg.id}
+                  key={seg.start}
                   className={`rp-stage-seg is-${seg.kind}`}
                   style={{
                     gridColumn: `span ${seg.span} / span ${seg.span}`,
@@ -1010,7 +385,6 @@ export function PersonalSleepProfileChart({
                       ? 'inset 0 0 0 1px rgba(10, 10, 10, 0.24)'
                       : undefined,
                   }}
-                  title={`${seg.label} · ${seg.timeSpan}`}
                 >
                   <span>{seg.label}</span>
                 </div>
@@ -1023,20 +397,20 @@ export function PersonalSleepProfileChart({
             ref={heatGridRef}
             className="rp-heat-grid"
             role="group"
-            aria-label="Half-hour estimated warmth slots"
+            aria-label="Half-hour estimated warmth slots, example night"
             onPointerDown={handleHeatGridPointerDown}
             onPointerMove={handleHeatGridPointerMove}
             onPointerUp={handleHeatGridPointerEnd}
             onPointerCancel={handleHeatGridPointerEnd}
           >
-            {profile.slots.map((slot) => {
-              const isActive = slot.index === activeSlotIdx;
-              const isPeak = slot.index === profile.peakSlotIdx;
+            {night.slots.map((slot, idx) => {
+              const isActive = idx === activeSlotIdx;
+              const isPeak = idx === peakIdx;
               return (
                 <button
-                  key={slot.index}
+                  key={idx}
                   ref={(el) => {
-                    cellRefs.current[slot.index] = el;
+                    cellRefs.current[idx] = el;
                   }}
                   type="button"
                   className="rp-heat-cell"
@@ -1044,18 +418,18 @@ export function PersonalSleepProfileChart({
                   data-active={isActive ? 'true' : 'false'}
                   aria-pressed={isActive}
                   tabIndex={isActive ? 0 : -1}
-                  aria-label={`${slot.timeRange}, ${slot.stageLabel}, ${slot.loadLabel}. ${slot.explanation}`}
-                  onMouseEnter={() => setActiveSlotIdx(slot.index)}
-                  onFocus={() => setActiveSlotIdx(slot.index)}
+                  aria-label={`${slot.time}, ${stageAt(idx)?.label}, ${HEAT_LABELS[slot.level]}. ${slot.note}`}
+                  onMouseEnter={() => setActiveSlotIdx(idx)}
+                  onFocus={() => setActiveSlotIdx(idx)}
                   onClick={() => {
                     if (didScrubRef.current) {
                       didScrubRef.current = false;
                       return;
                     }
-                    setActiveSlotIdx(slot.index);
-                    trackOnboardingEvent('result_heatmap_tapped', { slot: slot.index });
+                    setActiveSlotIdx(idx);
+                    trackOnboardingEvent('result_heatmap_tapped', { slot: idx });
                   }}
-                  onKeyDown={(e) => handleCellKeyDown(e, slot.index)}
+                  onKeyDown={(e) => handleCellKeyDown(e, idx)}
                 >
                   {isPeak && (
                     <span
@@ -1084,36 +458,28 @@ export function PersonalSleepProfileChart({
         </div>
       </div>
 
-      {/* Band 3: 4-Axis Personalized Driver Bars */}
-      <div className="rp-drivers" aria-label="Scores from your quiz answers">
-        {profile.drivers.map((driver) => (
-          <div key={driver.id} className="rp-driver">
+      {/* Band 3: where warmth may come in, on the same scale as the map */}
+      <div className="rp-drivers" aria-label="Where warmth may come in">
+        {night.drivers.map((driver) => (
+          <div key={driver.label} className="rp-driver">
             <div className="rp-driver-head">
               <span>{driver.label}</span>
-              <span className="rp-driver-score">{driver.score}</span>
+              <span className="rp-driver-score" style={{ color: levelColor(driver.level) }}>
+                {HEAT_LABELS[driver.level]}
+              </span>
             </div>
-            <div
-              className="rp-driver-track"
-              role="progressbar"
-              aria-valuenow={driver.score}
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-label={driver.label}
-            >
+            <div className="rp-driver-track" aria-hidden="true">
               <div
                 className="rp-driver-fill"
                 style={{
-                  width: `${driver.score}%`,
-                  backgroundColor: driverBarColor(driver.score),
+                  width: `${10 + driver.level * 25}%`,
+                  backgroundColor: levelColor(driver.level),
                 }}
               />
             </div>
-            <span className="rp-driver-note">{driver.note}</span>
           </div>
         ))}
       </div>
-
-      {!hideShareBar && <PartnerShareBar profileKey={brief.curve_profile} />}
     </section>
   );
 }

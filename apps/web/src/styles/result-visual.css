@@ -515,7 +515,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 0 3px;
+  padding: 0;
   min-width: 0;
   white-space: nowrap;
   -webkit-user-select: none;
@@ -661,11 +661,11 @@
   right: 0;
 }
 
-/* Band 3: 4-Axis Personalized Driver Bars */
+/* Band 3: Driver Bars */
 
 .rp-drivers {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
 
@@ -693,7 +693,6 @@
   min-width: 0;
 }
 
-.rp-driver-head > :last-child:not(:first-child),
 .rp-driver-score {
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -715,15 +714,6 @@
   height: 100%;
   border-radius: 999px;
   transition: width 0.3s var(--ease-serene, ease);
-}
-
-.rp-driver-note {
-  font-family: var(--font-ui);
-  font-size: 11px;
-  font-weight: 400;
-  line-height: 1.35;
-  color: var(--ink-muted);
-  overflow-wrap: break-word;
 }
 
 /* Band 4: Partner / Friend Viral Share Bar (Zero-PII $0 CAC Loop) */
@@ -865,7 +855,7 @@
   }
 
   .rp-drivers {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: 1fr;
     gap: 6px;
   }
 
@@ -879,7 +869,6 @@
     gap: 4px;
   }
 
-  .rp-driver-head > :last-child:not(:first-child),
   .rp-driver-score {
     font-size: 11px;
   }
