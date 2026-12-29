@@ -9,8 +9,8 @@ import {
   bumpStripeWebhookHealth,
   claimOffer,
   completeCheckout,
+  exportRealVisitors,
   generateOrGetResult,
-  getLiveTelemetry,
   getOrderReceiptByStripeSession,
   getSyntheticExtraBatches,
   handleResendWebhook,
@@ -29,6 +29,7 @@ import {
   unsubscribeByToken,
 } from "./db";
 import {
+  containsEmailMarker,
   createStripeTestCheckoutSession,
   fetchStripeTestCheckoutSession,
   isAiLive,
@@ -69,15 +70,30 @@ const SECURITY_HEADERS: Record<string, string> = {
 const SYNTHETIC_CACHE = new Map<string, Record<string, unknown>>();
 const SYNTHETIC_BUCKET_MS = 5 * 60_000;
 
+type SyntheticReport = Record<string, unknown> & {
+  bandit_comparison: { policy_history: Array<{ policy_version: string; timestamp_ms: number }> };
+};
+
 function getCachedSyntheticReport(extraBatches: number): Record<string, unknown> {
   const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
   const key = `${bucketMs}:${extraBatches}`;
   const hit = SYNTHETIC_CACHE.get(key);
   if (hit) return hit;
-  const fresh = callWasm<Record<string, unknown>>("synthetic_report", {
+  const report = callWasm<SyntheticReport>("synthetic_report", {
     now_ms: bucketMs,
     extra_batches: extraBatches,
   });
+  const policy = report.bandit_comparison.policy_history.at(-1);
+  const fresh = {
+    ...report,
+    telemetry: {
+      email_counts: { sent: 0, preview: 0, failed: 0, queued: 0, suppressed: 0 },
+      policy_version: policy?.policy_version ?? "v1-prior",
+      policy_updated_at: policy?.timestamp_ms ?? null,
+      refit_gate: null,
+      stripe_webhooks: [],
+    },
+  };
   if (SYNTHETIC_CACHE.size >= 2) {
     const oldest = SYNTHETIC_CACHE.keys().next().value;
     if (oldest !== undefined) SYNTHETIC_CACHE.delete(oldest);
@@ -171,6 +187,11 @@ function readOptionalNullableString(body: Record<string, unknown>, key: string):
     throw new HttpError(400, `Field '${key}' must be a string.`, "bad_request");
   }
   return val;
+}
+
+function readAttributionField(body: Record<string, unknown>, key: string, maxLength: number): string | null {
+  const val = readOptionalNullableString(body, key);
+  return val === null || containsEmailMarker(val) ? null : val.trim().slice(0, maxLength);
 }
 
 function readRequiredNonNegativeInt(body: Record<string, unknown>, key: string): number {
@@ -293,9 +314,8 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
   const rawSrm = report["srm"];
   const srmState = (key: string): SrmState => {
     const split = isRecord(rawSrm) ? rawSrm[key] : null;
-    if (!isRecord(split)) return "pending";
-    if (split["passed"] === false) return "failed";
-    return Number(split["total_n"]) >= 20 && split["passed"] === true ? "passed" : "pending";
+    const status = isRecord(split) ? split["status"] : null;
+    return status === "passed" || status === "failed" ? status : "pending";
   };
   const srm = { arm_split: srmState("arm_split"), random_price_split: srmState("random_price_split") };
 
@@ -365,13 +385,10 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
         : sourceLower === "referral" || sourceLower === "direct" || sourceLower === "organic";
 
     const rawMaxCac = row["max_cac_cents"];
-    const rawNetRevPerVis = row["net_rev_per_visitor_cents"];
     const max_cac_cents =
       typeof rawMaxCac === "number" && Number.isFinite(rawMaxCac)
         ? Math.max(0, Math.round(rawMaxCac))
-        : typeof rawNetRevPerVis === "number" && Number.isFinite(rawNetRevPerVis)
-          ? Math.max(0, Math.round(rawNetRevPerVis))
-          : 0;
+        : 0;
 
     const rawAction = row["channel_action"];
     const action =
@@ -527,12 +544,12 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       }
       const attrObj = rawAttr as Record<string, unknown>;
       attribution = {
-        utm_source: readOptionalNullableString(attrObj, "utm_source"),
-        utm_medium: readOptionalNullableString(attrObj, "utm_medium"),
-        utm_campaign: readOptionalNullableString(attrObj, "utm_campaign"),
-        utm_content: readOptionalNullableString(attrObj, "utm_content"),
-        ad_id: readOptionalNullableString(attrObj, "ad_id"),
-        referrer: readOptionalNullableString(attrObj, "referrer"),
+        utm_source: readAttributionField(attrObj, "utm_source", 100),
+        utm_medium: readAttributionField(attrObj, "utm_medium", 100),
+        utm_campaign: readAttributionField(attrObj, "utm_campaign", 160),
+        utm_content: readAttributionField(attrObj, "utm_content", 160),
+        ad_id: readAttributionField(attrObj, "ad_id", 160),
+        referrer: readAttributionField(attrObj, "referrer", 240),
       };
     }
     return jsonResponse(await startVisit(env.DB, { visitor_id: visitorId, attribution }));
@@ -867,11 +884,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     await verifyTeamAccess(request, env, clientIp);
     const scope = url.searchParams.get("scope") === "real" ? "real" : "synthetic";
     if (scope === "real") return jsonResponse(await buildRealReport(env.DB));
-    const [extraBatches, telemetry] = await Promise.all([
-      getSyntheticExtraBatches(env.DB),
-      getLiveTelemetry(env.DB),
-    ]);
-    return jsonResponse({ ...getCachedSyntheticReport(extraBatches), telemetry });
+    return jsonResponse(getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB)));
   }
 
   if (path === "/api/team/visitors" && method === "GET") {
@@ -898,11 +911,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
 
   if (path === "/api/team/simulate-step" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
-    const [nextBatches, telemetry] = await Promise.all([
-      incrementSyntheticExtraBatches(env.DB),
-      getLiveTelemetry(env.DB),
-    ]);
-    return jsonResponse({ ...getCachedSyntheticReport(nextBatches), telemetry });
+    return jsonResponse(getCachedSyntheticReport(await incrementSyntheticExtraBatches(env.DB)));
   }
 
   if (path === "/api/team/refit" && method === "POST") {
@@ -942,19 +951,21 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
       const res =
         scope === "real"
-          ? await searchRealVisitors(env.DB, "")
-          : callWasm<{ matches: Array<Record<string, unknown>> }>("synthetic_visitors", {
+          ? await exportRealVisitors(env.DB)
+          : callWasm<{ total: number; matches: Array<Record<string, unknown>> }>("synthetic_visitors", {
               now_ms: bucketMs,
               extra_batches: extraBatches,
               query: "",
+              all: true,
             });
       if (format === "json") return jsonResponse(res);
-      const csv = toCsv(res.matches, ["email", "offer_code", "discount_cents", "arm", "purchased", "unsubscribed", "source", "campaign", "ad_id", "offered_at"]);
+      const csv = toCsv(res.matches, ["is_synthetic", "email", "offer_code", "discount_cents", "arm", "purchased", "unsubscribed", "source", "campaign", "ad_id", "offered_at"]);
       return new Response(csv, {
         status: 200,
         headers: {
           "Content-Type": "text/csv; charset=utf-8",
           "Content-Disposition": `attachment; filename="orient-${scope}-visitors.csv"`,
+          "X-Total-Count": String(res.total),
           "Cache-Control": "private, no-store",
           ...SECURITY_HEADERS,
         },
@@ -965,9 +976,13 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       scope === "real"
         ? await buildRealReport(env.DB)
         : getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB));
-    const rows = (rep["intent_leaderboard"] as Array<Record<string, unknown>> | undefined) ?? [];
+    const rows = ((rep["intent_leaderboard"] as Array<Record<string, unknown>> | undefined) ?? []).map((r) => ({
+      ...r,
+      is_synthetic: scope === "synthetic",
+    }));
     if (format === "json") return jsonResponse({ scope, intent_leaderboard: rows });
     const csv = toCsv(rows, [
+      "is_synthetic",
       "question_key",
       "branch_key",
       "short_tag",

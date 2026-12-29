@@ -3,7 +3,7 @@ use crate::bandit::{
     BetaArm, OfferObservation, PolicySegmentAllocation, SegmentKey,
 };
 use crate::hot_leads::{score_hot_leads, train_hot_lead_model};
-use crate::{erfc_approx, srm_chi_square, wilson_95, SrmCheck};
+use crate::{erfc_approx, wilson_95, CheckStatus, SrmCheck, SrmPromotionGate, PROMOTION_MIN_N};
 use orion_core::{
     all_branch_keys, branch_key_for_q1, q2_for_branch, question_for_step, BANDIT_EXPLORE_FLOOR,
     DISCOUNT_TIERS_CENTS, ESTIMATED_COGS_CENTS, RANDOM_HOLDOUT_PROB, TEST_PRICE_CENTS,
@@ -144,6 +144,14 @@ pub struct TeamKpis {
 pub struct SrmReport {
     pub arm_split: SrmCheck,
     pub random_price_split: SrmCheck,
+    pub promotion_gate: GateCheck,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GateCheck {
+    pub total_n: usize,
+    pub min_n: usize,
+    pub status: CheckStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,6 +330,7 @@ pub struct AdAttributionRow {
     pub avg_discount_cents: f64,
     pub net_revenue_cents: i64,
     pub net_rev_per_visitor_cents: f64,
+    pub net_contribution_per_visitor_cents: f64,
     pub intent_index: f64,
     pub simulated_advisor_calls: usize,
     pub simulated_system_orders: usize,
@@ -538,16 +547,22 @@ fn compute_srm(offers: &[RecordOffer]) -> SrmReport {
         }
     }
 
-    let arm_split = srm_chi_square(
+    let gate = SrmPromotionGate::evaluate(
         &[random_count, bandit_count],
         &[RANDOM_HOLDOUT_PROB, 1.0 - RANDOM_HOLDOUT_PROB],
+        &random_tier_counts,
+        &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        PROMOTION_MIN_N,
     );
-    let random_price_split =
-        srm_chi_square(&random_tier_counts, &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]);
 
     SrmReport {
-        arm_split,
-        random_price_split,
+        arm_split: gate.arm_srm,
+        random_price_split: gate.holdout_srm,
+        promotion_gate: GateCheck {
+            total_n: gate.total_n,
+            min_n: gate.min_n,
+            status: gate.status,
+        },
     }
 }
 
@@ -1798,6 +1813,7 @@ struct AdBucket {
     intent_sum: f64,
     orders: usize,
     net_revenue_cents: i64,
+    net_contribution_cents: i64,
     advisor_calls: usize,
     system_orders: usize,
     system_revenue_cents: i64,
@@ -1882,6 +1898,9 @@ fn compute_ad_attribution(
         if let Some(bucket) = buckets.get_mut(&key) {
             bucket.orders += 1;
             bucket.net_revenue_cents = bucket.net_revenue_cents.saturating_add(ord.net_paid_cents);
+            bucket.net_contribution_cents = bucket
+                .net_contribution_cents
+                .saturating_add(ord.net_paid_cents.saturating_sub(ESTIMATED_COGS_CENTS));
             if ord.advisor_call_booked {
                 bucket.advisor_calls += 1;
             }
@@ -1912,11 +1931,12 @@ fn compute_ad_attribution(
         } else {
             100.0
         };
-        let max_cac_cents = if net_rev_per_visitor_cents.is_finite() {
-            net_rev_per_visitor_cents.round().max(0.0) as i64
+        let net_contribution_per_visitor_cents = if bucket.visits > 0 {
+            bucket.net_contribution_cents as f64 / bucket.visits as f64
         } else {
-            0
+            0.0
         };
+        let max_cac_cents = net_contribution_per_visitor_cents.round().max(0.0) as i64;
         let source_trimmed = source.trim();
         let is_zero_cac = source_trimmed.eq_ignore_ascii_case("referral")
             || source_trimmed.eq_ignore_ascii_case("direct")
@@ -1925,9 +1945,12 @@ fn compute_ad_attribution(
             wilson_95(bucket.orders.min(bucket.visits), bucket.visits).map_or(0.0, |w| w.low);
         let channel_action = if is_zero_cac {
             "organic"
-        } else if bucket.visits >= 30 && net_rev_per_visitor_cents >= 150.0 && conv_ci_low >= 0.06 {
+        } else if bucket.visits >= 30
+            && net_contribution_per_visitor_cents >= 150.0
+            && conv_ci_low >= 0.06
+        {
             "scale"
-        } else if bucket.visits >= 40 && net_rev_per_visitor_cents < 50.0 {
+        } else if bucket.visits >= 40 && net_contribution_per_visitor_cents < 50.0 {
             "pause"
         } else {
             "hold"
@@ -1945,6 +1968,7 @@ fn compute_ad_attribution(
             avg_discount_cents,
             net_revenue_cents: bucket.net_revenue_cents,
             net_rev_per_visitor_cents,
+            net_contribution_per_visitor_cents,
             intent_index,
             simulated_advisor_calls: bucket.advisor_calls,
             simulated_system_orders: bucket.system_orders,

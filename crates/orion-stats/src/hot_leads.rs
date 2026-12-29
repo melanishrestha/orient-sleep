@@ -589,20 +589,13 @@ pub fn score_hot_leads(
         ranked_chips.sort_by(|a, b| b.1.total_cmp(&a.1));
         ranked_chips.truncate(4);
 
-        let mut chips: Vec<LeadReasonChip> = ranked_chips
+        let chips: Vec<LeadReasonChip> = ranked_chips
             .into_iter()
             .map(|(label, delta_pp)| LeadReasonChip {
                 label: label.into_owned(),
                 delta_pp,
             })
             .collect();
-
-        if chips.is_empty() {
-            chips.push(LeadReasonChip {
-                label: "Completed 7-step Night Audit".to_string(),
-                delta_pp: (buy_probability * 100.0).min(5.0),
-            });
-        }
 
         leads.push(HotLeadRow {
             person_id: offer.person_id.clone(),

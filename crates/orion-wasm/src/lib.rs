@@ -313,7 +313,7 @@ fn op_refit_policy(payload: Value) -> String {
         &[RANDOM_HOLDOUT_PROB, 1.0 - RANDOM_HOLDOUT_PROB],
         &holdout_counts,
         &[1.0, 1.0, 1.0],
-        30,
+        orion_stats::PROMOTION_MIN_N,
     );
 
     let obs: Vec<OfferObservation> = input
@@ -526,6 +526,8 @@ struct SyntheticVisitorsInput {
     extra_batches: u32,
     #[serde(default)]
     query: String,
+    #[serde(default)]
+    all: bool,
 }
 
 #[derive(Serialize)]
@@ -582,7 +584,7 @@ fn op_synthetic_visitors(payload: Value) -> String {
             })
             .collect();
         let total = matched.len();
-        let top = if matched.len() > MAX_SYNTHETIC_VISITOR_MATCHES {
+        let top = if !input.all && matched.len() > MAX_SYNTHETIC_VISITOR_MATCHES {
             matched
                 .select_nth_unstable_by_key(MAX_SYNTHETIC_VISITOR_MATCHES, |o| {
                     std::cmp::Reverse(o.offered_at)
@@ -1016,6 +1018,17 @@ mod tests {
             .unwrap()
             .is_empty());
 
+        let srm = &synth_val["data"]["srm"];
+        for (check, min_n) in [
+            ("arm_split", 20),
+            ("random_price_split", 20),
+            ("promotion_gate", 30),
+        ] {
+            assert_eq!(srm[check]["min_n"], min_n, "{check}");
+            assert_eq!(srm[check]["status"], "passed", "{check}");
+            assert!(srm[check]["total_n"].as_u64().unwrap() >= min_n, "{check}");
+        }
+
         // CAC-to-Zero attribution fields & zero-CAC partner referral channel
         let ad_rows = synth_val["data"]["ad_attribution"].as_array().unwrap();
         assert!(!ad_rows.is_empty());
@@ -1241,6 +1254,22 @@ mod tests {
         let matches = all_val["data"]["matches"].as_array().unwrap();
         assert!(total > 50);
         assert_eq!(matches.len(), 50);
+
+        let export_val: Value = serde_json::from_str(&dispatch_json(
+            &json!({
+                "op": "synthetic_visitors",
+                "payload": { "now_ms": now_ms, "extra_batches": 0, "query": "", "all": true }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        let export_rows = export_val["data"]["matches"].as_array().unwrap();
+        assert_eq!(export_val["data"]["total"].as_u64().unwrap(), total);
+        assert_eq!(export_rows.len() as u64, total);
+        assert!(export_rows.iter().all(|r| r["is_synthetic"] == true));
+        assert!(export_rows
+            .windows(2)
+            .all(|p| p[0]["offered_at"].as_i64() >= p[1]["offered_at"].as_i64()));
         for pair in matches.windows(2) {
             let a = pair[0]["offered_at"].as_i64().unwrap();
             let b = pair[1]["offered_at"].as_i64().unwrap();
