@@ -9,10 +9,10 @@ use orion_core::{
 use orion_stats::{
     append_synthetic_batch, assign_discount_for_context, compute_onboarding, compute_team_report,
     generate_synthetic_dataset, policy_allocation_summary, refit_from_observations,
-    simulate_answer_changes, AnswerChange, AssignmentDecision, BanditPolicy, CheckoutStart,
-    LandingSource, LandingViews, OfferObservation, OnboardingInput, OnboardingReport, PolicyPoint,
-    RecordEvent, RecordExposure, RecordOffer, RecordOrder, RecordVisit, SegmentKey, SrmCheck,
-    SyntheticDataset, TeamReport,
+    simulate_answer_changes, stable_sort, AnswerChange, AssignmentDecision, BanditPolicy,
+    CheckoutStart, LandingSource, LandingViews, OfferObservation, OnboardingInput,
+    OnboardingReport, PolicyPoint, RecordEvent, RecordExposure, RecordOffer, RecordOrder,
+    RecordVisit, SegmentKey, SrmCheck, SyntheticDataset, TeamReport,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -803,18 +803,12 @@ fn op_synthetic_visitors(payload: Value) -> String {
             })
             .collect();
         let total = matched.len();
-        let top = if !input.all && matched.len() > MAX_SYNTHETIC_VISITOR_MATCHES {
-            matched
-                .select_nth_unstable_by_key(MAX_SYNTHETIC_VISITOR_MATCHES, |o| {
-                    std::cmp::Reverse(o.offered_at)
-                })
-                .0
-        } else {
-            matched.as_mut_slice()
-        };
-        top.sort_by_key(|o| std::cmp::Reverse(o.offered_at));
+        stable_sort(&mut matched, &|a, b| b.offered_at.cmp(&a.offered_at));
+        if !input.all {
+            matched.truncate(MAX_SYNTHETIC_VISITOR_MATCHES);
+        }
 
-        let matches: Vec<VisitorSearchMatch<'_>> = top
+        let matches: Vec<VisitorSearchMatch<'_>> = matched
             .iter()
             .copied()
             .map(|o| {
@@ -987,7 +981,7 @@ fn op_synthetic_xray(payload: Value) -> String {
         if let Some(list) = xray_idx.event_idxs_by_visit.get(offer.visit_id.as_str()) {
             event_idxs.extend_from_slice(list);
         }
-        event_idxs.sort_unstable();
+        stable_sort(&mut event_idxs, &usize::cmp);
         event_idxs.dedup();
 
         let mut unsub_event_ts: Option<i64> = None;
@@ -1005,7 +999,7 @@ fn op_synthetic_xray(payload: Value) -> String {
                 });
             }
         }
-        events.sort_by_key(|e| e.occurred_at);
+        stable_sort(&mut events, &|a, b| a.occurred_at.cmp(&b.occurred_at));
 
         let mut exposures: Vec<XRayExposure<'_>> = xray_idx
             .exposure_idxs_by_attempt
@@ -1023,7 +1017,7 @@ fn op_synthetic_xray(payload: Value) -> String {
                     .collect()
             })
             .unwrap_or_default();
-        exposures.sort_by_key(|e| e.step_index);
+        stable_sort(&mut exposures, &|a, b| a.step_index.cmp(&b.step_index));
 
         let brief = deterministic_sleep_brief(&offer.answers);
         let branch_key = offer.answers.get(&0).map(|&q1| branch_key_for_q1(q1));
@@ -1751,6 +1745,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn proof_is_in_both_scopes_and_live_stays_pending_when_empty() {
+        let proof = |req: &str| -> Value {
+            let res: Value = serde_json::from_str(&dispatch_json(req)).unwrap();
+            assert_eq!(res["ok"], true, "{res}");
+            res["data"]["proof"].clone()
+        };
+        let live = proof(
+            r#"{"op":"build_real_report","payload":{"now_ms":1798500000000,"visits":[],"exposures":[],"offers":[],"orders":[],"events":[],"policy_history":[]}}"#,
+        );
+        assert_eq!(live["clock"]["status"], "pending");
+        assert_eq!(live["clock"]["more_needed"], 20);
+        assert_eq!(live["clock"]["result"], Value::Null);
+        assert_eq!(live["answers"].as_array().unwrap().len(), 40);
+        assert!(live["findings"].as_array().unwrap().is_empty());
+
+        let simulated = proof(
+            r#"{"op":"synthetic_report","payload":{"now_ms":1798500000000,"extra_batches":0}}"#,
+        );
+        assert_eq!(simulated["clock"]["status"], "ready");
+        assert!(simulated["clock"]["result"]["percent"].as_f64().unwrap() > 0.0);
+        assert!(!simulated["findings"].as_array().unwrap().is_empty());
     }
 
     #[test]
