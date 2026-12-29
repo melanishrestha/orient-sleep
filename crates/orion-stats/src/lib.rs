@@ -25,8 +25,8 @@ pub use simulator::{
 
 pub use causal_engine::{
     benjamini_hochberg, erfc_approx, sample_beta, sample_gamma, sample_standard_normal,
-    srm_chi_square, wilson_95, CalibrationMetrics, LogisticModel, PromotionDecision, SparseExample,
-    SrmCheck, SrmPromotionGate, WilsonInterval,
+    srm_chi_square, wilson_95, CalibrationMetrics, CheckStatus, LogisticModel, PromotionDecision,
+    SparseExample, SrmCheck, SrmPromotionGate, WilsonInterval, PROMOTION_MIN_N, SRM_MIN_N,
 };
 
 pub(crate) const SEED_PROPENSITY_SALT: u64 = 0x51A7_C0DE_2026_1229;
@@ -487,7 +487,7 @@ mod tests {
                 lead.email
             );
             assert!(lead.buy_probability >= 0.01 && lead.buy_probability <= 0.99);
-            assert!(!lead.reasons.is_empty());
+            assert!(lead.reasons.iter().all(|r| r.delta_pp >= 1.0));
         }
         // Higher buy_probability leads yield meaningfully higher expected LTV than lower ones.
         let top = &report.hot_leads[0];
@@ -1266,6 +1266,11 @@ mod tests {
         assert_eq!(report_19.srm.random_price_split.total_n, 19);
         assert!(report_19.srm.random_price_split.passed);
         assert!(!report_19.srm.random_price_split.is_alert);
+        assert_eq!(report_19.srm.arm_split.status, CheckStatus::Pending);
+        assert_eq!(report_19.srm.arm_split.min_n, SRM_MIN_N);
+        assert_eq!(report_19.srm.promotion_gate.total_n, 19);
+        assert_eq!(report_19.srm.promotion_gate.min_n, PROMOTION_MIN_N);
+        assert_eq!(report_19.srm.promotion_gate.status, CheckStatus::Pending);
 
         offers.push(mk_offer(19, "random_holdout", 300));
         let report_20 = compute_team_report("real", TEST_NOW_MS, &[], &[], &offers, &[], &[], &[]);
@@ -1275,6 +1280,14 @@ mod tests {
         assert_eq!(report_20.srm.random_price_split.total_n, 20);
         assert!(!report_20.srm.random_price_split.passed);
         assert!(report_20.srm.random_price_split.is_alert);
+        assert_eq!(report_20.srm.arm_split.status, CheckStatus::Failed);
+        assert_eq!(report_20.srm.random_price_split.status, CheckStatus::Failed);
+        assert_eq!(report_20.srm.promotion_gate.status, CheckStatus::Pending);
+
+        offers.extend((20..30).map(|i| mk_offer(i, "random_holdout", 300)));
+        let report_30 = compute_team_report("real", TEST_NOW_MS, &[], &[], &offers, &[], &[], &[]);
+        assert_eq!(report_30.srm.promotion_gate.total_n, 30);
+        assert_eq!(report_30.srm.promotion_gate.status, CheckStatus::Failed);
 
         // Balanced n=20 (6 random_holdout across 3 tiers + 14 bandit): healthy arm split, warming price split.
         let mut balanced_offers = Vec::with_capacity(20);
@@ -1300,6 +1313,11 @@ mod tests {
         assert_eq!(report_bal.srm.random_price_split.total_n, 6);
         assert!(report_bal.srm.random_price_split.passed);
         assert!(!report_bal.srm.random_price_split.is_alert);
+        assert_eq!(report_bal.srm.arm_split.status, CheckStatus::Passed);
+        assert_eq!(
+            report_bal.srm.random_price_split.status,
+            CheckStatus::Pending
+        );
     }
 
     #[test]
@@ -1643,6 +1661,14 @@ mod tests {
                 row.ad_id,
                 row.max_cac_cents
             );
+            assert_eq!(
+                row.max_cac_cents,
+                row.net_contribution_per_visitor_cents.round().max(0.0) as i64
+            );
+            assert!(row.net_contribution_per_visitor_cents < row.net_rev_per_visitor_cents);
+            if row.channel_action == "scale" {
+                assert!(row.net_contribution_per_visitor_cents >= 150.0);
+            }
             assert!(
                 matches!(
                     row.channel_action.as_str(),
@@ -1737,5 +1763,75 @@ mod tests {
         }
         assert_eq!(real_zero_cac_visits, 4);
         assert_eq!(real_paid_rows, 1);
+    }
+
+    #[test]
+    fn channel_verdicts_use_contribution_after_kit_cost() {
+        let verdict = |visits: usize, buyers: usize, net_paid_cents: i64| {
+            let visit_rows: Vec<RecordVisit> = (0..visits)
+                .map(|i| RecordVisit {
+                    visit_id: format!("vis-{i}"),
+                    visitor_id: format!("v-{i}"),
+                    started_at: TEST_NOW_MS - 3_600_000,
+                    utm_source: Some("google".into()),
+                    utm_medium: None,
+                    utm_campaign: Some("camp".into()),
+                    utm_content: None,
+                    ad_id: Some("ad".into()),
+                    referrer: None,
+                    is_synthetic: false,
+                })
+                .collect();
+            let orders: Vec<RecordOrder> = (0..buyers)
+                .map(|i| RecordOrder {
+                    order_id: format!("ord-{i}"),
+                    offer_id: format!("off-{i}"),
+                    person_id: format!("per-{i}"),
+                    visit_id: format!("vis-{i}"),
+                    offer_code: format!("CODE-{i}"),
+                    list_price_cents: 2500,
+                    discount_cents: 2500 - net_paid_cents,
+                    net_paid_cents,
+                    cogs_cents: 1100,
+                    ordered_at: TEST_NOW_MS - 1_800_000,
+                    advisor_call_booked: false,
+                    system_ordered: false,
+                    system_revenue_cents: 0,
+                    is_synthetic: false,
+                })
+                .collect();
+            let report = compute_team_report(
+                "real",
+                TEST_NOW_MS,
+                &visit_rows,
+                &[],
+                &[],
+                &orders,
+                &[],
+                &[],
+            );
+            assert_eq!(report.ad_attribution.len(), 1);
+            report.ad_attribution[0].clone()
+        };
+
+        let profitable = verdict(100, 30, 1900);
+        assert_eq!(profitable.channel_action, "scale");
+        assert_eq!(profitable.max_cac_cents, 240);
+        assert!((profitable.net_contribution_per_visitor_cents - 240.0).abs() < 1e-9);
+        assert!((profitable.net_rev_per_visitor_cents - 570.0).abs() < 1e-9);
+
+        let thin = verdict(100, 20, 1500);
+        assert!(thin.net_rev_per_visitor_cents >= 150.0);
+        assert_eq!(thin.max_cac_cents, 80);
+        assert_eq!(thin.channel_action, "hold");
+
+        for (net_paid, contribution) in [(1100, 0.0), (1000, -50.0), (500, -300.0)] {
+            let losing = verdict(100, 50, net_paid);
+            assert!(losing.net_rev_per_visitor_cents >= 150.0);
+            assert!((losing.net_contribution_per_visitor_cents - contribution).abs() < 1e-9);
+            assert_eq!(losing.max_cac_cents, 0);
+            assert_eq!(losing.channel_action, "pause");
+        }
+        assert_eq!(verdict(39, 20, 500).channel_action, "hold");
     }
 }

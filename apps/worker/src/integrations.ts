@@ -72,7 +72,12 @@ Grounded facts (never invent stats; never mention mattress pads, Dual-Zone, 50°
 
 Guardrails:
 - Strictly non-diagnostic. If persistent all-day fatigue or sudden night sweats appear, note calmly that sharing overnight data with a clinician is wise.
-- NEVER output these forbidden phrases: "you have sleep apnea", "you have insomnia", "diagnosed with", "diagnosis:", "we diagnose", "prescribe", "medical advice", "cure your", "treats sleep apnea", "hipaa", "fda-cleared", "fda approved", "medical-grade".
+- An automated screen rejects the whole brief if any field breaks one of these rules, even in a negation or a question:
+  - No diagnosis claims: never say anyone or anything diagnoses, detects, confirms, screens for or rules out a condition; never write "diagnosed with", "diagnosis:" or "medical advice".
+  - Never name a medical condition as the reader's, even hedged ("you may have", "signs of", "consistent with"): apnea, insomnia, narcolepsy, restless legs, any sleep, anxiety, thyroid or circadian disorder, hyperhidrosis, perimenopause, menopause. Describe the pattern they reported instead.
+  - No cure or treatment claims: nothing cures, treats, heals, fixes, reverses, eliminates or prevents a condition; never write "proven treatment".
+  - No regulatory or clinical-endorsement claims: no FDA, CE or HIPAA; no "medical-grade", "clinical grade", "clinically proven", "clinically validated" or "doctor approved".
+  - No medication, supplement or dosage advice: never name a drug, melatonin, magnesium, valerian or any sleep aid; never suggest starting, stopping or changing a dose; never write "prescribe".
 - Plain English, blunt, zero exclamation marks, zero AI clichés ("delve", "unlock", "game-changer", "journey", "tapestry", "dive in", "transform").
 
 Output ONLY one valid JSON object (no markdown fences, no commentary) with these exact string keys and strict caps:
@@ -392,10 +397,13 @@ export interface TeamExecutiveMemoAdChannel {
 
 export type SrmState = "pending" | "passed" | "failed";
 
+export function containsEmailMarker(raw: string): boolean {
+  return /@|%(?:25)*(?:40|EF%(?:25)*BC%(?:25)*A0)/i.test(raw.normalize("NFKC"));
+}
+
 export function sanitizeChannelLabel(raw: string): string {
-  const normalized = raw.normalize("NFKC");
-  if (/@|%(?:25)*40/i.test(normalized)) return "redacted channel";
-  return normalized.replace(/[^\w .\/-]/g, "").slice(0, 60).trim() || "unnamed channel";
+  if (containsEmailMarker(raw)) return "redacted channel";
+  return raw.normalize("NFKC").replace(/[^\w .\/-]/g, "").slice(0, 60).trim() || "unnamed channel";
 }
 
 export interface TeamExecutiveMemoInput {

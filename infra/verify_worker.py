@@ -3,6 +3,7 @@
 Verifies every production safeguard, regression fix, and performance invariant with ZERO real mail,
 ZERO real Stripe traffic, and ZERO production D1 writes.
 """
+import csv
 import hashlib
 import hmac
 import html
@@ -133,10 +134,21 @@ def main(persist):
         assert st == 200 and warm_ms < 250, f"Expected cached synthetic report <250ms, got {warm_ms:.1f}ms"
         st, csv_out = req("GET", "/api/team/export?scope=synthetic&dataset=intent&format=csv", headers=hdr)
         assert st == 200 and "deconfounded_rate" in str(csv_out)
+        intent_rows = list(csv.DictReader(csv_out.splitlines()))
+        assert len(intent_rows) == 40 and all(r["is_synthetic"] == "true" for r in intent_rows)
+        for check, min_n in (("arm_split", 20), ("random_price_split", 20), ("promotion_gate", 30)):
+            gate = syn1["srm"][check]
+            assert gate["min_n"] == min_n and gate["total_n"] >= min_n and gate["status"] == "passed", f"Unexpected {check}: {gate}"
+        assert all(r["max_cac_cents"] < r["net_rev_per_visitor_cents"] for r in syn1["ad_attribution"] if r["orders"]), "Max CPA must exclude kit cost"
+        assert syn1["telemetry"]["policy_version"] == syn1["bandit_comparison"]["policy_history"][-1]["policy_version"], "Simulated telemetry must describe the simulated policy"
         t_vis = time.monotonic()
         st, sv = req("GET", "/api/team/visitors?scope=synthetic&q=", headers=hdr)
         vis_ms = (time.monotonic() - t_vis) * 1000
         assert st == 200 and sv["total"] >= 1000 and len(sv["matches"]) >= 10 and vis_ms < 80, f"Expected cached visitors <80ms, got {vis_ms:.1f}ms"
+        st, vis_csv = req("GET", "/api/team/export?scope=synthetic&dataset=visitors&format=csv", headers=hdr)
+        vis_rows = list(csv.DictReader(vis_csv.splitlines()))
+        assert st == 200 and len(vis_rows) == sv["total"] and all(r["is_synthetic"] == "true" for r in vis_rows), f"Expected all {sv['total']} visitors exported, got {len(vis_rows)}"
+        assert len(sv["matches"]) == 50
         lead_email = syn1["hot_leads"][0]["email"]
         t_xr = time.monotonic()
         st, sx = req("GET", f"/api/team/visitor/{urllib.parse.quote(lead_email, safe='')}?scope=synthetic", headers=hdr)
@@ -206,6 +218,9 @@ def main(persist):
         assert "telemetry" in real_rep
         st, xray = req("GET", f"/api/team/visitor/{urllib.parse.quote(email.lower())}?scope=real", headers=hdr)
         assert st == 200 and xray["visitor_id"] and xray["order"]["payment_mode"] == "stripe_test"
+        for check, min_n in (("arm_split", 20), ("random_price_split", 20), ("promotion_gate", 30)):
+            gate = real_rep["srm"][check]
+            assert gate["min_n"] == min_n and gate["total_n"] <= 1 and gate["status"] == "pending", f"Unexpected live {check}: {gate}"
         print("[PASS 7/11] Live Real Traffic shows Day-1 order, re-branched Q2 wake_3am, telemetry & full Visitor X-Ray")
 
         # 8. Unsubscribe GET is read-only; POST unsubscribes & suppresses reminders
@@ -229,6 +244,36 @@ def main(persist):
         assert req("POST", "/api/offer/claim", {"attempt_id": att, "email": "bot@example.invalid", "website": "https://spam.invalid"})[0] == 400
         assert req("POST", "/api/visit/start", {}, headers={"User-Agent": "sqlmap/1.7"})[0] == 403
         print(f"[PASS 9/11] SRM-gated refit ({refit['policy_version']}), AI memo (401/200), L2 CV5 AUC={syn1['model_calibration']['roc_auc']:.3f}, honeypot & bot UA blocked")
+
+        leaks = ["a@b.co", "a%40b.co", "a%2540b.co", "a%252540b.co", "a\uff20b.co", "a%EF%BC%A0b.co"]
+        keys = ("utm_source", "utm_medium", "utm_campaign", "utm_content", "ad_id", "referrer")
+        st, leaked = req("POST", "/api/visit/start", {"attribution": dict(zip(keys, leaks))})
+        st_long, long_visit = req("POST", "/api/visit/start", {"attribution": {k: "x" * 5000 for k in keys}})
+        assert st == 200 and st_long == 200
+        seed = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2100)"
+        columns = ", ".join(f"v.{k}" for k in keys)
+        rows = json.loads(subprocess.run(
+            [wrangler, "d1", "execute", "DB", "--local", "--persist-to", persist, "--json", "--command", f"""
+             {seed} INSERT INTO v2_visitors (id, first_seen_at) SELECT 'bulk_v' || i, 1 FROM n;
+             {seed} INSERT INTO v2_people (id, email_normalized, first_visitor_id, created_at) SELECT 'bulk_p' || i, 'bulk' || i || '@example.invalid', 'bulk_v' || i, 1 FROM n;
+             {seed} INSERT INTO v2_quiz_attempts (id, visitor_id, started_at, last_active_at) SELECT 'bulk_a' || i, 'bulk_v' || i, 1, 1 FROM n;
+             {seed} INSERT INTO v2_offers (id, person_id, email_normalized, first_attempt_id, first_visitor_id, code, discount_cents, arm, policy_version, propensity_score, unsubscribe_token, issued_at)
+               SELECT 'bulk_o' || i, 'bulk_p' || i, 'bulk' || i || '@example.invalid', 'bulk_a' || i, 'bulk_v' || i, 'BULK-' || i, 600, 'bandit', 'v1', 0.5, 'bulk_t' || i, i / 700 FROM n;
+             SELECT v.id, {columns}, e.detail_json FROM v2_visitors v JOIN v2_events e ON e.visitor_id = v.id AND e.event_type = 'landing_viewed'
+               WHERE v.id IN ('{leaked['visitor_id']}', '{long_visit['visitor_id']}')"""],
+            cwd=worker_dir, check=True, capture_output=True, text=True,
+        ).stdout)[-1]["results"]
+        stored = {r["id"]: r for r in rows}
+        clean = stored[leaked["visitor_id"]]
+        assert clean["utm_source"] == "direct" and not any(clean[k] for k in keys[1:]) and "b.co" not in clean["detail_json"], f"Email leaked into attribution: {clean}"
+        assert all(0 < len(stored[long_visit["visitor_id"]][k]) <= 240 for k in keys)
+        st, live = req("GET", "/api/team/visitors?scope=real&q=", headers=hdr)
+        assert st == 200 and live["total"] == 2101 and len(live["matches"]) == 50
+        st, live_csv = req("GET", "/api/team/export?scope=real&dataset=visitors&format=csv", headers=hdr)
+        live_rows = list(csv.DictReader(live_csv.splitlines()))
+        assert st == 200 and len(live_rows) == len({r["email"] for r in live_rows}) == 2101 and all(r["is_synthetic"] == "false" for r in live_rows), f"Expected 2101 live visitors exported, got {len(live_rows)}"
+        st, live_json = req("GET", "/api/team/export?scope=real&dataset=visitors&format=json", headers=hdr)
+        assert st == 200 and live_json["total"] == len(live_json["matches"]) == 2101
 
         # 10. Landing page & index.html contain zero legacy bed-cooler leaks
         st, landing_html = req("GET", "/")

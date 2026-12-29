@@ -21,6 +21,7 @@ export const FORTY_EIGHT_HOURS_MS = 48 * 3_600_000;
 const SNAPSHOT_THROTTLE_MS = 6 * 3_600_000;
 const MAX_SYNTHETIC_EXTRA_BATCHES = 22;
 const TOTAL_QUIZ_STEPS = 7;
+const EXPORT_PAGE_SIZE = 1000;
 
 export class HttpError extends Error {
   readonly status: number;
@@ -1686,7 +1687,7 @@ export async function sendDueReminders(
   return { checked_eligible: eligible.length, sent, preview, failed, skipped_already_queued: skipped, results };
 }
 
-export async function getLiveTelemetry(db: D1Database) {
+async function getLiveTelemetry(db: D1Database) {
   const [jobsRes, polRes, gateRes] = await db.batch([
     db.prepare("SELECT status, COUNT(*) AS cnt FROM v2_email_jobs WHERE is_synthetic = 0 GROUP BY status"),
     db.prepare("SELECT value_json, updated_at FROM v2_runtime_state WHERE key = 'real_policy'"),
@@ -1956,6 +1957,46 @@ export async function buildRealReport(db: D1Database) {
   return { ...report, telemetry };
 }
 
+interface RealVisitorRow {
+  offer_id: string;
+  email_normalized: string;
+  person_id: string;
+  code: string;
+  discount_cents: number;
+  arm: string;
+  issued_at: number;
+  unsubscribed_at: number | null;
+  utm_source: string;
+  utm_campaign: string;
+  ad_id: string;
+  purchased: number;
+}
+
+const REAL_VISITOR_SELECT = `SELECT o.id AS offer_id, o.email_normalized, o.person_id, o.code, o.discount_cents, o.arm, o.issued_at,
+                p.unsubscribed_at, v.utm_source, v.utm_campaign, v.ad_id,
+                EXISTS(SELECT 1 FROM v2_orders ord WHERE ord.offer_id = o.id) AS purchased
+         FROM v2_offers o
+         JOIN v2_people p ON p.id = o.person_id
+         JOIN v2_visitors v ON v.id = o.first_visitor_id
+         WHERE o.is_synthetic = 0`;
+
+function toVisitorMatch(r: RealVisitorRow) {
+  return {
+    email: r.email_normalized,
+    person_id: r.person_id,
+    offer_code: r.code,
+    discount_cents: r.discount_cents,
+    arm: r.arm,
+    purchased: r.purchased === 1,
+    unsubscribed: r.unsubscribed_at !== null,
+    offered_at: r.issued_at,
+    source: r.utm_source,
+    campaign: r.utm_campaign,
+    ad_id: r.ad_id,
+    is_synthetic: false,
+  };
+}
+
 export async function searchRealVisitors(db: D1Database, query: string) {
   const q = `%${escapeLike(query.trim().toLowerCase())}%`;
   const [countRes, rowsRes] = await db.batch([
@@ -1972,13 +2013,7 @@ export async function searchRealVisitors(db: D1Database, query: string) {
       .bind(q),
     db
       .prepare(
-        `SELECT o.email_normalized, o.person_id, o.code, o.discount_cents, o.arm, o.issued_at,
-                p.unsubscribed_at, v.utm_source, v.utm_campaign, v.ad_id,
-                EXISTS(SELECT 1 FROM v2_orders ord WHERE ord.offer_id = o.id) AS purchased
-         FROM v2_offers o
-         JOIN v2_people p ON p.id = o.person_id
-         JOIN v2_visitors v ON v.id = o.first_visitor_id
-         WHERE o.is_synthetic = 0
+        `${REAL_VISITOR_SELECT}
            AND (o.email_normalized LIKE ?1 ESCAPE '\\'
              OR LOWER(o.code) LIKE ?1 ESCAPE '\\'
              OR LOWER(v.utm_source) LIKE ?1 ESCAPE '\\')
@@ -1989,38 +2024,30 @@ export async function searchRealVisitors(db: D1Database, query: string) {
   ]);
 
   const total = Number(((countRes?.results?.[0] as { total?: number } | undefined)?.total) ?? 0);
-  const rows = (rowsRes?.results ?? []) as Array<{
-    email_normalized: string;
-    person_id: string;
-    code: string;
-    discount_cents: number;
-    arm: string;
-    issued_at: number;
-    unsubscribed_at: number | null;
-    utm_source: string;
-    utm_campaign: string;
-    ad_id: string;
-    purchased: number;
-  }>;
+  const rows = (rowsRes?.results ?? []) as unknown as RealVisitorRow[];
+  return { scope: "real", total, matches: rows.map(toVisitorMatch) };
+}
 
-  return {
-    scope: "real",
-    total,
-    matches: rows.map((r) => ({
-      email: r.email_normalized,
-      person_id: r.person_id,
-      offer_code: r.code,
-      discount_cents: r.discount_cents,
-      arm: r.arm,
-      purchased: r.purchased === 1,
-      unsubscribed: r.unsubscribed_at !== null,
-      offered_at: r.issued_at,
-      source: r.utm_source,
-      campaign: r.utm_campaign,
-      ad_id: r.ad_id,
-      is_synthetic: false,
-    })),
-  };
+export async function exportRealVisitors(db: D1Database) {
+  const matches: Array<ReturnType<typeof toVisitorMatch>> = [];
+  let issuedAt = Number.MAX_SAFE_INTEGER;
+  let offerId = "";
+  for (;;) {
+    const { results } = await db
+      .prepare(
+        `${REAL_VISITOR_SELECT}
+           AND (o.issued_at < ?1 OR (o.issued_at = ?1 AND o.id < ?2))
+         ORDER BY o.issued_at DESC, o.id DESC
+         LIMIT ?3`
+      )
+      .bind(issuedAt, offerId, EXPORT_PAGE_SIZE)
+      .all<RealVisitorRow>();
+    matches.push(...results.map(toVisitorMatch));
+    const last = results.at(-1);
+    if (!last || results.length < EXPORT_PAGE_SIZE) return { scope: "real", total: matches.length, matches };
+    issuedAt = last.issued_at;
+    offerId = last.offer_id;
+  }
 }
 
 export async function realVisitorXRay(db: D1Database, rawEmail: string) {
