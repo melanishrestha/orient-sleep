@@ -182,3 +182,26 @@ export function flushPendingOnboardingEvents(
     // ignore storage, serialization, or fetch errors
   }
 }
+
+const LANDING_VIEW_KEY = 'orient_sleep_landing_view';
+
+/**
+ * Count one landing page view per browser session and ad. Sends the ad source and nothing that
+ * identifies the visitor.
+ */
+export function recordLandingView(utmSource: string | null, attribution: string): void {
+  try {
+    if (sessionStorage.getItem(LANDING_VIEW_KEY) === attribution) return;
+    sessionStorage.setItem(LANDING_VIEW_KEY, attribution);
+    void fetch('/api/landing', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ utm_source: utmSource }),
+      keepalive: true,
+    }).catch(() => {
+      // counting must never block the page
+    });
+  } catch {
+    // ignore private-mode storage errors
+  }
+}

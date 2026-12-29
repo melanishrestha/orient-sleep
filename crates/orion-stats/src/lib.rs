@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod bandit;
 pub mod hot_leads;
+pub mod onboarding;
 pub mod simulator;
 
 pub use analysis::{
@@ -19,8 +20,13 @@ pub use hot_leads::{
     score_hot_leads, train_hot_lead_model, HotLeadModel, ADVISOR_CALL_VALUE_CENTS,
     SYSTEM_MARGIN_RATE, UNSUB_PENALTY_CENTS,
 };
+pub use onboarding::{
+    compute_onboarding, AnswerChange, CheckoutStart, LandingSource, LandingViews, OnboardingInput,
+    OnboardingReport,
+};
 pub use simulator::{
-    append_synthetic_batch, generate_synthetic_dataset, SyntheticDataset, SYSTEM_PRICE_CENTS,
+    append_synthetic_batch, generate_synthetic_dataset, simulate_answer_changes, SyntheticDataset,
+    SYSTEM_PRICE_CENTS,
 };
 
 pub use causal_engine::{

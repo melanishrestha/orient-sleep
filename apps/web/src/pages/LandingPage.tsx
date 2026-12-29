@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
 import { session } from '../api/session';
 import { api } from '../api/client';
-import { flushPendingOnboardingEvents } from '../api/track';
+import { flushPendingOnboardingEvents, recordLandingView } from '../api/track';
 import { OrientDesktopPreview } from '../components/OrientDesktopPreview';
 import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
@@ -260,6 +260,8 @@ export function LandingPage() {
         })
       );
     }
+    const current = readStoredAttribution();
+    recordLandingView(current?.utm_source ?? null, JSON.stringify(current));
   }, [location.search]);
 
   // The router keeps the previous page's scroll position, so set it on arrival

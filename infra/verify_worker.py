@@ -65,6 +65,38 @@ def sign_stripe(secret: str, payload: str) -> str:
     return f"t={ts},v1={sig}"
 
 
+def check_onboarding(onb: dict) -> None:
+    """Shape and gating that must hold in both scopes, whatever the data."""
+    kinds = ["quiz_leak", "stall", "best_question", "channel_leak", "behaviour_signal"]
+    assert [f["kind"] for f in onb["findings"]] == kinds
+    assert [len(onb[k]) for k in ("survival", "hesitation", "question_value", "gaps")] == [5, 10, 10, 3]
+    assert [len(onb["arrivals"][k]) for k in ("hours", "days", "cells")] == [24, 7, 168]
+    basis = onb["basis"]
+    assert basis["attempts"] == basis["people"] + basis["extra_attempts_excluded"]
+    floor = onb["minimums"]["group"]
+    assert floor == 20
+
+    def walk(node):
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            if "ci_low" in node and "rate" in node:
+                assert node["count"] <= node["n"], node
+                assert node["status"] == ("ready" if node["n"] >= floor else "pending"), node
+                assert (node["rate"] is None) == (node["status"] == "pending"), node
+                if node["rate"] is not None:
+                    assert 0 <= node["ci_low"] <= node["rate"] <= node["ci_high"] <= 1, node
+            if node.get("status") == "pending":
+                shown = [k for k in ("value", "median_ms", "diff_pp", "q_value", "signal_bits", "finish_rate") if node.get(k) is not None]
+                assert not shown or (shown == ["median_ms"] and "question" in node), f"Pending row shows {shown}: {node}"
+            for item in node.values():
+                walk(item)
+
+    walk(onb)
+    assert all(row["count"] >= onb["minimums"]["path"] for k in ("nodes", "links", "top_paths") for row in onb["paths"][k])
+
+
 def main(persist):
     os.environ.update(WRANGLER_SEND_METRICS="false", WRANGLER_HIDE_BANNER="true", CLOUDFLARE_CF_FETCH_ENABLED="false")
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -81,7 +113,7 @@ def main(persist):
     # 2. Prepare clean isolated local D1
     schema = os.path.join(persist, "schema.sql")
     with open(schema, "w", encoding="utf-8") as out:
-        for migration in ("0003_orient_v2.sql", "0004_hardening_indexes.sql", "0005_onboarding_and_offer_indexes.sql"):
+        for migration in ("0003_orient_v2.sql", "0004_hardening_indexes.sql", "0005_onboarding_and_offer_indexes.sql", "0006_landing_views.sql"):
             with open(os.path.join(worker_dir, "migrations", migration), encoding="utf-8") as src:
                 print(src.read(), file=out)
     subprocess.run(
@@ -128,6 +160,11 @@ def main(persist):
         assert st == 200 and syn1["scope"] == "synthetic" and len(syn1["intent_leaderboard"]) == 40
         assert any(r.get("is_zero_cac") is True and r.get("channel_action") == "organic" for r in syn1["ad_attribution"]), "Expected zero-CAC organic/referral row in synthetic ad_attribution"
         assert all("max_cac_cents" in r and r.get("channel_action") in ("organic", "scale", "hold", "pause") for r in syn1["ad_attribution"]), "Expected max_cac_cents and valid channel_action on all synthetic ad_attribution rows"
+        sim_onb = syn1["onboarding"]
+        check_onboarding(sim_onb)
+        assert all(f["status"] == "ready" for f in sim_onb["findings"]) and sim_onb["landing"]["recorded"] is True
+        assert next(q for q in sim_onb["question_value"] if q["question"]["question_key"] == "q7_readiness")["signal_proven"] is True
+        assert sim_onb["paths"]["nodes"] and sim_onb["second_thoughts"]["people"]["count"] > 0
         t1 = time.monotonic()
         st, syn2 = req("GET", "/api/team/report?scope=synthetic", headers=hdr)
         warm_ms = (time.monotonic() - t1) * 1000
@@ -157,6 +194,14 @@ def main(persist):
         print(f"[PASS 3/11] TEAM_KEY enforced (401/200), synthetic cache {cold_ms:.0f}ms -> {warm_ms:.1f}ms, visitors {vis_ms:.1f}ms, X-Ray {xr_ms:.1f}ms, CAC-to-Zero verdicts & CSV OK")
 
         # 4. Zero-answer lockout & Q1 branch-switch regression
+        st, bare = req("GET", "/api/team/report?scope=real", headers=hdr)
+        assert st == 200 and bare["onboarding"]["landing"]["recorded"] is False and bare["onboarding"]["basis"]["attempts"] == 0
+        check_onboarding(bare["onboarding"])
+        for source in ("Google", "google", None, "a@b.co"):
+            st, seen = req("POST", "/api/landing", {"utm_source": source})
+            assert st == 200 and seen == {"ok": True, "recorded": True}, f"Landing view not counted: {st} {seen}"
+        st, bot = req("POST", "/api/landing", {"utm_source": "google"}, headers={"User-Agent": "Googlebot/2.1"})
+        assert st == 200 and bot["recorded"] is False
         st, v = req("POST", "/api/visit/start", {"attribution": {"utm_source": "google", "utm_campaign": "sleep-test", "ad_id": "ad-1"}})
         assert st == 200
         att = v["attempt_id"]
@@ -216,6 +261,15 @@ def main(persist):
         assert st == 200 and real_rep["kpis"]["total_orders"] == 1 and real_rep["kpis"]["total_net_revenue_cents"] == c1["final_price_cents"]
         assert any(s["branch_key"] == "wake_3am" and s["answered"] == 1 for s in real_rep["funnel_dropoff"]["steps"])
         assert "telemetry" in real_rep
+        onb = real_rep["onboarding"]
+        check_onboarding(onb)
+        # Two attempts were started; only the first got past Q1.
+        assert onb["basis"] == {"attempts": 2, "people": 2, "extra_attempts_excluded": 0, "in_progress": 1, "finished": 1, "claimed": 1, "mature_offers": 0, "bought_7d": 0}, onb["basis"]
+        assert all(f["status"] == "pending" and f["value"] is None for f in onb["findings"]), onb["findings"]
+        assert onb["landing"]["recorded"] is True and onb["landing"]["views"] == 4 and onb["landing"]["started"]["rate"] is None
+        changed = [q["question"]["question_key"] for q in onb["second_thoughts"]["questions"] if q["changed"]["count"]]
+        assert changed == ["q1_disruption"], f"Expected only the Q1 change (0 to 1), got {changed}"
+        assert onb["paths"]["nodes"] == [] and "example.invalid" not in json.dumps(onb)
         st, xray = req("POST", "/api/team/visitor", {"email": email.lower(), "scope": "real"}, headers=hdr)
         assert st == 200 and xray["visitor_id"] and xray["order"]["payment_mode"] == "stripe_test"
         for check, min_n in (("arm_split", 20), ("random_price_split", 20), ("promotion_gate", 30)):
@@ -275,6 +329,19 @@ def main(persist):
         assert st == 200 and len(live_rows) == len({r["email"] for r in live_rows}) == 2101 and all(r["is_synthetic"] == "false" for r in live_rows), f"Expected 2101 live visitors exported, got {len(live_rows)}"
         st, live_json = req("GET", "/api/team/export?scope=real&dataset=visitors&format=json", headers=hdr)
         assert st == 200 and live_json["total"] == len(live_json["matches"]) == 2101
+
+        # Without migration 0006 the page still works and landing views are unknown, not zero.
+        st, big = req("GET", "/api/team/report?scope=real", headers=hdr)
+        assert st == 200 and big["onboarding"]["basis"]["claimed"] == 1, "Attempts without a question on screen are not journeys"
+        check_onboarding(big["onboarding"])
+        subprocess.run(
+            [wrangler, "d1", "execute", "DB", "--local", "--persist-to", persist, "--command", "DROP TABLE v2_landing_views"],
+            cwd=worker_dir, check=True, stdout=subprocess.DEVNULL,
+        )
+        st, seen = req("POST", "/api/landing", {"utm_source": "google"})
+        assert st == 200 and seen == {"ok": True, "recorded": False}
+        st, bare = req("GET", "/api/team/report?scope=real", headers=hdr)
+        assert st == 200 and bare["onboarding"]["landing"]["recorded"] is False
 
         # 10. Landing page & index.html contain zero legacy bed-cooler leaks
         st, landing_html = req("GET", "/")

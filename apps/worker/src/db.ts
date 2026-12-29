@@ -1919,9 +1919,94 @@ async function getLiveTelemetry(db: D1Database) {
 const ONE_ATTEMPT_PER_PERSON = `(a.person_id IS NULL OR EXISTS (
            SELECT 1 FROM v2_offers fo WHERE fo.first_attempt_id = a.id AND fo.is_synthetic = 0))`;
 
+const HOUR_MS = 60 * 60 * 1000;
+
+/** Count one anonymous landing page view. Never fails the visitor: without the table it does nothing. */
+export async function recordLandingView(db: D1Database, source: string | null): Promise<boolean> {
+  const ts = nowMs();
+  try {
+    await db
+      .prepare(
+        `INSERT INTO v2_landing_views (hour_start, utm_source, views, first_seen_at)
+         VALUES (?1, ?2, 1, ?3)
+         ON CONFLICT(hour_start, utm_source) DO UPDATE SET views = views + 1`
+      )
+      .bind(Math.floor(ts / HOUR_MS) * HOUR_MS, source?.toLowerCase() || "direct", ts)
+      .run();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Real landing views per source, or null while nothing has been counted (or migration 0006 is missing). */
+async function loadLandingViews(db: D1Database) {
+  try {
+    const { results } = await db
+      .prepare(
+        `SELECT utm_source AS source, SUM(views) AS views, MIN(first_seen_at) AS since
+         FROM v2_landing_views GROUP BY utm_source ORDER BY utm_source`
+      )
+      .all<{ source: string; views: number; since: number }>();
+    if (results.length === 0) return null;
+    return {
+      recorded_since: Math.min(...results.map((r) => r.since)),
+      by_source: results.map(({ source, views }) => ({ source, views })),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Real onboarding signals the shared report rows do not carry: ids, answers and times only. */
+async function loadOnboardingSignals(db: D1Database) {
+  const [[changes, checkouts, repeats], landing] = await Promise.all([
+    db.batch([
+      db.prepare(
+        `WITH answered AS (
+           SELECT id, attempt_id, occurred_at,
+                  json_extract(detail_json, '$.question_key') AS question_key,
+                  json_extract(detail_json, '$.answer_index') AS answer
+           FROM v2_events
+           WHERE is_synthetic = 0 AND event_type = 'question_answered' AND attempt_id IS NOT NULL
+         ), ordered AS (
+           SELECT *, LAG(answer) OVER (PARTITION BY attempt_id, question_key ORDER BY occurred_at, id) AS previous
+           FROM answered WHERE question_key IS NOT NULL AND answer IS NOT NULL
+         )
+         SELECT attempt_id, question_key, previous AS from_answer, answer AS to_answer
+         FROM ordered WHERE previous <> answer
+         ORDER BY attempt_id, occurred_at, id`
+      ),
+      db.prepare(
+        `SELECT json_extract(detail_json, '$.offer_id') AS offer_id, MIN(occurred_at) AS started_at
+         FROM v2_events
+         WHERE is_synthetic = 0 AND event_type = 'checkout_started'
+           AND json_extract(detail_json, '$.offer_id') IS NOT NULL
+         GROUP BY 1 ORDER BY 1`
+      ),
+      db.prepare(
+        `SELECT a.id FROM v2_quiz_attempts a
+         JOIN v2_offers o ON o.person_id = a.person_id AND o.first_attempt_id <> a.id
+         WHERE a.is_synthetic = 0 AND o.is_synthetic = 0
+         UNION
+         SELECT attempt_id FROM v2_events
+         WHERE is_synthetic = 0 AND event_type = 'retake_detected' AND attempt_id IS NOT NULL
+         ORDER BY 1`
+      ),
+    ]),
+    loadLandingViews(db),
+  ]);
+  return {
+    answer_changes: changes?.results ?? [],
+    checkout_starts: checkouts?.results ?? [],
+    repeat_attempt_ids: ((repeats?.results ?? []) as Array<{ id: string }>).map((r) => r.id),
+    landing,
+  };
+}
+
 export async function buildRealReport(db: D1Database) {
   const ts = nowMs();
-  const [[visitRes, expRes, offerRes, orderRes, eventRes, snapRes], telemetry] = await Promise.all([
+  const [[visitRes, expRes, offerRes, orderRes, eventRes, snapRes], telemetry, onboarding] = await Promise.all([
     db.batch([
       db.prepare(
         `SELECT a.id AS attempt_id, a.visitor_id, a.started_at,
@@ -1973,6 +2058,7 @@ export async function buildRealReport(db: D1Database) {
       ),
     ]),
     getLiveTelemetry(db),
+    loadOnboardingSignals(db),
   ]);
 
   const attemptToVisitor = new Map<string, string>();
@@ -2153,6 +2239,7 @@ export async function buildRealReport(db: D1Database) {
     orders,
     events,
     policy_history: policyHistory,
+    onboarding,
   });
   return { ...report, telemetry };
 }

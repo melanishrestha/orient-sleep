@@ -20,6 +20,7 @@ import {
   QUIZ_VERSION,
   realVisitorXRay,
   recordAnswer,
+  recordLandingView,
   recordOnboardingEvent,
   recordStripeTestOrder,
   refitAndPersistRealPolicy,
@@ -668,6 +669,13 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       };
     }
     return jsonResponse(await startVisit(env.DB, { visitor_id: visitorId, attribution }));
+  }
+
+  if (path === "/api/landing" && method === "POST") {
+    const body = await readJsonObject(request, 1_024);
+    const source = readAttributionField(body, "utm_source", 100);
+    const isBot = /bot|crawl|spider|slurp|facebookexternalhit/i.test(request.headers.get("User-Agent") || "");
+    return jsonResponse({ ok: true, recorded: !isBot && (await recordLandingView(env.DB, source)) });
   }
 
   if (path === "/api/event" && method === "POST") {
