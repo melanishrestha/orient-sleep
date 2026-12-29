@@ -180,7 +180,7 @@ function resolveIntentPill(attribution: AttributionPayload | null): string | nul
   const campaign = attribution.utm_campaign ?? '';
 
   if (source === 'referral') {
-    return 'Shared by a partner · 45-second sleep check';
+    return 'Shared by a partner · Sleep quiz';
   }
   if (/3am|wake/i.test(campaign)) {
     return 'Waking at 3 AM? See what your answers suggest';
@@ -385,7 +385,7 @@ export function LandingPage() {
               disabled={starting}
             >
               <OrientMark size={14} />
-              <span>{starting ? 'Starting Quiz…' : 'Take the 45-Second Quiz'}</span>
+              <span>{starting ? 'Starting Quiz…' : 'Take the Quiz'}</span>
             </button>
             <a href="#how-it-works" className="cos-btn-silver-lg">
               How It Works
@@ -482,7 +482,7 @@ export function LandingPage() {
 
         <section className="cos-closing">
           <h2 className="cos-heading">
-            45-second quiz. Instant discount code.
+            Take the quiz for your code.
           </h2>
           <div className="cos-hero-actions">
             <button
@@ -492,7 +492,7 @@ export function LandingPage() {
               disabled={starting}
             >
               <OrientMark size={14} />
-              <span>{starting ? 'Starting Quiz…' : 'Take the 45-Second Quiz'}</span>
+              <span>{starting ? 'Starting Quiz…' : 'Take the Quiz'}</span>
             </button>
           </div>
         </section>

@@ -160,8 +160,8 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
     leadLabel: 'Biggest Rise',
     leadValue: '+0.8°C',
     leadSub: 'Since midnight',
-    coolZoneValue: '0h 40m',
-    coolZoneSub: 'Until 12:26 AM',
+    coolZoneValue: '0h 39m',
+    coolZoneSub: 'Until 12:25 AM',
     spikesValue: '2',
     spikesSub: '1:48, 4:09 AM',
     points: [
@@ -189,8 +189,8 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
     leadLabel: 'Cooling Lag',
     leadValue: '1h 27m',
     leadSub: 'Behind reference',
-    coolZoneValue: '3h 24m',
-    coolZoneSub: 'From 1:02 AM',
+    coolZoneValue: '3h 25m',
+    coolZoneSub: 'From 1:01 AM',
     spikesValue: '0',
     spikesSub: 'Just slow to cool',
     points: [
@@ -617,7 +617,7 @@ export function OrientDesktopPreview({
                 {scrub.clock} · {scrub.deltaLabel}
               </span>
             ) : (
-              <span className="or-chart-caption">Made-up body-temperature data</span>
+              <span className="or-chart-caption">Example temperatures and markers</span>
             )}
             <div className="or-chart-legend" aria-hidden="true">
               <span><i className="or-sw-cool" />Cool zone</span>
@@ -849,7 +849,7 @@ export function OrientDesktopPreview({
             onClick={onStartQuiz}
             disabled={starting}
           >
-            {starting ? 'Starting…' : 'Take 45s Quiz →'}
+            {starting ? 'Starting…' : 'Take the Quiz →'}
           </button>
         </div>
       </div>

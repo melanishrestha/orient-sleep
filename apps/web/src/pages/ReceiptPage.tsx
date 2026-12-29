@@ -38,11 +38,11 @@ const STRIPE_TIMEOUT_MS = 15000;
 
 const PROBLEMS: Record<Problem, { title: string; text: string; canRetry: boolean }> = {
   invalid: { title: 'This receipt link isn’t valid.', text: 'It may have been cut short.', canRetry: false },
-  missing: { title: 'We can’t find this order.', text: 'Your checkout may not have finished.', canRetry: false },
-  unpaid: { title: 'Not paid yet.', text: 'Just paid? Check again. If not, return to checkout.', canRetry: true },
-  expired: { title: 'This checkout expired.', text: 'No charge was made. Return to checkout.', canRetry: false },
-  processing: { title: 'Still confirming.', text: 'This is taking longer than usual.', canRetry: true },
-  unreachable: { title: 'We couldn’t check your order.', text: 'Try again in a moment.', canRetry: true },
+  missing: { title: 'We can’t find this test order.', text: 'Your checkout may not have finished.', canRetry: false },
+  unpaid: { title: 'Test checkout incomplete.', text: 'Test-mode demo. No charge, nothing ships.', canRetry: true },
+  expired: { title: 'This test checkout expired.', text: 'No charge was made. Return to checkout.', canRetry: false },
+  processing: { title: 'Still confirming your test order.', text: 'This is taking longer than usual.', canRetry: true },
+  unreachable: { title: 'We couldn’t check your test order.', text: 'Try again in a moment.', canRetry: true },
 };
 
 const STORAGE_KEYS = {
@@ -240,8 +240,8 @@ function Receipt({ sessionId }: { sessionId: string }) {
     ) {
       try {
         await navigator.share({
-          title: 'Orient 45-Second Sleep Check',
-          text: 'A 45-second quiz about warmth and sleep.',
+          title: 'Orient Sleep Check',
+          text: 'A quiz about warmth and sleep.',
           url: shareUrl,
         });
         markShared('shared');
@@ -313,7 +313,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
       <main className={`os-container-brief${activeReceipt ? '' : ' os-calm'}`}>
         {stripeLoading ? (
           <section className="os-surface-card" role="status" aria-busy="true">
-            <h1 className="os-serif-lg" ref={headingRef} tabIndex={-1}>Confirming your order…</h1>
+            <h1 className="os-serif-lg" ref={headingRef} tabIndex={-1}>Confirming your test order…</h1>
             <div className="os-wait" aria-hidden="true">
               {Array.from({ length: MAX_STRIPE_POLL_ATTEMPTS }, (_, i) => (
                 <span key={i} className={i < stripeState.attempt ? 'is-on' : undefined} />
@@ -396,7 +396,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
           <section className="os-surface-card">
             <div className="os-message" role={problem ? 'alert' : undefined}>
               <h1 className="os-serif-lg" ref={headingRef} tabIndex={-1}>
-                {problem ? problem.title : 'No order here yet.'}
+                {problem ? problem.title : 'No test order here yet.'}
               </h1>
               {problem && <p>{problem.text}</p>}
             </div>

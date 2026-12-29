@@ -135,8 +135,8 @@ function CopyButton({
     if (share) {
       try {
         await navigator.share({
-          title: 'Orient 45-Second Sleep Check',
-          text: 'A 45-second quiz about warmth and sleep.',
+          title: 'Orient Sleep Check',
+          text: 'A quiz about warmth and sleep.',
           url: value,
         });
         finish('shared');
@@ -346,7 +346,7 @@ export function OfferPage() {
                 ? 'Code not found.'
                 : lookupError === 'unreachable'
                   ? 'Could not load your code.'
-                  : 'Take the 45-second quiz for your code.'}
+                  : 'Take the quiz for your code.'}
             </h1>
             {lookupError === 'unknown' && (
               <p className="os-offer-note">
@@ -476,7 +476,7 @@ export function OfferPage() {
                           ? `${offer.is_retake_return ? 'Already emailed' : 'Sent'} to ${email || 'your email'}`
                           : isEmailFailed
                             ? 'Email failed. Your code still works.'
-                            : 'Email preview'}
+                            : 'Email preview · No email sent'}
                       </span>
                     </div>
 
