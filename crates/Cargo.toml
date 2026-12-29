@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "causal-engine",
     "orion-core",
     "orion-stats",
     "orion-wasm",

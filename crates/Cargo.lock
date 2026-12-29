@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "causal-engine"
+version = "0.1.0"
+dependencies = [
+ "rand",
+ "serde",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -25,6 +33,7 @@ dependencies = [
 name = "orion-stats"
 version = "0.1.0"
 dependencies = [
+ "causal-engine",
  "orion-core",
  "rand",
  "serde",

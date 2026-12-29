@@ -1,0 +1,12 @@
+[package]
+name = "causal-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust, zero-bloat causal measurement, contextual profit Thompson-Sampling bandit, SRM promotion gate, and calibrated L2 logistic engine for Cosene and Orient Sleep."
+
+[dependencies]
+rand = { workspace = true }
+serde = { workspace = true }
+
+[lints]
+workspace = true

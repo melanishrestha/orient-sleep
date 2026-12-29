@@ -90,6 +90,7 @@ export function ResultPage() {
     () => sessionStorage.getItem(STORAGE_KEYS.email) ?? ''
   );
   const [reminderOptIn, setReminderOptIn] = useState<boolean>(true);
+  const [website, setWebsite] = useState<string>('');
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [claimError, setClaimError] = useState<string | null>(null);
 
@@ -167,6 +168,7 @@ export function ResultPage() {
           attempt_id: attemptId,
           email: trimmed,
           reminder_opt_in: reminderOptIn,
+          website,
         }),
       });
 
@@ -382,6 +384,24 @@ export function ResultPage() {
                     {claimError}
                   </div>
                 )}
+
+                <input
+                  type="text"
+                  name="website"
+                  value={website}
+                  onChange={(e) => setWebsite(e.target.value)}
+                  tabIndex={-1}
+                  autoComplete="off"
+                  aria-hidden="true"
+                  style={{
+                    position: 'absolute',
+                    left: '-9999px',
+                    width: 1,
+                    height: 1,
+                    opacity: 0,
+                    pointerEvents: 'none',
+                  }}
+                />
 
                 <button
                   type="submit"

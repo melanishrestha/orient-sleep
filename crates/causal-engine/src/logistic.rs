@@ -1,0 +1,637 @@
+//! Pure-Rust L2-regularized logistic regression trainer and deterministic K-fold calibration evaluator.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone)]
+pub struct SparseExample {
+    pub features: Vec<usize>,
+    pub label: bool,
+    pub weight: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationMetrics {
+    pub sample_n: usize,
+    pub positives: usize,
+    pub base_rate: f64,
+    pub roc_auc: f64,
+    pub brier_score: f64,
+    pub log_loss: f64,
+    pub ece: f64,
+    pub brier_skill_score: f64,
+    pub method: String,
+}
+
+impl CalibrationMetrics {
+    pub fn cold_start(sample_n: usize, positives: usize, base_rate: f64) -> Self {
+        Self {
+            sample_n,
+            positives,
+            base_rate,
+            roc_auc: 0.5,
+            brier_score: base_rate * (1.0 - base_rate),
+            log_loss: -(base_rate.clamp(1e-6, 1.0 - 1e-6) * base_rate.clamp(1e-6, 1.0 - 1e-6).ln()
+                + (1.0 - base_rate.clamp(1e-6, 1.0 - 1e-6))
+                    * (1.0 - base_rate.clamp(1e-6, 1.0 - 1e-6)).ln()),
+            ece: 0.0,
+            brier_skill_score: 0.0,
+            method: "prior_fallback".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogisticModel {
+    pub n_features: usize,
+    pub intercept: f64,
+    pub weights: Vec<f64>,
+    pub l2_lambda: f64,
+    pub trained_n: usize,
+}
+
+pub fn sigmoid(x: f64) -> f64 {
+    if !x.is_finite() {
+        return if x.is_sign_positive() { 1.0 } else { 0.0 };
+    }
+    if x >= 0.0 {
+        let z = (-x).exp();
+        1.0 / (1.0 + z)
+    } else {
+        let z = x.exp();
+        z / (1.0 + z)
+    }
+}
+
+pub fn logit(p: f64) -> f64 {
+    let pc = p.clamp(1e-6, 1.0 - 1e-6);
+    (pc / (1.0 - pc)).ln()
+}
+
+/// Panic-free pure-Rust Cholesky solver for SPD linear system `A x = b` (`dim x dim`).
+fn cholesky_solve(dim: usize, a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
+    if dim == 0 || a.len() != dim * dim || b.len() != dim {
+        return None;
+    }
+    let mut l = vec![0.0_f64; dim * dim];
+    for i in 0..dim {
+        for j in 0..=i {
+            let mut sum = a.get(i * dim + j).copied().unwrap_or(0.0);
+            for k in 0..j {
+                let lik = l.get(i * dim + k).copied().unwrap_or(0.0);
+                let ljk = l.get(j * dim + k).copied().unwrap_or(0.0);
+                sum -= lik * ljk;
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-12 {
+                    return None;
+                }
+                if let Some(slot) = l.get_mut(i * dim + j) {
+                    *slot = sum.sqrt();
+                }
+            } else {
+                let ljj = l.get(j * dim + j).copied().unwrap_or(0.0);
+                if ljj <= 1e-12 {
+                    return None;
+                }
+                if let Some(slot) = l.get_mut(i * dim + j) {
+                    *slot = sum / ljj;
+                }
+            }
+        }
+    }
+
+    // Forward substitution: L y = b
+    let mut y = vec![0.0_f64; dim];
+    for i in 0..dim {
+        let mut sum = b.get(i).copied().unwrap_or(0.0);
+        for k in 0..i {
+            sum -= l.get(i * dim + k).copied().unwrap_or(0.0) * y.get(k).copied().unwrap_or(0.0);
+        }
+        let lii = l.get(i * dim + i).copied().unwrap_or(0.0);
+        if lii <= 1e-12 {
+            return None;
+        }
+        if let Some(slot) = y.get_mut(i) {
+            *slot = sum / lii;
+        }
+    }
+
+    // Back substitution: L^T x = y
+    let mut x = vec![0.0_f64; dim];
+    for i in (0..dim).rev() {
+        let mut sum = y.get(i).copied().unwrap_or(0.0);
+        for k in (i + 1)..dim {
+            sum -= l.get(k * dim + i).copied().unwrap_or(0.0) * x.get(k).copied().unwrap_or(0.0);
+        }
+        let lii = l.get(i * dim + i).copied().unwrap_or(0.0);
+        if lii <= 1e-12 {
+            return None;
+        }
+        if let Some(slot) = x.get_mut(i) {
+            *slot = sum / lii;
+        }
+    }
+    Some(x)
+}
+
+impl LogisticModel {
+    /// Train an L2-regularized binary logistic model:
+    /// - Exact damped Newton-Raphson (IRLS + pure-Rust Cholesky) for `n_features <= 128`:
+    ///   quadratic convergence to machine-precision K.K.T. stationarity (~6 passes), immune to one-hot collinearity.
+    /// - Sparse O(passes * nnz) cyclic coordinate descent for `n_features > 128`.
+    pub fn train(
+        n_features: usize,
+        examples: &[SparseExample],
+        l2_lambda: f64,
+        max_passes: usize,
+    ) -> Self {
+        let lambda = if l2_lambda.is_finite() && l2_lambda > 0.0 {
+            l2_lambda
+        } else {
+            1.0
+        };
+        if examples.is_empty() {
+            return Self {
+                n_features,
+                intercept: 0.0,
+                weights: vec![0.0_f64; n_features],
+                l2_lambda: lambda,
+                trained_n: 0,
+            };
+        }
+
+        if n_features <= 128 {
+            return Self::train_irls_cholesky(
+                n_features,
+                examples,
+                lambda,
+                max_passes.clamp(1, 30),
+            );
+        }
+        Self::train_coordinate_descent(n_features, examples, lambda, max_passes.clamp(1, 300))
+    }
+
+    fn train_irls_cholesky(
+        n_features: usize,
+        examples: &[SparseExample],
+        lambda: f64,
+        max_iters: usize,
+    ) -> Self {
+        let dim = n_features + 1; // index 0 = unregularized intercept, 1..=n_features = L2 weights
+        let mut total_w = 0.0_f64;
+        let mut pos_w = 0.0_f64;
+        for ex in examples {
+            let w = if ex.weight.is_finite() && ex.weight > 0.0 {
+                ex.weight
+            } else {
+                1.0
+            };
+            total_w += w;
+            if ex.label {
+                pos_w += w;
+            }
+        }
+        let base_p = ((pos_w + 1.0) / (total_w + 2.0)).clamp(1e-4, 1.0 - 1e-4);
+        let mut theta = vec![0.0_f64; dim];
+        if let Some(slot) = theta.first_mut() {
+            *slot = logit(base_p);
+        }
+
+        let objective = |th: &[f64]| -> f64 {
+            let b0 = th.first().copied().unwrap_or(0.0);
+            let mut loss = 0.0_f64;
+            for ex in examples {
+                let w = if ex.weight.is_finite() && ex.weight > 0.0 {
+                    ex.weight
+                } else {
+                    1.0
+                };
+                let mut z = b0;
+                for &f in &ex.features {
+                    if let Some(&wj) = th.get(f + 1) {
+                        z += wj;
+                    }
+                }
+                // Numerically stable log(1 + exp(z)) - y*z
+                let log1p_exp = if z > 0.0 {
+                    z + (-z).exp().ln_1p()
+                } else {
+                    z.exp().ln_1p()
+                };
+                let y = if ex.label { 1.0 } else { 0.0 };
+                loss += w * (log1p_exp - y * z);
+            }
+            for wj in th.iter().skip(1) {
+                loss += 0.5 * lambda * wj * wj;
+            }
+            loss
+        };
+
+        let mut grad = vec![0.0_f64; dim];
+        let mut hess = vec![0.0_f64; dim * dim];
+        let mut cur_obj = objective(&theta);
+
+        for _ in 0..max_iters {
+            grad.fill(0.0);
+            hess.fill(0.0);
+
+            for ex in examples {
+                let w = if ex.weight.is_finite() && ex.weight > 0.0 {
+                    ex.weight
+                } else {
+                    1.0
+                };
+                let mut z = theta.first().copied().unwrap_or(0.0);
+                for &f in &ex.features {
+                    if let Some(&wj) = theta.get(f + 1) {
+                        z += wj;
+                    }
+                }
+                let p = sigmoid(z);
+                let y = if ex.label { 1.0 } else { 0.0 };
+                let r = w * (p - y);
+                let v = w * (p * (1.0 - p)).max(1e-6);
+
+                if let Some(g0) = grad.first_mut() {
+                    *g0 += r;
+                }
+                if let Some(h00) = hess.first_mut() {
+                    *h00 += v;
+                }
+                for (a_pos, &fa) in ex.features.iter().enumerate() {
+                    if fa >= n_features {
+                        continue;
+                    }
+                    let ia = fa + 1;
+                    if let Some(ga) = grad.get_mut(ia) {
+                        *ga += r;
+                    }
+                    if let Some(h0a) = hess.get_mut(ia) {
+                        *h0a += v;
+                    }
+                    if let Some(ha0) = hess.get_mut(ia * dim) {
+                        *ha0 += v;
+                    }
+                    for &fb in ex.features.iter().skip(a_pos) {
+                        if fb >= n_features {
+                            continue;
+                        }
+                        let ib = fb + 1;
+                        if let Some(hab) = hess.get_mut(ia * dim + ib) {
+                            *hab += v;
+                        }
+                        if ia != ib {
+                            if let Some(hba) = hess.get_mut(ib * dim + ia) {
+                                *hba += v;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Tiny ridge on intercept (1e-9) + exact L2 penalty on feature weights for guaranteed SPD.
+            if let Some(h00) = hess.first_mut() {
+                *h00 += 1e-9;
+            }
+            for j in 1..dim {
+                let wj = theta.get(j).copied().unwrap_or(0.0);
+                if let Some(gj) = grad.get_mut(j) {
+                    *gj += lambda * wj;
+                }
+                if let Some(hjj) = hess.get_mut(j * dim + j) {
+                    *hjj += lambda;
+                }
+            }
+
+            let grad_inf = grad.iter().map(|g| g.abs()).fold(0.0_f64, f64::max);
+            if grad_inf < 1e-8 {
+                break;
+            }
+
+            let Some(delta) = cholesky_solve(dim, &hess, &grad) else {
+                break;
+            };
+
+            // Backtracking line search ensuring monotone objective decrease.
+            let mut step = 1.0_f64;
+            let mut accepted = false;
+            let mut cand = vec![0.0_f64; dim];
+            for _ in 0..12 {
+                for j in 0..dim {
+                    let th = theta.get(j).copied().unwrap_or(0.0);
+                    let dj = delta.get(j).copied().unwrap_or(0.0);
+                    if let Some(slot) = cand.get_mut(j) {
+                        *slot = (th - step * dj).clamp(-10.0, 10.0);
+                    }
+                }
+                let next_obj = objective(&cand);
+                if next_obj.is_finite() && next_obj <= cur_obj + 1e-12 {
+                    theta.copy_from_slice(&cand);
+                    cur_obj = next_obj;
+                    accepted = true;
+                    break;
+                }
+                step *= 0.5;
+            }
+            if !accepted {
+                break;
+            }
+            let step_inf = delta
+                .iter()
+                .map(|d| (step * d).abs())
+                .fold(0.0_f64, f64::max);
+            if step_inf < 1e-8 {
+                break;
+            }
+        }
+
+        let intercept = theta.first().copied().unwrap_or(0.0);
+        let weights = theta.into_iter().skip(1).collect();
+        Self {
+            n_features,
+            intercept,
+            weights,
+            l2_lambda: lambda,
+            trained_n: examples.len(),
+        }
+    }
+
+    fn train_coordinate_descent(
+        n_features: usize,
+        examples: &[SparseExample],
+        lambda: f64,
+        max_passes: usize,
+    ) -> Self {
+        let mut weights = vec![0.0_f64; n_features];
+        let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); n_features];
+        let mut total_w = 0.0_f64;
+        let mut pos_w = 0.0_f64;
+        for (row_idx, ex) in examples.iter().enumerate() {
+            let w = if ex.weight.is_finite() && ex.weight > 0.0 {
+                ex.weight
+            } else {
+                1.0
+            };
+            total_w += w;
+            if ex.label {
+                pos_w += w;
+            }
+            for &feat in &ex.features {
+                if let Some(bucket) = col_rows.get_mut(feat) {
+                    bucket.push(row_idx);
+                }
+            }
+        }
+
+        let base_p = ((pos_w + 1.0) / (total_w + 2.0)).clamp(1e-4, 1.0 - 1e-4);
+        let mut intercept = logit(base_p);
+        let mut margins = vec![intercept; examples.len()];
+
+        for _ in 0..max_passes {
+            let mut max_delta = 0.0_f64;
+
+            for (j, rows) in col_rows.iter().enumerate() {
+                if rows.is_empty() {
+                    continue;
+                }
+                let wj = weights.get(j).copied().unwrap_or(0.0);
+                let mut g = lambda * wj;
+                let mut h = lambda;
+                for &i in rows {
+                    if let (Some(ex), Some(&m)) = (examples.get(i), margins.get(i)) {
+                        let w = if ex.weight.is_finite() && ex.weight > 0.0 {
+                            ex.weight
+                        } else {
+                            1.0
+                        };
+                        let p = sigmoid(m);
+                        let y = if ex.label { 1.0 } else { 0.0 };
+                        g += w * (p - y);
+                        h += w * (p * (1.0 - p)).max(1e-4);
+                    }
+                }
+                let step = (g / h).clamp(-1.5, 1.5);
+                if step.abs() > 1e-12 {
+                    if let Some(slot) = weights.get_mut(j) {
+                        *slot = (*slot - step).clamp(-8.0, 8.0);
+                    }
+                    let applied = wj - weights.get(j).copied().unwrap_or(wj);
+                    for &i in rows {
+                        if let Some(m) = margins.get_mut(i) {
+                            *m -= applied;
+                        }
+                    }
+                    max_delta = max_delta.max(applied.abs());
+                }
+            }
+
+            let mut g0 = 0.0_f64;
+            let mut h0 = 1e-6_f64;
+            for (i, ex) in examples.iter().enumerate() {
+                let w = if ex.weight.is_finite() && ex.weight > 0.0 {
+                    ex.weight
+                } else {
+                    1.0
+                };
+                let m = margins.get(i).copied().unwrap_or(intercept);
+                let p = sigmoid(m);
+                let y = if ex.label { 1.0 } else { 0.0 };
+                g0 += w * (p - y);
+                h0 += w * (p * (1.0 - p)).max(1e-4);
+            }
+            let step0 = (g0 / h0).clamp(-2.0, 2.0);
+            intercept -= step0;
+            max_delta = max_delta.max(step0.abs());
+            for m in &mut margins {
+                *m -= step0;
+            }
+
+            if max_delta < 1e-6 {
+                break;
+            }
+        }
+
+        Self {
+            n_features,
+            intercept,
+            weights,
+            l2_lambda: lambda,
+            trained_n: examples.len(),
+        }
+    }
+
+    pub fn linear_score(&self, features: &[usize]) -> f64 {
+        let mut z = self.intercept;
+        for &f in features {
+            if let Some(&w) = self.weights.get(f) {
+                z += w;
+            }
+        }
+        z
+    }
+
+    pub fn predict_proba(&self, features: &[usize]) -> f64 {
+        sigmoid(self.linear_score(features))
+    }
+
+    /// Per-feature log-odds contribution `(feature_idx, delta_logit)` for exact explainability.
+    pub fn contributions(&self, features: &[usize]) -> Vec<(usize, f64)> {
+        features
+            .iter()
+            .filter_map(|&f| self.weights.get(f).map(|&w| (f, w)))
+            .collect()
+    }
+}
+
+/// Exact Wilcoxon-Mann-Whitney ROC-AUC with average-rank tie handling.
+pub fn compute_roc_auc(preds: &[(f64, bool)]) -> f64 {
+    let n_pos = preds.iter().filter(|&&(_, y)| y).count();
+    let n_neg = preds.len().saturating_sub(n_pos);
+    if n_pos == 0 || n_neg == 0 {
+        return 0.5;
+    }
+
+    let mut sorted: Vec<(f64, bool)> = preds
+        .iter()
+        .map(|&(p, y)| (if p.is_finite() { p } else { 0.5 }, y))
+        .collect();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut rank_sum_pos = 0.0_f64;
+    let mut idx = 0_usize;
+    while idx < sorted.len() {
+        let mut end = idx + 1;
+        while end < sorted.len()
+            && sorted
+                .get(end)
+                .zip(sorted.get(idx))
+                .map(|(a, b)| (a.0 - b.0).abs() <= 1e-12)
+                .unwrap_or(false)
+        {
+            end += 1;
+        }
+        // 1-based average rank for ties [idx..end]
+        let avg_rank = ((idx + 1) + end) as f64 / 2.0;
+        for row in sorted.iter().take(end).skip(idx) {
+            if row.1 {
+                rank_sum_pos += avg_rank;
+            }
+        }
+        idx = end;
+    }
+
+    let u = rank_sum_pos - (n_pos as f64) * ((n_pos + 1) as f64) / 2.0;
+    (u / ((n_pos as f64) * (n_neg as f64))).clamp(0.0, 1.0)
+}
+
+/// Compute ROC-AUC, Brier score, Log-Loss, 10-bin ECE, and Brier Skill Score from predictions.
+pub fn evaluate_predictions(preds: &[(f64, bool)], method: &str) -> CalibrationMetrics {
+    let n = preds.len();
+    if n == 0 {
+        return CalibrationMetrics::cold_start(0, 0, 0.0);
+    }
+    let positives = preds.iter().filter(|&&(_, y)| y).count();
+    let base_rate = positives as f64 / n as f64;
+    let baseline_brier = base_rate * (1.0 - base_rate);
+
+    let mut brier_sum = 0.0_f64;
+    let mut ll_sum = 0.0_f64;
+    let mut bin_count = [0_usize; 10];
+    let mut bin_pred = [0.0_f64; 10];
+    let mut bin_pos = [0.0_f64; 10];
+
+    for &(raw_p, y) in preds {
+        let p = if raw_p.is_finite() {
+            raw_p.clamp(1e-6, 1.0 - 1e-6)
+        } else {
+            base_rate.clamp(1e-6, 1.0 - 1e-6)
+        };
+        let yf = if y { 1.0 } else { 0.0 };
+        let diff = p - yf;
+        brier_sum += diff * diff;
+        ll_sum += -(yf * p.ln() + (1.0 - yf) * (1.0 - p).ln());
+        let b = ((p * 10.0).floor() as usize).min(9);
+        if let (Some(c), Some(sp), Some(sy)) = (
+            bin_count.get_mut(b),
+            bin_pred.get_mut(b),
+            bin_pos.get_mut(b),
+        ) {
+            *c += 1;
+            *sp += p;
+            *sy += yf;
+        }
+    }
+
+    let mut ece = 0.0_f64;
+    for b in 0..10 {
+        let c = bin_count.get(b).copied().unwrap_or(0);
+        if c > 0 {
+            let avg_p = bin_pred.get(b).copied().unwrap_or(0.0) / c as f64;
+            let avg_y = bin_pos.get(b).copied().unwrap_or(0.0) / c as f64;
+            ece += (c as f64 / n as f64) * (avg_p - avg_y).abs();
+        }
+    }
+
+    let brier_score = brier_sum / n as f64;
+    let log_loss = ll_sum / n as f64;
+    let roc_auc = compute_roc_auc(preds);
+    let brier_skill_score = if baseline_brier > 1e-9 {
+        1.0 - (brier_score / baseline_brier)
+    } else {
+        0.0
+    };
+
+    CalibrationMetrics {
+        sample_n: n,
+        positives,
+        base_rate,
+        roc_auc,
+        brier_score,
+        log_loss,
+        ece,
+        brier_skill_score,
+        method: method.to_string(),
+    }
+}
+
+/// Deterministic K-fold out-of-sample cross-validation of `LogisticModel`.
+pub fn cross_validate_logistic(
+    n_features: usize,
+    examples: &[SparseExample],
+    l2_lambda: f64,
+    folds: usize,
+) -> CalibrationMetrics {
+    let n = examples.len();
+    let positives = examples.iter().filter(|e| e.label).count();
+    let base_rate = if n > 0 {
+        positives as f64 / n as f64
+    } else {
+        0.0
+    };
+    if n < 20 || positives < 3 || (n - positives) < 3 {
+        return CalibrationMetrics::cold_start(n, positives, base_rate);
+    }
+
+    let k = folds.clamp(2, 5).min(n);
+    let mut oof: Vec<(f64, bool)> = Vec::with_capacity(n);
+
+    for fold in 0..k {
+        let mut train_set = Vec::with_capacity(n);
+        let mut test_indices = Vec::new();
+        for (i, ex) in examples.iter().enumerate() {
+            if i % k == fold {
+                test_indices.push(i);
+            } else {
+                train_set.push(ex.clone());
+            }
+        }
+        let model = LogisticModel::train(n_features, &train_set, l2_lambda, 80);
+        for i in test_indices {
+            if let Some(ex) = examples.get(i) {
+                oof.push((model.predict_proba(&ex.features), ex.label));
+            }
+        }
+    }
+
+    evaluate_predictions(&oof, "l2_logistic_cv5")
+}

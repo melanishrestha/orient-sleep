@@ -287,6 +287,12 @@ struct RefitPolicyInput {
     now_ms: i64,
     bandit_net_contribution_cents: f64,
     random_net_contribution_cents: f64,
+    #[serde(default)]
+    arm_counts: Option<[usize; 2]>,
+    #[serde(default)]
+    holdout_discount_counts: Option<[usize; 3]>,
+    #[serde(default)]
+    current_policy: Option<BanditPolicy>,
 }
 
 #[derive(Deserialize)]
@@ -301,6 +307,16 @@ fn op_refit_policy(payload: Value) -> String {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid refit_policy payload: {e}")),
     };
+    let arm_counts = input.arm_counts.unwrap_or([0, 0]);
+    let holdout_counts = input.holdout_discount_counts.unwrap_or([0, 0, 0]);
+    let gate = orion_stats::SrmPromotionGate::evaluate(
+        &arm_counts,
+        &[0.30, 0.70],
+        &holdout_counts,
+        &[1.0, 1.0, 1.0],
+        30,
+    );
+
     let obs: Vec<OfferObservation> = input
         .observations
         .into_iter()
@@ -311,7 +327,12 @@ fn op_refit_policy(payload: Value) -> String {
         })
         .collect();
     let mature_observations = obs.len();
-    let policy = if obs.is_empty() {
+    let srm_blocked = !gate.allowed;
+    let policy = if srm_blocked {
+        input
+            .current_policy
+            .unwrap_or_else(|| BanditPolicy::default_prior("v1-srm-frozen"))
+    } else if obs.is_empty() {
         BanditPolicy::default_prior(&input.policy_version)
     } else {
         refit_from_observations(&obs, &input.policy_version)
@@ -340,7 +361,15 @@ fn op_refit_policy(payload: Value) -> String {
         random_net_contribution_cents: input.random_net_contribution_cents,
         segment_winners,
     };
-    ok_json(&json!({ "policy": policy, "snapshot": snapshot }))
+    ok_json(&json!({
+        "policy": policy,
+        "snapshot": snapshot,
+        "promoted": !srm_blocked,
+        "srm_blocked": srm_blocked,
+        "srm_reason": gate.reason,
+        "arm_srm": gate.arm_srm,
+        "holdout_srm": gate.holdout_srm,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -810,5 +839,66 @@ mod tests {
         .unwrap();
         assert_eq!(xray_val["ok"], true);
         assert!(!xray_val["data"]["visitor_id"].as_str().unwrap().is_empty());
+
+        // Synthetic report exposes 5-fold cross-validated L2 logistic model calibration metrics
+        assert!(
+            synth_val["data"]["model_calibration"]["roc_auc"]
+                .as_f64()
+                .unwrap()
+                > 0.55
+        );
+        assert_eq!(
+            synth_val["data"]["model_calibration"]["method"]
+                .as_str()
+                .unwrap(),
+            "l2_logistic_cv5"
+        );
+
+        // SRM promotion gate blocks skewed arm splits and promotes balanced splits
+        let blocked: Value = serde_json::from_str(&dispatch_json(
+            &json!({
+                "op": "refit_policy",
+                "payload": {
+                    "observations": [],
+                    "policy_version": "v2-test",
+                    "existing_snapshot_count": 0,
+                    "now_ms": 1798500000000_i64,
+                    "bandit_net_contribution_cents": 200.0,
+                    "random_net_contribution_cents": 180.0,
+                    "arm_counts": [5, 95],
+                    "holdout_discount_counts": [2, 2, 1],
+                    "current_policy": prior_val["data"]
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(blocked["ok"], true);
+        assert_eq!(blocked["data"]["srm_blocked"], true);
+        assert_eq!(blocked["data"]["promoted"], false);
+        assert_eq!(blocked["data"]["policy"]["policy_version"], "v1-cf");
+
+        let allowed: Value = serde_json::from_str(&dispatch_json(
+            &json!({
+                "op": "refit_policy",
+                "payload": {
+                    "observations": [],
+                    "policy_version": "v2-test",
+                    "existing_snapshot_count": 0,
+                    "now_ms": 1798500000000_i64,
+                    "bandit_net_contribution_cents": 200.0,
+                    "random_net_contribution_cents": 180.0,
+                    "arm_counts": [31, 69],
+                    "holdout_discount_counts": [10, 11, 10],
+                    "current_policy": prior_val["data"]
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(allowed["ok"], true);
+        assert_eq!(allowed["data"]["srm_blocked"], false);
+        assert_eq!(allowed["data"]["promoted"], true);
+        assert_eq!(allowed["data"]["policy"]["policy_version"], "v2-test");
     }
 }

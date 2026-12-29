@@ -47,6 +47,7 @@ interface SecretBindings {
   TEAM_KEY?: string;
   INVITE?: string;
   RELEASE_ID?: string;
+  TURNSTILE_SECRET_KEY?: string;
 }
 
 type WorkerEnv = Env & SecretBindings;
@@ -231,6 +232,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       ai_live: isAiLive(env),
       checkout_mode: checkoutMode,
       team_key_required: Boolean(env.TEAM_KEY?.trim()),
+      turnstile_enabled: Boolean(env.TURNSTILE_SECRET_KEY?.trim()),
     });
   }
 
@@ -243,6 +245,10 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   }
 
   if (path === "/api/visit/start" && method === "POST") {
+    const ua = (request.headers.get("User-Agent") || "").toLowerCase();
+    if (/sqlmap|nikto|masscan|zgrab|scrapy|dirbuster|gobuster/.test(ua)) {
+      throw new HttpError(403, "Automated scanner traffic blocked.", "bot_rejected");
+    }
     const body = await readJsonObject<{ visitor_id?: string | null; attribution?: Record<string, string | null> | null }>(request);
     return jsonResponse(await startVisit(env.DB, body));
   }
@@ -253,13 +259,46 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   }
 
   if (path === "/api/quiz/result" && method === "POST") {
+    await checkRateLimit(env.CLAIMS, `llm:${clientIp}`, "Please wait a moment before generating another Sleep Brief.");
     const body = await readJsonObject<{ attempt_id: string }>(request);
     return jsonResponse(await generateOrGetResult(env.DB, env, body.attempt_id || ""));
   }
 
   if (path === "/api/offer/claim" && method === "POST") {
     await checkRateLimit(env.CLAIMS, clientIp, "Please wait a minute before requesting another email.");
-    const body = await readJsonObject<{ attempt_id: string; email: string; reminder_opt_in?: boolean }>(request);
+    const body = await readJsonObject<{
+      attempt_id: string;
+      email: string;
+      reminder_opt_in?: boolean;
+      website?: string;
+      turnstile_token?: string;
+    }>(request);
+    if (typeof body.website === "string" && body.website.trim().length > 0) {
+      throw new HttpError(400, "Submission rejected.", "bot_rejected");
+    }
+    const tsSecret = env.TURNSTILE_SECRET_KEY?.trim();
+    if (tsSecret) {
+      const token = typeof body.turnstile_token === "string" ? body.turnstile_token.trim() : "";
+      if (!token) {
+        throw new HttpError(403, "Bot verification required.", "turnstile_required");
+      }
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 4000);
+      try {
+        const verifyRes = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ secret: tsSecret, response: token, remoteip: clientIp }),
+          signal: ctrl.signal,
+        });
+        const verifyJson = (await verifyRes.json().catch(() => ({}))) as { success?: boolean };
+        if (!verifyRes.ok || !verifyJson.success) {
+          throw new HttpError(403, "Bot verification failed. Please retry.", "turnstile_failed");
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     return jsonResponse(await claimOffer(env.DB, env, publicOrigin, body));
   }
 

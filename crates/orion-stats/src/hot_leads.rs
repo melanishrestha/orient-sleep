@@ -10,15 +10,15 @@ use orion_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const SHRINKAGE_M: f64 = 16.0;
+use causal_engine::{cross_validate_logistic, CalibrationMetrics, LogisticModel, SparseExample};
+pub use causal_engine::{logit, sigmoid};
+
 const DOWNSTREAM_SHRINKAGE_M: f64 = 10.0;
-const QUIZ_LOGIT_DAMPENING: f64 = 0.36;
-const AD_LOGIT_DAMPENING: f64 = 0.32;
-const DISCOUNT_LOGIT_DAMPENING: f64 = 0.55;
+const HOT_LEAD_L2_LAMBDA: f64 = 4.0;
 
 /// Conservative prior expected advisory pipeline value per booked 1:1 Sleep Advisor call ($15.00).
 pub const ADVISOR_CALL_VALUE_CENTS: f64 = 1_500.0;
-/// Estimated gross margin fraction on the $2,495 Orion Sleep System (45% -> $1,122.75).
+/// Estimated downstream upgrade margin rate (synthetic simulation reference only).
 pub const SYSTEM_MARGIN_RATE: f64 = 0.45;
 /// Expected brand/reachability penalty per unsubscribed lead ($2.50).
 pub const UNSUB_PENALTY_CENTS: f64 = 250.0;
@@ -32,6 +32,7 @@ pub struct HotLeadModel {
     pub trained_sample_n: usize,
     pub base_rate: f64,
     pub calibrated_intercept: f64,
+    pub calibration: CalibrationMetrics,
     /// `(step_index, branch_key, answer_index) -> (delta_logit, human_label)`
     pub quiz_weights: BTreeMap<(usize, String, usize), (f64, String)>,
     /// `utm_source -> (delta_logit, human_label)`
@@ -50,21 +51,6 @@ pub struct HotLeadModel {
     pub unsub_rate: f64,
 }
 
-pub fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
-        let z = (-x).exp();
-        1.0 / (1.0 + z)
-    } else {
-        let z = x.exp();
-        z / (1.0 + z)
-    }
-}
-
-pub fn logit(p: f64) -> f64 {
-    let pc = p.clamp(1e-5, 1.0 - 1e-5);
-    (pc / (1.0 - pc)).ln()
-}
-
 fn friendly_source_label(source: &str) -> String {
     match source.to_lowercase().as_str() {
         "google" => "Google high-intent search".to_string(),
@@ -79,7 +65,6 @@ impl HotLeadModel {
     /// Fallback prior model used only when the randomized mature cohort has < 30 observations.
     pub fn prior_fallback() -> Self {
         let mut quiz_weights = BTreeMap::new();
-        // High-intent commercial priors
         quiz_weights.insert((6, "core".into(), 0), (0.55, "This week".into()));
         quiz_weights.insert((6, "core".into(), 1), (0.15, "This month".into()));
         quiz_weights.insert((6, "core".into(), 3), (-0.65, "Researching".into()));
@@ -102,6 +87,7 @@ impl HotLeadModel {
             trained_sample_n: 0,
             base_rate: 0.14,
             calibrated_intercept: logit(0.14),
+            calibration: CalibrationMetrics::cold_start(0, 0, 0.14),
             quiz_weights,
             ad_source_weights,
             discount_weights,
@@ -129,47 +115,16 @@ impl HotLeadModel {
         }
         sigmoid(z)
     }
-
-    fn raw_linear_score(
-        &self,
-        answers: &BTreeMap<usize, usize>,
-        utm_source: Option<&str>,
-        discount_cents: i64,
-    ) -> f64 {
-        let mut z = 0.0;
-        let q1_branch = answers
-            .get(&0)
-            .map(|&a| branch_key_for_q1(a))
-            .unwrap_or("heat_trap");
-
-        for (&step, &ans) in answers {
-            let branch = if step == 1 { q1_branch } else { "core" };
-            if let Some((w, _)) = self.quiz_weights.get(&(step, branch.to_string(), ans)) {
-                z += w;
-            }
-        }
-        if let Some(src) = utm_source {
-            let key = src.to_lowercase();
-            if let Some((w, _)) = self.ad_source_weights.get(&key) {
-                z += w;
-            }
-        }
-        if let Some(&dw) = self.discount_weights.get(&discount_cents) {
-            z += dw;
-        }
-        z
-    }
 }
 
-/// Train a calibrated empirical log-odds propensity model strictly from the mature
-/// `random_holdout` cohort so bandit discount allocation cannot confound feature weights.
+/// Train a jointly L2-regularized Newton-Raphson logistic propensity model strictly from the mature
+/// `random_holdout` cohort (via `causal-engine`) with 5-fold cross-validated calibration metrics.
 pub fn train_hot_lead_model(
     now_ms: i64,
     visits: &[RecordVisit],
     offers: &[RecordOffer],
     orders: &[RecordOrder],
 ) -> HotLeadModel {
-    // Map offer_id -> earliest order timestamp
     let mut order_ts_by_offer: HashMap<&str, i64> = HashMap::new();
     for ord in orders {
         order_ts_by_offer
@@ -187,7 +142,6 @@ pub fn train_hot_lead_model(
         .filter_map(|v| v.utm_source.as_deref().map(|s| (v.visit_id.as_str(), s)))
         .collect();
 
-    // Filter strictly to mature randomized holdout offers
     let training: Vec<(&RecordOffer, bool, Option<&str>)> = offers
         .iter()
         .filter(|o| o.arm == "random_holdout" && (now_ms - o.offered_at) >= SEVEN_DAYS_MS)
@@ -202,38 +156,75 @@ pub fn train_hot_lead_model(
         .collect();
 
     if training.len() < 30 {
-        return HotLeadModel::prior_fallback();
+        let pos = training.iter().filter(|&&(_, c, _)| c).count();
+        let mut fallback = HotLeadModel::prior_fallback();
+        let rate = if training.is_empty() {
+            0.14
+        } else {
+            pos as f64 / training.len() as f64
+        };
+        fallback.calibration = CalibrationMetrics::cold_start(training.len(), pos, rate);
+        return fallback;
     }
 
     let n_total = training.len();
     let k_total = training.iter().filter(|&&(_, c, _)| c).count();
     let base_rate = ((k_total as f64) + 2.0) / ((n_total as f64) + 20.0);
-    let base_logit = logit(base_rate);
 
-    // Build lookup of question option short tags from orion-core
+    // Deterministic feature dictionary: quiz options + normalized ad sources + discount tiers.
     let mut tag_map: BTreeMap<(usize, String, usize), String> = BTreeMap::new();
+    let mut quiz_feat_idx: BTreeMap<(usize, String, usize), usize> = BTreeMap::new();
+    let mut next_idx = 0_usize;
+
     if let Some(q1) = question_for_step(0, None) {
         for opt in q1.options {
-            tag_map.insert((0, "core".into(), opt.index), opt.short_tag);
+            let k = (0, "core".to_string(), opt.index);
+            tag_map.insert(k.clone(), opt.short_tag);
+            quiz_feat_idx.insert(k, next_idx);
+            next_idx += 1;
         }
     }
     for b in all_branch_keys() {
         let q2 = q2_for_branch(b);
         for opt in q2.options {
-            tag_map.insert((1, b.to_string(), opt.index), opt.short_tag);
+            let k = (1, b.to_string(), opt.index);
+            tag_map.insert(k.clone(), opt.short_tag);
+            quiz_feat_idx.insert(k, next_idx);
+            next_idx += 1;
         }
     }
     for step in 2..TOTAL_QUIZ_STEPS {
         if let Some(q) = question_for_step(step, None) {
             for opt in q.options {
-                tag_map.insert((step, "core".into(), opt.index), opt.short_tag);
+                let k = (step, "core".to_string(), opt.index);
+                tag_map.insert(k.clone(), opt.short_tag);
+                quiz_feat_idx.insert(k, next_idx);
+                next_idx += 1;
             }
         }
     }
 
-    // 1. Quiz feature shrunk empirical log-odds
-    let mut quiz_counts: BTreeMap<(usize, String, usize), (usize, usize)> = BTreeMap::new();
-    for &(o, conv, _) in &training {
+    let mut src_feat_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for &(_, _, src_opt) in &training {
+        if let Some(src) = src_opt {
+            let key = src.to_lowercase();
+            if let std::collections::btree_map::Entry::Vacant(e) = src_feat_idx.entry(key) {
+                e.insert(next_idx);
+                next_idx += 1;
+            }
+        }
+    }
+
+    let mut disc_feat_idx: BTreeMap<i64, usize> = BTreeMap::new();
+    for &d in &DISCOUNT_TIERS_CENTS {
+        disc_feat_idx.insert(d, next_idx);
+        next_idx += 1;
+    }
+
+    let n_features = next_idx;
+    let mut sparse_examples = Vec::with_capacity(n_total);
+    for &(o, conv, src_opt) in &training {
+        let mut feats = Vec::with_capacity(9);
         let q1_branch = o
             .answers
             .get(&0)
@@ -245,65 +236,51 @@ pub fn train_hot_lead_model(
             } else {
                 "core".to_string()
             };
-            let entry = quiz_counts.entry((step, branch, ans)).or_insert((0, 0));
-            entry.1 += 1;
-            if conv {
-                entry.0 += 1;
+            if let Some(&idx) = quiz_feat_idx.get(&(step, branch, ans)) {
+                feats.push(idx);
             }
         }
+        if let Some(src) = src_opt {
+            if let Some(&idx) = src_feat_idx.get(&src.to_lowercase()) {
+                feats.push(idx);
+            }
+        }
+        if let Some(&idx) = disc_feat_idx.get(&o.discount_cents) {
+            feats.push(idx);
+        }
+        sparse_examples.push(SparseExample {
+            features: feats,
+            label: conv,
+            weight: 1.0,
+        });
     }
+
+    // Joint L2-regularized Newton-Raphson MLE + 5-fold out-of-sample calibration metrics.
+    let trained = LogisticModel::train(n_features, &sparse_examples, HOT_LEAD_L2_LAMBDA, 80);
+    let calibration = cross_validate_logistic(n_features, &sparse_examples, HOT_LEAD_L2_LAMBDA, 5);
 
     let mut quiz_weights = BTreeMap::new();
-    for (key, (k, n)) in quiz_counts {
-        let p_shrunk = ((k as f64) + SHRINKAGE_M * base_rate) / ((n as f64) + SHRINKAGE_M);
-        let delta = (logit(p_shrunk) - base_logit) * QUIZ_LOGIT_DAMPENING;
+    for (k, idx) in &quiz_feat_idx {
+        let w = trained.weights.get(*idx).copied().unwrap_or(0.0);
         let label = tag_map
-            .get(&key)
+            .get(k)
             .cloned()
-            .unwrap_or_else(|| format!("Step {} option {}", key.0 + 1, key.2));
-        quiz_weights.insert(key, (delta, label));
+            .unwrap_or_else(|| format!("Step {} option {}", k.0 + 1, k.2));
+        quiz_weights.insert(k.clone(), (w, label));
     }
 
-    // 2. Ad source shrunk empirical log-odds (case-normalized)
-    let mut src_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    for &(_, conv, src_opt) in &training {
-        if let Some(src) = src_opt {
-            let entry = src_counts.entry(src.to_lowercase()).or_insert((0, 0));
-            entry.1 += 1;
-            if conv {
-                entry.0 += 1;
-            }
-        }
-    }
     let mut ad_source_weights = BTreeMap::new();
-    for (src, (k, n)) in src_counts {
-        let p_shrunk = ((k as f64) + SHRINKAGE_M * base_rate) / ((n as f64) + SHRINKAGE_M);
-        let delta = (logit(p_shrunk) - base_logit) * AD_LOGIT_DAMPENING;
-        let label = friendly_source_label(&src);
-        ad_source_weights.insert(src, (delta, label));
+    for (src, idx) in &src_feat_idx {
+        let w = trained.weights.get(*idx).copied().unwrap_or(0.0);
+        ad_source_weights.insert(src.clone(), (w, friendly_source_label(src)));
     }
 
-    // 3. Discount tier empirical log-odds
-    let mut disc_counts: BTreeMap<i64, (usize, usize)> = BTreeMap::new();
-    for &d in &DISCOUNT_TIERS_CENTS {
-        disc_counts.insert(d, (0, 0));
-    }
-    for &(o, conv, _) in &training {
-        let entry = disc_counts.entry(o.discount_cents).or_insert((0, 0));
-        entry.1 += 1;
-        if conv {
-            entry.0 += 1;
-        }
-    }
     let mut discount_weights = BTreeMap::new();
-    for (d, (k, n)) in disc_counts {
-        let p_shrunk = ((k as f64) + SHRINKAGE_M * base_rate) / ((n as f64) + SHRINKAGE_M);
-        let delta = (logit(p_shrunk) - base_logit) * DISCOUNT_LOGIT_DAMPENING;
-        discount_weights.insert(d, delta);
+    for (&d, idx) in &disc_feat_idx {
+        let w = trained.weights.get(*idx).copied().unwrap_or(0.0);
+        discount_weights.insert(d, w);
     }
 
-    // 4. Empirical multi-action downstream rates (Beta-Binomial shrinkage toward conservative priors).
-    // If no advisor calls are observed yet (e.g., real DB before CRM hookup), keep documented priors.
     let unsub_k = offers.iter().filter(|o| o.unsubscribed).count();
     let unsub_rate = (((unsub_k as f64) + 1.0) / ((offers.len() as f64) + 20.0)).clamp(0.0, 1.0);
 
@@ -331,7 +308,7 @@ pub fn train_hot_lead_model(
     let mut advisor_rate_by_source = BTreeMap::new();
     let mut system_rate_by_source = BTreeMap::new();
     if total_calls > 0 {
-        let mut src_orders: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new(); // (orders, calls, sys)
+        let mut src_orders: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
         for ord in orders {
             if let Some(&src) = visit_source.get(ord.visit_id.as_str()) {
                 let entry = src_orders.entry(src.to_lowercase()).or_insert((0, 0, 0));
@@ -354,10 +331,11 @@ pub fn train_hot_lead_model(
         }
     }
 
-    let mut model = HotLeadModel {
+    HotLeadModel {
         trained_sample_n: n_total,
         base_rate,
-        calibrated_intercept: base_logit,
+        calibrated_intercept: trained.intercept,
+        calibration,
         quiz_weights,
         ad_source_weights,
         discount_weights,
@@ -366,28 +344,7 @@ pub fn train_hot_lead_model(
         advisor_rate_by_source,
         system_rate_by_source,
         unsub_rate,
-    };
-
-    // 5. Calibrate intercept via bisection so mean predicted probability matches empirical base_rate
-    let raw_scores: Vec<f64> = training
-        .iter()
-        .map(|&(o, _, src)| model.raw_linear_score(&o.answers, src, o.discount_cents))
-        .collect();
-    let target_mean = k_total as f64 / n_total as f64;
-    let mut lo = -8.0_f64;
-    let mut hi = 4.0_f64;
-    for _ in 0..40 {
-        let mid = 0.5 * (lo + hi);
-        let mean_p: f64 =
-            raw_scores.iter().map(|&s| sigmoid(mid + s)).sum::<f64>() / (raw_scores.len() as f64);
-        if mean_p < target_mean {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
     }
-    model.calibrated_intercept = 0.5 * (lo + hi);
-    model
 }
 
 /// Score and rank today's unpurchased, non-unsubscribed leads using the calibrated

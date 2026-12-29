@@ -1572,9 +1572,10 @@ export async function sendDueReminders(
 }
 
 export async function getLiveTelemetry(db: D1Database) {
-  const [jobsRes, polRes] = await db.batch([
+  const [jobsRes, polRes, gateRes] = await db.batch([
     db.prepare("SELECT status, COUNT(*) AS cnt FROM v2_email_jobs WHERE is_synthetic = 0 GROUP BY status"),
     db.prepare("SELECT value_json, updated_at FROM v2_runtime_state WHERE key = 'real_policy'"),
+    db.prepare("SELECT value_json FROM v2_runtime_state WHERE key = 'refit_gate'"),
   ]);
   const emailCounts: Record<string, number> = { sent: 0, preview: 0, failed: 0, queued: 0, suppressed: 0 };
   for (const r of (jobsRes?.results ?? []) as Array<{ status: string; cnt: number }>) {
@@ -1592,6 +1593,15 @@ export async function getLiveTelemetry(db: D1Database) {
       // ignore
     }
   }
+  let refitGate: { srm_blocked: boolean; srm_reason: string; evaluated_at: number } | null = null;
+  const gateRow = gateRes?.results?.[0] as { value_json: string } | undefined;
+  if (gateRow) {
+    try {
+      refitGate = JSON.parse(gateRow.value_json) as { srm_blocked: boolean; srm_reason: string; evaluated_at: number };
+    } catch {
+      // ignore
+    }
+  }
   let webhookHealth: Array<{ outcome: string; count: number; observed_at: number }> = [];
   try {
     const wh = await db
@@ -1601,7 +1611,7 @@ export async function getLiveTelemetry(db: D1Database) {
   } catch {
     // Table absent in standalone local DBs.
   }
-  return { email_counts: emailCounts, policy_version: policyVersion, policy_updated_at: policyUpdatedAt, stripe_webhooks: webhookHealth };
+  return { email_counts: emailCounts, policy_version: policyVersion, policy_updated_at: policyUpdatedAt, refit_gate: refitGate, stripe_webhooks: webhookHealth };
 }
 
 export async function buildRealReport(db: D1Database) {
@@ -2096,7 +2106,7 @@ export async function incrementSyntheticExtraBatches(db: D1Database): Promise<nu
 
 export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
   const ts = nowMs();
-  const [obsRes, snapMetaRes] = await db.batch([
+  const [obsRes, snapMetaRes, allOffersRes, curPolRes] = await db.batch([
     db
       .prepare(
         `SELECT o.arm, o.discount_cents, o.list_price_cents, a.answers_json,
@@ -2112,6 +2122,8 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
       )
       .bind(SEVEN_DAYS_MS, ts - SEVEN_DAYS_MS),
     db.prepare("SELECT COUNT(*) AS cnt, MAX(created_at) AS last_at FROM v2_policy_snapshots WHERE is_synthetic = 0"),
+    db.prepare("SELECT arm, discount_cents FROM v2_offers WHERE is_synthetic = 0"),
+    db.prepare("SELECT value_json FROM v2_runtime_state WHERE key = 'real_policy'"),
   ]);
 
   const obsRows = (obsRes?.results ?? []) as Array<{
@@ -2126,7 +2138,31 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
   const lastAt = meta?.last_at ?? null;
 
   if (!force && obsRows.length === 0) {
-    return { ok: true, policy_version: "v1-prior", mature_observations: 0, snapshot_saved: false };
+    return { ok: true, promoted: false, srm_blocked: false, srm_reason: "No mature observations yet.", policy_version: "v1-prior", mature_observations: 0, snapshot_saved: false };
+  }
+
+  let randomCount = 0;
+  let banditCount = 0;
+  const holdoutTiers: [number, number, number] = [0, 0, 0];
+  for (const r of (allOffersRes?.results ?? []) as Array<{ arm: string; discount_cents: number }>) {
+    if (r.arm === "random_holdout") {
+      randomCount++;
+      if (r.discount_cents === 300) holdoutTiers[0]++;
+      else if (r.discount_cents === 600) holdoutTiers[1]++;
+      else if (r.discount_cents === 1000) holdoutTiers[2]++;
+    } else {
+      banditCount++;
+    }
+  }
+
+  let currentPolicy: unknown = null;
+  const curRow = curPolRes?.results?.[0] as { value_json?: string } | undefined;
+  if (curRow?.value_json) {
+    try {
+      currentPolicy = JSON.parse(curRow.value_json);
+    } catch {
+      currentPolicy = null;
+    }
   }
 
   let bN = 0;
@@ -2145,7 +2181,13 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
   }
 
   const version = `v1-cf-${Math.floor(ts / 3_600_000)}`;
-  const refit = wrapWasm<{ policy: unknown; snapshot: { mature_observations: number } }>("refit_policy", {
+  const refit = wrapWasm<{
+    policy: { policy_version?: string };
+    snapshot: { mature_observations: number };
+    promoted: boolean;
+    srm_blocked: boolean;
+    srm_reason: string;
+  }>("refit_policy", {
     observations: obsRows.map((r) => ({
       answers: parseAnswersMap(r.answers_json),
       discount_cents: r.discount_cents,
@@ -2156,7 +2198,36 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     now_ms: ts,
     bandit_net_contribution_cents: bN > 0 ? bContrib / bN : 0,
     random_net_contribution_cents: rN > 0 ? rContrib / rN : 0,
+    arm_counts: [randomCount, banditCount],
+    holdout_discount_counts: holdoutTiers,
+    current_policy: currentPolicy,
   });
+
+  const gatePayload = JSON.stringify({
+    srm_blocked: refit.srm_blocked,
+    srm_reason: refit.srm_reason,
+    evaluated_at: ts,
+  });
+
+  if (refit.srm_blocked) {
+    await db
+      .prepare(
+        `INSERT INTO v2_runtime_state (key, value_json, updated_at)
+         VALUES ('refit_gate', ?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+      )
+      .bind(gatePayload, ts)
+      .run();
+    return {
+      ok: true,
+      promoted: false,
+      srm_blocked: true,
+      srm_reason: refit.srm_reason,
+      policy_version: refit.policy.policy_version || "v1-srm-frozen",
+      mature_observations: refit.snapshot.mature_observations,
+      snapshot_saved: false,
+    };
+  }
 
   const shouldSaveSnapshot = force || lastAt === null || ts - lastAt >= SNAPSHOT_THROTTLE_MS;
   const stmts: D1PreparedStatement[] = [
@@ -2167,6 +2238,13 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
       )
       .bind(JSON.stringify(refit.policy), ts),
+    db
+      .prepare(
+        `INSERT INTO v2_runtime_state (key, value_json, updated_at)
+         VALUES ('refit_gate', ?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+      )
+      .bind(gatePayload, ts),
   ];
   if (shouldSaveSnapshot) {
     stmts.push(
@@ -2179,5 +2257,13 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     );
   }
   await db.batch(stmts);
-  return { ok: true, policy_version: version, mature_observations: refit.snapshot.mature_observations, snapshot_saved: shouldSaveSnapshot };
+  return {
+    ok: true,
+    promoted: true,
+    srm_blocked: false,
+    srm_reason: refit.srm_reason,
+    policy_version: version,
+    mature_observations: refit.snapshot.mature_observations,
+    snapshot_saved: shouldSaveSnapshot,
+  };
 }

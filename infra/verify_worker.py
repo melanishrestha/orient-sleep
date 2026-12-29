@@ -194,11 +194,14 @@ def main():
         assert st == 200 and u_post2["already_unsubscribed"] is True
         print("[PASS 8/10] Unsubscribe GET is prefetch-safe read-only; POST unsubscribes idempotently")
 
-        # 9. Manual policy refit endpoint protected by TEAM_KEY
+        # 9. Manual policy refit endpoint protected by TEAM_KEY + SRM gate + bot/honeypot guards + calibration
+        assert syn1["model_calibration"]["roc_auc"] > 0.55 and syn1["model_calibration"]["method"] == "l2_logistic_cv5"
         assert req("POST", "/api/team/refit")[0] == 401
         st, refit = req("POST", "/api/team/refit", {}, headers=hdr)
-        assert st == 200 and refit["ok"] is True and refit["policy_version"]
-        print(f"[PASS 9/10] POST /api/team/refit verified ({refit['policy_version']})")
+        assert st == 200 and refit["ok"] is True and refit["promoted"] is True and refit["srm_blocked"] is False
+        assert req("POST", "/api/offer/claim", {"attempt_id": att, "email": "bot@example.invalid", "website": "https://spam.invalid"})[0] == 400
+        assert req("POST", "/api/visit/start", {}, headers={"User-Agent": "sqlmap/1.7"})[0] == 403
+        print(f"[PASS 9/10] SRM-gated refit ({refit['policy_version']}), L2 CV5 AUC={syn1['model_calibration']['roc_auc']:.3f}, honeypot & bot UA blocked")
 
         # 10. Landing page & index.html contain zero legacy bed-cooler leaks
         st, landing_html = req("GET", "/")

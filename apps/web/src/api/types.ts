@@ -252,10 +252,23 @@ export interface HotLeadRow {
   is_synthetic: boolean;
 }
 
+export interface CalibrationMetrics {
+  sample_n: number;
+  positives: number;
+  base_rate: number;
+  roc_auc: number;
+  brier_score: number;
+  log_loss: number;
+  ece: number;
+  brier_skill_score: number;
+  method: string;
+}
+
 export interface LiveTelemetry {
   email_counts: Record<string, number>;
   policy_version: string;
   policy_updated_at: number | null;
+  refit_gate?: { srm_blocked: boolean; srm_reason: string; evaluated_at: number } | null;
   stripe_webhooks: Array<{ outcome: string; count: number; observed_at: number }>;
 }
 
@@ -264,6 +277,7 @@ export interface TeamReport {
   generated_at: number;
   kpis: TeamKpis;
   srm: { arm_split: SrmCheck; random_price_split: SrmCheck };
+  model_calibration?: CalibrationMetrics;
   intent_leaderboard: IntentSignalRow[];
   bandit_comparison: {
     bandit: ArmMetrics;

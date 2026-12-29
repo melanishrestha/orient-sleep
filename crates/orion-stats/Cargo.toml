@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+causal-engine = { path = "../causal-engine" }
 orion-core = { path = "../orion-core" }
 rand.workspace = true
 serde.workspace = true

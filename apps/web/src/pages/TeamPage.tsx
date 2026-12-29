@@ -259,10 +259,20 @@ export function TeamPage() {
         setState({ kind: 'auth' });
         return;
       }
-      const data = (await res.json()) as { policy_version?: string; mature_observations?: number; error?: string };
+      const data = (await res.json()) as {
+        policy_version?: string;
+        mature_observations?: number;
+        srm_blocked?: boolean;
+        srm_reason?: string;
+        error?: string;
+      };
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       await loadReport('real');
-      setToast({ tone: 'ok', text: `Policy refit saved (${data.policy_version}, ${data.mature_observations ?? 0} mature offers).` });
+      setToast(
+        data.srm_blocked
+          ? { tone: 'error', text: data.srm_reason || 'Policy promotion blocked by SRM gate.' }
+          : { tone: 'ok', text: `Policy promoted (${data.policy_version}, ${data.mature_observations ?? 0} mature offers).` }
+      );
     } catch (err) {
       setToast({ tone: 'error', text: err instanceof Error ? err.message : 'Policy refit failed.' });
     } finally {
@@ -930,17 +940,33 @@ export function TeamPage() {
               </>
             );
 
-          case 'leads':
+          case 'leads': {
+            const cal = rep.model_calibration;
             return (
               <section className="ci-panel">
                 <div className="ci-panel-head">
                   <div>
                     <h2 className="ci-panel-title">Today&rsquo;s Hot Leads</h2>
                     <p className="ci-panel-sub">
-                      Unpurchased, opted-in visitors from the last 24h ranked by calibrated purchase probability.
+                      Unpurchased, opted-in visitors from the last 24h ranked by L2-regularized logistic propensity.
                     </p>
                   </div>
-                  <span className="ci-pill ci-pill-neutral">{fmtInt(rep.hot_leads.length)} leads</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    {cal && cal.method === 'l2_logistic_cv5' && (
+                      <>
+                        <span className="ci-pill ci-pill-green mono" title="5-fold out-of-sample ROC-AUC on mature holdout">
+                          AUC {cal.roc_auc.toFixed(3)}
+                        </span>
+                        <span className="ci-pill ci-pill-neutral mono" title="5-fold out-of-sample Brier score & Expected Calibration Error">
+                          Brier {cal.brier_score.toFixed(3)} · ECE {cal.ece.toFixed(3)}
+                        </span>
+                      </>
+                    )}
+                    {cal && cal.method !== 'l2_logistic_cv5' && (
+                      <span className="ci-pill ci-pill-neutral mono">Prior (n={cal.sample_n})</span>
+                    )}
+                    <span className="ci-pill ci-pill-neutral">{fmtInt(rep.hot_leads.length)} leads</span>
+                  </div>
                 </div>
                 <div className="ci-table-wrap">
                   <table className="ci-table">
@@ -1018,6 +1044,7 @@ export function TeamPage() {
                 </div>
               </section>
             );
+          }
 
           case 'xray':
             return (
