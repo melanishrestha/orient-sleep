@@ -6,8 +6,6 @@
     linear-gradient(155deg, #12151e 0%, var(--bg-obsidian) 100%);
   color: var(--ink-on-dark);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 16px;
-  padding: 22px 24px;
   box-shadow: 0 14px 36px -14px rgba(11, 13, 18, 0.45);
   display: flex;
   flex-direction: column;
@@ -74,13 +72,8 @@
   outline-offset: 2px;
 }
 
-:is(.ci-signals, .ci-overview-spotlights) :is(button, select):focus-visible {
-  outline: 2px solid var(--report-blue);
-  outline-offset: 2px;
-}
-
-.ci-overview-kpis .ci-kpi-row {
-  flex-wrap: wrap;
+.ci-overview-spotlights {
+  align-items: start;
 }
 
 .ci-spotlight-list,
@@ -109,27 +102,6 @@
   font-size: 13px;
   color: var(--color-ink);
   overflow-wrap: anywhere;
-}
-
-:is(.ci-spotlight-row, .ci-signal-lift) .ci-whisker {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.ci-whisker .ci-whisker-meta {
-  min-width: 0;
-  max-width: 100%;
-  flex-wrap: wrap;
-  justify-content: center;
-  row-gap: 0;
-}
-
-.ci-whisker svg {
-  display: block;
-  max-width: 100%;
-  overflow: hidden;
 }
 
 .ci-signals .ci-signal-lift {
@@ -233,31 +205,7 @@
   }
 }
 
-@media (min-width: 360px) and (max-width: 640px) {
-  .ci-kpi-grid.ci-overview-kpis {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-  }
-
-  .ci-overview-kpis .ci-kpi {
-    padding: 14px 12px;
-  }
-
-  .ci-overview-kpis .ci-kpi-val {
-    font-size: 23px;
-  }
-}
-
 @media (max-width: 640px) {
-  .ci-verdict {
-    padding: 16px;
-  }
-
-  .ci-verdict button,
-  :is(.ci-signals, .ci-overview-spotlights) :is(button, select) {
-    min-height: 44px;
-  }
-
   .ci-signals .ci-controls > *,
   .ci-signals-footer button {
     width: 100%;

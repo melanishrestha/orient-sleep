@@ -1,5 +1,4 @@
 .ci-arm-card {
-  padding: 16px 20px;
   display: grid;
   gap: 14px;
 }
@@ -15,7 +14,9 @@
   justify-self: start;
 }
 
-.ci-arm-card .ci-arm-metrics {
+.ci-arm-metrics {
+  display: grid;
+  align-items: end;
   grid-template-columns: 1.25fr 1fr 1fr;
   gap: 8px;
 }
@@ -49,11 +50,6 @@
 .ci-split-bar > :first-child { background: var(--report-blue); }
 .ci-split-bar > :nth-child(2) { background: #078eac; }
 .ci-split-bar > :last-child { background: #cc457f; }
-
-.ci-policy-action:focus-visible {
-  outline: 2px solid var(--report-blue);
-  outline-offset: 3px;
-}
 
 .ci-pricing-table :is(th, td) {
   padding-inline: 12px;
@@ -123,7 +119,7 @@
 }
 
 @media (max-width: 640px) {
-  .ci-policy-action { min-height: 44px; }
-  .ci-arm-card .ci-arm-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ci-arm-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ci-arm-metrics .ci-kpi-val { font-size: 22px; }
   .ci-arm-metrics > :first-child { grid-column: 1 / -1; }
 }

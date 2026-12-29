@@ -1,5 +1,5 @@
 import type { PriceTierMetrics } from '../api/types';
-import { fmtInt, fmtPct, fmtUsd } from '../pages/team/shared';
+import { collecting, fmtInt, fmtPct, fmtUsd, hasSample } from '../pages/team/shared';
 
 interface Props {
   tiers: PriceTierMetrics[];
@@ -7,16 +7,16 @@ interface Props {
 
 export function ElasticityCurve({ tiers }: Props) {
   const ordered = tiers
-    .filter((t) => t.random_mature_offers > 0)
+    .filter((t) => hasSample(t.random_mature_offers))
     .sort((a, b) => b.final_price_cents - a.final_price_cents);
 
   if (!ordered.length) {
-    return <div className="ci-empty-chart">Collecting randomized holdout price observations…</div>;
+    return <div className="ci-empty-chart">{collecting(tiers.reduce((sum, t) => sum + t.random_mature_offers, 0))}</div>;
   }
 
   const peak = Math.max(...ordered.map((t) => t.expected_net_contribution_cents));
   const winners = ordered.filter((t) => t.expected_net_contribution_cents === peak);
-  const best = ordered.length === 3 && ordered.every((t) => t.random_mature_offers >= 20) && winners.length === 1
+  const best = ordered.length === 3 && winners.length === 1
     ? winners[0]
     : undefined;
   const maxConv = Math.min(1, Math.ceil(Math.max(0.3, ...ordered.map((t) => t.ci_high)) * 10) / 10);

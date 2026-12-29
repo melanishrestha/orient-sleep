@@ -1,4 +1,9 @@
-.ci-cac-strip .ci-kpi-sub,
+@media (min-width: 641px) {
+  .ci-cac-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 .ci-ads td:first-child,
 .ci-ad-output code {
   overflow-wrap: anywhere;
@@ -42,32 +47,6 @@
   background: var(--button-ink-nav);
 }
 
-.ci-branch-card {
-  padding: 15px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.ci-branch-name {
-  font-family: var(--font-display);
-  font-weight: 600;
-  font-size: 13.5px;
-}
-
-.ci-branch-stat {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: 11.5px;
-}
-
-.ci-branch-stat .ci-kpi-val {
-  font-size: 22px;
-}
-
 .ci-drop-rate {
   display: flex;
   align-items: center;
@@ -106,7 +85,10 @@
   gap: 8px;
 }
 
-.ci-ad-builder .ci-ad-inputs {
+.ci-ad-inputs {
+  padding: 16px 20px 12px;
+  display: grid;
+  gap: 12px;
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
@@ -142,12 +124,6 @@
 .ci-ad-builder :is(button, input, a),
 .ci-ad-sort {
   min-height: 44px;
-}
-
-.ci-ad-builder :focus-visible,
-.ci-ad-sort:focus-visible {
-  outline: 2px solid var(--report-blue);
-  outline-offset: 2px;
 }
 
 @container (max-width: 800px) {
@@ -197,6 +173,9 @@
     color: var(--color-muted);
     font: 500 11px/1.4 var(--font-sans);
   }
+  .ci-ads td:last-child {
+    grid-column: span 2;
+  }
   .ci-steps tr {
     grid-template-columns: 1.5fr 1fr 1fr;
   }
@@ -206,29 +185,17 @@
 }
 
 @media (max-width: 960px) {
-  .ci-ad-builder .ci-ad-inputs {
+  .ci-ad-inputs {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 640px) {
-  .ci-cac-strip,
-  .ci-branch-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-  }
-  .ci-cac-strip .ci-kpi,
-  .ci-branch-card {
-    padding: 12px;
-  }
   .ci-cac-strip .ci-kpi:last-child {
     grid-column: 1 / -1;
   }
   .ci-cac-strip .ci-kpi-label {
     text-wrap: balance;
-  }
-  .ci-cac-strip .ci-kpi-val {
-    font-size: 24px;
   }
   .ci-waterfall {
     padding: 16px 12px;
@@ -253,7 +220,7 @@
 }
 
 @media (max-width: 480px) {
-  .ci-ad-builder .ci-ad-inputs {
+  .ci-ad-inputs {
     grid-template-columns: minmax(0, 1fr);
   }
 }

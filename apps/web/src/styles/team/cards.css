@@ -30,7 +30,6 @@
   transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
 }
 
-.ci-seg-btn[data-active='true'],
 .ci-seg-btn[aria-pressed='true'] {
   background: var(--color-canvas);
   color: var(--color-ink);
@@ -118,6 +117,7 @@
   font-size: 13.5px;
 }
 
+.ci-btn-icon:disabled,
 .ci-btn-ink:disabled,
 .ci-btn-silver:disabled {
   opacity: 0.48;
@@ -125,35 +125,36 @@
 }
 
 .ci-card,
-.ci-kpi,
-.ci-panel {
+.ci-kpi {
   min-width: 0;
   background: var(--color-canvas);
   border: 1px solid rgba(15, 23, 42, 0.075);
-  border-radius: 14px;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 8px 24px -12px rgba(15, 23, 42, 0.06);
 }
 
-.ci-card,
-.ci-panel {
+.ci-card {
   overflow: hidden;
 }
 
-.ci-card-head,
-.ci-panel-head,
+.ci-card,
 .ci-kpi,
-.ci-card:is(.ci-arm-card, .ci-branch-card, .ci-plan-card, .ci-brief-obsidian, .ci-ai-memo),
-.ci-card .ci-people-head,
-.ci-shell .ci-verdict {
-  padding: 16px 20px;
-}
-
-.ci-shell .ci-verdict {
+.ci-verdict,
+.ci-auth-card {
   border-radius: 14px;
 }
 
 .ci-card-head,
-.ci-panel-head {
+.ci-kpi,
+.ci-arm-card,
+.ci-plan-card,
+.ci-ai-memo,
+.ci-people-head,
+.ci-verdict,
+.ci-auth-card {
+  padding: 16px 20px;
+}
+
+.ci-card-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -162,19 +163,13 @@
   border-bottom: 1px solid rgba(15, 23, 42, 0.06);
 }
 
-.ci-card-title,
-.ci-panel-title {
+.ci-card-title {
+  font-size: 14.5px;
   margin: 0;
   font-family: var(--font-display);
   font-weight: 600;
   letter-spacing: -0.015em;
   color: var(--color-ink);
-}
-
-.ci-card-title,
-.ci-panel-title,
-.ci-card :is(.ci-branch-name, .ci-obs-title, .ci-xray-email) {
-  font-size: 14.5px;
 }
 
 .ci-card-sub {
@@ -185,7 +180,7 @@
 
 .ci-obs-eyebrow {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.09em;
   color: rgba(248, 250, 252, 0.56);
@@ -244,33 +239,13 @@
   color: var(--color-muted);
 }
 
-.ci-cac-strip {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 14px;
-  min-width: 0;
-  max-width: 100%;
-}
-
 /* ── Grids, Spotlights & Pricing Studio ───────────────────────────────────── */
 
-.ci-grid-2 {
+.ci-grid-2,
+.ci-plan-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
-}
-
-.ci-arm-metrics {
-  display: grid;
-  grid-template-columns: 1.3fr 1fr 1fr;
-  gap: 12px;
-  align-items: end;
-}
-
-.ci-branch-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
 }
 
 .ci-people-grid {
@@ -344,6 +319,7 @@
   width: 100%;
   border-collapse: collapse;
   font-size: 12.5px;
+  color: var(--color-app-text);
 }
 
 .ci-table th {
@@ -361,7 +337,6 @@
 .ci-table td {
   padding: 11px 20px;
   border-bottom: 1px solid rgba(15, 23, 42, 0.05);
-  color: var(--color-app-text);
   vertical-align: middle;
 }
 
@@ -382,14 +357,13 @@
 }
 
 .ci-muted { color: var(--color-muted); }
-.ci-good { color: var(--delta-good); font-weight: 600; }
 .ci-bad { color: var(--delta-bad); font-weight: 600; }
 
 .ci-pill,
 .ci-tag,
 .ci-inline-badge,
 .ci-step-tag,
-.ci-shell .ci-act-pill {
+.ci-nav-count {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -399,7 +373,7 @@
   font-weight: 600;
   line-height: 1.45;
   max-width: 100%;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .ci-pill-green { background: var(--status-green-bg); color: var(--status-green-ink); }
@@ -427,22 +401,8 @@
   gap: 10px;
 }
 
-.ci-ad-inputs {
-  padding: 16px 20px 12px;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.ci-plan-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
-}
-
 @media (max-width: 1080px) {
-  .ci-kpi-grid,
-  .ci-branch-grid {
+  .ci-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .ci-grid-2,
@@ -456,9 +416,7 @@
   .ci-seg {
     max-width: 100%;
   }
-  .ci-kv-strip,
-  .ci-ad-inputs,
-  .ci-arm-metrics {
+  .ci-kv-strip {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -470,16 +428,9 @@
   .ci-kpi-grid .ci-kpi-val {
     font-size: clamp(20px, 5.6vw, 28px);
   }
-  .ci-branch-grid,
-  .ci-cac-strip {
-    grid-template-columns: minmax(0, 1fr);
-  }
   :is(.ci-shell, .ci-auth-shell) :is(button, a, input, select) {
     min-height: 44px;
     min-width: 44px;
-  }
-  .ci-people-list > button {
-    flex-shrink: 0;
   }
   .ci-seg-full .ci-seg-btn {
     padding-inline: 4px;

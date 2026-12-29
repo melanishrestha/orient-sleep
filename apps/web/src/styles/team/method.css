@@ -1,13 +1,4 @@
-.ci-method-status {
-  overflow-wrap: anywhere;
-}
-
-.ci-method-status .ci-kpi-row {
-  flex-wrap: wrap;
-}
-
 .ci-plan-card {
-  padding: 16px 20px;
   overflow-wrap: anywhere;
 }
 
@@ -47,24 +38,7 @@
   transform: rotate(225deg);
 }
 
-.ci-plan-card summary:focus-visible {
-  outline: 2px solid var(--report-blue);
-  outline-offset: 3px;
-}
-
 @media (max-width: 640px) {
-  .ci-method-status {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .ci-method-status .ci-kpi-val {
-    font-size: 22px;
-  }
-
-  .ci-plan-card {
-    padding-block: 6px;
-  }
-
   .ci-plan-card ul {
     margin-block: 6px 10px;
   }

@@ -1,4 +1,5 @@
-export interface ConfidenceWhiskerProps {
+interface ConfidenceWhiskerProps {
+  significant: boolean;
   liftPp: number;
   lowPp: number;
   highPp: number;
@@ -12,6 +13,7 @@ function fmtSigned(v: number): string {
 }
 
 export function ConfidenceWhisker({
+  significant,
   liftPp,
   lowPp,
   highPp,
@@ -32,7 +34,7 @@ export function ConfidenceWhisker({
 
   const clippedLow = low < domainMin;
   const clippedHigh = high > domainMax;
-  const tone = low > 0 ? 'good' : high < 0 ? 'bad' : 'neutral';
+  const tone = !significant ? 'neutral' : low > 0 ? 'good' : high < 0 ? 'bad' : 'neutral';
   const stroke =
     tone === 'good' ? 'var(--delta-good)' : tone === 'bad' ? 'var(--delta-bad)' : 'var(--color-muted)';
   const zeroX = toX(0);
@@ -85,5 +87,3 @@ export function ConfidenceWhisker({
     </div>
   );
 }
-
-export default ConfidenceWhisker;
