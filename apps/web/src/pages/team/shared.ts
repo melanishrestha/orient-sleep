@@ -51,12 +51,13 @@ export const adReadable = (rep: TeamReport, ad: AdAttributionRow) =>
 
 function split(name: string, check: SrmCheck, mature: number[]) {
   const total = check.total_n ?? check.observed.reduce((a, b) => a + b, 0);
-  const ran = hasSample(total);
-  const alert = ran && (check.is_alert ?? !check.passed);
+  const minN = check.min_n ?? MIN_SAMPLE;
+  const ran = check.status ? check.status !== 'pending' : total >= minN;
+  const alert = ran && (check.status ? check.status === 'failed' : check.is_alert ?? !check.passed);
   const ready = ran && mature.length === check.observed.length && hasSample(...mature);
   const status = alert ? 'ALERT' : ready ? 'Healthy' : 'Collecting';
   const n = ran && !ready && mature.length ? Math.min(...mature) : total;
-  return { name, check, mature, total, n, ran, status } as const;
+  return { name, check, mature, total, minN, n, ran, status } as const;
 }
 
 export function srmSummary(rep: TeamReport) {
@@ -77,6 +78,7 @@ export const srmGate = (rep: TeamReport, summary = srmSummary(rep)) => {
   if (!gate?.evaluated_at) return rep.scope === 'real' ? 'Collecting' : 'n/a';
   if (gate.srm_blocked) return 'Frozen';
   if (summary.state === 'fail') return 'ALERT';
+  if (rep.srm.promotion_gate?.status === 'pending') return 'Collecting';
   return summary.state === 'pass' ? 'Armed' : 'Collecting';
 };
 

@@ -25,10 +25,10 @@ function StatusCard({ label, value, status, children }: {
   );
 }
 
-function SplitCard({ name, check, status, mature, total, ran }: ReturnType<typeof srmSummary>['splits'][number]) {
+function SplitCard({ name, check, status, mature, total, minN, ran }: ReturnType<typeof srmSummary>['splits'][number]) {
   return (
     <StatusCard label={name} value={ran ? fmtP(check.p_value) : `n=${total}`} status={status}>
-      <span className="ci-kpi-sub">SRM ≥{MIN_SAMPLE} offers{ran && ` · n=${total}`}</span>
+      <span className="ci-kpi-sub">SRM ≥{minN} offers{ran && ` · n=${total}`}</span>
       <span className="ci-kpi-sub mono">
         {ran && `χ²=${check.chi_square.toFixed(2)} · `}
         {check.observed.length === 3 && '$3/$6/$10 '}obs [{check.observed.join(' / ')}]
@@ -91,10 +91,10 @@ export function MethodTab({ rep }: { rep: TeamReport }) {
         </StatusCard>
         <StatusCard
           label="SRM Promotion Gate"
-          value={`n=${arm.total}`}
+          value={`n=${rep.srm.promotion_gate?.total_n ?? arm.total}`}
           status={srmGate(rep, summary)}
         >
-          <span className="ci-kpi-sub">≥30 offers · blocks at p &lt; 0.01</span>
+          <span className="ci-kpi-sub">≥{rep.srm.promotion_gate?.min_n ?? 30} offers · blocks at p &lt; 0.01</span>
           {tiers.status === 'Collecting' && <span className="ci-kpi-sub">Holdout · n={tiers.n}/{MIN_SAMPLE}</span>}
           {gate?.srm_blocked && <span className="ci-kpi-sub">{gate.srm_reason}</span>}
           {rep.scope === 'synthetic' && <span className="ci-kpi-sub mono">{policy_history.at(-1)?.policy_version}</span>}
