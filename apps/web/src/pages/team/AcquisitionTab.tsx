@@ -1,6 +1,5 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { AdAttributionRow, TeamReport } from '../../api/types';
-import { LiveAdLinkCard } from '../../components/LiveAdLinkCard';
 import { adReadable, BRANCH_LABELS, fmtInt, fmtLatency, fmtRate, fmtUsd, hasSample } from './shared';
 
 interface Props {
@@ -16,6 +15,41 @@ const adIsZeroCac = (a: AdAttributionRow): boolean => {
   const src = a.source.trim().toLowerCase();
   return src === 'referral' || src === 'direct' || src === 'organic';
 };
+
+const adLink = (a: AdAttributionRow): string | null => {
+  const tags = [['utm_source', a.source], ['utm_campaign', a.campaign], ['ad_id', a.ad_id]] as const;
+  const source = a.source.trim().toLowerCase();
+  if (!source || source === 'direct' || source === 'organic') return null;
+  if (tags.some(([, value]) => displayTag(value) === 'redacted')) return null;
+  const url = new URL('https://orientsleep.com');
+  for (const [name, value] of tags) if (value.trim()) url.searchParams.set(name, value.trim());
+  return url.href;
+};
+
+function CopyLink({ href }: { href: string }) {
+  const [status, setStatus] = useState('');
+
+  useEffect(() => {
+    if (!status) return;
+    const timer = window.setTimeout(() => setStatus(''), status === 'Copied' ? 1800 : 4000);
+    return () => window.clearTimeout(timer);
+  }, [status]);
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(href);
+      setStatus('Copied');
+    } catch {
+      setStatus('Copy failed');
+    }
+  }
+
+  return (
+    <button type="button" className="ci-btn-silver ci-btn-xs" title={href} onClick={copy}>
+      <span aria-live="polite">{status || 'Copy Link'}</span>
+    </button>
+  );
+}
 
 const ACTIONS = {
   scale: { label: 'Scale', cls: 'ci-pill-blue' },
@@ -54,51 +88,6 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
 
   return (
     <>
-      <section className="ci-kpi-grid ci-cac-strip" aria-label="Acquisition">
-        <article className="ci-kpi">
-          <span className="ci-kpi-label">Direct / Organic / Referral Share</span>
-          <span className="ci-kpi-val">
-            {fmtRate(unpaidVisits / totalAdVisits, totalAdVisits)}
-          </span>
-          <span className="ci-kpi-sub">
-            {totalAdVisits > 0
-              ? `${fmtInt(unpaidVisits)}/${fmtInt(totalAdVisits)} visits · ${fmtInt(unpaidOrders)} ${unpaidOrders === 1 ? 'order' : 'orders'} from direct / organic / referral`
-              : `${fmtInt(totalAdVisits)} direct / organic / referral visits`}
-          </span>
-        </article>
-
-        <article className="ci-kpi">
-          <span className="ci-kpi-label">Top Paid Break-Even Cost / Visit</span>
-          <span className="ci-kpi-val">
-            {topPaidAd?.max_cac_cents == null ? 'n/a' : adReadable(rep, topPaidAd) ? fmtUsd(topPaidAd.max_cac_cents) : 'Collecting'}
-          </span>
-          <span className="ci-kpi-sub">
-            {topPaidAd
-              ? <>
-                  <bdi>{displayTag(topPaidAd.source)}</bdi> · <bdi>{displayTag(topPaidAd.campaign)}</bdi>
-                  {' · '}{fmtInt(topPaidAd.visits)} visits
-                </>
-              : `${fmtInt(paidVisits)} paid visits`}
-          </span>
-        </article>
-
-        <article className="ci-kpi">
-          <span className="ci-kpi-label">Channels Flagged to Pause</span>
-          <div className="ci-kpi-row">
-            {pauseAds.length > 0 || canJudgePause ? (
-              <span className={`ci-kpi-val ${pauseAds.length ? 'bad' : 'good'}`}>{fmtInt(pauseAds.length)}</span>
-            ) : <span className="ci-pill ci-pill-neutral">Collecting</span>}
-          </div>
-          <span className="ci-kpi-sub">
-            {pauseAds.length > 0
-              ? `${fmtInt(pauseVisits)} low-yield paid visits (<$0.50/vis, n≥40)`
-              : canJudgePause
-                ? 'No paid channels below $0.50/vis (n≥40)'
-                : `${fmtInt(paidVisits)} paid visits · ${fmtInt(paidAds.length)} paid ${paidAds.length === 1 ? 'channel' : 'channels'}`}
-          </span>
-        </article>
-      </section>
-
       <section className="ci-card">
         <div className="ci-card-head">
           <div>
@@ -123,10 +112,7 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
             </div>
           ))}
         </div>
-      </section>
-
-      <section className="ci-card">
-        <div className="ci-card-head">
+        <div className="ci-card-head ci-card-head-mid">
           <div>
             <h3 className="ci-card-title">Step-by-Step Drop-Off</h3>
             <p className="ci-card-sub">Branch-isolated exposure counts so skipped Q2 paths never inflate drop-off.</p>
@@ -191,6 +177,50 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
             <option value="visits">Sort: Visits</option>
           </select>
         </div>
+        <div className="ci-ad-stats">
+          <div>
+            <span className="ci-kpi-label">Direct / Organic / Referral Share</span>
+            <span className="ci-kpi-val">
+              {fmtRate(unpaidVisits / totalAdVisits, totalAdVisits)}
+            </span>
+            <span className="ci-kpi-sub">
+              {totalAdVisits > 0
+                ? `${fmtInt(unpaidVisits)}/${fmtInt(totalAdVisits)} visits · ${fmtInt(unpaidOrders)} ${unpaidOrders === 1 ? 'order' : 'orders'} from direct / organic / referral`
+                : `${fmtInt(totalAdVisits)} direct / organic / referral visits`}
+            </span>
+          </div>
+
+          <div>
+            <span className="ci-kpi-label">Top Paid Break-Even Cost / Visit</span>
+            <span className="ci-kpi-val">
+              {topPaidAd?.max_cac_cents == null ? 'n/a' : adReadable(rep, topPaidAd) ? fmtUsd(topPaidAd.max_cac_cents) : 'Collecting'}
+            </span>
+            <span className="ci-kpi-sub">
+              {topPaidAd
+                ? <>
+                    <bdi>{displayTag(topPaidAd.source)}</bdi> · <bdi>{displayTag(topPaidAd.campaign)}</bdi>
+                    {' · '}{fmtInt(topPaidAd.visits)} visits
+                  </>
+                : `${fmtInt(paidVisits)} paid visits`}
+            </span>
+          </div>
+
+          <div>
+            <span className="ci-kpi-label">Channels Flagged to Pause</span>
+            <div className="ci-kpi-row">
+              {pauseAds.length > 0 || canJudgePause ? (
+                <span className={`ci-kpi-val ${pauseAds.length ? 'bad' : 'good'}`}>{fmtInt(pauseAds.length)}</span>
+              ) : <span className="ci-pill ci-pill-neutral">Collecting</span>}
+            </div>
+            <span className="ci-kpi-sub">
+              {pauseAds.length > 0
+                ? `${fmtInt(pauseVisits)} low-yield paid visits (<$0.50/vis, n≥40)`
+                : canJudgePause
+                  ? 'No paid channels below $0.50/vis (n≥40)'
+                  : `${fmtInt(paidVisits)} paid visits · ${fmtInt(paidAds.length)} paid ${paidAds.length === 1 ? 'channel' : 'channels'}`}
+            </span>
+          </div>
+        </div>
         <div className="ci-table-wrap ci-acquisition-table">
           <table className="ci-table ci-ads">
             <thead>
@@ -203,17 +233,19 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
                 <th className="ci-num">Max / Vis</th>
                 <th className="ci-num">Intent Index</th>
                 <th>Action</th>
+                <th>Link</th>
               </tr>
             </thead>
             <tbody>
               {sortedAds.length === 0 ? (
-                <tr><td colSpan={8}><div className="ci-empty-state">No attributed ad links recorded yet.</div></td></tr>
+                <tr><td colSpan={9}><div className="ci-empty-state">No attributed ad links recorded yet.</div></td></tr>
               ) : (
                 sortedAds.map((a) => {
                   const mature = adReadable(rep, a);
                   const action = a.channel_action;
                   const meta = mature && action && action !== 'organic' && (action !== 'pause' || a.visits >= 40)
                     ? ACTIONS[action] : null;
+                  const href = adLink(a);
                   const intentTone = !mature ? 'neutral' : a.intent_index >= 105 ? 'green' : a.intent_index < 90 ? 'amber' : 'neutral';
                   return (
                     <tr key={JSON.stringify([a.source, a.campaign, a.ad_id])}>
@@ -238,6 +270,7 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
                           {adIsZeroCac(a) ? 'n/a' : meta?.label ?? 'Collecting'}
                         </span>
                       </td>
+                      <td>{href && <CopyLink href={href} />}</td>
                     </tr>
                   );
                 })
@@ -247,7 +280,6 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
         </div>
       </section>
 
-      <LiveAdLinkCard />
     </>
   );
 }

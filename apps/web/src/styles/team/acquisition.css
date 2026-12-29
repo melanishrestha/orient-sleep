@@ -1,11 +1,26 @@
-@media (min-width: 641px) {
-  .ci-cac-strip {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
+.ci-ad-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
 }
 
-.ci-ads td:first-child,
-.ci-ad-output code {
+.ci-ad-stats > div {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 16px 20px;
+  overflow-wrap: anywhere;
+}
+
+.ci-ad-stats > div + div {
+  border-left: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.ci-card-head-mid {
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.ci-ads td:first-child {
   overflow-wrap: anywhere;
 }
 
@@ -78,50 +93,6 @@
   font-size: 11.5px;
 }
 
-.ci-preset-row,
-.ci-ad-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.ci-ad-inputs {
-  padding: 16px 20px 12px;
-  display: grid;
-  gap: 12px;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
-.ci-field {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--color-muted);
-}
-
-.ci-ad-output {
-  margin: 0 20px 18px;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 12px;
-  border-radius: var(--radius-lg);
-  background: var(--color-chrome);
-  border: var(--section-edge);
-  flex-wrap: wrap;
-}
-
-.ci-ad-output code {
-  flex: 1 1 280px;
-  min-width: 0;
-  font-size: 12px;
-  line-height: 1.5;
-  user-select: all;
-}
-
-.ci-ad-builder :is(button, input, a),
 .ci-ad-sort {
   min-height: 44px;
 }
@@ -175,6 +146,8 @@
   }
   .ci-ads td:last-child {
     grid-column: span 2;
+    justify-self: end;
+    align-self: end;
   }
   .ci-steps tr {
     grid-template-columns: 1.5fr 1fr 1fr;
@@ -184,18 +157,16 @@
   }
 }
 
-@media (max-width: 960px) {
-  .ci-ad-inputs {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
 @media (max-width: 640px) {
-  .ci-cac-strip .ci-kpi:last-child {
-    grid-column: 1 / -1;
+  .ci-ad-stats {
+    grid-template-columns: minmax(0, 1fr);
   }
-  .ci-cac-strip .ci-kpi-label {
-    text-wrap: balance;
+  .ci-ad-stats > div {
+    padding: 14px;
+  }
+  .ci-ad-stats > div + div {
+    border-left: none;
+    border-top: 1px solid rgba(15, 23, 42, 0.06);
   }
   .ci-waterfall {
     padding: 16px 12px;
@@ -204,23 +175,5 @@
   }
   .ci-wf-label {
     font-size: 12px;
-  }
-  .ci-preset-row,
-  .ci-ad-actions {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    width: 100%;
-  }
-  .ci-ad-builder .ci-input {
-    font-size: 16px;
-  }
-  .ci-ad-output {
-    margin: 0 14px 14px;
-  }
-}
-
-@media (max-width: 480px) {
-  .ci-ad-inputs {
-    grid-template-columns: minmax(0, 1fr);
   }
 }
