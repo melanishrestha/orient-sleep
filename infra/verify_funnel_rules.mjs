@@ -507,9 +507,9 @@ try {
   pass("a valid saved Sleep Brief, rule-based or Claude-written, is shown exactly as saved");
 
   // An abandoned checkout stays in the funnel however many events follow.
-  const { id: offerId, first_visitor_id: visitorId } = await one("SELECT * FROM v2_offers WHERE email_normalized = 'moving@example.invalid'");
+  const { id: offerId, first_visitor_id: visitorId, issued_at: issuedAt } = await one("SELECT * FROM v2_offers WHERE email_normalized = 'moving@example.invalid'");
   const started = stage(await report(), "checkout_started");
-  await db.prepare("INSERT INTO v2_events (visitor_id, event_type, detail_json, occurred_at) VALUES (?, 'checkout_started', json_object('offer_id', ?), 1)").bind(visitorId, offerId).run();
+  await db.prepare("INSERT INTO v2_events (visitor_id, event_type, detail_json, occurred_at) VALUES (?, 'checkout_started', json_object('offer_id', ?), ?)").bind(visitorId, offerId, issuedAt).run();
   await db.prepare(
     `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 25000)
      INSERT INTO v2_events (visitor_id, event_type, occurred_at) SELECT ?, 'landing_viewed', ? + i FROM n`
