@@ -1,0 +1,14 @@
+[package]
+name = "orion-wasm"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+orion-core = { path = "../orion-core" }
+orion-stats = { path = "../orion-stats" }
+rand = { version = "0.8", default-features = false, features = ["alloc", "std_rng"] }
+serde.workspace = true
+serde_json.workspace = true

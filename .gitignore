@@ -11,9 +11,15 @@
 crates/target/
 **/target/
 
-# Frontend
+# Frontend & Cloudflare Worker
 apps/web/node_modules/
 apps/web/dist/
+apps/worker/node_modules/
+apps/worker/.wrangler/
+apps/worker/dist-dry-run/
+apps/worker/handoff-bundle/
+apps/worker/src/orion_wasm.wasm
+apps/worker/.dev.vars
 **/*.tsbuildinfo
 
 # Local Databases & Staged Static

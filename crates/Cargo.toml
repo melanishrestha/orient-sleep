@@ -3,6 +3,7 @@ members = [
     "orion-core",
     "orion-stats",
     "orion-server",
+    "orion-wasm",
 ]
 resolver = "2"
 
@@ -27,3 +28,10 @@ tower-http = { version = "0.6", features = ["cors", "trace", "set-header", "fs"]
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
