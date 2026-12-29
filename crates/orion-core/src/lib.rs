@@ -764,8 +764,8 @@ pub const FORBIDDEN_MEDICAL_PHRASES: [&str; 65] = [
     "lower your dose",
 ];
 
-/// Claims the test cannot support: heat as the proven reason for a wake-up, and extras Orient does not offer.
-pub const FORBIDDEN_OVERCLAIMS: [&str; 33] = [
+/// Claims the test cannot support: heat as the proven reason for a wake-up, invented test details, promised delivery and other brands.
+pub const FORBIDDEN_OVERCLAIMS: [&str; 41] = [
     "wakes you",
     "woke you",
     "wake you",
@@ -794,8 +794,16 @@ pub const FORBIDDEN_OVERCLAIMS: [&str; 33] = [
     "because of bed heat",
     "driven by heat",
     "driven by bed heat",
-    "sleep advisor",
-    "advisor call",
+    "minute advisor",
+    "min advisor",
+    "minute call",
+    "min call",
+    "will ship",
+    "ships to you",
+    "will be shipped",
+    "will be sent",
+    "we will send",
+    "we'll send",
     "underarm",
     "minute by minute",
     "orion",
@@ -1209,7 +1217,7 @@ pub fn deterministic_sleep_brief(answers: &BTreeMap<usize, usize>) -> SleepBrief
         _ => ", before trying any fixes",
     };
 
-    let patch_value = "A one-night recording would show temperature patterns and where changes line up with wake-ups.";
+    let patch_value = "One night with a sensor patch, a report lining temperature changes up with wake-ups, and an advisor call.";
 
     SleepBrief {
         headline: headline.to_string(),
@@ -1507,7 +1515,7 @@ mod tests {
     }
 
     #[test]
-    fn is_safe_brief_rejects_heat_as_cause_and_promised_extras() {
+    fn is_safe_brief_rejects_heat_as_cause_and_invented_or_promised_extras() {
         for text in [
             "Bed heat wakes you around 3 AM",
             "Heat is the cause.",
@@ -1521,7 +1529,14 @@ mod tests {
             "Fatigue caused by insomnia.",
             "Bring this to your 30-minute advisor call.",
             "The underarm patch logs a minute-by-minute graph.",
+            "The sensor patch shows heat is the cause.",
+            "The report shows warmth wakes you.",
+            "The patch diagnoses sleep apnea.",
+            "The report rules out insomnia.",
+            "Your patch will ship tomorrow.",
+            "The report will be sent to you.",
             "Orion will explain your night.",
+            "The Orion patch tracks temperature.",
         ] {
             assert!(
                 !is_safe_brief(&brief_with_insight(text)),
@@ -1554,6 +1569,10 @@ mod tests {
             "This suggests a sleep pattern with warm hours.",
             "A recording would show where changes line up with wake-ups.",
             "Heat and wake-ups can line up by chance.",
+            "A one-night wearable sensor patch tracks body-temperature patterns.",
+            "The report lines temperature changes up with wake-ups.",
+            "An advisor call goes through the report with you.",
+            "Bring this question to your sleep advisor.",
             "Try a lighter sheet and start your fan an hour before bed.",
             "Consider a cooler bedroom and reduce your bedding.",
             "Your core temperature dips \u{2248}1\u{b0}C: that drop starts sleep.",

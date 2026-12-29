@@ -606,7 +606,7 @@ export function OrientDesktopPreview({
           <div className="or-kpi">
             <span className="or-kpi-label">Sleep Test</span>
             <strong className="or-kpi-val">$25 once</strong>
-            <span className="or-kpi-sub">Less with quiz</span>
+            <span className="or-kpi-sub">Demo, no charge</span>
           </div>
         </div>
 
@@ -617,7 +617,7 @@ export function OrientDesktopPreview({
                 {scrub.clock} · {scrub.deltaLabel}
               </span>
             ) : (
-              <span className="or-chart-caption">Made-up temperature data</span>
+              <span className="or-chart-caption">Made-up body-temperature data</span>
             )}
             <div className="or-chart-legend" aria-hidden="true">
               <span><i className="or-sw-cool" />Cool zone</span>

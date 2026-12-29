@@ -38,18 +38,18 @@ const STORAGE_KEYS = {
 const TEST_STEPS = [
   {
     num: '01',
-    title: 'Take the quiz',
-    description: 'Seven questions about your nights.',
+    title: 'Wear the patch',
+    description: 'A wearable sensor patch tracks body-temperature patterns for one night.',
   },
   {
     num: '02',
-    title: 'Record one night',
-    description: 'The test is designed to record temperature from bedtime to morning.',
+    title: 'Read the report',
+    description: 'It lines temperature changes up with wake-ups.',
   },
   {
     num: '03',
-    title: 'See the pattern',
-    description: 'Where temperature changes line up with wake-ups.',
+    title: 'Talk it through',
+    description: 'An advisor call goes through the report with you.',
   },
 ] as const;
 
@@ -57,7 +57,7 @@ const QUIZ_VS_TEST = [
   {
     metric: 'Based on',
     quiz: 'Your 7 answers',
-    test: 'One night of temperature',
+    test: 'One night with a sensor patch',
   },
   {
     metric: 'Shows',
@@ -73,16 +73,20 @@ const QUIZ_VS_TEST = [
 
 const FAQS = [
   {
+    q: 'What is in the $25 test?',
+    a: 'A one-night wearable sensor patch, a report on your body-temperature patterns, and an advisor call to go through it.',
+  },
+  {
     q: 'Does it prove heat is the reason I wake up?',
     a: 'No. A temperature change can line up with a wake-up without being the reason for it.',
   },
   {
     q: 'Is this a medical test?',
-    a: 'No. It is not a diagnosis of sleep apnea or any sleep disorder, and it is not medical advice.',
+    a: 'No. It is not a sleep apnea test, not a diagnosis of any sleep disorder, and not medical advice.',
   },
   {
-    q: 'Will I be charged?',
-    a: 'No. This is a test-mode demo. No card is charged and nothing ships.',
+    q: 'Will I be charged or sent a patch?',
+    a: 'No. This is a test-mode demo. No card is charged, nothing ships, and no call is booked.',
   },
 ] as const;
 
@@ -370,7 +374,7 @@ export function LandingPage() {
             See your temperature patterns through one night.
           </h1>
           <p className="cos-hero-sub">
-            A $25 sleep test that lines temperature changes up with wake-ups. Demo: no charge, nothing ships.
+            A $25 test: a wearable sensor patch, a report that lines temperature changes up with wake-ups, and an advisor call. Demo: no charge, nothing ships.
           </p>
 
           <div className="cos-hero-actions">
@@ -402,7 +406,7 @@ export function LandingPage() {
           <div className="cos-workflow-grid">
             <div>
               <p className="cos-eyebrow">
-                How It Works
+                How It Works · Demo, nothing ships
               </p>
               <h2 className="cos-heading">
                 $25 once. One night.
@@ -428,7 +432,7 @@ export function LandingPage() {
             Quiz vs. Test
           </p>
           <h2 className="cos-heading">
-            The quiz estimates. A recording shows.
+            The quiz estimates. The patch tracks.
           </h2>
 
           <div className="cos-table-wrap">
