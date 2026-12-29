@@ -22,6 +22,8 @@ const DAY_MS = 24 * 3_600_000;
 const MAX_SYNTHETIC_EXTRA_BATCHES = 22;
 const TOTAL_QUIZ_STEPS = 7;
 const EXPORT_PAGE_SIZE = 1000;
+/** The version every offer and report carries until the first live pricing update. */
+export const PRIOR_POLICY_VERSION = "v1-prior";
 
 export class HttpError extends Error {
   readonly status: number;
@@ -315,6 +317,11 @@ export async function recordOnboardingEvent(
   return { ok: true, recorded: (insertRes.meta?.changes ?? 0) === 1 };
 }
 
+/** The same trick for a claim: the attempt must still be complete, with the answers that priced the offer. */
+const UNCHANGED_COMPLETE_GUARD = `SELECT json(CASE WHEN EXISTS (
+  SELECT 1 FROM v2_quiz_attempts WHERE id = ?1 AND answers_json = ?2 AND completed_at IS NOT NULL
+) THEN '1' ELSE 'stale' END)`;
+
 /** Raises "malformed JSON" when the update before it matched no row, which rolls back the whole batch. */
 const STALE_ANSWERS_GUARD = "SELECT json(CASE WHEN changes() = 1 THEN '1' ELSE 'stale' END)";
 
@@ -554,7 +561,14 @@ export async function generateOrGetResult(db: D1Database, env: IntegrationSecret
   const cached = cachedRes?.results?.[0] as (SleepBrief & { created_at: number }) | undefined;
   if (cached) {
     const { created_at, ...brief } = cached;
-    return { attempt_id: attempt.id, branch_key: attempt.branch_key || "heat_trap", cached: true, answers, brief, created_at };
+    if (wrapWasm<{ safe: boolean }>("check_safe_brief", { brief }).safe) {
+      return { attempt_id: attempt.id, branch_key: attempt.branch_key || "heat_trap", cached: true, answers, brief, created_at };
+    }
+    // Saved before the current safety rules: remove it so the new brief can take its place.
+    await db
+      .prepare("DELETE FROM v2_ai_results WHERE attempt_id = ?1 AND created_at = ?2 AND is_synthetic = 0")
+      .bind(attempt.id, created_at)
+      .run();
   }
 
   const { branch_key, brief } = await writeSleepBrief(env, answers);
@@ -635,7 +649,7 @@ async function loadRealPolicy(db: D1Database): Promise<unknown> {
       // Fallback to calibrated prior
     }
   }
-  return wrapWasm("policy_prior", { version: "v1-cf-live" });
+  return wrapWasm("policy_prior", { version: PRIOR_POLICY_VERSION });
 }
 
 export async function claimOffer(
@@ -860,6 +874,7 @@ export async function claimOffer(
   // Atomic single-batch write: v2_people + v2_offers + stitching + events + email job.
   try {
     await db.batch([
+      db.prepare(UNCHANGED_COMPLETE_GUARD).bind(attempt.id, attempt.answers_json),
       db
         .prepare(
           `INSERT INTO v2_people
@@ -924,6 +939,9 @@ export async function claimOffer(
         .bind(jobId, idemKey, offerId, personId, ts),
     ]);
   } catch (err) {
+    if (String(err).includes("malformed JSON")) {
+      throw new HttpError(409, "Quiz answers changed concurrently; please retry.", "conflict");
+    }
     if (isUniqueConstraintError(err)) {
       const raced = await db
         .prepare(
@@ -1879,7 +1897,7 @@ async function getLiveTelemetry(db: D1Database) {
   for (const r of (jobsRes?.results ?? []) as Array<{ status: string; cnt: number }>) {
     emailCounts[r.status] = Number(r.cnt ?? 0);
   }
-  let policyVersion = "v1-prior";
+  let policyVersion = PRIOR_POLICY_VERSION;
   let policyUpdatedAt: number | null = null;
   const polRow = polRes?.results?.[0] as { value_json: string; updated_at: number } | undefined;
   if (polRow) {
@@ -1918,6 +1936,14 @@ async function getLiveTelemetry(db: D1Database) {
  */
 const ONE_ATTEMPT_PER_PERSON = `(a.person_id IS NULL OR EXISTS (
            SELECT 1 FROM v2_offers fo WHERE fo.first_attempt_id = a.id AND fo.is_synthetic = 0))`;
+
+/**
+ * Who attempt `a` belongs to: the person who claimed it, else the first person to claim from that browser,
+ * else the browser itself. Two people sharing one browser stay two people.
+ */
+const ATTEMPT_IDENTITY = `COALESCE(a.person_id, (
+           SELECT fp.id FROM v2_people fp WHERE fp.first_visitor_id = a.visitor_id AND fp.is_synthetic = 0
+           ORDER BY fp.created_at, fp.id LIMIT 1), a.visitor_id)`;
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -2006,10 +2032,10 @@ async function loadOnboardingSignals(db: D1Database) {
 
 export async function buildRealReport(db: D1Database) {
   const ts = nowMs();
-  const [[visitRes, expRes, offerRes, orderRes, eventRes, snapRes], telemetry, onboarding] = await Promise.all([
+  const [[visitRes, expRes, offerRes, orderRes, eventRes, snapRes, attemptRes], telemetry, onboarding] = await Promise.all([
     db.batch([
       db.prepare(
-        `SELECT a.id AS attempt_id, a.visitor_id, a.started_at,
+        `SELECT a.id AS attempt_id, ${ATTEMPT_IDENTITY} AS visitor_id, a.started_at,
                 v.utm_source, v.utm_medium, v.utm_campaign, v.utm_content, v.ad_id, v.referrer
          FROM v2_quiz_attempts a
          JOIN v2_visitors v ON v.id = a.visitor_id
@@ -2039,7 +2065,7 @@ export async function buildRealReport(db: D1Database) {
                 ord.gross_cents, ord.discount_cents, ord.net_cents, ord.cogs_cents, ord.purchased_at
          FROM v2_orders ord
          JOIN v2_offers o ON o.id = ord.offer_id
-         WHERE ord.is_synthetic = 0
+         WHERE ord.is_synthetic = 0 AND o.is_synthetic = 0
          ORDER BY ord.purchased_at ASC`
       ),
       db.prepare(
@@ -2055,6 +2081,11 @@ export async function buildRealReport(db: D1Database) {
                 (created_at - (SELECT MIN(created_at) FROM v2_policy_snapshots WHERE is_synthetic = 0)) / ${DAY_MS} + 1 AS day_index
          FROM v2_policy_snapshots WHERE is_synthetic = 0
          GROUP BY day_index ORDER BY day_index ASC`
+      ),
+      // Every attempt that showed a question, before ONE_ATTEMPT_PER_PERSON leaves retakes out.
+      db.prepare(
+        `SELECT COUNT(DISTINCT attempt_id) AS n FROM v2_question_exposures
+         WHERE is_synthetic = 0 AND step_index = 0 AND state IN ('shown', 'answered')`
       ),
     ]),
     getLiveTelemetry(db),
@@ -2231,7 +2262,21 @@ export async function buildRealReport(db: D1Database) {
     }
   }
 
-  const report = wrapWasm<Record<string, unknown>>("build_real_report", {
+  // The event read above is capped, so checkout starts come from the full history.
+  for (const c of onboarding.checkout_starts as Array<{ offer_id: string; started_at: number }>) {
+    events.push({
+      event_id: `checkout_${c.offer_id}`,
+      person_id: null,
+      visit_id: null,
+      offer_id: c.offer_id,
+      event_type: "checkout_started",
+      occurred_at: c.started_at,
+      is_synthetic: false,
+    });
+  }
+
+  type OnboardingBasis = { attempts: number; people: number; extra_attempts_excluded: number };
+  const report = wrapWasm<{ onboarding: { basis: OnboardingBasis } }>("build_real_report", {
     now_ms: ts,
     visits,
     exposures,
@@ -2241,6 +2286,9 @@ export async function buildRealReport(db: D1Database) {
     policy_history: policyHistory,
     onboarding,
   });
+  const { basis } = report.onboarding;
+  basis.attempts = (attemptRes?.results?.[0] as { n: number } | undefined)?.n ?? basis.attempts;
+  basis.extra_attempts_excluded = basis.attempts - basis.people;
   return { ...report, telemetry };
 }
 
@@ -2261,7 +2309,7 @@ interface RealVisitorRow {
 
 const REAL_VISITOR_SELECT = `SELECT o.id AS offer_id, o.email_normalized, o.person_id, o.code, o.discount_cents, o.arm, o.issued_at,
                 p.unsubscribed_at, v.utm_source, v.utm_campaign, v.ad_id,
-                EXISTS(SELECT 1 FROM v2_orders ord WHERE ord.offer_id = o.id) AS purchased
+                EXISTS(SELECT 1 FROM v2_orders ord WHERE ord.offer_id = o.id AND ord.is_synthetic = 0) AS purchased
          FROM v2_offers o
          JOIN v2_people p ON p.id = o.person_id
          JOIN v2_visitors v ON v.id = o.first_visitor_id
@@ -2542,6 +2590,9 @@ export async function incrementSyntheticExtraBatches(db: D1Database): Promise<nu
   return row?.batches ?? 1;
 }
 
+/** Every finished update stamps refit_gate, so a later stamp means a newer update already won. */
+const NO_NEWER_REFIT = "NOT EXISTS (SELECT 1 FROM v2_runtime_state WHERE key = 'refit_gate' AND updated_at > ";
+
 export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
   const ts = nowMs();
   const [obsRes, snapMetaRes, allOffersRes, curPolRes] = await db.batch([
@@ -2551,6 +2602,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
                 EXISTS(
                   SELECT 1 FROM v2_orders ord
                   WHERE ord.offer_id = o.id
+                    AND ord.is_synthetic = 0
                     AND ord.purchased_at >= o.issued_at
                     AND ord.purchased_at <= o.issued_at + ?1
                 ) AS converted
@@ -2603,7 +2655,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     promoted: false,
     srm_blocked: false,
     srm_reason: "Not enough data yet. Offers count once they are 7 days old.",
-    policy_version: currentPolicy?.policy_version ?? "v1-prior",
+    policy_version: currentPolicy?.policy_version ?? PRIOR_POLICY_VERSION,
     mature_observations: 0,
     snapshot_saved: false,
   };
@@ -2624,7 +2676,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     }
   }
 
-  const version = `v1-cf-${ts}`;
+  const version = `v1-cf-${ts}-${randomHex(4)}`;
   const refit = wrapWasm<{
     policy: { policy_version?: string };
     snapshot: { mature_observations: number };
@@ -2658,7 +2710,8 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
       .prepare(
         `INSERT INTO v2_runtime_state (key, value_json, updated_at)
          VALUES ('refit_gate', ?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+           WHERE excluded.updated_at >= v2_runtime_state.updated_at`
       )
       .bind(gatePayload, ts)
       .run();
@@ -2676,11 +2729,11 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
   if (obsRows.length === 0) return noResultsYet;
 
   // Every promoted version leaves a snapshot, so an offer's policy_version always traces back to one row.
-  await db.batch([
+  const [, , saved, live] = await db.batch([
     db
       .prepare(
         `INSERT INTO v2_runtime_state (key, value_json, updated_at)
-         VALUES ('real_policy', ?1, ?2)
+         SELECT 'real_policy', ?1, ?2 WHERE ${NO_NEWER_REFIT}?2)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
       )
       .bind(JSON.stringify(refit.policy), ts),
@@ -2688,23 +2741,27 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
       .prepare(
         `INSERT INTO v2_runtime_state (key, value_json, updated_at)
          VALUES ('refit_gate', ?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+           WHERE excluded.updated_at >= v2_runtime_state.updated_at`
       )
       .bind(gatePayload, ts),
     db
       .prepare(
         `INSERT INTO v2_policy_snapshots (policy_version, weights_json, mature_observations, created_at, is_synthetic)
-         VALUES (?1, ?2, ?3, ?4, 0)`
+         SELECT ?1, ?2, ?3, ?4, 0 WHERE ${NO_NEWER_REFIT}?4)`
       )
       .bind(version, JSON.stringify(refit.snapshot), refit.snapshot.mature_observations, ts),
+    db.prepare("SELECT json_extract(value_json, '$.policy_version') AS version FROM v2_runtime_state WHERE key = 'real_policy'"),
   ]);
+  const promoted = saved?.meta.changes === 1;
+  const liveVersion = (live?.results?.[0] as { version: string | null } | undefined)?.version;
   return {
     ok: true,
-    promoted: true,
+    promoted,
     srm_blocked: false,
     srm_reason: refit.srm_reason,
-    policy_version: version,
+    policy_version: promoted ? version : (liveVersion ?? PRIOR_POLICY_VERSION),
     mature_observations: refit.snapshot.mature_observations,
-    snapshot_saved: true,
+    snapshot_saved: promoted,
   };
 }

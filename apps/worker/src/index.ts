@@ -17,6 +17,7 @@ import {
   HttpError,
   incrementSyntheticExtraBatches,
   prepareStripeCheckoutOffer,
+  PRIOR_POLICY_VERSION,
   QUIZ_VERSION,
   realVisitorXRay,
   recordAnswer,
@@ -104,7 +105,7 @@ function getCachedSyntheticReport(extraBatches: number): Record<string, unknown>
     ...report,
     telemetry: {
       email_counts: { sent: 0, preview: 0, failed: 0, queued: 0, suppressed: 0 },
-      policy_version: policy?.policy_version ?? "v1-prior",
+      policy_version: policy?.policy_version ?? PRIOR_POLICY_VERSION,
       policy_updated_at: policy?.timestamp_ms ?? null,
       refit_gate: null,
       stripe_webhooks: [],
