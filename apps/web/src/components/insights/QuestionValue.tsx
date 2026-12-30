@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react';
 import type { OnboardingReport } from '../../api/types';
-import { fmtInt, fmtPct, needMore, questionName, stepLabel, TOO_EARLY } from '../../pages/team/shared';
+import { fmtInt, fmtPct, needMore, questionName, stepLabel } from '../../pages/team/shared';
+import { questionEvidence } from './evidence';
 import { HoverTips, type Tip } from './HoverTips';
 import { fmtSpan } from './onboardingMetrics';
 
@@ -24,7 +25,7 @@ export function QuestionValue({ ob }: { ob: OnboardingReport }) {
     const changed = ob.second_thoughts.questions.find((q) => q.question.question_key === key)?.changed;
     tips[key] = {
       head: questionName(r.question),
-      note: r.status === 'pending' ? TOO_EARLY : r.signal_proven ? 'Strong evidence' : 'Could be luck',
+      note: questionEvidence(r),
       rows: [
         ...(r.left_here.rate == null ? [] : [{ label: 'Left here', value: `${fmtInt(r.left_here.count)} · ${fmtPct(r.left_here.rate)}`, color: '#ed636e' }]),
         ...(r.median_ms == null ? [] : [{ label: 'Typical time', value: fmtSpan(r.median_ms) }]),
@@ -36,7 +37,7 @@ export function QuestionValue({ ob }: { ob: OnboardingReport }) {
     };
   }
   const summary = `Question value. ${rows.map((r) => `${questionName(r.question)}: ${
-    r.advice ? `${r.signal_proven ? 'predicts buying' : 'could be luck'}, ${ADVICE[r.advice][0].toLowerCase()}` : needMore([r.n], r.min_n)}`).join('. ')}`;
+    r.advice ? `${questionEvidence(r)}, ${ADVICE[r.advice][0].toLowerCase()}` : needMore([r.n], r.min_n)}`).join('. ')}`;
 
   return (
     <HoverTips className="ix-worth" label={summary} tips={tips}>
@@ -55,7 +56,10 @@ export function QuestionValue({ ob }: { ob: OnboardingReport }) {
               '--left': `${(100 * (r.left_here.rate ?? 0)) / mostLeft}%`,
             } as CSSProperties}
           >
-            <span className="ix-worth-name"><b>{r.question.number}</b> {stepLabel(r.question.step_index, r.question.branch_key)}</span>
+            <span className="ix-worth-name">
+              <b>{r.question.number}</b> {stepLabel(r.question.step_index, r.question.branch_key)}
+              {r.status === 'ready' && <small className="ix-marker">{questionEvidence(r)}</small>}
+            </span>
             <span className="ix-worth-bars">{r.bits_per_minute != null && <i />}</span>
             <span className="ix-worth-loss"><u /></span>
             <span className="ix-worth-left">{r.left_here.rate == null ? '' : fmtPct(r.left_here.rate, 0)}</span>

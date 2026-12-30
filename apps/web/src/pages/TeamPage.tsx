@@ -13,6 +13,8 @@ import {
   type VisitorListMatch,
   type VisitorXRay,
 } from '../api/types';
+import { answerEvidence } from '../components/insights/evidence';
+import { useVerdict } from '../components/insights/verdictData';
 import { OrientMark } from '../components/OrientMark';
 import {
   IconArrowUpRight,
@@ -147,9 +149,13 @@ export function TeamPage() {
   const visitorsReqRef = useRef(0);
   const aiMemoReqRef = useRef(0);
   const navRef = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const focusHeading = useRef(false);
+  const [announcement, setAnnouncement] = useState('');
 
   const report = state.kind === 'ready' && state.report.scope === scope ? state.report : null;
   const hasReport = report !== null;
+  const verdict = useVerdict(report, tab === 'overview');
 
   useEffect(() => {
     const nav = navRef.current;
@@ -160,6 +166,10 @@ export function TeamPage() {
   }, [tab, teamKey, compact, report?.hot_leads.length]);
 
   useEffect(() => {
+    if (focusHeading.current) {
+      heading.current?.focus({ preventScroll: true });
+      focusHeading.current = false;
+    }
     window.scrollTo({ top: 0, behavior: 'auto' });
     setSrmOpen(false);
   }, [tab, teamKey]);
@@ -559,8 +569,13 @@ export function TeamPage() {
       const a = document.createElement('a');
       a.href = url;
       a.download = `orient-${scope}-${dataset}.csv`;
-      a.click();
-      URL.revokeObjectURL(url);
+      document.body.append(a);
+      try {
+        a.click();
+      } finally {
+        a.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
     } catch (err) {
       if (epoch !== scopeEpoch.current) return;
       setToast({ tone: 'error', text: errorText(err, 'Export failed.') });
@@ -604,6 +619,19 @@ export function TeamPage() {
   const activeNav = NAV_ITEMS.find((n) => n.id === tab) ?? NAV_ITEMS[0]!;
 
   const srmStatus = report ? srmSummary(report) : null;
+
+  useEffect(() => {
+    if (state.kind === 'auth' || state.kind === 'error') setAnnouncement('');
+    else if (!report) setAnnouncement('Loading…');
+    else if (refreshing) setAnnouncement('Refreshing…');
+    else setAnnouncement(`${activeNav.title} loaded.`);
+  }, [state.kind, report, refreshing, activeNav]);
+
+  useEffect(() => {
+    if (!toast) return;
+    setAnnouncement(toast.text);
+    return () => setAnnouncement('');
+  }, [toast]);
 
   if (state.kind === 'auth') {
     return (
@@ -655,7 +683,7 @@ export function TeamPage() {
   const renderMain = () => {
     switch (state.kind) {
       case 'loading':
-        return <div className="ci-card ci-empty-state ci-loading" role="status">Loading…</div>;
+        return <div className="ci-card ci-empty-state ci-loading">Loading…</div>;
       case 'error':
         return (
           <div className="ci-toast" data-tone="error" role="alert">
@@ -667,7 +695,7 @@ export function TeamPage() {
         );
       case 'ready': {
         const rep = state.report;
-        if (!srmStatus || rep.scope !== scope) return <div className="ci-card ci-empty-state ci-loading" role="status">Loading…</div>;
+        if (!srmStatus || rep.scope !== scope) return <div className="ci-card ci-empty-state ci-loading">Loading…</div>;
         switch (tab) {
           case 'overview': {
             const activeAiMemo = aiMemo && aiMemo.scope === scope ? aiMemo : null;
@@ -718,7 +746,7 @@ export function TeamPage() {
                         Dismiss
                       </button>
                     </div>
-                    <h3 className="ci-card-title ci-ai-memo-title">{activeAiMemo.headline}</h3>
+                    <h2 className="ci-card-title ci-ai-memo-title">{activeAiMemo.headline}</h2>
                     <ul className="ci-ai-memo-list">
                       {activeAiMemo.bullets.slice(0, 3).map((bullet, idx) => (
                         <li key={idx}>{bullet}</li>
@@ -734,7 +762,8 @@ export function TeamPage() {
                 <OverviewTab
                   rep={rep}
                   scope={scope}
-                  setTab={navigate}
+                  verdict={verdict}
+                  setTab={(next) => { focusHeading.current = true; navigate(next); }}
                   qFilter={qFilter}
                   setQFilter={setQFilter}
                   onlyMisleading={onlyMisleading}
@@ -766,10 +795,10 @@ export function TeamPage() {
             return <AcquisitionTab rep={rep} adSort={adSort} setAdSort={setAdSort} />;
 
           case 'onboarding':
-            return <OnboardingTab rep={rep} />;
+            return <OnboardingTab rep={rep} items={verdict.view?.items} />;
 
           case 'proof':
-            return <ProofTab rep={rep} />;
+            return <ProofTab rep={rep} strength={answerEvidence(rep.proof, verdict.view?.items)} />;
 
           case 'people':
             return (
@@ -861,6 +890,7 @@ export function TeamPage() {
 
   return (
     <div className="ci-shell">
+      <div className="ci-sr-only" role="status" aria-atomic="true">{announcement}</div>
       <aside className="ci-rail">
         <div className="ci-rail-inner">
           <div className="ci-rail-brand">
@@ -930,7 +960,7 @@ export function TeamPage() {
       <div className="ci-workspace">
         <header className="ci-topbar">
           <div className="ci-topbar-left">
-            <h1 className="ci-page-title">{activeNav.title}</h1>
+            <h1 ref={heading} tabIndex={-1} className="ci-page-title">{activeNav.title}</h1>
             {!compact && readout}
             <PageSubtitle text={activeNav.subtitle} />
           </div>
@@ -999,7 +1029,7 @@ export function TeamPage() {
                     </div>
                   );
                 })}
-                <Details
+                <Details context="Are visitors split fairly?"
                   rows={srmStatus.splits.map(({ check: s, ran }, i) => [
                     SPLIT_LABELS[i]!,
                     `${s.observed.join(' / ')}${ran ? ` · SRM ${fmtP(s.p_value)}, χ²=${s.chi_square.toFixed(2)}` : ''}`,
@@ -1010,7 +1040,7 @@ export function TeamPage() {
           </div>
           {!compact && lock}
           {toast && (
-            <div className="ci-toast ci-toast-float" data-tone={toast.tone} role={toast.tone === 'error' ? 'alert' : 'status'}>
+            <div className="ci-toast ci-toast-float" data-tone={toast.tone}>
               <span>{toast.text}</span>
               <button type="button" className="ci-btn-silver ci-btn-xs" onClick={() => setToast(null)}>
                 Dismiss

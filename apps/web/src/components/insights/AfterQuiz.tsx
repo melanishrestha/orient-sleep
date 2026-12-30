@@ -1,18 +1,24 @@
 import type { CSSProperties } from 'react';
-import type { OnboardingReport } from '../../api/types';
+import type { OnboardingReport, VerdictItem } from '../../api/types';
 import { channelName, fmtInt, fmtPct, fmtPeople, fmtPoints } from '../../pages/team/shared';
+import { comparisonEvidence } from './evidence';
 import { HoverTips, type Tip } from './HoverTips';
 import { fmtSpan, GAPS, stepTag } from './onboardingMetrics';
 
 /** Channel by step. A coloured cell loses clearly more, or fewer, people than the other channels. */
-export function ChannelGrid({ channels }: { channels: OnboardingReport['channels'] }) {
+export function ChannelGrid({ ob, channels, leakItem }: {
+  ob: OnboardingReport;
+  channels: OnboardingReport['channels'];
+  leakItem?: VerdictItem;
+}) {
+  const leak = ob.findings.find((f) => f.kind === 'channel_leak' && f.detected);
   const steps = channels[0]!.steps.map((s) => s.step_key);
   const most = Math.max(1, ...channels.flatMap((c) => c.steps.map((s) => Math.abs(s.vs_others_pp ?? 0))));
   const tips: Record<string, Tip> = {};
   for (const c of channels) for (const s of c.steps) {
     tips[`${c.channel}:${s.step_key}`] = {
       head: `${channelName(c.channel)} · ${stepTag(s.step_key)}`,
-      note: s.verdict == null ? 'Too early' : s.verdict === 'no_clear_difference' ? 'Could be luck' : 'Strong evidence',
+      note: comparisonEvidence(s.verdict, leak?.subject_key === c.channel && leak.segment_key === s.step_key ? leakItem : undefined),
       rows: [
         ...(s.left.rate == null ? [] : [{ label: 'Left here', value: `${fmtPct(s.left.rate)} of ${fmtInt(s.left.n)}` }]),
         ...(s.vs_others_pp == null ? [] : [{ label: 'Against the rest', value: `${fmtPoints(s.vs_others_pp)} points` }]),

@@ -3,14 +3,15 @@ import { Meter } from './Meter';
 import { MIN_SAMPLE, missingPeople, needMore, TOO_EARLY } from './shared';
 
 /** One tap-to-open home for a card's exact statistics. */
-export function Details({ rows, note, label = 'Details' }: {
+export function Details({ rows, note, context, label = 'Details' }: {
   rows: Array<[term: string, value: ReactNode]>;
   note?: string;
   label?: string;
+  context?: string;
 }) {
   return (
     <details className="ci-more">
-      <summary>{label}</summary>
+      <summary>{label}{context && <span className="ci-sr-only"> for {context}</span>}</summary>
       <dl>
         {rows.map(([term, value], i) => <div key={`${term}-${i}`}><dt>{term}</dt><dd>{value}</dd></div>)}
       </dl>

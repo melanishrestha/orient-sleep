@@ -156,7 +156,7 @@ function Flow({ paths, width }: { paths: Paths; width: number }) {
             })}
             {[...placed.values()].map((n) => (
               <g key={n.id} data-tip={n.id}>
-                <rect x={n.x} y={n.y} width={BAR} height={n.h} rx={Math.min(3, n.h / 2)} fill={n.color} />
+                <rect x={n.x} y={n.y} width={BAR} height={n.h} stroke="#334155" rx={Math.min(3, n.h / 2)} fill={n.color} />
                 <text x={n.x + BAR + 5} y={n.y + n.h / 2} dominantBaseline="central" data-on={n === bought || active === n.id || undefined}>
                   {n.label}
                   {n.h >= 30 && <tspan className="ix-flow-count" x={n.x + BAR + 5} dy={15}>{fmtInt(n.count)}</tspan>}

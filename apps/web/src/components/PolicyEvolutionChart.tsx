@@ -4,6 +4,7 @@ import { Meter } from '../pages/team/Meter';
 import { NeedMore } from '../pages/team/Plain';
 import { fmtPct, fmtPeople, fmtUsd, hasSample, liftReadable, RANDOM_GROUP, SMART_GROUP, subsetReadable } from '../pages/team/shared';
 import { clamp, monotoneSpline } from './insights/chartMath';
+import { useTooltip } from './insights/HoverTips';
 import { KPI_COLORS } from './insights/metrics';
 
 /** One color per discount, the same ones Insights uses. */
@@ -15,6 +16,9 @@ export const DISCOUNTS = [
 
 const TITLE = 'Smart Pricing Over Time';
 const sharesOf = (p: PolicyPoint) => [p.share_300, p.share_600, p.share_1000];
+
+const readShares = (p: PolicyPoint) =>
+  sharesOf(p).map((value, i) => `${DISCOUNTS[i]!.label} off ${fmtPct(value)}`).join(', ');
 
 export function PolicyEvolutionChart({ rep, action }: { rep: TeamReport; action: ReactNode }) {
   const { bandit, random_holdout, policy_history: history } = rep.bandit_comparison;
@@ -44,10 +48,10 @@ export function PolicyEvolutionChart({ rep, action }: { rep: TeamReport; action:
   }
 
   // A picked day holds until new data arrives, then the chart returns to the latest day.
-  const chosen = pinned?.latest === latest.policy_version ? pinned.index : last;
+  const chosen = pinned?.latest === latest.policy_version ? Math.min(pinned.index, last) : last;
   const pin = (index: number) => setPinned({ index: clamp(index, 0, last), latest: latest.policy_version });
   const activeIdx = Math.min(hovered ?? chosen, last);
-  const active = points[activeIdx]!;
+  const active = points[chosen]!;
   const compared = canCompare(active);
   const maxProfit = Math.max(1, ...points.filter(canCompare).flatMap((p) => [p.bandit_net_contribution_cents, p.random_net_contribution_cents]));
 
@@ -56,21 +60,27 @@ export function PolicyEvolutionChart({ rep, action }: { rep: TeamReport; action:
       {head}
       <Shares points={points} active={activeIdx} hovering={hovered !== null} onHover={setHovered} onPin={pin} />
       <div className="px-day">
-        <div className="px-stepper">
-          {last > 0 && (
-            <button type="button" aria-label="Earlier day" aria-disabled={chosen === 0} onClick={() => pin(chosen - 1)}>
-              <i data-dir="back" />
-            </button>
-          )}
-          <output aria-live="polite">
-            <strong>Day {active.day_index}</strong>
-            <span>{fmtPeople(active.mature_observations)}</span>
-          </output>
-          {last > 0 && (
-            <button type="button" aria-label="Later day" aria-disabled={chosen === last} onClick={() => pin(chosen + 1)}>
-              <i />
-            </button>
-          )}
+        <div>
+          <div className="px-stepper">
+            {last > 0 && (
+              <button type="button" aria-label="Earlier day" aria-disabled={chosen === 0} onClick={() => pin(chosen - 1)}>
+                <i data-dir="back" />
+              </button>
+            )}
+            <span className="px-current">
+              <strong>Day {active.day_index}</strong>
+              <span>{fmtPeople(active.mature_observations)}</span>
+            </span>
+            {last > 0 && (
+              <button type="button" aria-label="Later day" aria-disabled={chosen === last} onClick={() => pin(chosen + 1)}>
+                <i />
+              </button>
+            )}
+          </div>
+          <div className="px-shares" role="status" aria-atomic="true">
+            <span className="ci-sr-only">Day {active.day_index}, {fmtPeople(active.mature_observations)}. </span>
+            {readShares(active)}
+          </div>
         </div>
         <div>
           <p className="px-caption">Net profit / offer</p>
@@ -102,6 +112,7 @@ function Shares({ points, active, hovering, onHover, onPin }: {
   onHover: (index: number | null) => void;
   onPin: (index: number) => void;
 }) {
+  const tooltip = useTooltip(hovering, onHover);
   const frame = useRef<HTMLDivElement>(null);
   const gradient = useId().replace(/:/g, '');
   const [width, setWidth] = useState(0);
@@ -151,7 +162,7 @@ function Shares({ points, active, hovering, onHover, onPin }: {
     const px = e.clientX - e.currentTarget.getBoundingClientRect().left;
     return points.reduce((best, _, i) => (Math.abs(x(i) - px) < Math.abs(x(best) - px) ? i : best), 0);
   };
-  const tip: CSSProperties = x(active) > width / 2 ? { right: width - x(active) + 14 } : { left: x(active) + 14 };
+  const tip: CSSProperties = { left: clamp(x(active) + (x(active) > width / 2 ? -194 : 14), 0, Math.max(0, width - 180)), width: 180, maxWidth: '100%' };
 
   return (
     <div
@@ -159,12 +170,12 @@ function Shares({ points, active, hovering, onHover, onPin }: {
       className="ix-plot"
       style={{ height }}
       role="img"
-      aria-label={`${TITLE}. ${points.map((p) => `Day ${p.day_index}: ${sharesOf(p).map((v, b) => `${DISCOUNTS[b]!.label} off ${fmtPct(v, 0)}`).join(', ')}`).join('. ')}`}
-      onPointerDown={(e) => onHover(indexAt(e))}
-      onPointerMove={(e) => onHover(indexAt(e))}
-      onPointerUp={(e) => onPin(indexAt(e))}
-      onPointerLeave={() => onHover(null)}
-      onPointerCancel={() => onHover(null)}
+      aria-label={`${TITLE}. ${points.map((p) => `Day ${p.day_index}: ${readShares(p)}`).join('. ')}`}
+      onPointerDown={(e) => tooltip.move(e, indexAt(e))}
+      onPointerMove={(e) => tooltip.move(e, indexAt(e))}
+      onPointerUp={(e) => { if (!(e.target as Element).closest('.ix-tip')) onPin(indexAt(e)); }}
+      onPointerLeave={tooltip.close}
+      onPointerCancel={tooltip.close}
     >
       {width > 0 && (
         <svg width={width} height={height} aria-hidden="true">
@@ -176,7 +187,7 @@ function Shares({ points, active, hovering, onHover, onPin }: {
               </linearGradient>
             ))}
           </defs>
-          {DISCOUNTS.map((d, b) => <path key={d.label} d={band(b)} fill={`url(#${gradient}-${b})`} />)}
+          {DISCOUNTS.map((d, b) => <path key={d.label} d={band(b)} stroke="#334155" strokeWidth={1.5} fill={`url(#${gradient}-${b})`} />)}
           {[0, 0.5, 1].map((f) => (
             <g key={f}>
               <line x1={left} x2={right} y1={y(f)} y2={y(f)} stroke="rgba(0,0,0,.08)" />
@@ -185,7 +196,6 @@ function Shares({ points, active, hovering, onHover, onPin }: {
           ))}
           {[0, 1].map((b) => (
             <g key={b}>
-              {last > 0 && <path d={monotoneSpline(edgePoints(b))} fill="none" stroke="#fff" strokeWidth={1.95} strokeLinecap="round" />}
               {last > 0 && edgePoints(b).map(([cx, cy], i) => (
                 <circle key={i} cx={cx} cy={cy} r={i === active ? 4 : 2.6} fill={DISCOUNTS[b]!.color} stroke="#fff" strokeWidth={i === active ? 1.4 : 1} />
               ))}
@@ -204,7 +214,7 @@ function Shares({ points, active, hovering, onHover, onPin }: {
         </svg>
       )}
       {hovering && (
-        <div className="ix-tip" style={tip}>
+        <div className="ix-tip" style={tip} aria-hidden="true">
           <span className="ix-tip-head">Day {day.day_index}<em>{fmtPeople(day.mature_observations)}</em></span>
           {labels.map((label) => (
             <span key={label.label} className="ix-tip-row">

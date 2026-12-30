@@ -171,6 +171,7 @@
 .ix-funnel button:focus-visible { z-index: 1; outline-offset: -2px; }
 
 .ix-funnel button[aria-pressed='true'] {
+  box-shadow: inset 0 3px 0 #164599;
   background: linear-gradient(180deg, rgb(79 70 229 / 6.5%) 0%, rgb(79 70 229 / 3.5%) 60%, rgb(79 70 229 / 1%) 100%);
 }
 

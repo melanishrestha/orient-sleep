@@ -133,7 +133,7 @@ function quizTimeChart(rep: TeamReport): ChartSpec | null {
       label: questionName(s),
       value: s.median_latency_ms,
       text: fmtLatency(s.median_latency_ms),
-      hot: s === slow,
+      hot: s === slow ? 'Slowest' : undefined,
     })),
   } : null;
 }
@@ -150,7 +150,7 @@ export function dropoffRows(rep: TeamReport): RankedRow[] {
       value: ready ? s.dropped : 0,
       text: ready ? undefined : '',
       note: ready ? fmtPct(s.dropoff_rate) : `${missingPeople([resolved])}+ more needed`,
-      hot: ready && s.step_index === worst?.step_index && s.branch_key === worst.branch_key,
+      hot: ready && s.step_index === worst?.step_index && s.branch_key === worst.branch_key ? 'Biggest drop' : undefined,
     };
   });
 }
@@ -185,7 +185,7 @@ export function quizCurve(rep: TeamReport): ChartSpec | null {
     points: [{ label: 'Start', n: starters }, ...questions.map((q) => q.point)],
     mark: worst ? { index: questions.findIndex((q) => q.index === worst.step_index) + 1, text: `Biggest drop: ${worst.step_index === 1 ? `${stepLabel(1, worst.branch_key)}, ` : ''}${fmtInt(worst.dropped)} lost` } : undefined,
     series: [{
-      id: 'kept', label: 'Still in', color: '#3b82f6',
+      id: 'kept', label: 'Still in', color: KPI_COLORS.blue,
       values: [100, ...questions.map((q) => Math.min(100, (100 * q.answered) / starters))],
     }],
   };

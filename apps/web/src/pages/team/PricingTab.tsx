@@ -78,7 +78,7 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
   const frozen = gate && srmGate(rep) === 'Frozen' && (
     <div className="ci-toast" data-tone="error">
       <strong>Price updates paused. The visitor split is off.</strong>
-      <Details rows={[['Last check', gate.srm_reason]]} />
+      <Details context="Price updates" rows={[['Last check', gate.srm_reason]]} />
     </div>
   );
 
@@ -104,7 +104,7 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
               </li>
             ))}
           </ul>
-          <Details
+          <Details context="Pricing groups"
             rows={[['Counts', 'People whose offer is 7+ days old'], ['Split', '70% smart pricing, 30% random discount']]}
             note="Prices never use sleep symptoms."
           />
@@ -149,7 +149,7 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
                 <DiscountMix shares={[m.discount_share_300, m.discount_share_600, m.discount_share_1000]} />
               </>
             )}
-            <Details
+            <Details context={title}
               rows={[
                 ['Offers 7+ days old', `n=${fmtInt(m.mature_offers)}, ${fmtInt(m.orders_7d)} orders`],
                 ...(hasSample(m.mature_offers) ? [['Bought in 7 days, 95% CI', `${fmtPct(m.conv_ci_low)} to ${fmtPct(m.conv_ci_high)}`] as [string, string]] : []),
@@ -181,12 +181,13 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
           <div className="ix-empty"><NeedMore counts={[random_holdout.mature_offers]} /></div>
         ) : (
           <table className="ci-table ci-pricing-table px-buyers">
+            <caption className="ci-sr-only">Buying rates by buyer type in report order</caption>
             <thead>
               <tr>
-                <th>Buyer type</th>
-                {PRICES.map((price) => <th key={price}>{price}</th>)}
-                <th>Smart pricing gives</th>
-                <th>Best so far</th>
+                <th scope="col">Buyer type</th>
+                {PRICES.map((price) => <th scope="col" key={price}>{price}</th>)}
+                <th scope="col">Smart pricing gives</th>
+                <th scope="col">Best so far</th>
               </tr>
             </thead>
             <tbody>
@@ -195,7 +196,7 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
                 const ready = seg.recommended_discount_cents > 0 && hasSample(...seg.random_tier_offers);
                 return (
                   <tr key={seg.segment}>
-                    <td title={seg.archetype}><strong>{seg.segment_label}</strong></td>
+                    <th scope="row" title={seg.archetype}><strong>{seg.segment_label}</strong></th>
                     {([
                       [seg.conv_300, n300, 300],
                       [seg.conv_600, n600, 600],
@@ -229,7 +230,7 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
             </tbody>
           </table>
         )}
-        <Details
+        <Details context="Who Buys at Each Price?"
           rows={[
             ['Pricing uses', 'Q3, Q5, Q6, Q7. Q1, Q2 and Q4 never do (checked on 16,384 answer paths)'],
             ...elasticity_segments.map((s): [string, string] => [
@@ -253,17 +254,18 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
           <div className="ix-empty"><NeedMore counts={[mature_observations]} /></div>
         ) : (
           <table className="ci-table ci-pricing-table px-whatif">
+            <caption className="ci-sr-only">Estimated profit by discount policy in report order</caption>
             <thead>
               <tr>
-                <th>If everyone got</th>
-                <th>Estimated profit / offer, likely range</th>
-                <th className="px-vs">vs best fixed</th>
+                <th scope="col">If everyone got</th>
+                <th scope="col">Estimated profit / offer, likely range</th>
+                <th scope="col" className="px-vs">vs best fixed</th>
               </tr>
             </thead>
             <tbody>
               {policies.map((p) => (
                 <tr key={p.policy_key}>
-                  <td>{p.policy_key === 'current_bandit' ? <strong>{SMART_GROUP}</strong> : p.label.replace(/^Always /, '')}</td>
+                  <th scope="row">{p.policy_key === 'current_bandit' ? <strong>{SMART_GROUP}</strong> : p.label.replace(/^Always /, '')}</th>
                   {!hasSample(p.matched_observations) ? (
                     <td className="px-none" colSpan={2}>
                       <NeedMore counts={[p.matched_observations]} />
@@ -285,7 +287,7 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
           </table>
         )}
         {readable.length > 0 && hasSample(mature_observations) && (
-          <Details
+          <Details context="What If We Changed Discounts?"
             rows={[
               ['Method', 'Doubly robust (AIPW) off-policy estimate, 95% CI'],
               ...readable.map((p): [string, string] => [

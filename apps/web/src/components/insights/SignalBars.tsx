@@ -1,12 +1,13 @@
 import type { CSSProperties } from 'react';
 import type { IntentSignalRow } from '../../api/types';
 import { BRANCH_LABELS, fmtPeople, fmtPoints } from '../../pages/team/shared';
+import { decided, evidenceLabel, type AnswerEvidence } from './evidence';
 import { pickNiceAxisStep } from './chartMath';
 
 export const signalKey = (row: IntentSignalRow) => `${row.question_key}-${row.branch_key}-${row.answer_index}`;
 
 /** Diverging lift bars around zero with their 95% interval. Callers pass only sample-gated rows. */
-export function SignalBars({ rows }: { rows: IntentSignalRow[] }) {
+export function SignalBars({ rows, strength }: { rows: IntentSignalRow[]; strength: AnswerEvidence }) {
   const bounds = rows.flatMap((r) => [r.lift_pp, r.ci_low_pp, r.ci_high_pp, 0]);
   const min = Math.min(...bounds);
   const max = Math.max(...bounds);
@@ -22,18 +23,19 @@ export function SignalBars({ rows }: { rows: IntentSignalRow[] }) {
       <ul>
         {rows.map((row) => {
           const up = row.lift_pp >= 0;
-          const tone = !row.fdr_significant ? undefined : up ? 'good' : 'bad';
+          const evidence = strength(row);
+          const tone = !decided(evidence) ? undefined : up ? 'good' : 'bad';
           const question = row.step_index === 1
             ? `Q2 ${BRANCH_LABELS[row.branch_key] ?? row.branch_key}`
             : `Q${row.step_index + 1}`;
           const range = `Likely range ${fmtPoints(row.ci_low_pp)} to ${fmtPoints(row.ci_high_pp)} points`;
           return (
             <li key={signalKey(row)} data-tone={tone} title={`${range} · ${fmtPeople(row.mature_random_n)}`}>
-              <span className="ix-signal-name">{row.short_tag}<small>{question}</small></span>
+              <span className="ix-signal-name">{row.short_tag}<small>{question} · {evidenceLabel[evidence]}</small></span>
               <span
                 className="ix-signal-track"
                 role="img"
-                aria-label={`${row.fdr_significant ? 'Strong evidence' : 'Could be luck'}, ${range}`}
+                aria-label={`${range}, ${fmtPeople(row.mature_random_n)}`}
                 style={{
                   '--zero': `${at(0)}%`,
                   '--from': `${at(Math.min(0, row.lift_pp))}%`,

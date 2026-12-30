@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import { fmtInt } from '../../pages/team/shared';
 
-export interface RankedRow { id?: string; color?: string; label: string; value: number; text?: string; note?: string; hot?: boolean }
+export interface RankedRow { id?: string; color?: string; label: string; value: number; text?: string; note?: string; hot?: string }
 
 /** Ranked horizontal bars, ported from Cosene `DistributionRows`. */
 export function RankedBars({ rows, label, picked, onPick }: {
@@ -18,7 +18,7 @@ export function RankedBars({ rows, label, picked, onPick }: {
       {rows.map((row, i) => {
         const cells = (
           <>
-            <span className="ix-rank-label">{row.label}</span>
+            <span className="ix-rank-label">{row.label}{row.hot && <small className="ix-marker">{row.hot}</small>}</span>
             <span className="ix-rank-track" aria-hidden="true"><i /></span>
             <span className="ix-rank-value">{row.text ?? fmtInt(row.value)}{noted && <small>{row.note}</small>}</span>
           </>

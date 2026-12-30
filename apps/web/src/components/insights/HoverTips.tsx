@@ -25,6 +25,35 @@ export function useWidth<T extends HTMLElement>() {
 const readTip = ({ head, note, rows = [] }: Tip) =>
   [note ? `${head}, ${note}` : head, ...rows.map((r) => `${r.label} ${r.value}`)].join('. ');
 
+/** Keep the current reading steady while a mouse crosses the gap to its tip. */
+export function useTooltip<T>(active: boolean, update: (next: T | null) => void) {
+  const timer = useRef<number | undefined>(undefined);
+  const cancel = () => window.clearTimeout(timer.current);
+  useEffect(() => {
+    const escape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        cancel();
+        update(null);
+      }
+    };
+    if (active) document.addEventListener('keydown', escape);
+    return () => {
+      cancel();
+      document.removeEventListener('keydown', escape);
+    };
+  }, [active, update]);
+  return {
+    move(event: ReactPointerEvent, next: T | null) {
+      cancel();
+      if ((event.target as Element).closest('.ix-tip')) return;
+      if (active && event.pointerType === 'mouse' && event.type === 'pointermove') {
+        timer.current = window.setTimeout(() => update(next), 100);
+      } else update(next);
+    },
+    close() { cancel(); update(null); },
+  };
+}
+
 /** One tooltip for every mark carrying `data-tip`: hover, tap, or focus the chart and use the arrow keys. */
 export function HoverTips({ label, tips, stops = Object.keys(tips), columns = 1, className = '', children }: {
   label: string;
@@ -39,6 +68,7 @@ export function HoverTips({ label, tips, stops = Object.keys(tips), columns = 1,
   const frame = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const [at, setAt] = useState<{ key: string; x: number; y: number } | null>(null);
+  const tooltip = useTooltip(!!at, setAt);
   const tip = at ? tips[at.key] : undefined;
   const active = tip && at ? at.key : null;
 
@@ -64,7 +94,7 @@ export function HoverTips({ label, tips, stops = Object.keys(tips), columns = 1,
     // A touch keeps its first target, so look up what is under the finger now.
     const key = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-tip]')?.getAttribute('data-tip');
     const origin = frame.current!.getBoundingClientRect();
-    setAt(key ? { key, x: e.clientX - origin.left, y: e.clientY - origin.top } : null);
+    tooltip.move(e, key ? { key, x: e.clientX - origin.left, y: e.clientY - origin.top } : null);
   };
   const visit = (key: string | undefined) => {
     const mark = key && frame.current?.querySelector(`[data-tip="${CSS.escape(key)}"]`);
@@ -96,18 +126,18 @@ export function HoverTips({ label, tips, stops = Object.keys(tips), columns = 1,
       ref={frame}
       className={`ix-hover ${className}`}
       role="group"
-      aria-label={label}
+      aria-label={`${label}. Use arrow keys to explore, Home and End to jump, Escape to dismiss.`}
       tabIndex={0}
       onPointerDown={point}
       onPointerMove={point}
-      onPointerLeave={(e) => { if (e.pointerType === 'mouse') setAt(null); }}
-      onPointerCancel={() => setAt(null)}
+      onPointerLeave={(e) => { if (e.pointerType === 'mouse') tooltip.close(); }}
+      onPointerCancel={tooltip.close}
       onFocus={(e) => { if (e.currentTarget.matches(':focus-visible')) visit(stops[0]); }}
       onBlur={() => setAt(null)}
       onKeyDown={onKeyDown}
     >
       {children(active)}
-      <output className="ix-hidden" aria-live="polite">{tip && readTip(tip)}</output>
+      <output className="ci-sr-only" aria-live="polite">{tip && readTip(tip)}</output>
       {tip && (
         <div ref={box} className="ix-tip" aria-hidden="true">
           <span className="ix-tip-head">{tip.head}{tip.note && <em>{tip.note}</em>}</span>

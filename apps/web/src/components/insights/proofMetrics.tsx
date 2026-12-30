@@ -1,5 +1,6 @@
 import type { ProofGate, ProofReport, ProofStability, TeamReport } from '../../api/types';
 import { BRANCH_LABELS, fmtInt, fmtP, fmtPct, fmtPeople, fmtPoints, fmtUsd, questionName } from '../../pages/team/shared';
+import { decided, evidenceLabel, type AnswerEvidence } from './evidence';
 import { KPI_COLORS, type Metric } from './metrics';
 
 type Gate = Pick<ProofGate<unknown>, 'n' | 'status' | 'more_needed'>;
@@ -30,10 +31,6 @@ export const difference = (v: { lift_pp: number; ci_low_pp: number; ci_high_pp: 
 export const stability = (s: ProofStability) => s.status === 'pending' ? `Repeat check · Too early · ${more(s.more_needed)}`
   : s.label === 'holds_up' ? 'Holds up' : s.label === 'not_stable_yet' ? 'Not stable yet' : '';
 
-const evidence = {
-  proven: 'Proven', likely: 'Likely', could_be_luck: 'Could be luck',
-  no_large_difference: 'No large difference', no_difference_yet: 'No clear difference yet',
-};
 const response = {
   needs_discount: 'More buy with $10 off', lift_not_worth_it: 'More buy, but $3 off looks more profitable',
   buys_anyway: 'Buys with $3 off', rarely_buys: 'Rarely buys', not_clear_yet: 'No clear answer yet',
@@ -47,7 +44,7 @@ const pct = (v: number) => fmtPct(v / 100, 0);
 const dollars = (v: number) => v.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 const { blue, violet, teal, coral, slate } = KPI_COLORS;
 
-export function proofMetrics(rep: TeamReport, filter: string): ProofMetric[] {
+export function proofMetrics(rep: TeamReport, filter: string, strength: AnswerEvidence): ProofMetric[] {
   const { proof: p } = rep;
   const min = p.min_sample;
   const label = (key: string) => questionLabel(rep, key);
@@ -84,11 +81,11 @@ export function proofMetrics(rep: TeamReport, filter: string): ProofMetric[] {
   const top = measured.filter((q) => ['keep', 'shorten'].includes(q.result.verdict))
     .sort((a, b) => b.result.unique_share_pct! - a.result.unique_share_pct!)[0];
   const gain = groups.find((g) => g.result.gain_is_clear);
-  const predicted = answers.filter((a) => ['proven', 'likely'].includes(a.result.verdict));
+  const predicted = answers.filter((a) => decided(strength(a)));
   const responsive = discounts.filter((d) => d.result.need === 'needs_discount');
   const selected = shown(answers, predicted);
   const offers = shown(discounts, responsive);
-  const proven = predicted.filter((a) => a.result.verdict === 'proven');
+  const proven = predicted.filter((a) => strength(a) === 'proven');
   const lead = selected.find((a) => predicted.includes(a));
   const direction = lead && (lead.result.lift_pp > 0 ? 'more' : 'less');
   const tick = (subject: string) => subject.replace(/^Q\d+ /, '').split(' (')[0]!;
@@ -106,9 +103,9 @@ export function proofMetrics(rep: TeamReport, filter: string): ProofMetric[] {
       chart: selected.length ? {
         kind: 'bar', title: '7-Day Buying Difference in Points', unit: 'count', format: fmtPoints,
         legend: [{ label: 'Proven', color: teal }, { label: 'Likely', color: blue }, { label: 'Unclear', color: slate }],
-        points: selected.map(({ subject, n, question_key, branch_key, result: r }) => ({
-          label: subject, tick: tick(subject), sub: BRANCH_LABELS[branch_key] ?? short(question_key), n, color: color(r.verdict),
-          details: [['Evidence', evidence[r.verdict]]],
+        points: selected.map((a) => ({
+          label: a.subject, tick: tick(a.subject), sub: BRANCH_LABELS[a.branch_key] ?? short(a.question_key),
+          n: a.n, color: color(strength(a)), details: [['Evidence', evidenceLabel[strength(a)]]],
         })),
         series: [{ id: 'lift', label: 'Points', color: slate, values: selected.map((a) => a.result.lift_pp),
           range: selected.map((a) => [a.result.ci_low_pp, a.result.ci_high_pp]) }],
@@ -117,10 +114,10 @@ export function proofMetrics(rep: TeamReport, filter: string): ProofMetric[] {
         : 'No clear prediction among these answers. ') + 'Lines show likely ranges in percentage points, accounting for discounts.',
       facts: [
         ['Evidence', '“Likely” passes the false discovery check across answers. “Proven” also holds up to daily checks.'],
-        ...answers.map(({ subject, n, result: r }): Fact => [subject, [
-          evidence[r.verdict], difference(r), fmtPeople(n), fmtP(r.q_value, 'q'), `daily ${fmtP(r.daily_q_value, 'q')}`,
-          stability(r.stability), r.faded && 'Early signal faded',
-          !r.settled && `${more(r.more_people)} for the planned sample · ${projected(r.expected_at)}`,
+        ...answers.map((a): Fact => [a.subject, [
+          evidenceLabel[strength(a)], difference(a.result), fmtPeople(a.n), fmtP(a.result.q_value, 'q'), `daily ${fmtP(a.result.daily_q_value, 'q')}`,
+          stability(a.result.stability), a.result.faded && 'Early signal faded',
+          !a.result.settled && `${more(a.result.more_people)} for the planned sample · ${projected(a.result.expected_at)}`,
         ].filter(Boolean).join(' · ')]),
         ...late(p.answers, (a) => a.subject),
       ],

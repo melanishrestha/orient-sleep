@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
-import type { TeamReport } from '../../api/types';
+import type { TeamReport, VerdictItem } from '../../api/types';
 import { ArrivalGrid, ChannelGrid, clock, GapWaits } from '../../components/insights/AfterQuiz';
+import { questionEvidence } from '../../components/insights/evidence';
 import { MetricChart } from '../../components/insights/MetricChart';
 import type { ChartSpec } from '../../components/insights/metrics';
 import { MetricTiles } from '../../components/insights/MetricTiles';
@@ -50,7 +51,7 @@ const asRows = (chart: ChartSpec): ChartSpec => (chart.kind !== 'bar' || chart.p
   }),
 });
 
-export function OnboardingTab({ rep }: { rep: TeamReport }) {
+export function OnboardingTab({ rep, items }: { rep: TeamReport; items?: ReadonlyMap<string, VerdictItem> }) {
   const stacked = useCompactHeader();
   const [findingId, setFindingId] = useState('quiz_leak');
   const [view, setView] = useState<View>('channels');
@@ -62,7 +63,7 @@ export function OnboardingTab({ rep }: { rep: TeamReport }) {
     return <div className="ix ob"><Waiting people={ob.basis.people} need={need} /></div>;
   }
 
-  const findings = buildFindings(rep);
+  const findings = buildFindings(rep, items?.get('behaviour_signal'));
   const finding = findings.find((f) => f.id === findingId && f.chart) ?? findings.find((f) => f.chart);
   const survival = survivalChart(ob);
   const rated = ob.question_value.some((q) => q.status === 'ready');
@@ -84,14 +85,14 @@ export function OnboardingTab({ rep }: { rep: TeamReport }) {
       {finding?.chart && (
         <section className="ix-section" aria-label={finding.chart.title}>
           <MetricChart key={finding.id} metric={finding} chart={stacked ? asRows(finding.chart) : finding.chart} simulated={simulated} />
-          <Details rows={finding.facts} note={finding.caveat} />
+          <Details context={finding.chart.title} rows={finding.facts} note={finding.caveat} />
         </section>
       )}
 
       {survival && (
         <section className="ix-section" aria-label={survival.title}>
           <MetricChart id="ob-survival" metric={{ color: '#1b1c22' }} chart={survival} simulated={simulated} />
-          <Details
+          <Details context={survival.title}
             rows={ob.survival.flatMap((c): Array<[string, string]> => {
               const line = survival.series.find((s) => s.id === c.branch_key);
               const { count, ci_low: low, ci_high: high } = c.points.at(-1)!.still_in;
@@ -133,11 +134,11 @@ export function OnboardingTab({ rep }: { rep: TeamReport }) {
           </span>
         )}>
           <QuestionValue ob={ob} />
-          <Details
+          <Details context="Question Value"
             rows={ob.question_value.map((q) => [
               questionName(q.question),
               q.status === 'pending' ? TOO_EARLY
-                : `${q.signal_proven ? 'Strong evidence' : 'Could be luck'} (${fmtP(q.q_value ?? 1, 'q')}) · ${(q.signal_bits ?? 0).toFixed(3)} bits, ${(q.bits_per_minute ?? 0).toFixed(2)} per minute · ${fmtPeople(q.n)}`,
+                : `${questionEvidence(q)} (${fmtP(q.q_value ?? 1, 'q')}) · ${(q.signal_bits ?? 0).toFixed(3)} bits, ${(q.bits_per_minute ?? 0).toFixed(2)} per minute · ${fmtPeople(q.n)}`,
             ])}
             note="The bar is how much an answer tells us about buying for each minute the question takes, after removing what luck alone would show. Random discounts only."
           />
@@ -155,8 +156,8 @@ export function OnboardingTab({ rep }: { rep: TeamReport }) {
           {shown === 'channels' && (
             <>
               <p className="ob-key"><b><i data-verdict="higher" />Loses more than the rest</b><b><i data-verdict="lower" />Loses fewer, in points</b></p>
-              <ChannelGrid channels={channels} />
-              <Details
+              <ChannelGrid ob={ob} channels={channels} leakItem={items?.get('channel_leak')} />
+              <Details context="Channels"
                 rows={channels.flatMap((c) => c.steps
                   .filter((s) => (s.verdict === 'higher' || s.verdict === 'lower') && s.vs_others_low_pp != null && s.vs_others_high_pp != null)
                   .map((s): [string, string] => [
@@ -170,7 +171,7 @@ export function OnboardingTab({ rep }: { rep: TeamReport }) {
           {shown === 'after' && (
             <>
               <GapWaits gaps={gaps} />
-              <Details rows={gaps.flatMap((g): Array<[string, string]> => [
+              <Details context="After the quiz" rows={gaps.flatMap((g): Array<[string, string]> => [
                 [GAPS[g.key].label, `${fmtInt(g.moved_on.count)} of ${fmtInt(g.moved_on.n)} moved on, likely ${fmtPct(g.moved_on.ci_low ?? 0, 0)} to ${fmtPct(g.moved_on.ci_high ?? 0, 0)}${g.still_open ? ` · ${fmtInt(g.still_open)} still deciding` : ''}`],
               ])} />
             </>
@@ -183,7 +184,7 @@ export function OnboardingTab({ rep }: { rep: TeamReport }) {
                   ? `Busiest around ${clock(arrivals.busiest_hour)} ${arrivals.timezone_label}` : 'No busy hour found'}</span>
               </p>
               <ArrivalGrid arrivals={arrivals} />
-              <Details rows={[
+              <Details context="Arrival times" rows={[
                 ['Do starts follow the clock?', arrivals.follows_clock ? 'Yes, strong evidence' : 'Could be luck'],
                 ...(arrivals.pattern_p_value == null ? [] : [['Chance of a pattern this strong by luck', fmtPct(arrivals.pattern_p_value, 0)] as [string, string]]),
                 ['People', fmtInt(arrivals.n)],

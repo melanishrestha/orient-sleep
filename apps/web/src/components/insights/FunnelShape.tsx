@@ -49,7 +49,7 @@ export function FunnelShape({ stages, leakLabel, picked, onPick }: {
         label="Funnel"
         picked={picked}
         onPick={onPick}
-        rows={columns.map((c) => ({ label: c.label, value: c.count, note: c.rate ?? undefined, hot: c.hot }))}
+        rows={columns.map((c) => ({ label: c.label, value: c.count, note: c.rate ?? undefined, hot: c.hot ? 'Biggest drop' : undefined }))}
       />
     );
   }
@@ -59,7 +59,7 @@ export function FunnelShape({ stages, leakLabel, picked, onPick }: {
         {columns.map((c, i) => (
           <li key={c.stage_key} data-hot={c.hot || undefined}>
             {onPick && <button type="button" aria-pressed={picked === i} aria-label={c.label} onClick={() => onPick(i)} />}
-            <span className="ix-funnel-label">{c.label}</span>
+            <span className="ix-funnel-label">{c.label}{c.hot && <small className="ix-marker">Biggest drop</small>}</span>
             <span className="ix-tile-reading">
               <span className="ix-tile-value">{fmtInt(c.count)}</span>
               {c.rate && <span className="ix-delta" data-tone={c.hot ? 'bad' : undefined} title="Conversion from the previous stage">{c.rate}</span>}
@@ -75,7 +75,7 @@ export function FunnelShape({ stages, leakLabel, picked, onPick }: {
             <stop offset="100%" stopColor="#badedc" />
           </linearGradient>
         </defs>
-        <path d={funnelPath(stages.map((s) => H - Math.min(1, s.count / Math.max(1, first)) * (H - 4)))} fill="url(#ix-funnel-fill)" />
+        <path d={funnelPath(stages.map((s) => H - Math.min(1, s.count / Math.max(1, first)) * (H - 4)))} fill="url(#ix-funnel-fill)" stroke="#334155" vectorEffect="non-scaling-stroke" />
       </svg>
     </div>
   );

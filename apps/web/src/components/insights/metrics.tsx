@@ -6,12 +6,12 @@ import type { RankedRow } from './RankedBars';
 
 /** Cosene series palette (`insights/metrics.ts`). */
 export const KPI_COLORS = {
-  blue: '#2563eb',
+  blue: '#1d53bf',
   violet: '#8541c6',
-  teal: '#007d77',
-  coral: '#ed636e',
-  green: '#16a34a',
-  orange: '#e2681a',
+  teal: '#006c67',
+  coral: '#bb374b',
+  green: '#08753b',
+  orange: '#ad480b',
   slate: '#526a86',
 } as const;
 
