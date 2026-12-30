@@ -54,7 +54,7 @@
     border-top: var(--section-edge);
   }
 
-  .ci-signals .ci-table td {
+  .ci-signals .ci-table :is(td, th) {
     padding: 0;
     border: 0;
     text-align: left;

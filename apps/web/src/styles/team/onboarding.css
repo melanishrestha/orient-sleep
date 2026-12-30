@@ -8,15 +8,6 @@
 .ob .ci-more { margin-top: 8px; }
 .ob .ci-more dt { color: #3a3c46; }
 
-.ix-hidden {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-
 /* Shared hover, tap and keyboard frame */
 
 .ix-hover {

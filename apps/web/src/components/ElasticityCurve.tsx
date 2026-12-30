@@ -42,7 +42,7 @@ export function ElasticityCurve({ tiers, simulated }: { tiers: PriceTierMetrics[
             ...(best ? [{ label: 'Best so far', color: KPI_COLORS.green }] : []),
           ],
           points: ordered.map((t) => ({
-            label: `$${t.final_price_cents / 100}`,
+            label: `$${t.final_price_cents / 100}${t === best ? ' · Best so far' : ''}`,
             sub: `${fmtPct(t.deconfounded_conv_rate, 0)} bought`,
             n: t.random_mature_offers,
             color: t === best ? KPI_COLORS.green : undefined,
@@ -62,7 +62,7 @@ export function ElasticityCurve({ tiers, simulated }: { tiers: PriceTierMetrics[
         }}
       />
       {missing && <div className="px-missing">{needMore}</div>}
-      <Details
+      <Details context={TITLE}
         rows={ordered.map((t) => [
           fmtUsd(t.final_price_cents),
           `${fmtPct(t.deconfounded_conv_rate)} bought, 95% CI ${fmtPct(t.ci_low)} to ${fmtPct(t.ci_high)} · n=${fmtInt(t.random_mature_offers)}`,

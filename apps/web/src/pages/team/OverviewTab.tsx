@@ -1,13 +1,14 @@
 import { useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { AdAttributionRow, IntentSignalRow, Scope, TeamReport, TeamTab } from '../../api/types';
 import { ConfidenceWhisker } from '../../components/ConfidenceWhisker';
+import { answerEvidence, decided, evidenceLabel } from '../../components/insights/evidence';
 import { FunnelShape } from '../../components/insights/FunnelShape';
 import { MetricChart } from '../../components/insights/MetricChart';
 import { buildMetrics } from '../../components/insights/metrics';
 import { MetricTiles } from '../../components/insights/MetricTiles';
 import { SignalBars, signalKey } from '../../components/insights/SignalBars';
 import { Verdict } from '../../components/insights/Verdict';
-import type { Evidence, VerdictLists } from '../../components/insights/verdictData';
+import type { Evidence, useVerdict, VerdictLists } from '../../components/insights/verdictData';
 import { Details, NeedMore } from './Plain';
 import {
   adVerdict,
@@ -35,6 +36,7 @@ const questionKey = (row: IntentSignalRow) => `${row.question_key}:${row.branch_
 interface Props {
   rep: TeamReport;
   scope: Scope;
+  verdict: ReturnType<typeof useVerdict>;
   setTab: (tab: TeamTab) => void;
   qFilter: string;
   setQFilter: (filter: string) => void;
@@ -51,6 +53,7 @@ interface Props {
 export function OverviewTab({
   rep,
   scope,
+  verdict,
   setTab,
   qFilter,
   setQFilter,
@@ -68,12 +71,15 @@ export function OverviewTab({
   // aria-disabled, not disabled: the button keeps focus, so it can be pressed again from the keyboard.
   const blocked = busyAction || refreshing;
   const [expanded, setExpanded] = useState(false);
+  const firstFilter = useRef<HTMLSelectElement>(null);
   const signalsPane = useRef<HTMLElement>(null);
   const [metricId, setMetricId] = useState('profit');
   const [showStats, setShowStats] = useState(false);
   const { intent_leaderboard: signals, kpis, bandit_comparison: comparison } = rep;
   const { random_holdout: holdout } = comparison;
 
+  const strength = answerEvidence(rep.proof, verdict.view?.items);
+  const isDecided = (row: IntentSignalRow) => decided(strength(row));
   const questionGroups = new Map<string, { label: string; n: number }>();
   for (const row of signals) {
     const key = questionKey(row);
@@ -107,10 +113,10 @@ export function OverviewTab({
     return aReady ? b.lift_pp - a.lift_pp : 0;
   });
   const rankedSignals = signals.filter(canCompare).sort((a, b) =>
-    Number(b.fdr_significant) - Number(a.fdr_significant) || b.lift_pp - a.lift_pp
+    Number(isDecided(b)) - Number(isDecided(a)) || b.lift_pp - a.lift_pp
   );
   const topSignals = rankedSignals.slice(0, PREVIEW_ROWS).sort((a, b) => b.lift_pp - a.lift_pp);
-  const topSig = rankedSignals.find((row) => row.lift_pp > 0);
+  const topSig = rankedSignals.find((row) => row.lift_pp > 0 && strength(row) !== 'pending');
 
   const { leak, lowName } = onboardingFindings(rep);
   const worst = worstQuestion(rep);
@@ -128,31 +134,31 @@ export function OverviewTab({
     ({ id, text, evidence: { notes: [], bars: [], points: null, rows: [], ...evidence } });
   const signalLine = topSig && line(
     'signal',
-    `“${topSig.short_tag}” buys more often (${fmtPoints(topSig.lift_pp)} points)${topSig.fdr_significant ? '' : ' · Could be luck'}`,
+    `“${topSig.short_tag}” buys more often (${fmtPoints(topSig.lift_pp)} points) · ${evidenceLabel[strength(topSig)]}`,
     {
-      points: { significant: topSig.fdr_significant, liftPp: topSig.lift_pp, lowPp: topSig.ci_low_pp, highPp: topSig.ci_high_pp },
+      points: { significant: isDecided(topSig), liftPp: topSig.lift_pp, lowPp: topSig.ci_low_pp, highPp: topSig.ci_high_pp },
       notes: ['This predicts buying; it does not show the answer causes it.'],
     },
   );
   const fallback: VerdictLists = {
-    working: signalLine && topSig.fdr_significant ? [signalLine] : [],
+    working: signalLine && isDecided(topSig) ? [signalLine] : [],
     notWorking: worst
       ? [line('leak', `Biggest Leak: ${worst.name} (${fmtInt(worst.dropped)} lost)`, {
           bars: [
             { label: 'Reached it', value: worst.reached },
-            { label: 'Answered', value: worst.reached - worst.dropped, hot: true },
+            { label: 'Answered', value: worst.reached - worst.dropped, hot: 'Biggest drop' },
           ],
         })]
       : [],
     uncertain: signalLine
-      ? topSig.fdr_significant ? [] : [signalLine]
+      ? isDecided(topSig) ? [] : [signalLine]
       : [line('signal', TOO_EARLY, { notes: [needMore([holdout.mature_offers])] })],
     next: [
       pauseAd
         ? line('next', `Pause ${channelName(pauseAd.source)} (${displayTag(pauseAd.campaign)})`, {
             bars: topAd && pauseAd !== topAd && pauseAd.max_cac_cents != null
               ? [topAd, pauseAd].map((ad) => ({
-                  label: channelName(ad.source), value: ad.max_cac_cents ?? 0, text: perVisit(ad), hot: ad === pauseAd,
+                  label: channelName(ad.source), value: ad.max_cac_cents ?? 0, text: perVisit(ad), hot: ad === pauseAd ? 'Pause' : undefined,
                 }))
               : [],
           })
@@ -163,17 +169,21 @@ export function OverviewTab({
   // Closing the long list from its end would otherwise leave the reader somewhere further down the page.
   const toggleSignals = () => {
     setExpanded(!expanded);
-    if (expanded) requestAnimationFrame(() => signalsPane.current?.scrollIntoView({ block: 'start' }));
+    requestAnimationFrame(() => {
+      if (expanded) signalsPane.current?.scrollIntoView({ block: 'start' });
+      else firstFilter.current?.focus();
+    });
   };
 
   return (
     <div className="ix">
-      <Verdict key={scope} rep={rep} fallback={fallback} />
+      <Verdict verdict={verdict} key={scope} rep={rep} fallback={fallback} />
 
       <div className="ci-controls ix-actions">
         <button
           type="button"
           className="ci-btn-silver ci-btn-xs"
+          aria-label="Details for Insights"
           aria-expanded={showStats}
           onClick={() => setShowStats(!showStats)}
         >
@@ -224,7 +234,7 @@ export function OverviewTab({
                 <h2>Quiz Answers vs Buying</h2>
                 {topSignals.length > 0 && !expanded && (
                   <span className="ix-legend">
-                    <span><i data-tone="good" /><i data-tone="bad" />Strong evidence</span>
+                    <span><i data-tone="good" /><i data-tone="bad" />Proven / Likely</span>
                     <span><i />Could be luck</span>
                     <span><i data-range />Likely range</span>
                   </span>
@@ -237,6 +247,7 @@ export function OverviewTab({
                     <div className="ci-controls ix-filters">
                       <select
                         className="ci-select"
+                        ref={firstFilter}
                         value={qFilter}
                         aria-label="Filter by question"
                         onChange={(e) => setQFilter(e.target.value)}
@@ -272,26 +283,30 @@ export function OverviewTab({
                         <div className="ci-empty-state" role="status">No matching answers</div>
                       ) : (
                         <table className="ci-table">
+                          <caption className="ci-sr-only">
+                            Quiz Answers vs Buying, sorted by {intentSort === 'n' ? 'random discount sample size'
+                              : intentSort === 'deconf' ? 'random discount buying rate' : 'points vs other answers'}, descending.
+                          </caption>
                           <thead>
                             <tr>
-                              <th>Answer</th>
-                              <th className="ci-num">Bought, everyone</th>
-                              <th className="ci-num">Bought, random discount</th>
-                              <th>Points vs other answers</th>
-                              <th>Evidence</th>
+                              <th scope="col">Answer</th>
+                              <th scope="col" className="ci-num">Bought, everyone</th>
+                              <th scope="col" className="ci-num" aria-sort={intentSort !== 'lift' ? 'descending' : undefined}>Bought, random discount</th>
+                              <th scope="col" aria-sort={intentSort === 'lift' ? 'descending' : undefined}>Points vs other answers</th>
+                              <th scope="col">Evidence</th>
                             </tr>
                           </thead>
                           <tbody>
                             {filteredIntent.map((row) => (
                               <tr key={signalKey(row)}>
-                                <td>
+                                <th scope="row">
                                   <div style={{ fontWeight: 500, color: 'var(--color-ink)' }}>{row.short_tag}</div>
                                   <div className="ci-muted" style={{ fontSize: 11.5 }}>
                                     {row.step_index === 1
                                       ? `Q2 ${BRANCH_LABELS[row.branch_key] ?? row.branch_key}`
                                       : `Q${row.step_index + 1}`}
                                   </div>
-                                </td>
+                                </th>
                                 <td className="ci-num ci-muted" data-label="Bought, everyone">
                                   {fmtRate(row.naive_rate, row.sample_n)}
                                   <div className="ci-sample">{fmtPeople(row.sample_n)}</div>
@@ -302,17 +317,17 @@ export function OverviewTab({
                                 </td>
                                 <td className="ci-signal-lift">
                                   {canCompare(row) ? (
-                                    <ConfidenceWhisker significant={row.fdr_significant} liftPp={row.lift_pp} lowPp={row.ci_low_pp} highPp={row.ci_high_pp} />
+                                    <ConfidenceWhisker significant={isDecided(row)} liftPp={row.lift_pp} lowPp={row.ci_low_pp} highPp={row.ci_high_pp} />
                                   ) : <span className="ci-muted">n/a</span>}
                                 </td>
                                 <td className="ci-signal-status">
                                   <div className="ci-chips">
                                     {!canCompare(row) ? (
                                       <span className="ci-pill ci-pill-neutral">{TOO_EARLY}</span>
-                                    ) : row.fdr_significant ? (
-                                      <span className="ci-pill ci-pill-green">Strong evidence</span>
                                     ) : (
-                                      <span className="ci-pill ci-pill-neutral">Could be luck</span>
+                                      <span className={`ci-pill ci-pill-${isDecided(row) ? 'green' : 'neutral'}`}>
+                                        {evidenceLabel[strength(row)]}
+                                      </span>
                                     )}
                                     {canCompare(row) && row.naive_misleading && (
                                       <span className="ci-pill ci-pill-amber">Skewed by discount</span>
@@ -327,13 +342,13 @@ export function OverviewTab({
                     </div>
                   </>
                 ) : topSignals.length > 0 ? (
-                  <SignalBars rows={topSignals} />
+                  <SignalBars rows={topSignals} strength={strength} />
                 ) : (
                   <div className="ix-empty"><NeedMore counts={[holdout.mature_offers]} /></div>
                 )}
               </div>
               {(expanded ? filteredIntent : topSignals).length > 0 && (
-                <Details
+                <Details context="Quiz Answers vs Buying"
                   rows={(expanded ? filteredIntent : topSignals).map((row) => [
                     `Q${row.step_index + 1} ${row.short_tag}`,
                     canCompare(row)

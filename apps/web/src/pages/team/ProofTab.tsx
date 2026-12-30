@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { TeamReport } from '../../api/types';
+import type { AnswerEvidence } from '../../components/insights/evidence';
 import { MetricChart } from '../../components/insights/MetricChart';
 import { MetricTiles } from '../../components/insights/MetricTiles';
 import {
@@ -18,7 +19,9 @@ function Heading({ title, rep }: { title: string; rep: TeamReport }) {
   );
 }
 
-function ProofClock({ rep }: { rep: TeamReport }) {
+interface ProofProps { rep: TeamReport; strength: AnswerEvidence }
+
+function ProofClock({ rep, strength }: ProofProps) {
   const { proof, srm } = rep;
   const { clock, randomization, min_sample: min } = proof;
   const gate = srm.promotion_gate;
@@ -55,12 +58,12 @@ function ProofClock({ rep }: { rep: TeamReport }) {
             <>
               {randomization === 'passed' && (
                 <p className="proof-counts">
-                  <b>{fmtInt(result.proven)} proven</b>
-                  <span>{fmtInt(result.likely)} likely</span>
+                  <b>{fmtInt(proof.answers.filter((a) => strength(a) === 'proven').length)} proven</b>
+                  <span>{fmtInt(proof.answers.filter((a) => strength(a) === 'likely').length)} likely</span>
                   <span>{fmtInt(result.answers_settled)} of {fmtInt(result.answers_total)} answers settled</span>
                 </p>
               )}
-              <Details rows={[
+              <Details context="Proof Clock" rows={[
                 ['Random offers after 7 days', fmtPeople(clock.n)],
                 ['Still in their first 7 days', fmtPeople(result.waiting_to_mature)],
                 ['Random discounts per day', result.holdout_people_per_day.toFixed(1)],
@@ -87,7 +90,7 @@ function QuizAndPairs({ rep }: { rep: TeamReport }) {
           <>
             <strong>{shortest.question_keys.map((key) => questionLabel(rep, key).split(' · ')[0]).join(' + ')}</strong>
             <p>Keeps about {Math.round(shortest.signal_kept_pct)}% of the quiz’s predictive value.</p>
-            <Details rows={[
+            <Details context="Shortest Quiz" rows={[
               ['Questions', shortest.question_keys.map((key) => questionLabel(rep, key)).join(', ')],
               ['Predictive value kept', `${shortest.signal_kept_pct.toFixed(1)}% (target ${quiz.target_pct}%)`],
               ['Compared', fmtPeople(quiz.n)],
@@ -102,7 +105,7 @@ function QuizAndPairs({ rep }: { rep: TeamReport }) {
             {kept.length ? kept.map((pair) => (
               <p key={pair.subject}><strong>{pair.subject}</strong> likely predicts {pair.lift_pp > 0 ? 'more' : 'less'} buying.</p>
             )) : <p>No pair clearly predicts buying beyond either answer alone.</p>}
-            <Details rows={[
+            <Details context="Answer Combinations" rows={[
               ['Passed the check', `${fmtInt(pairs.survived)} of ${fmtInt(pairs.tested)} pairs`],
               ...pairs.top.map((pair): [string, string] => [pair.subject, pair.n < min ? `Too early · ${more(min - pair.n)}` : [
                 pair.survives ? 'Likely' : 'Could be luck', difference(pair),
@@ -117,18 +120,18 @@ function QuizAndPairs({ rep }: { rep: TeamReport }) {
   );
 }
 
-export function ProofTab({ rep }: { rep: TeamReport }) {
+export function ProofTab({ rep, strength }: ProofProps) {
   const [id, setId] = useState('answers');
   const [filter, setFilter] = useState('');
   if (rep.proof.randomization !== 'passed') {
-    return <div className="ix proof"><ProofClock rep={rep} /></div>;
+    return <div className="ix proof"><ProofClock rep={rep} strength={strength} /></div>;
   }
 
-  const metrics = proofMetrics(rep, filter);
+  const metrics = proofMetrics(rep, filter, strength);
   const selected = metrics.find((m) => m.id === id && m.chart) ?? metrics.find((m) => m.chart);
   return (
     <div className="ix proof">
-      <ProofClock rep={rep} />
+      <ProofClock rep={rep} strength={strength} />
       <MetricTiles metrics={metrics} selected={selected?.id ?? null} onSelect={(next) => { setId(next); setFilter(''); }} />
       {selected?.chart && (
         <section key={selected.id} className="ix-section" aria-label={selected.chart.title}>
@@ -140,7 +143,7 @@ export function ProofTab({ rep }: { rep: TeamReport }) {
           )}
           <MetricChart key={filter} metric={selected} chart={selected.chart} simulated={rep.scope === 'synthetic'} />
           <p>{selected.noteBelow}</p>
-          <Details rows={selected.facts} />
+          <Details context={selected.chart.title} rows={selected.facts} />
         </section>
       )}
       <QuizAndPairs rep={rep} />

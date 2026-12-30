@@ -1,54 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ApiError, apiError, errorText } from '../../api/client';
 import { session } from '../../api/session';
-import type { Scope, TeamReport } from '../../api/types';
+import type { Scope, TeamReport, TeamVerdictResponse, VerdictItem, VerdictOverall, VerdictStat } from '../../api/types';
 import { fmtPct, fmtUsd } from '../../pages/team/shared';
+import { decided, verdictStrength } from './evidence';
 import type { RankedRow } from './RankedBars';
 
 /* The only file that knows the shape of POST /api/team/verdict. The page draws `VerdictView`. */
-
-export type Overall = 'working' | 'mixed' | 'not_working' | 'too_early';
-type Unit = 'cents_per_offer' | 'cents_per_visit' | 'share' | 'pp' | 'percent';
-
-/** The fields this page reads from the worker's `TeamVerdictResponse`. */
-interface VerdictItem {
-  id: string;
-  sentence: string;
-  caveat: string;
-  evidence: 'strong' | 'likely' | 'suggestive' | 'none';
-}
-
-interface VerdictStat {
-  id: string;
-  method: string;
-  groups: Array<{ label: string; rate: number | null; mean_cents: number | null }>;
-  value: number | null;
-  unit: Unit | null;
-  range_low: number | null;
-  range_high: number | null;
-  rows: Array<{ label: string; value: string }>;
-}
-
-interface VerdictResponse {
-  ok: boolean;
-  scope: Scope;
-  scope_label: string;
-  source: 'claude' | 'rules';
-  overall: Overall;
-  overall_rule: { text: string };
-  working: VerdictItem[];
-  not_working: VerdictItem[];
-  uncertain: VerdictItem[];
-  next: Array<{ id: string; sentence: string; why_item_id: string; expected_effect: { text: string } | null }>;
-  pending: {
-    offers_waiting: number;
-    next_ready_on: string | null;
-    all_ready_on: string | null;
-    sentence: string;
-    questions: Array<{ sentence: string; expected_on: string | null }>;
-  };
-  details: { stats: VerdictStat[] };
-}
 
 export interface Evidence {
   /** Sentences shown above the picture. */
@@ -73,7 +31,8 @@ export interface VerdictLists {
 }
 
 export interface VerdictView extends VerdictLists {
-  overall: Overall;
+  overall: VerdictOverall;
+  items: ReadonlyMap<string, VerdictItem>;
   reason: string;
   scopeLabel: string;
   source: 'claude' | 'rules';
@@ -96,7 +55,7 @@ function bars({ groups }: VerdictStat): RankedRow[] {
   return money.length ? money : read((g) => g.rate, fmtPct);
 }
 
-function toView(data: VerdictResponse): VerdictView {
+function toView(data: TeamVerdictResponse): VerdictView {
   const stats = new Map(data.details.stats.map((stat) => [stat.id, stat]));
   const items = new Map([...data.working, ...data.not_working, ...data.uncertain].map((item) => [item.id, item]));
   const evidence = (item: VerdictItem | undefined, notes: string[]): Evidence => {
@@ -108,7 +67,7 @@ function toView(data: VerdictResponse): VerdictView {
       bars: !stat ? [] : bars(stat.unit === 'pp' ? { ...stat, groups: stat.groups.map((g) => ({ ...g, mean_cents: null })) } : stat),
       points: inPoints
         ? {
-            significant: item?.evidence === 'strong' || item?.evidence === 'likely',
+            significant: !!item && decided(verdictStrength[item.evidence]),
             liftPp: stat.value!, lowPp: stat.range_low!, highPp: stat.range_high!,
           }
         : null,
@@ -131,6 +90,7 @@ function toView(data: VerdictResponse): VerdictView {
 
   return {
     overall: data.overall,
+    items,
     reason: data.overall_rule.text,
     scopeLabel: data.scope_label,
     source: data.source,
@@ -146,7 +106,7 @@ function toView(data: VerdictResponse): VerdictView {
   };
 }
 
-const OVERALLS: readonly string[] = ['working', 'mixed', 'not_working', 'too_early'] satisfies Overall[];
+const OVERALLS: readonly string[] = ['working', 'mixed', 'not_working', 'too_early'] satisfies VerdictOverall[];
 
 async function requestVerdict(scope: Scope): Promise<VerdictView> {
   const res = await fetch('/api/team/verdict', {
@@ -157,7 +117,7 @@ async function requestVerdict(scope: Scope): Promise<VerdictView> {
     signal: AbortSignal.timeout(45_000),
   });
   if (!res.ok) throw await apiError(res);
-  const data = (await res.json()) as VerdictResponse;
+  const data = (await res.json()) as TeamVerdictResponse;
   if (!data.ok || data.scope !== scope || !OVERALLS.includes(data.overall)) throw new Error('Unexpected verdict payload.');
   return toView(data);
 }
@@ -181,12 +141,14 @@ interface Outcome {
   error: string | null;
 }
 
-export function useVerdict(rep: TeamReport) {
+export function useVerdict(rep: TeamReport | null, enabled: boolean) {
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(true);
 
   useEffect(() => {
+    // Finish an in-flight readout across tab changes without starting one on other tabs.
+    if (!rep || (!enabled && !requests.has(rep))) return;
     let stale = false;
     const settle = (next: Outcome) => {
       if (stale) return;
@@ -203,7 +165,7 @@ export function useVerdict(rep: TeamReport) {
       }),
     );
     return () => { stale = true; };
-  }, [rep, attempt]);
+  }, [rep, enabled, attempt]);
 
   // An outcome for an older report, or the other scope, never reaches the screen.
   const current = outcome?.rep === rep ? outcome : null;

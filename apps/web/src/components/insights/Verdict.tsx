@@ -1,14 +1,14 @@
 import { useState, type ReactNode } from 'react';
-import type { TeamReport } from '../../api/types';
+import type { TeamReport, VerdictOverall } from '../../api/types';
 import { Details } from '../../pages/team/Plain';
 import { fmtInt } from '../../pages/team/shared';
 import { ConfidenceWhisker } from '../ConfidenceWhisker';
 import { RankedBars } from './RankedBars';
-import { useVerdict, type Evidence, type Overall, type VerdictLine, type VerdictLists } from './verdictData';
+import type { useVerdict, Evidence, VerdictLine, VerdictLists } from './verdictData';
 
 type Tone = 'good' | 'bad' | 'open' | 'mixed' | 'wait';
 
-const STATUS: Record<Overall, { label: string; tone: Tone }> = {
+const STATUS: Record<VerdictOverall, { label: string; tone: Tone }> = {
   working: { label: 'Working', tone: 'good' },
   mixed: { label: 'Mixed', tone: 'mixed' },
   not_working: { label: 'Not working', tone: 'bad' },
@@ -43,7 +43,7 @@ function Proof({ evidence: { notes, bars, points, rows, method }, label }: { evi
         ? <RankedBars rows={bars} label={label} />
         : points && <ConfidenceWhisker {...points} />}
       {notes.map((note) => <p key={note}>{note}</p>)}
-      {rows.length > 0 && <Details rows={rows} note={method} />}
+      {rows.length > 0 && <Details context={label} rows={rows} note={method} />}
     </div>
   );
 }
@@ -58,7 +58,7 @@ function Group({ title, entries, preview = entries }: { title: string; entries: 
       {entries.length === 0 && <p className="vd-none">Nothing yet</p>}
       <ul>
         {(all ? entries : preview).map(({ line, mark, said }) => {
-          const row = <>{mark}<span>{said && <span className="ix-hidden">{said}: </span>}{line.text}</span></>;
+          const row = <>{mark}<span>{said && <span className="ci-sr-only">{said}: </span>}{line.text}</span></>;
           const { notes, bars, points, rows } = line.evidence;
           return (
             <li key={line.id}>
@@ -96,8 +96,12 @@ function Groups({ lists: { working, notWorking, uncertain, next } }: { lists: Ve
 }
 
 /** The page's lead: the product agent's answer, then what it rests on. `fallback` is read from the report on screen. */
-export function Verdict({ rep, fallback }: { rep: TeamReport; fallback: VerdictLists }) {
-  const { view, error, busy, retry } = useVerdict(rep);
+export function Verdict({ rep, fallback, verdict }: {
+  rep: TeamReport;
+  fallback: VerdictLists;
+  verdict: ReturnType<typeof useVerdict>;
+}) {
+  const { view, error, busy, retry } = verdict;
   const status = view && STATUS[view.overall];
   const simulated = rep.scope === 'synthetic';
   const source = view?.source ?? (error ? 'rules' : null);
@@ -111,7 +115,7 @@ export function Verdict({ rep, fallback }: { rep: TeamReport; fallback: VerdictL
         {source && <span className="ci-pill ci-pill-neutral">{source === 'claude' ? 'Claude' : 'Auto summary, no AI'}</span>}
       </div>
 
-      {!view && !error && <div className="vd-loading ci-loading" role="status">Loading…</div>}
+      {!view && !error && <div className="vd-loading ci-loading">Loading…</div>}
 
       {error && (
         <div className="ci-toast" data-tone="error" role="alert">

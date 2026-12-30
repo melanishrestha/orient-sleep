@@ -2,19 +2,31 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties
 import { fmtPeople } from '../../pages/team/shared';
 import { buildAxis, buildWindow, clamp, formatAxisTick, monotoneSpline, roundedBarPath } from './chartMath';
 import type { ChartSpec, Metric } from './metrics';
+import { useTooltip } from './HoverTips';
 import { RankedBars } from './RankedBars';
 
 type PlotChart = Exclude<ChartSpec, { kind: 'rank' }>;
 
-const HIDDEN: CSSProperties = { position: 'absolute', width: 1, height: 1, overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap' };
+const DASHES = [undefined, '8 4', '2 4', '9 4 2 4', '4 3'];
 
 /** Tip labels wrap when space is short. Numbers stay whole. */
 const TIP: CSSProperties = { width: 'max-content', gridTemplateColumns: 'minmax(0, 1fr)', whiteSpace: 'normal', overflowWrap: 'anywhere' };
 const WHOLE: CSSProperties = { flex: 'none', whiteSpace: 'nowrap' };
 
 /** Every value at one point, in words. */
-const readPoint = ({ points, series, format }: PlotChart, i: number) =>
-  `${points[i]!.label}: ${series.map((s) => `${s.label} ${points[i]!.text ?? format(s.values[i]!)}`).join(', ')}`;
+function readPoint({ points, series, format, mark }: PlotChart, i: number) {
+  const point = points[i]!;
+  return [
+    point.label, point.sub, fmtPeople(point.n),
+    ...series.map((s) => {
+      const range = s.range?.[i];
+      return `${s.label} ${point.text ?? format(s.values[i]!)}`
+        + (range ? `, Likely range ${range.map(format).join(' to ')}` : '');
+    }),
+    ...(point.details ?? []).map(([label, value]) => `${label} ${value}`),
+    mark?.index === i && mark.text,
+  ].filter(Boolean).join('. ');
+}
 
 /** Short charts read out in full. Long ones read as start, end, low and high per series. */
 function summarize(chart: PlotChart): string {
@@ -72,11 +84,17 @@ export function MetricChart({ metric, chart, simulated, id = 'ix-chart', picked,
               : <span style={{ whiteSpace: 'nowrap' }}>{fmtPeople(plot.points[shown]!.n)}</span>}
           </span>
         )}
-        {plot && <output aria-live="polite" style={HIDDEN}>{active !== null && readPoint(plot, active)}</output>}
+        {plot && <output aria-live="polite" className="ci-sr-only">{active !== null && readPoint(plot, active)}</output>}
       </figcaption>
       {chart.kind === 'rank'
         ? <RankedBars rows={chart.rows} label={chart.title} picked={picked} onPick={onPick} />
         : plot && <Plot chart={plot} active={active} onActive={setHovered} picked={picked} onPick={onPick} />}
+      {plot && (
+        <details className="ci-more">
+          <summary>Data points<span className="ci-sr-only"> for {chart.title}</span></summary>
+          <ol>{plot.points.map((_, i) => <li key={i}>{readPoint(plot, i)}</li>)}</ol>
+        </details>
+      )}
     </figure>
   );
 }
@@ -247,6 +265,7 @@ function Plot({ chart, active, onActive, picked, onPick }: {
 
   // A tap elsewhere puts the tip away on touch screens, where nothing ever "leaves".
   const isActive = active !== null;
+  const tooltip = useTooltip(isActive, onActive);
   useEffect(() => {
     if (!isActive) return;
     const away = (e: PointerEvent) => { if (!frame.current?.contains(e.target as Node)) onActive(null); };
@@ -285,15 +304,15 @@ function Plot({ chart, active, onActive, picked, onPick }: {
       className="ix-plot"
       style={{ height }}
       role="group"
-      aria-label={`${chart.title}. ${summarize(chart)}`}
+      aria-label={`${chart.title}. Use left and right arrows to explore, Home and End to jump, Escape to dismiss.${onPick ? ' Press Enter to select.' : ''} ${summarize(chart)}`}
       tabIndex={0}
-      onPointerDown={(e) => onActive(indexAt(e))}
-      onPointerMove={(e) => onActive(indexAt(e))}
-      onPointerLeave={(e) => { if (e.pointerType === 'mouse') onActive(null); }}
-      onPointerCancel={() => onActive(null)}
+      onPointerDown={(e) => tooltip.move(e, indexAt(e))}
+      onPointerMove={(e) => tooltip.move(e, indexAt(e))}
+      onPointerLeave={(e) => { if (e.pointerType === 'mouse') tooltip.close(); }}
+      onPointerCancel={tooltip.close}
       onFocus={(e) => { if (e.currentTarget.matches(':focus-visible')) onActive(rest); }}
       onBlur={() => onActive(null)}
-      onClick={onPick && ((e) => onPick(indexAt(e)))}
+      onClick={onPick && ((e) => { if (!tip.current?.contains(e.target as Node)) onPick(indexAt(e)); })}
       onKeyDown={onKeyDown}
     >
       {ready && (
@@ -304,7 +323,7 @@ function Plot({ chart, active, onActive, picked, onPick }: {
               ...points.flatMap((p, i) => (p.color ? [{ id: `p${i}`, color: p.color }] : [])),
             ].flatMap((s) => (below ? ['', '-down'] : ['']).map((down) => (
               <linearGradient key={s.id + down} id={`${gradient}-${s.id}${down}`} x1="0" y1={down ? 1 : 0} x2="0" y2={down ? 0 : 1}>
-                {([[0, 0.82], [32, 0.69], [76, 0.42], [100, 0.29]] as const).map(([o, a]) => (
+                {([[0, 0.68], [32, 0.59], [76, 0.42], [100, 0.29]] as const).map(([o, a]) => (
                   <stop key={o} offset={`${o}%`} stopColor={s.color} stopOpacity={a} />
                 ))}
               </linearGradient>
@@ -348,12 +367,12 @@ function Plot({ chart, active, onActive, picked, onPick }: {
               const mid = bx + barW / 2;
               const cap = Math.min(5, barW / 2);
               return (
-                <g key={`${s.id}-${i}`} className="ix-fade" opacity={active === null || active === i ? 1 : 0.72}>
-                  <path d={roundedBarPath(bx, baseline, barW, baseline - y(v))} fill={`url(#${gradient}-${points[i]!.color ? `p${i}` : `s${b}`}${v < 0 ? '-down' : ''})`} />
+                <g key={`${s.id}-${i}`} className="ix-fade" opacity={active === null || active === i ? 1 : 0.88}>
+                  <path stroke="#334155" strokeWidth={1.25} d={roundedBarPath(bx, baseline, barW, baseline - y(v))} fill={`url(#${gradient}-${points[i]!.color ? `p${i}` : `s${b}`}${v < 0 ? '-down' : ''})`} />
                   {range && (
                     <path
                       d={`M${mid},${y(range[0])}V${y(range[1])}M${mid - cap},${y(range[0])}h${2 * cap}M${mid - cap},${y(range[1])}h${2 * cap}`}
-                      stroke={s.color} strokeWidth={1.6} strokeLinecap="round" fill="none"
+                      stroke="#101828" strokeWidth={1.8} strokeLinecap="round" fill="none"
                     />
                   )}
                   {valueSize && (
@@ -363,13 +382,13 @@ function Plot({ chart, active, onActive, picked, onPick }: {
               );
             }))}
 
-            {!bars && series.map((s) => {
+            {!bars && series.map((s, index) => {
               const pts = s.values.map((v, i) => [x(i), y(v)] as const);
               const line = monotoneSpline(pts);
               return (
                 <g key={s.id}>
                   {series.length === 1 && <path d={`${line} L${x(count - 1)},${baseline} L${x(0)},${baseline} Z`} fill={`url(#${gradient}-area)`} />}
-                  <path d={line} fill="none" stroke={s.color} strokeWidth={series.length === 1 ? 1.95 : 1.6} strokeLinecap="round" />
+                  <path d={line} fill="none" stroke={s.color} strokeDasharray={DASHES[index]} strokeWidth={2} strokeLinecap="round" />
                   {pts.map(([px, py], i) => (dots || active === i) && (
                     <circle key={i} cx={px} cy={py} r={active === i ? 4 : 2.6} fill={s.color} stroke="#fff" strokeWidth={active === i ? 1.4 : 1} />
                   ))}
@@ -400,7 +419,7 @@ function Plot({ chart, active, onActive, picked, onPick }: {
         </svg>
       )}
       {active !== null && (
-        <div ref={tip} className="ix-tip" style={TIP}>
+        <div ref={tip} className="ix-tip" aria-hidden="true" style={TIP}>
           <span className="ix-tip-head" style={{ flexWrap: 'wrap', gap: '0 14px' }}>{points[active]!.label}<em style={WHOLE}>{fmtPeople(points[active]!.n)}</em></span>
           {series.map((s) => (
             <span key={s.id} className="ix-tip-row">

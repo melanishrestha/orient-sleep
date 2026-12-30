@@ -1,4 +1,4 @@
-/* Orient Sleep · Cosene Insights Studio (/team) — Designed From Scratch */
+/* Orient Sleep · Cosene Insights Studio (/team) */
 
 .ci-shell {
   min-height: 100vh;
@@ -633,6 +633,12 @@
     width: 1px;
     overflow: hidden;
   }
+  /* The compact title is clipped. Show its keyboard focus around the header
+     without moving the next control when focus leaves. */
+  .ci-topbar:has(.ci-page-title:focus-visible) {
+    outline: 3px solid #164599;
+    outline-offset: -3px;
+  }
   .ci-page-sub {
     display: none;
   }
@@ -648,6 +654,14 @@
 }
 
 @media (max-width: 640px) {
+  .ci-rail-brand, .ci-nav, .ci-nav-group, .ci-topbar-right, .ci-seg {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .ci-nav { overflow: visible; }
+  .ci-nav-group { display: contents; }
+  .ci-topbar { height: auto; min-height: 58px; padding-block: 6px; }
   .ci-topbar-right {
     gap: 6px;
   }

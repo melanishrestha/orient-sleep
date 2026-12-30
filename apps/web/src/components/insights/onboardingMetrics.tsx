@@ -1,12 +1,13 @@
-import type { OnboardingComparison, OnboardingFinding, OnboardingReport, OnboardingShare, TeamReport } from '../../api/types';
+import type { OnboardingComparison, OnboardingFinding, OnboardingReport, OnboardingShare, TeamReport, VerdictItem } from '../../api/types';
 import {
   BRANCH_LABELS, channelName, fmtInt, fmtP, fmtPct, fmtPeople, fmtPoints, hasSample, questionName, stepLabel,
 } from '../../pages/team/shared';
+import { comparisonEvidence, questionEvidence } from './evidence';
 import { KPI_COLORS, type ChartPoint, type ChartSpec, type Metric } from './metrics';
 
 /** One colour per Q1 answer, checked for colour-blind separation. */
 export const BRANCH_COLORS: Record<string, string> = {
-  heat_trap: '#e2681a', wake_3am: '#2563eb', sleep_onset: '#a21caf', morning_fog: '#0f9b8e',
+  heat_trap: KPI_COLORS.orange, wake_3am: KPI_COLORS.blue, sleep_onset: '#a21caf', morning_fog: KPI_COLORS.teal,
 };
 
 const CALM = '#8a9ab0';
@@ -59,7 +60,7 @@ function behaviourOf(ob: OnboardingReport, finding: OnboardingFinding) {
 }
 
 /** The engine's five findings, each with the chart that shows it. */
-export function buildFindings(rep: TeamReport): FindingMetric[] {
+export function buildFindings(rep: TeamReport, behaviourItem?: VerdictItem): FindingMetric[] {
   const { onboarding: ob } = rep;
   const find = (kind: OnboardingFinding['kind']) => ob.findings.find((f) => f.kind === kind)!;
   const base = (f: OnboardingFinding, found: () => { value: string; note?: string }, none: string) => {
@@ -151,7 +152,7 @@ export function buildFindings(rep: TeamReport): FindingMetric[] {
       } : null),
       facts: top ? [
         ['Question', `${top.question.number}: ${top.question.title}`],
-        ['Evidence it predicts buying', top.signal_proven ? 'Strong' : 'Could be luck'],
+        ['Evidence it predicts buying', questionEvidence(top)],
         ['Buying signal', `${(top.signal_bits ?? 0).toFixed(3)} bits, ${(top.bits_per_minute ?? 0).toFixed(2)} per minute (${fmtP(top.q_value ?? 1, 'q')})`],
         ['People compared', fmtInt(top.n)],
       ] : [],
@@ -202,7 +203,7 @@ export function buildFindings(rep: TeamReport): FindingMetric[] {
         ...(habit.detected ? likely(habit.ci_low, habit.ci_high, points) : []),
         ...([['Slow vs fast, claimed', ob.pace.claim_slow_vs_fast], ['Slow vs fast, bought', ob.pace.buy_slow_vs_fast]] as const)
           .flatMap(([label, c]): Array<[string, string]> => (c.diff_pp == null || c.ci_low_pp == null || c.ci_high_pp == null ? [] : [[label,
-            `${points(c.diff_pp)}, likely ${fmtPoints(c.ci_low_pp)} to ${fmtPoints(c.ci_high_pp)}. ${c.verdict === 'no_clear_difference' ? 'Could be luck' : 'Strong evidence'}`]])),
+            `${points(c.diff_pp)}, likely ${fmtPoints(c.ci_low_pp)} to ${fmtPoints(c.ci_high_pp)}. ${comparisonEvidence(c.verdict, behaviour?.test === c ? behaviourItem : undefined)}`]])),
         ...(ob.second_thoughts.people.rate == null ? [] : [['Changed an answer', `${fmtPct(ob.second_thoughts.people.rate)} of people`] as [string, string]]),
       ],
       caveat: 'Checks slow answers, changed answers and total quiz time against claiming and buying.',

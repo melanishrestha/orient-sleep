@@ -32,8 +32,11 @@
   gap: 4px;
 }
 
+.ci-people-search label { flex-basis: 100%; }
+
 .ci-people-search {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -141,7 +144,8 @@
 }
 
 .ci-people-back {
-  display: none;
+  align-self: flex-start;
+  scroll-margin-top: 150px;
 }
 
 .ci-xray-pane {
@@ -394,12 +398,6 @@
     max-height: 360px;
   }
 
-  .ci-people-back {
-    display: inline-flex;
-    align-self: flex-start;
-    scroll-margin-top: 150px;
-  }
-
   .ci-xray-pane {
     min-height: calc(100svh - 150px);
   }
@@ -454,12 +452,12 @@
     border-top: var(--section-edge);
   }
 
-  .ci-xray-pane .ci-table td {
+  .ci-xray-pane .ci-table :is(td, th) {
     padding: 0;
     border: 0;
   }
 
-  .ci-quiz-table td:first-child,
+  .ci-quiz-table th[scope="row"],
   .ci-jobs-table td.ci-muted {
     grid-column: 1 / -1;
     color: var(--color-muted);
@@ -474,7 +472,10 @@
   }
 
   .ci-timeline-row {
-    grid-template-columns: 6px 132px minmax(0, 1fr);
+    grid-template-columns: 6px minmax(0, 1fr);
     gap: 4px 8px;
   }
+
+  .ci-timeline-row > .mono { white-space: normal; }
+  .ci-tl-type { grid-column: 2; }
 }

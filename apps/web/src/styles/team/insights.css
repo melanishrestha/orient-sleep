@@ -254,7 +254,8 @@
   font-size: 12px;
   line-height: 1.4;
   white-space: nowrap;
-  pointer-events: none;
+  pointer-events: auto;
+  cursor: auto;
 }
 
 .ix-tip-head {
@@ -284,6 +285,28 @@
   padding-left: 12px;
   font-weight: 550;
   font-variant-numeric: tabular-nums;
+}
+
+.ix-chart .ci-more ol {
+  padding-inline-start: 22px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.ix-marker {
+  display: block;
+  color: var(--color-muted);
+  font: 500 11px/16px var(--font-ui);
+}
+
+.ix-rank-track i,
+.ix-signal-track i,
+.ix-worth-bars i,
+.ix-worth-loss u,
+.ix-gap-bars b,
+.ci-net-range i,
+.ci-bar-fill {
+  box-shadow: inset 0 0 0 1px #334155;
 }
 
 /* Ranked bars */
@@ -400,8 +423,7 @@
 }
 
 .ix-signal-name small {
-  margin-left: 6px;
-  white-space: nowrap;
+  display: block;
   color: var(--color-muted);
   font-size: 11px;
   font-weight: 400;
@@ -457,6 +479,7 @@
   left: var(--lo);
   width: var(--ci);
   height: 8px;
+  --tone: #172033;
   border-inline: 1.5px solid var(--tone);
   background: linear-gradient(var(--tone), var(--tone)) center / 100% 1.5px no-repeat;
 }

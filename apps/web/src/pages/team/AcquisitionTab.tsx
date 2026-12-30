@@ -194,7 +194,7 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
               <div id="aq-questions" className="aq-questions" hidden={!allQuestions}>
                 <div className="ix-head"><h2>People Lost by Question</h2></div>
                 <RankedBars rows={dropoffRows(rep)} label="People Lost by Question" />
-                {facts.length > 0 && <Details rows={facts} />}
+                {facts.length > 0 && <Details context="People Lost by Question" rows={facts} />}
               </div>
               <ShowAll open={allQuestions} count={steps.length} controls="aq-questions" onToggle={() => setAllQuestions((v) => !v)} />
             </>
