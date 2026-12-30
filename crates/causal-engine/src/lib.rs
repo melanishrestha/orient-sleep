@@ -2,15 +2,26 @@
 
 pub mod heavy_ranker;
 pub mod logistic;
+pub mod media;
+pub mod sequential;
 
 pub use heavy_ranker::{
-    binary_entropy_bits, rank_probes_by_info_gain, ActionProbs, ActionWeights, HeavyRankerScorer,
-    ProbeCandidate, ProbeOptionDist, ProbeRanking, RankedScore,
+    binary_entropy_bits, freshness_multiplier, rank_probes_by_info_gain, rank_probes_by_voi,
+    ActionProbs, ActionWeights, HeavyRankerScorer, ProbeCandidate, ProbeOptionDist, ProbeRanking,
+    RankedScore, UncertaintyRankedScore, VoiProbeCandidate, VoiProbeRanking,
 };
 pub use logistic::{
     cholesky_solve_in_place, compute_roc_auc, cross_validate_logistic, evaluate_predictions, logit,
-    sigmoid, CalibratedLogisticModel, CalibrationMetrics, LogisticModel, SparseExample,
-    AUTO_CALIBRATED_LAMBDA_GRID,
+    sigmoid, CalibratedLogisticModel, CalibrationMetrics, LaplaceLogisticModel, LogisticModel,
+    PredictiveInterval, SparseExample, AUTO_CALIBRATED_LAMBDA_GRID,
+};
+pub use media::{
+    evaluate_media_intelligence, FatigueStatus, MediaAction, MediaChannelInput, MediaChannelScore,
+    MediaIntelligenceReport,
+};
+pub use sequential::{
+    anytime_confidence_sequence, evaluate_policy_cadr, ln_gamma, sequential_srm_evalue,
+    CadrSummary, ConfidenceSequence, SequentialSrm,
 };
 
 use rand::Rng;
@@ -436,19 +447,6 @@ pub fn sample_beta<R: Rng>(rng: &mut R, alpha: f64, beta: f64) -> f64 {
 
 const GL32_N: usize = 32;
 
-const LANCZOS_G: f64 = 7.0;
-const LANCZOS_COEFFS: [f64; 9] = [
-    0.999_999_999_999_809_9,
-    676.520_368_121_885_1,
-    -1_259.139_216_722_402_8,
-    771.323_428_777_653_1,
-    -176.615_029_162_140_6,
-    12.507_343_278_686_905,
-    -0.138_571_095_265_720_12,
-    9.984_369_578_019_572e-6,
-    1.505_632_735_149_311_6e-7,
-];
-
 fn gauss_legendre_32() -> &'static [(f64, f64); GL32_N] {
     static NODES: OnceLock<[(f64, f64); GL32_N]> = OnceLock::new();
     NODES.get_or_init(|| {
@@ -486,26 +484,6 @@ fn gauss_legendre_32() -> &'static [(f64, f64); GL32_N] {
         }
         out
     })
-}
-
-fn ln_gamma(z: f64) -> f64 {
-    if !z.is_finite() || z <= 0.0 {
-        return f64::NAN;
-    }
-    if z < 0.5 {
-        let sin_val = (std::f64::consts::PI * z).sin().abs();
-        if sin_val <= 0.0 {
-            return f64::INFINITY;
-        }
-        return std::f64::consts::PI.ln() - sin_val.ln() - ln_gamma(1.0 - z);
-    }
-    let x = z - 1.0;
-    let mut acc = LANCZOS_COEFFS[0];
-    for (idx, &coeff) in LANCZOS_COEFFS.iter().enumerate().skip(1) {
-        acc += coeff / (x + idx as f64);
-    }
-    let t = x + LANCZOS_G + 0.5;
-    0.5 * std::f64::consts::TAU.ln() + (x + 0.5) * t.ln() - t + acc.ln()
 }
 
 fn betacf(a: f64, b: f64, x: f64) -> f64 {
@@ -1219,6 +1197,14 @@ pub fn evaluate_policy_counterfactual<F>(
 where
     F: Fn(&str, i64) -> f64,
 {
+    evaluate_policy_counterfactual_dyn(events, &target_prob)
+}
+
+#[inline(never)]
+fn evaluate_policy_counterfactual_dyn(
+    events: &[LoggedBanditEvent],
+    target_prob: &dyn Fn(&str, i64) -> f64,
+) -> OffPolicySummary {
     let n = events.len();
     if n == 0 {
         return OffPolicySummary {
@@ -1352,6 +1338,183 @@ where
         dr_aipw_cents,
         kish_ess,
         n,
+    }
+}
+
+/// Exact O(k) Pool-Adjacent-Violators Algorithm (PAVA) returning a monotone non-decreasing
+/// vector of length `values.len()` preserving the weighted average. Missing, non-finite,
+/// or non-positive weights default to `1.0`; non-finite values are treated as `0.0`.
+pub fn pava_isotonic_nondecreasing(values: &[f64], weights: &[f64]) -> Vec<f64> {
+    let n = values.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    // Stack of pooled blocks: (block_mean, block_weight, block_len).
+    let mut blocks: Vec<(f64, f64, usize)> = Vec::with_capacity(n);
+    for (i, &raw_v) in values.iter().enumerate() {
+        let v = if raw_v.is_finite() { raw_v } else { 0.0 };
+        let w = weights
+            .get(i)
+            .copied()
+            .filter(|wt| wt.is_finite() && *wt > 0.0)
+            .unwrap_or(1.0);
+        blocks.push((v, w, 1));
+
+        while blocks.len() >= 2 {
+            let len = blocks.len();
+            let (Some(&(m_prev, w_prev, c_prev)), Some(&(m_curr, w_curr, c_curr))) =
+                (blocks.get(len - 2), blocks.get(len - 1))
+            else {
+                break;
+            };
+            if m_prev <= m_curr {
+                break;
+            }
+            let total_w = w_prev + w_curr;
+            let merged_mean = if total_w.is_finite() && total_w > 0.0 {
+                m_prev + (w_curr / total_w) * (m_curr - m_prev)
+            } else {
+                let hw_prev = 0.5 * w_prev;
+                let hw_curr = 0.5 * w_curr;
+                let h_sum = hw_prev + hw_curr;
+                if h_sum.is_finite() && h_sum > 0.0 {
+                    m_prev + (hw_curr / h_sum) * (m_curr - m_prev)
+                } else {
+                    0.5 * (m_prev + m_curr)
+                }
+            };
+            let merged_w = if total_w.is_finite() && total_w > 0.0 {
+                total_w
+            } else {
+                f64::MAX * 0.5
+            };
+            let merged_c = c_prev.saturating_add(c_curr);
+            blocks.pop();
+            if let Some(last) = blocks.last_mut() {
+                *last = (merged_mean, merged_w, merged_c);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for (mean, _, count) in blocks {
+        let safe_mean = if mean.is_finite() { mean } else { 0.0 };
+        for _ in 0..count {
+            out.push(safe_mean);
+        }
+    }
+    out
+}
+
+/// Empirical-Bayes hierarchical Beta prior estimated from grouped binomial counts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HierarchicalBetaPrior {
+    pub alpha: f64,
+    pub beta: f64,
+    pub pooled_mean: f64,
+    pub concentration: f64,
+}
+
+/// Estimates a hierarchical Beta prior across groups using the Kleinman/Skellam
+/// method-of-moments Beta-Binomial estimator with an anchor pseudo-count.
+/// Falls back to the sanitized anchor prior when fewer than 2 non-empty groups
+/// exist or `total_n < 30.0`.
+pub fn empirical_bayes_beta_prior(
+    group_counts: &[(f64, f64)],
+    anchor_alpha: f64,
+    anchor_beta: f64,
+    min_kappa: f64,
+    max_kappa: f64,
+) -> HierarchicalBetaPrior {
+    let safe_a = if anchor_alpha.is_finite() {
+        anchor_alpha.max(1e-3)
+    } else {
+        1e-3
+    };
+    let safe_b = if anchor_beta.is_finite() {
+        anchor_beta.max(1e-3)
+    } else {
+        1e-3
+    };
+    let anchor_n = safe_a + safe_b;
+    let anchor_mu = (safe_a / anchor_n).clamp(1e-4, 1.0 - 1e-4);
+
+    let lo_k = if min_kappa.is_finite() {
+        min_kappa.max(1e-2)
+    } else {
+        1.0
+    };
+    let hi_k = if max_kappa.is_finite() {
+        max_kappa.max(lo_k)
+    } else {
+        lo_k.max(200.0)
+    };
+
+    let mut valid: Vec<(f64, f64)> = Vec::with_capacity(group_counts.len());
+    let mut total_n = 0.0_f64;
+    let mut sum_succ = 0.0_f64;
+    for &(succ, fail) in group_counts {
+        if !succ.is_finite() || !fail.is_finite() || succ < 0.0 || fail < 0.0 {
+            continue;
+        }
+        let n_g = succ + fail;
+        if !n_g.is_finite() || n_g <= 0.0 {
+            continue;
+        }
+        valid.push((succ, n_g));
+        total_n += n_g;
+        sum_succ += succ;
+    }
+
+    if valid.len() < 2 || !total_n.is_finite() || total_n < 30.0 {
+        return HierarchicalBetaPrior {
+            alpha: safe_a,
+            beta: safe_b,
+            pooled_mean: anchor_mu,
+            concentration: anchor_n,
+        };
+    }
+
+    let pooled_mu =
+        ((anchor_n * anchor_mu + sum_succ) / (anchor_n + total_n)).clamp(1e-4, 1.0 - 1e-4);
+    let v_bin = pooled_mu * (1.0 - pooled_mu);
+    let k = valid.len() as f64;
+    let mut q = 0.0_f64;
+    let mut sum_n2 = 0.0_f64;
+    for &(succ, n_g) in &valid {
+        let p_g = (succ / n_g).clamp(0.0, 1.0);
+        let diff = p_g - pooled_mu;
+        q += n_g * diff * diff;
+        sum_n2 += n_g * n_g;
+    }
+
+    let denom = total_n - (sum_n2 / total_n);
+    let sigma_b_sq = if denom.is_finite() && denom > 1e-9 && q.is_finite() {
+        ((q - (k - 1.0) * v_bin) / denom).max(0.0)
+    } else {
+        0.0
+    };
+    let kappa_raw = if !sigma_b_sq.is_finite() || sigma_b_sq <= 1e-6 {
+        hi_k
+    } else {
+        (v_bin / sigma_b_sq) - 1.0
+    };
+    let kappa = if kappa_raw.is_finite() {
+        kappa_raw.clamp(lo_k, hi_k)
+    } else {
+        hi_k
+    };
+
+    let alpha = (pooled_mu * kappa).max(1e-3);
+    let beta = ((1.0 - pooled_mu) * kappa).max(1e-3);
+    let concentration = alpha + beta;
+
+    HierarchicalBetaPrior {
+        alpha,
+        beta,
+        pooled_mean: pooled_mu,
+        concentration,
     }
 }
 
@@ -2051,5 +2214,90 @@ mod tests {
             assert!((p0 - 0.5).abs() < 1e-12);
             assert!((p1 - 0.5).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn pava_isotonic_nondecreasing_handles_monotone_inverted_weighted_and_edges() {
+        assert!(pava_isotonic_nondecreasing(&[], &[]).is_empty());
+
+        let mono = [0.1, 0.25, 0.25, 0.6, 0.9];
+        let mono_fit = pava_isotonic_nondecreasing(&mono, &[1.0, 2.0, 3.0, 1.0, 4.0]);
+        assert_eq!(mono_fit.len(), mono.len());
+        for (&got, &want) in mono_fit.iter().zip(mono.iter()) {
+            assert!((got - want).abs() < 1e-12);
+        }
+
+        // Completely inverted sequence pools into a single weighted mean.
+        let inv = [10.0, 6.0, 2.0];
+        let inv_w = [1.0, 2.0, 5.0];
+        let inv_fit = pava_isotonic_nondecreasing(&inv, &inv_w);
+        let expected_mean = (10.0 * 1.0 + 6.0 * 2.0 + 2.0 * 5.0) / 8.0;
+        for &val in &inv_fit {
+            assert!((val - expected_mean).abs() < 1e-12);
+        }
+
+        // Multi-block pooling with cascading backward merge and missing/bad weights + NaN value.
+        let vals = [0.2, 0.8, 0.4, 0.3, f64::NAN, 0.9];
+        let wts = [2.0, 1.0, 3.0, -5.0]; // -5.0 and missing entries default to 1.0; NaN value -> 0.0
+        let fit = pava_isotonic_nondecreasing(&vals, &wts);
+        assert_eq!(fit.len(), vals.len());
+        for pair in fit.windows(2) {
+            if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
+                assert!(a <= b + 1e-12, "Non-monotone pair: {a} > {b}");
+            }
+        }
+        let eff_vals = [0.2, 0.8, 0.4, 0.3, 0.0, 0.9];
+        let eff_wts = [2.0, 1.0, 3.0, 1.0, 1.0, 1.0];
+        let w_sum: f64 = eff_wts.iter().sum();
+        let raw_wavg: f64 = eff_vals
+            .iter()
+            .zip(eff_wts.iter())
+            .map(|(v, w)| v * w)
+            .sum::<f64>()
+            / w_sum;
+        let fit_wavg: f64 = fit
+            .iter()
+            .zip(eff_wts.iter())
+            .map(|(v, w)| v * w)
+            .sum::<f64>()
+            / w_sum;
+        assert!((fit_wavg - raw_wavg).abs() < 1e-12);
+    }
+
+    #[test]
+    fn empirical_bayes_beta_prior_cold_start_dispersion_and_shrinkage() {
+        // Cold-start with total_n < 30 returns exact anchor.
+        let small = [(3.0, 7.0), (2.0, 8.0), (1.0, 8.0)]; // total_n = 29
+        let anchor = empirical_bayes_beta_prior(&small, 2.0, 8.0, 1.0, 150.0);
+        assert!((anchor.alpha - 2.0).abs() < 1e-12);
+        assert!((anchor.beta - 8.0).abs() < 1e-12);
+        assert!((anchor.pooled_mean - 0.2).abs() < 1e-12);
+        assert!((anchor.concentration - 10.0).abs() < 1e-12);
+
+        // Single non-empty group also returns exact anchor even with total_n >= 30.
+        let single_group = [(20.0, 80.0), (0.0, 0.0), (-5.0, 10.0), (f64::NAN, 10.0)];
+        let single = empirical_bayes_beta_prior(&single_group, 1.5, 4.5, 1.0, 150.0);
+        assert!((single.alpha - 1.5).abs() < 1e-12);
+        assert!((single.beta - 4.5).abs() < 1e-12);
+
+        // Heterogeneous groups yield smaller concentration kappa than homogeneous groups.
+        let homogeneous = [(25.0, 75.0), (24.0, 76.0), (26.0, 74.0), (25.0, 75.0)];
+        let heterogeneous = [(5.0, 95.0), (45.0, 55.0), (80.0, 20.0), (15.0, 85.0)];
+        let eb_homo = empirical_bayes_beta_prior(&homogeneous, 1.0, 1.0, 1.0, 150.0);
+        let eb_hetero = empirical_bayes_beta_prior(&heterogeneous, 1.0, 1.0, 1.0, 150.0);
+        assert!(eb_hetero.concentration < eb_homo.concentration);
+        assert!((eb_homo.concentration - 150.0).abs() < 1e-9);
+        assert!(eb_hetero.concentration >= 1.0 && eb_hetero.concentration <= 150.0);
+        assert!((eb_homo.alpha + eb_homo.beta - eb_homo.concentration).abs() < 1e-12);
+        assert!((eb_hetero.alpha + eb_hetero.beta - eb_hetero.concentration).abs() < 1e-12);
+
+        // Sparse cell shrinks smoothly toward the pooled mean.
+        let pooled_groups = [(40.0, 60.0), (39.0, 61.0), (41.0, 59.0), (40.0, 60.0)];
+        let prior = empirical_bayes_beta_prior(&pooled_groups, 1.0, 1.0, 1.0, 100.0);
+        let raw_sparse = 0.0 / 4.0;
+        let shrunk_sparse = (prior.alpha + 0.0) / (prior.alpha + prior.beta + 4.0);
+        assert!(shrunk_sparse > raw_sparse + 0.30);
+        assert!(shrunk_sparse < prior.pooled_mean);
+        assert!((shrunk_sparse - prior.pooled_mean).abs() < 0.03);
     }
 }

@@ -371,7 +371,7 @@ export function LandingPage() {
             </div>
           )}
           <h1 className="cos-hero-h1">
-            See your temperature patterns through one night.
+            The $25 overnight sleep test that measures your temperature patterns while you sleep.
           </h1>
           <p className="cos-hero-sub">
             A $25 test: a wearable sensor patch, a report that lines temperature changes up with wake-ups, and an advisor call. Demo: no charge, nothing ships.

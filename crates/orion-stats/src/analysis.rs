@@ -2,11 +2,13 @@ use crate::bandit::{
     policy_allocation_summary, refit_from_observations, thompson_win_probabilities, BanditPolicy,
     BetaArm, OfferObservation, PolicySegmentAllocation, SegmentKey,
 };
-use crate::hot_leads::{score_hot_leads, train_hot_lead_model};
+use crate::hot_leads::{score_hot_leads_with_meta, train_hot_lead_model_with_events};
 use crate::proof::MIN_GROUP;
 use crate::{erfc_approx, wilson_95, CheckStatus, SrmCheck, SrmPromotionGate, PROMOTION_MIN_N};
 use causal_engine::{
-    rank_probes_by_info_gain, stable_order, stable_sort, ProbeCandidate, ProbeOptionDist,
+    evaluate_media_intelligence, evaluate_policy_cadr, pava_isotonic_nondecreasing,
+    rank_probes_by_info_gain, sequential_srm_evalue, stable_order, stable_sort, LoggedBanditEvent,
+    MediaChannelInput, MediaIntelligenceReport, ProbeCandidate, ProbeOptionDist, SequentialSrm,
 };
 use orion_core::{
     all_branch_keys, branch_key_for_q1, q2_for_branch, question_for_step, BANDIT_EXPLORE_FLOOR,
@@ -112,6 +114,33 @@ pub struct RecordEvent {
 // Output Report Structs
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IsotonicTierAudit {
+    pub segment: String,
+    pub raw_rates: [f64; 3],
+    pub isotonic_rates: [f64; 3],
+    pub had_inversion: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackendIntelligenceSummary {
+    pub engine_version: String,
+    pub pricing_mode: String,
+    pub contextual_pricing_active: bool,
+    pub sequential_srm_max_evalue: f64,
+    pub sequential_srm_safe: bool,
+    pub cadr_best_policy_key: String,
+    pub cadr_best_ev_cents: f64,
+    pub cadr_lift_vs_best_static_cents: f64,
+    pub isotonic_inversions_detected: usize,
+    pub isotonic_audit: Vec<IsotonicTierAudit>,
+    pub hot_lead_features: usize,
+    pub hot_lead_uses_ips_aux: bool,
+    pub hot_lead_mean_uncertainty_pp: f64,
+    pub top_voi_question_key: Option<String>,
+    pub top_voi_cents_per_min: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TeamReport {
     pub scope: String,
@@ -127,6 +156,10 @@ pub struct TeamReport {
     pub ad_attribution: Vec<AdAttributionRow>,
     pub hot_leads: Vec<HotLeadRow>,
     pub proof: crate::proof::ProofReport,
+    #[serde(default)]
+    pub intelligence: BackendIntelligenceSummary,
+    #[serde(default)]
+    pub media_intelligence: MediaIntelligenceReport,
 }
 
 /// Observed activity on one UTC calendar day. Each record counts on the day it happened.
@@ -164,6 +197,10 @@ pub struct SrmReport {
     pub arm_split: SrmCheck,
     pub random_price_split: SrmCheck,
     pub promotion_gate: GateCheck,
+    #[serde(default)]
+    pub arm_sequential: Option<SequentialSrm>,
+    #[serde(default)]
+    pub price_sequential: Option<SequentialSrm>,
 }
 
 impl SrmReport {
@@ -227,6 +264,18 @@ pub struct OffPolicyEstimate {
     pub mean_weight: f64,
     pub max_weight: f64,
     pub lift_vs_best_static_cents: f64,
+    #[serde(default)]
+    pub cadr_ev_cents: f64,
+    #[serde(default)]
+    pub cadr_ci_low_cents: f64,
+    #[serde(default)]
+    pub cadr_ci_high_cents: f64,
+    #[serde(default)]
+    pub anytime_ci_low_cents: f64,
+    #[serde(default)]
+    pub anytime_ci_high_cents: f64,
+    #[serde(default)]
+    pub switch_dr_ev_cents: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,6 +474,16 @@ pub struct HotLeadRow {
     pub offered_at: i64,
     pub reminder_status: String,
     pub is_synthetic: bool,
+    #[serde(default)]
+    pub buy_prob_ci_low: f64,
+    #[serde(default)]
+    pub buy_prob_ci_high: f64,
+    #[serde(default)]
+    pub uncertainty_pp: f64,
+    #[serde(default)]
+    pub freshness_multiplier: f64,
+    #[serde(default)]
+    pub risk_adjusted_ev_cents: f64,
 }
 
 // ---------------------------------------------------------------------------
@@ -511,10 +570,28 @@ pub fn compute_team_report_with_landing(
     let mature_obs: Vec<OfferObservation> = offers
         .iter()
         .filter(|o| is_mature(o))
-        .map(|o| OfferObservation {
-            segment: o.segment_key,
-            discount_cents: o.discount_cents,
-            converted_7d: converted_7d(o).is_some(),
+        .map(|o| {
+            let age_days =
+                (now_ms.saturating_sub(o.offered_at).max(0) as f64) / (ONE_DAY_MS as f64);
+            let conv = converted_7d(o).is_some();
+            if o.answers.is_empty() {
+                OfferObservation {
+                    segment: o.segment_key,
+                    discount_cents: o.discount_cents,
+                    converted_7d: conv,
+                    age_days: Some(age_days),
+                    commercial_answers: None,
+                }
+            } else {
+                let mut obs = OfferObservation::from_answers_with_age(
+                    &o.answers,
+                    o.discount_cents,
+                    conv,
+                    Some(age_days),
+                );
+                obs.segment = o.segment_key;
+                obs
+            }
         })
         .collect();
     let latest_version = policy_history
@@ -569,8 +646,8 @@ pub fn compute_team_report_with_landing(
         landing_views,
     );
 
-    // 5. Train calibrated hot-lead propensity model from mature randomized cohort
-    let hot_lead_model = train_hot_lead_model(now_ms, visits, offers, orders);
+    // 5. Train calibrated hot-lead propensity model from mature cohort + behavioral events
+    let hot_lead_model = train_hot_lead_model_with_events(now_ms, visits, offers, orders, events);
 
     // 6. Ad Attribution with deconfounded intent_index
     let ad_attribution = compute_ad_attribution(
@@ -587,7 +664,8 @@ pub fn compute_team_report_with_landing(
     );
 
     // 7. Ranked Today's Hot Leads (unpurchased, non-unsubscribed, offered in last 24h)
-    let hot_leads = score_hot_leads(now_ms, visits, offers, orders, events, &hot_lead_model);
+    let (hot_leads, _lead_meta) =
+        score_hot_leads_with_meta(now_ms, visits, offers, orders, events, &hot_lead_model);
 
     // 8. Top-line KPIs (both real-time operational totals and unbiased 7-day mature metrics)
     let total_visits = visits.len();
@@ -679,6 +757,94 @@ pub fn compute_team_report_with_landing(
             .clone_from(reason);
     }
 
+    // 10. Media intelligence (EB shrinkage, sequential creative fatigue, Hill budget allocation)
+    let media_intelligence = compute_media_intelligence(
+        now_ms,
+        visits,
+        offers,
+        &hot_lead_model,
+        &is_mature,
+        &converted_7d,
+    );
+
+    // 11. Isotonic tier monotonicity audit + Backend Intelligence summary
+    let (isotonic_audit, isotonic_inversions_detected) =
+        compute_isotonic_audit(&bandit_comparison.elasticity_segments);
+
+    let arm_seq_e = srm.arm_sequential.as_ref().map_or(1.0, |s| s.e_value);
+    let price_seq_e = srm.price_sequential.as_ref().map_or(1.0, |s| s.e_value);
+    let sequential_srm_max_evalue = arm_seq_e.max(price_seq_e);
+    let sequential_srm_safe = !srm.arm_sequential.as_ref().is_some_and(|s| s.alert)
+        && !srm.price_sequential.as_ref().is_some_and(|s| s.alert);
+
+    let ope = &bandit_comparison.off_policy_eval;
+    let (cadr_best_policy_key, cadr_best_ev_cents, cadr_lift_vs_best_static_cents) =
+        if ope.mature_observations == 0 || ope.policies.is_empty() {
+            (String::new(), 0.0, 0.0)
+        } else {
+            let mut best_key = String::new();
+            let mut best_ev = f64::NEG_INFINITY;
+            let mut best_static_ev = f64::NEG_INFINITY;
+            for p in &ope.policies {
+                if p.cadr_ev_cents.is_finite() && p.cadr_ev_cents > best_ev {
+                    best_ev = p.cadr_ev_cents;
+                    best_key.clone_from(&p.policy_key);
+                }
+                if p.discount_cents.is_some()
+                    && p.cadr_ev_cents.is_finite()
+                    && p.cadr_ev_cents > best_static_ev
+                {
+                    best_static_ev = p.cadr_ev_cents;
+                }
+            }
+            let best_ev = if best_ev.is_finite() { best_ev } else { 0.0 };
+            let best_static_ev = if best_static_ev.is_finite() {
+                best_static_ev
+            } else {
+                0.0
+            };
+            let lift = best_ev - best_static_ev;
+            (best_key, best_ev, if lift.is_finite() { lift } else { 0.0 })
+        };
+
+    let hot_lead_mean_uncertainty_pp = if hot_leads.is_empty() {
+        0.0
+    } else {
+        hot_leads.iter().map(|l| l.uncertainty_pp).sum::<f64>() / (hot_leads.len() as f64)
+    };
+
+    let mut top_voi_question_key: Option<String> = None;
+    let mut top_voi_cents_per_min = 0.0_f64;
+    for step in &funnel_dropoff.steps {
+        if step.info_gain_bits > 0.0 && step.info_gain_bits.is_finite() {
+            let surv = (1.0 - step.dropoff_rate).clamp(0.0, 1.0);
+            let minutes = ((step.median_latency_ms.max(0) as f64 / 1000.0) / 60.0).max(0.05);
+            let voi = (step.info_gain_bits * surv * 1100.0) / minutes;
+            if voi.is_finite() && voi > top_voi_cents_per_min {
+                top_voi_cents_per_min = voi;
+                top_voi_question_key = Some(step.question_key.clone());
+            }
+        }
+    }
+
+    let intelligence = BackendIntelligenceSummary {
+        engine_version: "orient-causal-v2".to_string(),
+        pricing_mode: fitted_policy.pricing_mode().to_string(),
+        contextual_pricing_active: fitted_policy.contextual_model.is_some(),
+        sequential_srm_max_evalue,
+        sequential_srm_safe,
+        cadr_best_policy_key,
+        cadr_best_ev_cents,
+        cadr_lift_vs_best_static_cents,
+        isotonic_inversions_detected,
+        isotonic_audit,
+        hot_lead_features: hot_lead_model.n_features,
+        hot_lead_uses_ips_aux: hot_lead_model.uses_ips_aux,
+        hot_lead_mean_uncertainty_pp,
+        top_voi_question_key,
+        top_voi_cents_per_min,
+    };
+
     TeamReport {
         scope: scope.to_string(),
         generated_at: now_ms,
@@ -693,6 +859,8 @@ pub fn compute_team_report_with_landing(
         ad_attribution,
         hot_leads,
         proof,
+        intelligence,
+        media_intelligence,
     }
 }
 
@@ -715,13 +883,19 @@ pub(crate) fn compute_srm(offers: &[RecordOffer]) -> SrmReport {
         }
     }
 
+    let arm_obs = [random_count, bandit_count];
     let gate = SrmPromotionGate::evaluate(
-        &[random_count, bandit_count],
+        &arm_obs,
         &[RANDOM_HOLDOUT_PROB, 1.0 - RANDOM_HOLDOUT_PROB],
         &random_tier_counts,
         &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
         PROMOTION_MIN_N,
     );
+    let arm_seq = sequential_srm_evalue(&arm_obs, &[0.3, 0.7], 20.0);
+    let price_seq = sequential_srm_evalue(&random_tier_counts, &[1.0, 1.0, 1.0], 20.0);
+    let holdout_n: usize = random_tier_counts.iter().sum();
+    let seq_failed = gate.total_n >= PROMOTION_MIN_N
+        && (arm_seq.alert || (holdout_n >= crate::SRM_MIN_N && price_seq.alert));
 
     SrmReport {
         arm_split: gate.arm_srm,
@@ -729,8 +903,14 @@ pub(crate) fn compute_srm(offers: &[RecordOffer]) -> SrmReport {
         promotion_gate: GateCheck {
             total_n: gate.total_n,
             min_n: gate.min_n,
-            status: gate.status,
+            status: if seq_failed {
+                CheckStatus::Failed
+            } else {
+                gate.status
+            },
         },
+        arm_sequential: Some(arm_seq),
+        price_sequential: Some(price_seq),
     }
 }
 
@@ -1091,9 +1271,28 @@ fn segment_reward_means(policy: &BanditPolicy) -> SegmentTierTable {
     table
 }
 
+fn segment_index_from_str(s: &str) -> Option<usize> {
+    match s {
+        "high_intent_low_friction" => Some(0),
+        "price_sensitive_ready" => Some(1),
+        "moderate_intent_invested" => Some(2),
+        "skeptical_comparing" => Some(3),
+        "curious_browser" => Some(4),
+        _ => None,
+    }
+}
+
+fn sanitize_cadr_metric(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
 /// Vowpal-Wabbit-style IPS (Horvitz-Thompson), SNIPS (Swaminathan & Joachims 2015),
-/// and 2-fold cross-fitted Doubly Robust (AIPW) counterfactual evaluator over all mature
-/// offers with valid logged `propensity_score`.
+/// 2-fold cross-fitted Doubly Robust (AIPW), and CADR (Bibaut et al., 2021) counterfactual
+/// evaluator over all mature offers with valid logged `propensity_score`.
 ///
 /// Estimates expected net contribution per claimant (cents) with 95% intervals for:
 /// - `always_300` ("Always $3 off")
@@ -1108,7 +1307,7 @@ fn compute_off_policy_eval<'a>(
 ) -> OffPolicyEval {
     const Z_95: f64 = 1.95996398454;
 
-    let valid: Vec<(&RecordOffer, bool, f64)> = offers
+    let mut valid: Vec<(&RecordOffer, bool, f64)> = offers
         .iter()
         .filter(|o| {
             is_mature(o)
@@ -1126,8 +1325,20 @@ fn compute_off_policy_eval<'a>(
         })
         .collect();
 
+    stable_sort(&mut valid, &|a, b| a.0.offered_at.cmp(&b.0.offered_at));
+
     let n = valid.len();
     let uniform = 1.0 / (NUM_TIERS as f64);
+
+    let logged_events: Vec<LoggedBanditEvent> = valid
+        .iter()
+        .map(|&(o, _, r)| LoggedBanditEvent {
+            context_id: o.segment_key.as_str().to_string(),
+            arm_id: o.discount_cents,
+            propensity_score: o.propensity_score,
+            reward_cents: r,
+        })
+        .collect();
 
     // 2-fold cross-fitted policy & reward models avoid in-sample overfitting optimism.
     let zero_table = [[0.0_f64; NUM_TIERS]; NUM_SEGMENTS];
@@ -1147,6 +1358,8 @@ fn compute_off_policy_eval<'a>(
                 segment: o.segment_key,
                 discount_cents: o.discount_cents,
                 converted_7d: conv,
+                age_days: None,
+                commercial_answers: None,
             };
             if idx.is_multiple_of(2) {
                 obs_even.push(obs);
@@ -1205,6 +1418,18 @@ fn compute_off_policy_eval<'a>(
         )
     };
 
+    let bandit_cadr_table: SegmentTierTable = if use_cross_fit {
+        let mut avg = zero_table;
+        for s in 0..NUM_SEGMENTS {
+            for t in 0..NUM_TIERS {
+                avg[s][t] = 0.5 * (fold_0_probs[s][t] + fold_1_probs[s][t]);
+            }
+        }
+        avg
+    } else {
+        fallback_probs
+    };
+
     let reward_model_for = |idx: usize, seg: SegmentKey, tier: i64| -> f64 {
         let Some(t_idx) = tier_index(tier) else {
             return 0.0;
@@ -1224,7 +1449,8 @@ fn compute_off_policy_eval<'a>(
     let evaluate = |key: &str,
                     label: &str,
                     discount_cents: Option<i64>,
-                    target_prob_for_tier: &dyn Fn(usize, &RecordOffer, i64) -> f64|
+                    target_prob_for_tier: &dyn Fn(usize, &RecordOffer, i64) -> f64,
+                    cadr_target_prob: &dyn Fn(&str, i64) -> f64|
      -> OffPolicyEstimate {
         if n == 0 {
             return OffPolicyEstimate {
@@ -1245,6 +1471,12 @@ fn compute_off_policy_eval<'a>(
                 mean_weight: 0.0,
                 max_weight: 0.0,
                 lift_vs_best_static_cents: 0.0,
+                cadr_ev_cents: 0.0,
+                cadr_ci_low_cents: 0.0,
+                cadr_ci_high_cents: 0.0,
+                anytime_ci_low_cents: 0.0,
+                anytime_ci_high_cents: 0.0,
+                switch_dr_ev_cents: 0.0,
             };
         }
 
@@ -1336,6 +1568,13 @@ fn compute_off_policy_eval<'a>(
         };
         let mean_w = sum_w / nf;
 
+        let cadr = evaluate_policy_cadr(
+            &logged_events,
+            &DISCOUNT_TIERS_CENTS,
+            cadr_target_prob,
+            1100.0,
+        );
+
         OffPolicyEstimate {
             policy_key: key.to_string(),
             label: label.to_string(),
@@ -1354,35 +1593,36 @@ fn compute_off_policy_eval<'a>(
             mean_weight: if mean_w.is_finite() { mean_w } else { 0.0 },
             max_weight: if max_w.is_finite() { max_w } else { 0.0 },
             lift_vs_best_static_cents: 0.0,
+            cadr_ev_cents: sanitize_cadr_metric(cadr.cadr_ev_cents),
+            cadr_ci_low_cents: sanitize_cadr_metric(cadr.cadr_ci_low_cents),
+            cadr_ci_high_cents: sanitize_cadr_metric(cadr.cadr_ci_high_cents),
+            anytime_ci_low_cents: sanitize_cadr_metric(cadr.anytime_ci_low_cents),
+            anytime_ci_high_cents: sanitize_cadr_metric(cadr.anytime_ci_high_cents),
+            switch_dr_ev_cents: sanitize_cadr_metric(cadr.switch_dr_ev_cents),
         }
     };
 
     let mut policies = vec![
-        evaluate("always_300", "Always $3 off", Some(300), &|_, _, tier| {
-            if tier == 300 {
-                1.0
-            } else {
-                0.0
-            }
-        }),
-        evaluate("always_600", "Always $6 off", Some(600), &|_, _, tier| {
-            if tier == 600 {
-                1.0
-            } else {
-                0.0
-            }
-        }),
+        evaluate(
+            "always_300",
+            "Always $3 off",
+            Some(300),
+            &|_, _, tier| if tier == 300 { 1.0 } else { 0.0 },
+            &|_, tier| if tier == 300 { 1.0 } else { 0.0 },
+        ),
+        evaluate(
+            "always_600",
+            "Always $6 off",
+            Some(600),
+            &|_, _, tier| if tier == 600 { 1.0 } else { 0.0 },
+            &|_, tier| if tier == 600 { 1.0 } else { 0.0 },
+        ),
         evaluate(
             "always_1000",
             "Always $10 off",
             Some(1000),
-            &|_, _, tier| {
-                if tier == 1000 {
-                    1.0
-                } else {
-                    0.0
-                }
-            },
+            &|_, _, tier| if tier == 1000 { 1.0 } else { 0.0 },
+            &|_, tier| if tier == 1000 { 1.0 } else { 0.0 },
         ),
         evaluate(
             "current_bandit",
@@ -1402,6 +1642,10 @@ fn compute_off_policy_eval<'a>(
                     &fallback_probs
                 };
                 table[segment_index(o.segment_key)][t_idx]
+            },
+            &|ctx, tier| match (segment_index_from_str(ctx), tier_index(tier)) {
+                (Some(s_idx), Some(t_idx)) => bandit_cadr_table[s_idx][t_idx],
+                _ => 0.0,
             },
         ),
     ];
@@ -2759,6 +3003,159 @@ fn compute_ad_attribution<'a>(
     rows
 }
 
+#[derive(Default)]
+struct MediaBucket {
+    is_organic: bool,
+    visits: usize,
+    mature_visits: usize,
+    mature_offers: usize,
+    conversions_7d: usize,
+    net_contribution_cents: f64,
+    recent_visits: usize,
+    recent_conversions: usize,
+    prior_visits: usize,
+    prior_conversions: usize,
+    intent_sum: f64,
+    intent_n: usize,
+}
+
+fn is_zero_cac_source(source: &str) -> bool {
+    let trimmed = source.trim();
+    trimmed.eq_ignore_ascii_case("referral")
+        || trimmed.eq_ignore_ascii_case("direct")
+        || trimmed.eq_ignore_ascii_case("organic")
+}
+
+#[inline(never)]
+fn compute_isotonic_audit(
+    elasticity_segments: &[ElasticitySegment],
+) -> (Vec<IsotonicTierAudit>, usize) {
+    let mut isotonic_audit = Vec::with_capacity(elasticity_segments.len());
+    let mut isotonic_inversions_detected = 0_usize;
+    for seg in elasticity_segments {
+        let raw_rates = [seg.conv_300, seg.conv_600, seg.conv_1000];
+        let n = seg.random_tier_offers;
+        let weights = [n[0] as f64, n[1] as f64, n[2] as f64];
+        let iso = pava_isotonic_nondecreasing(&raw_rates, &weights);
+        let isotonic_rates = [
+            iso.first().copied().unwrap_or(0.0),
+            iso.get(1).copied().unwrap_or(0.0),
+            iso.get(2).copied().unwrap_or(0.0),
+        ];
+        let inv_01 = n[0] > 0 && n[1] > 0 && raw_rates[0] > raw_rates[1] + 1e-6;
+        let inv_12 = n[1] > 0 && n[2] > 0 && raw_rates[1] > raw_rates[2] + 1e-6;
+        let inv_02 = n[0] > 0 && n[1] == 0 && n[2] > 0 && raw_rates[0] > raw_rates[2] + 1e-6;
+        let had_inversion = inv_01 || inv_12 || inv_02;
+        if had_inversion {
+            isotonic_inversions_detected += 1;
+        }
+        isotonic_audit.push(IsotonicTierAudit {
+            segment: seg.segment.as_str().to_string(),
+            raw_rates,
+            isotonic_rates,
+            had_inversion,
+        });
+    }
+    (isotonic_audit, isotonic_inversions_detected)
+}
+
+#[inline(never)]
+fn compute_media_intelligence<'a>(
+    now_ms: i64,
+    visits: &[RecordVisit],
+    offers: &[RecordOffer],
+    hot_lead_model: &crate::hot_leads::HotLeadModel,
+    is_mature: &impl Fn(&RecordOffer) -> bool,
+    converted_7d: &impl Fn(&RecordOffer) -> Option<&'a RecordOrder>,
+) -> MediaIntelligenceReport {
+    let mut visit_info: HashMap<&str, ((&str, &str), i64)> = HashMap::with_capacity(visits.len());
+    let mut buckets: BTreeMap<(&str, &str), MediaBucket> = BTreeMap::new();
+
+    for v in visits {
+        let source = v
+            .utm_source
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("direct");
+        let creative = v
+            .utm_content
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| v.ad_id.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("none");
+        let key = (source, creative);
+        visit_info.insert(v.visit_id.as_str(), (key, v.started_at));
+        let bucket = buckets.entry(key).or_insert_with(|| MediaBucket {
+            is_organic: is_zero_cac_source(source),
+            ..MediaBucket::default()
+        });
+        bucket.visits += 1;
+        let age_ms = now_ms.saturating_sub(v.started_at);
+        if age_ms >= SEVEN_DAYS_MS {
+            bucket.mature_visits += 1;
+            if age_ms <= 2 * SEVEN_DAYS_MS {
+                bucket.recent_visits += 1;
+            } else {
+                bucket.prior_visits += 1;
+            }
+        }
+    }
+
+    for o in offers {
+        let Some(&(key, started_at)) = visit_info.get(o.visit_id.as_str()) else {
+            continue;
+        };
+        let Some(bucket) = buckets.get_mut(&key) else {
+            continue;
+        };
+        let qp = hot_lead_model.quiz_only_propensity(&o.answers);
+        if qp.is_finite() {
+            bucket.intent_sum += qp;
+            bucket.intent_n += 1;
+        }
+        let ord_opt = converted_7d(o);
+        if is_mature(o) {
+            bucket.mature_offers += 1;
+            if let Some(ord) = ord_opt {
+                bucket.conversions_7d += 1;
+                bucket.net_contribution_cents +=
+                    ord.net_paid_cents.saturating_sub(ord.cogs_cents) as f64;
+                let visit_age_ms = now_ms.saturating_sub(started_at);
+                if (SEVEN_DAYS_MS..=2 * SEVEN_DAYS_MS).contains(&visit_age_ms) {
+                    bucket.recent_conversions += 1;
+                } else if visit_age_ms > 2 * SEVEN_DAYS_MS {
+                    bucket.prior_conversions += 1;
+                }
+            }
+        }
+    }
+
+    let inputs: Vec<MediaChannelInput> = buckets
+        .into_iter()
+        .map(|((channel, creative), b)| MediaChannelInput {
+            channel_id: channel.to_string(),
+            creative_id: creative.to_string(),
+            is_organic: b.is_organic,
+            visits: b.visits,
+            mature_visits: b.mature_visits,
+            mature_offers: b.mature_offers,
+            conversions_7d: b.conversions_7d,
+            net_contribution_cents: b.net_contribution_cents,
+            recent_visits: b.recent_visits,
+            recent_conversions: b.recent_conversions,
+            prior_visits: b.prior_visits,
+            prior_conversions: b.prior_conversions,
+            intent_score: if b.intent_n > 0 {
+                b.intent_sum / (b.intent_n as f64)
+            } else {
+                hot_lead_model.base_rate
+            },
+        })
+        .collect();
+
+    evaluate_media_intelligence(&inputs, 800.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2797,16 +3194,22 @@ mod tests {
                 segment: SegmentKey::HighIntentLowFriction,
                 discount_cents: 300,
                 converted_7d: true,
+                age_days: None,
+                commercial_answers: None,
             },
             OfferObservation {
                 segment: SegmentKey::PriceSensitiveReady,
                 discount_cents: 1000,
                 converted_7d: true,
+                age_days: None,
+                commercial_answers: None,
             },
             OfferObservation {
                 segment: SegmentKey::CuriousBrowser,
                 discount_cents: 600,
                 converted_7d: false,
+                age_days: None,
+                commercial_answers: None,
             },
         ];
         let policy = refit_from_observations(&obs, "v-test");
@@ -3282,6 +3685,239 @@ mod tests {
             assert_eq!(g.visits, 2);
             assert_eq!(g.quiz_started, 1);
             assert_eq!(g.quiz_completed, 0);
+        }
+    }
+
+    #[test]
+    fn intelligence_summary_cadr_sequential_srm_isotonic_and_media_wiring() {
+        let now = 1_767_000_000_000_i64;
+        let ds = crate::simulator::generate_synthetic_dataset(now, 1800, 2026);
+        let report = compute_team_report(
+            "synthetic",
+            now,
+            &ds.visits,
+            &ds.exposures,
+            &ds.offers,
+            &ds.orders,
+            &ds.events,
+            &ds.policy_history,
+        );
+
+        assert!(report.srm.arm_sequential.is_some());
+        assert!(report.srm.price_sequential.is_some());
+        if let (Some(arm_seq), Some(price_seq)) =
+            (&report.srm.arm_sequential, &report.srm.price_sequential)
+        {
+            assert!(arm_seq.e_value.is_finite() && arm_seq.e_value > 0.0);
+            assert!(price_seq.e_value.is_finite() && price_seq.e_value > 0.0);
+            assert!(!arm_seq.alert);
+            assert!(!price_seq.alert);
+        }
+
+        for est in &report.bandit_comparison.off_policy_eval.policies {
+            assert!(est.cadr_ev_cents.is_finite());
+            assert!(est.cadr_ci_low_cents <= est.cadr_ev_cents + 1e-9);
+            assert!(est.cadr_ev_cents <= est.cadr_ci_high_cents + 1e-9);
+            assert!(est.anytime_ci_low_cents <= est.anytime_ci_high_cents + 1e-9);
+            assert!(est.switch_dr_ev_cents.is_finite());
+        }
+
+        assert!(!report.hot_leads.is_empty());
+        for lead in &report.hot_leads {
+            assert!(lead.buy_prob_ci_low <= lead.buy_probability + 1e-9);
+            assert!(lead.buy_probability <= lead.buy_prob_ci_high + 1e-9);
+            assert!(lead.uncertainty_pp.is_finite() && lead.uncertainty_pp > 0.0);
+            assert!(lead.freshness_multiplier >= 0.55 && lead.freshness_multiplier <= 1.0);
+            assert!(lead.risk_adjusted_ev_cents.is_finite() && lead.risk_adjusted_ev_cents >= 0.0);
+        }
+
+        let intel = &report.intelligence;
+        assert_eq!(intel.engine_version, "orient-causal-v2");
+        assert_eq!(intel.pricing_mode, "contextual_laplace_ts");
+        assert!(intel.contextual_pricing_active);
+        assert!(intel.sequential_srm_safe);
+        assert!(intel.sequential_srm_max_evalue.is_finite());
+        assert!(!intel.cadr_best_policy_key.is_empty());
+        assert!(intel.cadr_best_ev_cents.is_finite());
+        assert!(intel.cadr_lift_vs_best_static_cents.is_finite());
+        assert_eq!(intel.isotonic_audit.len(), SegmentKey::all().len());
+        for row in &intel.isotonic_audit {
+            assert!(row.isotonic_rates[0] <= row.isotonic_rates[1] + 1e-12);
+            assert!(row.isotonic_rates[1] <= row.isotonic_rates[2] + 1e-12);
+        }
+        assert!(intel.hot_lead_features > 0);
+        assert!(intel.hot_lead_mean_uncertainty_pp > 0.0);
+        assert!(intel.top_voi_question_key.is_some());
+        assert!(intel.top_voi_cents_per_min > 0.0);
+
+        let media = &report.media_intelligence;
+        assert!(!media.channels.is_empty());
+        assert!(media.total_paid_visits > 0);
+        assert!(media.total_organic_visits > 0);
+        assert!(media.zero_cac_share > 0.0 && media.zero_cac_share < 1.0);
+        assert!(media.organic_leverage_multiplier >= 1.0);
+        assert!(media.portfolio_eb_cpa_ceiling_cents > 0.0);
+    }
+
+    #[test]
+    fn media_intelligence_3600_dataset_is_right_censoring_safe() {
+        let now = 1_767_052_800_000_i64;
+        let ds = crate::simulator::generate_synthetic_dataset(now, 3600, 2026);
+        let report = compute_team_report(
+            "synthetic",
+            now,
+            &ds.visits,
+            &ds.exposures,
+            &ds.offers,
+            &ds.orders,
+            &ds.events,
+            &ds.policy_history,
+        );
+        let media = &report.media_intelligence;
+        // T3's calibrated simulator halves conversion probabilities (0.5 * sigmoid),
+        // keeping youtube's honest 95% LCB CPA below the 100c Scale threshold.
+        let youtube = media.channels.iter().find(|c| c.channel_id == "youtube");
+        assert!(
+            youtube.is_some(),
+            "Expected youtube channel in media_intelligence: {:?}",
+            media.channels
+        );
+        if let Some(yt) = youtube {
+            assert!(
+                yt.raw_max_cpa_cents >= 80.0,
+                "youtube raw CPA deflated: {yt:?}"
+            );
+            assert!(
+                yt.eb_max_cpa_cents >= 75.0,
+                "youtube EB CPA deflated: {yt:?}"
+            );
+            assert!(
+                yt.recommended_budget_share > 0.5,
+                "youtube should hold majority budget share: {yt:?}"
+            );
+            assert_ne!(yt.action, causal_engine::MediaAction::Pause, "{yt:?}");
+            assert_eq!(
+                yt.fatigue_status,
+                causal_engine::FatigueStatus::Fresh,
+                "{yt:?}"
+            );
+        }
+        let referral = media.channels.iter().find(|c| c.channel_id == "referral");
+        assert!(referral.is_some());
+        if let Some(ref_ch) = referral {
+            assert_eq!(ref_ch.fatigue_status, causal_engine::FatigueStatus::Fresh);
+        }
+
+        // Immature-only visits (started 1 hour ago) must stay finite with Explore/OrganicLeverage.
+        let fresh_visits = vec![
+            RecordVisit {
+                visit_id: "imm-paid".to_string(),
+                visitor_id: "imm-u1".to_string(),
+                started_at: now - 3_600_000,
+                utm_source: Some("google".to_string()),
+                utm_medium: Some("cpc".to_string()),
+                utm_campaign: Some("test".to_string()),
+                utm_content: Some("ad1".to_string()),
+                ad_id: Some("ad1".to_string()),
+                referrer: None,
+                is_synthetic: false,
+            },
+            RecordVisit {
+                visit_id: "imm-org".to_string(),
+                visitor_id: "imm-u2".to_string(),
+                started_at: now - 3_600_000,
+                utm_source: Some("referral".to_string()),
+                utm_medium: Some("share".to_string()),
+                utm_campaign: Some("share".to_string()),
+                utm_content: Some("link".to_string()),
+                ad_id: Some("link".to_string()),
+                referrer: None,
+                is_synthetic: false,
+            },
+        ];
+        let imm_rep = compute_team_report("real", now, &fresh_visits, &[], &[], &[], &[], &[]);
+        for ch in &imm_rep.media_intelligence.channels {
+            assert!(ch.raw_max_cpa_cents.is_finite());
+            assert!(ch.eb_max_cpa_cents.is_finite());
+            assert!(ch.eb_max_cpa_lcb_cents.is_finite());
+            if ch.is_organic {
+                assert_eq!(ch.action, causal_engine::MediaAction::OrganicLeverage);
+            } else {
+                assert_eq!(ch.action, causal_engine::MediaAction::Explore);
+            }
+        }
+    }
+
+    #[test]
+    fn isotonic_audit_detects_and_repairs_tier_inversion() {
+        let now = 1_767_000_000_000_i64;
+        let offered_at = now - SEVEN_DAYS_MS - 3_600_000;
+        let mut offers = Vec::new();
+        let mut orders = Vec::new();
+
+        // HighIntentLowFriction: $3 converts 6/10 (60%), $6 converts 1/10 (10%), $10 converts 5/10 (50%).
+        for (tier, buys) in [(300_i64, 6_usize), (600, 1), (1000, 5)] {
+            for idx in 0..10_usize {
+                let id = format!("iso-{tier}-{idx}");
+                offers.push(RecordOffer {
+                    offer_id: id.clone(),
+                    attempt_id: format!("att-{id}"),
+                    visit_id: format!("vis-{id}"),
+                    person_id: format!("per-{id}"),
+                    email: format!("{id}@example.com"),
+                    offer_code: format!("CODE-{id}"),
+                    arm: "random_holdout".to_string(),
+                    discount_cents: tier,
+                    list_price_cents: TEST_PRICE_CENTS,
+                    final_price_cents: TEST_PRICE_CENTS - tier,
+                    propensity_score: 1.0 / 3.0,
+                    policy_version: "v1".to_string(),
+                    segment_key: SegmentKey::HighIntentLowFriction,
+                    answers: BTreeMap::new(),
+                    offered_at,
+                    reminder_opt_in: false,
+                    unsubscribed: false,
+                    reminder_status: "none".to_string(),
+                    is_exploration: false,
+                    is_retake_return: false,
+                    is_synthetic: false,
+                });
+                if idx < buys {
+                    orders.push(RecordOrder {
+                        order_id: format!("ord-{id}"),
+                        offer_id: id.clone(),
+                        person_id: format!("per-{id}"),
+                        visit_id: format!("vis-{id}"),
+                        offer_code: format!("CODE-{id}"),
+                        list_price_cents: TEST_PRICE_CENTS,
+                        discount_cents: tier,
+                        net_paid_cents: TEST_PRICE_CENTS - tier,
+                        cogs_cents: ESTIMATED_COGS_CENTS,
+                        ordered_at: offered_at + 1_800_000,
+                        advisor_call_booked: false,
+                        system_ordered: false,
+                        system_revenue_cents: 0,
+                        is_synthetic: false,
+                    });
+                }
+            }
+        }
+
+        let report = compute_team_report("real", now, &[], &[], &offers, &orders, &[], &[]);
+        assert_eq!(report.intelligence.isotonic_inversions_detected, 1);
+        let seg = report
+            .intelligence
+            .isotonic_audit
+            .iter()
+            .find(|a| a.segment == "high_intent_low_friction");
+        assert!(seg.is_some());
+        if let Some(s) = seg {
+            assert!(s.had_inversion);
+            assert!((s.raw_rates[0] - 0.6).abs() < 1e-12);
+            assert!((s.raw_rates[1] - 0.1).abs() < 1e-12);
+            assert!((s.raw_rates[2] - 0.5).abs() < 1e-12);
+            assert!(s.isotonic_rates[0] <= s.isotonic_rates[1] + 1e-12);
+            assert!(s.isotonic_rates[1] <= s.isotonic_rates[2] + 1e-12);
         }
     }
 }

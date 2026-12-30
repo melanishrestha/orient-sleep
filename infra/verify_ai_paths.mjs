@@ -541,6 +541,13 @@ try {
   const failedSplit = { ...input, srm: { ...input.srm, arm_split: "failed" } };
   const failed = await direct("failed split, lift stated", failedSplit, say("Smart pricing earns more."), "fallback");
   assert.doesNotMatch(json(failed.memo), /1\.37/);
+  const seqAlert = { ...input, sequential_srm_alert: true };
+  const seqHonest = await direct("sequential SRM alert, honest wording", seqAlert, say("400 visits; smart pricing cannot be trusted yet."), "claude");
+  assert.doesNotMatch(seqHonest.prompt, /1\.37|137/);
+  const seqDollars = await direct("sequential SRM alert, lift stated in dollars", seqAlert, say("Smart pricing at +$3 per claimant."), "fallback");
+  assert.equal(seqDollars.memo.headline, "The fair split check failed");
+  assert.doesNotMatch(json(seqDollars.memo), /1\.37/);
+  await direct("sequential SRM alert, lift stated in words", seqAlert, say("Smart pricing beats random discounts."), "fallback");
   await direct("directional signal called proven", { ...input, top_signals: [{ ...input.top_signals[0], significant: false }] }, say("Wakes hot is a proven signal."), "fallback");
   await direct("pause call with no channel to pause", { ...input, worst_ad: null }, say("Pause WORST_AD now."), "fallback");
 

@@ -12,7 +12,7 @@ import {
   SleepBrief,
   writeSleepBrief,
 } from "./integrations";
-import { callWasm, WasmDispatchError } from "./wasm";
+import { callWasm, getCachedQuizSchema, WasmDispatchError } from "./wasm";
 
 export const TEST_PRICE_CENTS = 2500;
 export const ESTIMATED_COGS_CENTS = 1100;
@@ -20,6 +20,40 @@ export const QUIZ_VERSION = "v2-orion-7q";
 export const SEVEN_DAYS_MS = 7 * 24 * 3_600_000;
 export const FORTY_EIGHT_HOURS_MS = 48 * 3_600_000;
 const DAY_MS = 24 * 3_600_000;
+export const SYNTHETIC_BUCKET_MS = 60 * 60_000;
+const MAX_CLIENT_LATENCY_MS = 1_800_000;
+const ONBOARDING_DEDUP_WINDOW_MS = 1_500;
+const REAL_REPORT_CACHE_TTL_MS = 60_000;
+
+export type RealReportPayload = ReturnType<typeof publishReport> & {
+  telemetry: Awaited<ReturnType<typeof getLiveTelemetry>>;
+};
+
+export interface RealReportCacheEntry {
+  watermark: string;
+  report: RealReportPayload;
+  bodyJson: string;
+  cachedAt: number;
+}
+
+let realReportCache: RealReportCacheEntry | null = null;
+const realReportInflight = new Map<string, Promise<RealReportCacheEntry>>();
+const realReportInvalidators = new Set<() => void>();
+
+export function registerRealReportInvalidator(fn: () => void): void {
+  realReportInvalidators.add(fn);
+}
+
+export function invalidateRealReportCache(): void {
+  realReportCache = null;
+  for (const fn of realReportInvalidators) {
+    try {
+      fn();
+    } catch {
+      // Never let cache listener errors break D1 write paths.
+    }
+  }
+}
 export const MAX_SYNTHETIC_EXTRA_BATCHES = 22;
 const TOTAL_QUIZ_STEPS = 7;
 const EXPORT_PAGE_SIZE = 1000;
@@ -39,6 +73,15 @@ export class HttpError extends Error {
 
 function nowMs(): number {
   return Date.now();
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function clampLatencyMs(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  return Math.max(0, Math.min(MAX_CLIENT_LATENCY_MS, Math.round(raw)));
 }
 
 function cleanStr(val: string | null | undefined, fallback = ""): string {
@@ -153,7 +196,7 @@ export async function startVisit(
   }
 
   const attemptId = `att_${randomHex(16)}`;
-  const schema = wrapWasm<{ q1: { step_index: number; key: string } }>("quiz_schema");
+  const { data: schema } = getCachedQuizSchema<{ q1: { step_index: number; key: string } }>();
   const stmts: D1PreparedStatement[] = [];
 
   if (!visitorId) {
@@ -212,6 +255,7 @@ export async function startVisit(
   );
 
   await db.batch(stmts);
+  invalidateRealReportCache();
   return {
     visitor_id: visitorId,
     attempt_id: attemptId,
@@ -239,8 +283,9 @@ export async function recordOnboardingEvent(
     attemptId: string | null;
     eventType: string;
     meta: Record<string, string | number | boolean> | null;
+    latency_ms?: number | null;
   }
-): Promise<{ ok: boolean; recorded: boolean }> {
+): Promise<{ ok: boolean; recorded: boolean; deduplicated?: boolean }> {
   const eventType = cleanStr(input.eventType);
   const cleanAttemptId = nonEmptyOrNull(input.attemptId);
   const cleanVisitorId = nonEmptyOrNull(input.visitorId);
@@ -294,6 +339,32 @@ export async function recordOnboardingEvent(
 
   const maxPerVisitor = ONBOARDING_EVENT_CAPS[eventType] ?? INTERACTIVE_ONBOARDING_CAP;
   const detail: Record<string, unknown> = input.meta ? { ...input.meta } : {};
+  if ("latency_ms" in detail) {
+    detail.latency_ms = clampLatencyMs(detail.latency_ms);
+  } else if (input.latency_ms !== undefined) {
+    detail.latency_ms = clampLatencyMs(input.latency_ms);
+  }
+  const detailJson = JSON.stringify(detail);
+  const ts = nowMs();
+
+  if (resolvedAttemptId && Object.hasOwn(ONBOARDING_EVENT_CAPS, eventType)) {
+    const dup = await db
+      .prepare(
+        `SELECT 1 AS hit
+         FROM v2_events
+         WHERE is_synthetic = 0
+           AND event_type = ?1
+           AND attempt_id = ?2
+           AND detail_json = ?3
+           AND occurred_at >= ?4
+         LIMIT 1`
+      )
+      .bind(eventType, resolvedAttemptId, detailJson, ts - ONBOARDING_DEDUP_WINDOW_MS)
+      .first<{ hit: number }>();
+    if (dup) {
+      return { ok: true, recorded: false, deduplicated: true };
+    }
+  }
   const insertRes = await db
     .prepare(
       `INSERT INTO v2_events (visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at, is_synthetic)
@@ -309,13 +380,15 @@ export async function recordOnboardingEvent(
       resolvedPersonId,
       resolvedAttemptId,
       eventType,
-      JSON.stringify(detail),
-      nowMs(),
+      detailJson,
+      ts,
       maxPerVisitor
     )
     .run();
 
-  return { ok: true, recorded: (insertRes.meta?.changes ?? 0) === 1 };
+  const recorded = (insertRes.meta?.changes ?? 0) === 1;
+  if (recorded) invalidateRealReportCache();
+  return { ok: true, recorded };
 }
 
 // A retake is linked through person_id even though it never becomes first_attempt_id.
@@ -395,10 +468,8 @@ export async function recordAnswer(
       if (r.shown_at !== null) shownMap.set(r.question_key, r.shown_at);
     }
     const shownAt = shownMap.get(validated.question_key) ?? ts;
-    const latencyMs =
-      typeof req.latency_ms === "number" && Number.isFinite(req.latency_ms) && req.latency_ms >= 0
-        ? Math.min(Math.round(req.latency_ms), 3_600_000)
-        : Math.max(0, ts - shownAt);
+    const clampedClientLatency = clampLatencyMs(req.latency_ms);
+    const latencyMs = clampedClientLatency !== null ? clampedClientLatency : Math.max(0, ts - shownAt);
 
     const completedAt = validated.completed ? (attempt.completed_at ?? ts) : null;
     const expBranch = req.step_index === 1 ? validated.branch_key : "core";
@@ -529,6 +600,7 @@ export async function recordAnswer(
       if (!String(err).includes("malformed JSON")) throw err;
       continue; // The next read reports a claimed attempt as locked.
     }
+    invalidateRealReportCache();
     return {
       attempt_id: attempt.id,
       step_index: validated.step_index,
@@ -648,6 +720,7 @@ export async function generateOrGetResult(db: D1Database, env: IntegrationSecret
   const storedBrief = readSavedBrief(stored);
   if (!storedBrief) throw new HttpError(409, "Quiz answers changed concurrently; please retry.", "conflict");
   const { created_at } = stored?.results?.[0] as SavedBriefRow;
+  if (insert?.meta.changes === 1) invalidateRealReportCache();
   return { attempt_id: attempt.id, branch_key, cached: insert?.meta.changes !== 1, answers, brief: storedBrief, created_at };
 }
 
@@ -664,20 +737,6 @@ interface ExistingOfferRow {
   first_attempt_id: string;
 }
 
-async function loadRealPolicy(db: D1Database): Promise<unknown> {
-  const row = await db
-    .prepare("SELECT value_json FROM v2_runtime_state WHERE key = 'real_policy'")
-    .first<{ value_json: string }>();
-  if (row) {
-    try {
-      return JSON.parse(row.value_json);
-    } catch {
-      // Fallback to calibrated prior
-    }
-  }
-  return wrapWasm("policy_prior", { version: PRIOR_POLICY_VERSION });
-}
-
 export async function claimOffer(
   db: D1Database,
   env: IntegrationSecrets,
@@ -691,7 +750,7 @@ export async function claimOffer(
   const ts = nowMs();
   const origin = publicOrigin.trim().replace(/\/+$/, "");
 
-  const [attRes, byEmailRes, byAttemptRes, briefRes] = await db.batch([
+  const [attRes, byEmailRes, byAttemptRes, briefRes, policyRes] = await db.batch([
     db
       .prepare("SELECT id, visitor_id, person_id, answers_json, branch_key FROM v2_quiz_attempts WHERE id = ?1 AND is_synthetic = 0")
       .bind(req.attempt_id),
@@ -704,6 +763,7 @@ export async function claimOffer(
       .bind(emailNorm),
     db.prepare(OTHER_CLAIM).bind(req.attempt_id, emailNorm),
     db.prepare(SAVED_BRIEF_SELECT).bind(req.attempt_id),
+    db.prepare("SELECT value_json FROM v2_runtime_state WHERE key = 'real_policy'"),
   ]);
 
   const attempt = attRes?.results?.[0] as
@@ -716,7 +776,9 @@ export async function claimOffer(
 
   const saveClaim = async (statements: D1PreparedStatement[]) => {
     try {
-      return await db.batch([db.prepare(CLAIM_GUARD).bind(attempt.id, emailNorm, attempt.answers_json), ...statements]);
+      const res = await db.batch([db.prepare(CLAIM_GUARD).bind(attempt.id, emailNorm, attempt.answers_json), ...statements]);
+      invalidateRealReportCache();
+      return res;
     } catch (err) {
       if (!String(err).includes("malformed JSON")) throw err;
       if (await db.prepare(OTHER_CLAIM).bind(attempt.id, emailNorm).first()) throw alreadyClaimed();
@@ -749,6 +811,7 @@ export async function claimOffer(
           sentAt
         ),
     ]);
+    invalidateRealReportCache();
   };
 
   const buildExistingReturn = async (existing: ExistingOfferRow) => {
@@ -884,7 +947,17 @@ export async function claimOffer(
 
   if (existingOffer) return buildExistingReturn(existingOffer);
 
-  const policy = await loadRealPolicy(db);
+  let policy: unknown;
+  const polRow = policyRes?.results?.[0] as { value_json?: string } | undefined;
+  if (polRow?.value_json) {
+    try {
+      policy = JSON.parse(polRow.value_json);
+    } catch {
+      policy = wrapWasm("policy_prior", { version: PRIOR_POLICY_VERSION });
+    }
+  } else {
+    policy = wrapWasm("policy_prior", { version: PRIOR_POLICY_VERSION });
+  }
   const decision = wrapWasm<{
     arm: string;
     discount_cents: number;
@@ -1100,6 +1173,7 @@ export async function applyCode(db: D1Database, attemptId: string, rawCode: stri
       { offer_id: offer.id, code: offer.code, discount_cents: offer.discount_cents, final_price_cents: finalPrice },
       nowMs()
     ).run();
+    invalidateRealReportCache();
   }
 
   return {
@@ -1124,7 +1198,8 @@ export async function completeCheckout(
     .prepare(
       `SELECT o.id, o.person_id, o.email_normalized, o.first_attempt_id, o.first_visitor_id,
               o.code, o.list_price_cents, o.discount_cents,
-              v.utm_source, v.utm_medium, v.utm_campaign, v.utm_content, v.ad_id
+              v.utm_source, v.utm_medium, v.utm_campaign, v.utm_content, v.ad_id,
+              EXISTS(SELECT 1 FROM v2_orders ord WHERE ord.is_synthetic = 0 AND (ord.offer_id = o.id OR ord.email_normalized = o.email_normalized)) AS already_redeemed
        FROM v2_offers o
        JOIN v2_visitors v ON v.id = o.first_visitor_id AND v.is_synthetic = 0
        WHERE o.code = ?1 AND o.is_synthetic = 0`
@@ -1144,14 +1219,10 @@ export async function completeCheckout(
       utm_campaign: string;
       utm_content: string;
       ad_id: string;
+      already_redeemed: number;
     }>();
   if (!offer) throw new HttpError(404, "Discount code not found.", "not_found");
-
-  const already = await db
-    .prepare("SELECT id FROM v2_orders WHERE is_synthetic = 0 AND (offer_id = ?1 OR email_normalized = ?2)")
-    .bind(offer.id, offer.email_normalized)
-    .first<{ id: string }>();
-  if (already) throw new HttpError(409, "This discount code has already been redeemed.", "conflict");
+  if (offer.already_redeemed === 1) throw new HttpError(409, "This discount code has already been redeemed.", "conflict");
 
   const attemptId = await resolveValidAttemptId(db, req.attempt_id, offer.first_attempt_id);
   const netCents = Math.max(0, offer.list_price_cents - offer.discount_cents);
@@ -1168,6 +1239,7 @@ export async function completeCheckout(
       { offer_id: offer.id, code: offer.code, reason: charge.decline_reason },
       ts
     ).run();
+    invalidateRealReportCache();
     return {
       ok: false,
       status: "declined",
@@ -1237,6 +1309,7 @@ export async function completeCheckout(
     }
     throw err;
   }
+  invalidateRealReportCache();
 
   return {
     ok: true,
@@ -1268,8 +1341,9 @@ export async function prepareStripeCheckoutOffer(db: D1Database, rawCode: string
   const code = rawCode.trim().toUpperCase();
   const offer = await db
     .prepare(
-      `SELECT id, person_id, email_normalized, first_attempt_id, first_visitor_id, code, list_price_cents, discount_cents
-       FROM v2_offers WHERE code = ?1 AND is_synthetic = 0`
+      `SELECT o.id, o.person_id, o.email_normalized, o.first_attempt_id, o.first_visitor_id, o.code, o.list_price_cents, o.discount_cents,
+              EXISTS(SELECT 1 FROM v2_orders ord WHERE ord.is_synthetic = 0 AND (ord.offer_id = o.id OR ord.email_normalized = o.email_normalized)) AS already_redeemed
+       FROM v2_offers o WHERE o.code = ?1 AND o.is_synthetic = 0`
     )
     .bind(code)
     .first<{
@@ -1281,14 +1355,10 @@ export async function prepareStripeCheckoutOffer(db: D1Database, rawCode: string
       code: string;
       list_price_cents: number;
       discount_cents: number;
+      already_redeemed: number;
     }>();
   if (!offer) throw new HttpError(404, "Discount code not found.", "not_found");
-
-  const existing = await db
-    .prepare("SELECT id FROM v2_orders WHERE is_synthetic = 0 AND (offer_id = ?1 OR email_normalized = ?2)")
-    .bind(offer.id, offer.email_normalized)
-    .first<{ id: string }>();
-  if (existing) throw new HttpError(409, "This discount code has already been redeemed.", "conflict");
+  if (offer.already_redeemed === 1) throw new HttpError(409, "This discount code has already been redeemed.", "conflict");
 
   const attemptId = await resolveValidAttemptId(db, rawAttemptId, offer.first_attempt_id);
   const netCents = Math.max(0, offer.list_price_cents - offer.discount_cents);
@@ -1301,6 +1371,7 @@ export async function prepareStripeCheckoutOffer(db: D1Database, rawCode: string
     { offer_id: offer.id, code: offer.code, net_cents: netCents, mode: "stripe-test" },
     nowMs()
   ).run();
+  invalidateRealReportCache();
 
   return { ...offer, attempt_id: attemptId, net_cents: netCents };
 }
@@ -1315,6 +1386,7 @@ export async function bumpStripeWebhookHealth(db: D1Database, outcome: string): 
       )
       .bind(outcome, nowMs())
       .run();
+    invalidateRealReportCache();
   } catch {
     // Table optional in standalone local DBs.
   }
@@ -1461,6 +1533,7 @@ export async function recordStripeTestOrder(
     }
     throw err;
   }
+  invalidateRealReportCache();
 
   return formatReceipt(
     {
@@ -1576,6 +1649,7 @@ export async function unsubscribeByToken(db: D1Database, token: string, mode: "c
         .bind(row.person_id),
       eventStmt(db, row.first_visitor_id, row.person_id, row.first_attempt_id, "unsubscribed", { offer_id: row.offer_id }, ts),
     ]);
+    invalidateRealReportCache();
     return {
       ok: true,
       unsubscribed: true,
@@ -1675,6 +1749,7 @@ export async function handleResendWebhook(db: D1Database, eventType: string, pro
       )
   );
   const inserted = (await db.batch(stmts)).at(-1)?.meta.changes === 1;
+  invalidateRealReportCache();
   return { matched: true, job_id: job.id, event_type: eventType, recorded_event: inserted ? recorded : null };
 }
 
@@ -1882,6 +1957,7 @@ export async function sendDueReminders(
     });
   }
 
+  if (sent + preview + failed > 0) invalidateRealReportCache();
   const counts = { checked_eligible: eligible.length, sent, preview, failed, skipped_already_queued: skipped, results };
   if (!targetEmail) return counts;
   const { status, reason = null } = results[0] ?? { status: "skipped", reason: "not_eligible" };
@@ -1910,11 +1986,27 @@ async function getLiveTelemetry(db: D1Database) {
       // ignore
     }
   }
-  let refitGate: { srm_blocked: boolean; srm_reason: string; evaluated_at: number } | null = null;
+  let refitGate: {
+    srm_blocked: boolean;
+    srm_reason: string;
+    evaluated_at: number;
+    sequential_srm_e_value?: number;
+    sequential_srm_always_valid_p?: number;
+    sequential_srm_alert?: boolean;
+    pricing_mode?: string;
+  } | null = null;
   const gateRow = gateRes?.results?.[0] as { value_json: string } | undefined;
   if (gateRow) {
     try {
-      refitGate = JSON.parse(gateRow.value_json) as { srm_blocked: boolean; srm_reason: string; evaluated_at: number };
+      refitGate = JSON.parse(gateRow.value_json) as {
+        srm_blocked: boolean;
+        srm_reason: string;
+        evaluated_at: number;
+        sequential_srm_e_value?: number;
+        sequential_srm_always_valid_p?: number;
+        sequential_srm_alert?: boolean;
+        pricing_mode?: string;
+      };
     } catch {
       // ignore
     }
@@ -1961,6 +2053,7 @@ export async function recordLandingView(db: D1Database, source: string | null): 
       )
       .bind(Math.floor(ts / HOUR_MS) * HOUR_MS, source?.trim().toLowerCase() || "direct", ts)
       .run();
+    invalidateRealReportCache();
     return true;
   } catch {
     return false;
@@ -1992,324 +2085,535 @@ async function loadLandingViews(db: D1Database, now: number) {
   }
 }
 
-/** Real onboarding signals the shared report rows do not carry: ids, answers and times only. */
-async function loadOnboardingSignals(db: D1Database, now: number) {
-  const [[changes, checkouts, repeats], landing] = await Promise.all([
-    db.batch([
-      db.prepare(
-        `WITH answered AS (
-           SELECT id, attempt_id, occurred_at,
-                  json_extract(detail_json, '$.question_key') AS question_key,
-                  json_extract(detail_json, '$.answer_index') AS answer
-           FROM v2_events
-           WHERE is_synthetic = 0 AND event_type = 'question_answered' AND attempt_id IS NOT NULL
-         ), ordered AS (
-           SELECT *, LAG(answer) OVER (PARTITION BY attempt_id, question_key ORDER BY occurred_at, id) AS previous
-           FROM answered WHERE question_key IS NOT NULL AND answer IS NOT NULL
-         )
-         SELECT attempt_id, question_key, previous AS from_answer, answer AS to_answer
-         FROM ordered WHERE previous <> answer
-         ORDER BY attempt_id, occurred_at, id`
-      ),
-      db.prepare(
-        `SELECT o.id AS offer_id, MIN(e.occurred_at) AS started_at
-         FROM v2_events e
-         JOIN v2_offers o ON o.id = json_extract(e.detail_json, '$.offer_id')
-         WHERE e.is_synthetic = 0 AND o.is_synthetic = 0 AND e.event_type = 'checkout_started'
-           AND e.occurred_at >= o.issued_at
-         GROUP BY o.id ORDER BY o.id`
-      ),
-      db.prepare(
-        `SELECT a.id FROM v2_quiz_attempts a
-         JOIN v2_visitors v ON v.id = a.visitor_id
-         WHERE a.is_synthetic = 0 AND v.is_synthetic = 0
-           AND (NOT ${ONE_ATTEMPT_PER_PERSON} OR a.id IN (
-             SELECT attempt_id FROM v2_events
-             WHERE is_synthetic = 0 AND event_type = 'retake_detected' AND attempt_id IS NOT NULL
-           ))
-           AND EXISTS (SELECT 1 FROM v2_question_exposures e WHERE e.attempt_id = a.id
-                       AND e.step_index = 0 AND e.is_synthetic = 0 AND e.state IN ('shown', 'answered'))
-         ORDER BY a.id`
-      ),
-    ]),
-    loadLandingViews(db, now),
-  ]);
-  return {
-    answer_changes: changes?.results ?? [],
-    checkout_starts: checkouts?.results ?? [],
-    repeat_attempt_ids: ((repeats?.results ?? []) as Array<{ id: string }>).map((r) => r.id),
-    landing,
-  };
+async function getRefitGate(db: D1Database): Promise<Record<string, unknown> | null> {
+  const row = await db
+    .prepare("SELECT value_json FROM v2_runtime_state WHERE key = 'refit_gate'")
+    .first<{ value_json: string }>();
+  if (!row?.value_json) return null;
+  try {
+    const parsed: unknown = JSON.parse(row.value_json);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
-export async function buildRealReport(db: D1Database) {
-  const ts = nowMs();
-  const [[visitRes, expRes, offerRes, orderRes, eventRes, snapRes, attemptRes], telemetry, onboarding] = await Promise.all([
-    db.batch([
-      db.prepare(
-        `SELECT a.id AS attempt_id, ${ATTEMPT_IDENTITY} AS visitor_id, a.started_at,
-                v.utm_source, v.utm_medium, v.utm_campaign, v.utm_content, v.ad_id, v.referrer
-         FROM v2_quiz_attempts a
-         JOIN v2_visitors v ON v.id = a.visitor_id
-         WHERE a.is_synthetic = 0 AND v.is_synthetic = 0 AND ${ONE_ATTEMPT_PER_PERSON}
-         ORDER BY a.started_at ASC`
-      ),
-      // A branch change clears Q2 but keeps later answers for reuse. Until
-      // the new Q2 is answered those rows cannot complete the current path.
-      db.prepare(
-        `SELECT e.attempt_id, e.step_index, e.question_key, e.branch_key, e.answer_index, e.shown_at,
-                CASE WHEN e.step_index = ${TOTAL_QUIZ_STEPS - 1} AND e.answered_at IS NOT NULL
-                     THEN COALESCE(a.completed_at, e.answered_at) ELSE e.answered_at END AS answered_at,
-                e.latency_ms
-         FROM v2_question_exposures e
-         JOIN v2_quiz_attempts a ON a.id = e.attempt_id
-         JOIN v2_visitors v ON v.id = a.visitor_id
-         WHERE e.is_synthetic = 0 AND a.is_synthetic = 0 AND v.is_synthetic = 0
-           AND e.state IN ('shown', 'answered') AND ${ONE_ATTEMPT_PER_PERSON}
-           AND (e.step_index < 2 OR json_extract(a.answers_json, '$."1"') IS NOT NULL)`
-      ),
-      db.prepare(
-        `SELECT o.id AS offer_id, o.first_attempt_id, o.person_id, o.email_normalized,
-                o.code, o.arm, o.discount_cents, o.list_price_cents, o.propensity_score,
-                o.policy_version, o.issued_at, o.retake_count,
-                p.reminder_opt_in, p.unsubscribed_at, a.answers_json,
-                (SELECT status FROM v2_email_jobs ej WHERE ej.offer_id = o.id AND ej.is_synthetic = 0 AND ej.job_type = 'reminder_48h' ORDER BY ej.created_at DESC LIMIT 1) AS rem_status
-         FROM v2_offers o
-         JOIN v2_people p ON p.id = o.person_id
-         JOIN v2_quiz_attempts a ON a.id = o.first_attempt_id
-         JOIN v2_visitors v ON v.id = a.visitor_id
-         WHERE o.is_synthetic = 0 AND a.is_synthetic = 0 AND v.is_synthetic = 0 AND p.is_synthetic = 0
-         ORDER BY o.issued_at ASC`
-      ),
-      db.prepare(
-        `SELECT ord.id AS order_id, ord.offer_id, ord.person_id, o.first_attempt_id, o.code,
-                ord.gross_cents, ord.discount_cents, ord.net_cents, ord.cogs_cents, ord.purchased_at
-         FROM v2_orders ord
-         JOIN v2_offers o ON o.id = ord.offer_id
-         WHERE ord.is_synthetic = 0 AND o.is_synthetic = 0
-         ORDER BY ord.purchased_at ASC`
-      ),
-      db.prepare(
-        `SELECT id, visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at
-         FROM v2_events
-         WHERE is_synthetic = 0
-         ORDER BY occurred_at DESC, id DESC
-         LIMIT 25000`
-      ),
-      // The last update of each day since the first one (SQLite takes the other columns from the MAX row).
-      db.prepare(
-        `SELECT weights_json, MAX(created_at) AS created_at,
-                (created_at - (SELECT MIN(created_at) FROM v2_policy_snapshots WHERE is_synthetic = 0)) / ${DAY_MS} + 1 AS day_index
-         FROM v2_policy_snapshots WHERE is_synthetic = 0
-         GROUP BY day_index ORDER BY day_index ASC`
-      ),
-      // Every attempt that showed a question, before ONE_ATTEMPT_PER_PERSON leaves retakes out.
-      db.prepare(
-        `SELECT COUNT(DISTINCT attempt_id) AS n FROM v2_question_exposures
-         WHERE is_synthetic = 0 AND step_index = 0 AND state IN ('shown', 'answered')`
-      ),
-    ]),
-    getLiveTelemetry(db),
-    loadOnboardingSignals(db, ts),
-  ]);
+async function loadStripeWebhookHealth(
+  db: D1Database
+): Promise<Array<{ outcome: string; count: number; observed_at: number }>> {
+  try {
+    const wh = await db
+      .prepare("SELECT outcome, count, observed_at FROM stripe_webhook_health ORDER BY observed_at DESC LIMIT 10")
+      .all<{ outcome: string; count: number; observed_at: number }>();
+    return wh.results;
+  } catch {
+    return [];
+  }
+}
 
-  const attemptToVisitor = new Map<string, string>();
-  const visits = (
-    (visitRes?.results ?? []) as Array<{
-      attempt_id: string;
-      visitor_id: string;
-      started_at: number;
-      utm_source: string;
-      utm_medium: string;
-      utm_campaign: string;
-      utm_content: string;
-      ad_id: string;
-      referrer: string;
-    }>
-  ).map((r) => {
-    attemptToVisitor.set(r.attempt_id, r.visitor_id);
-    return {
-      visit_id: r.attempt_id,
-      visitor_id: r.visitor_id,
-      started_at: r.started_at,
-      utm_source: nonEmptyOrNull(r.utm_source),
-      utm_medium: nonEmptyOrNull(r.utm_medium),
-      utm_campaign: nonEmptyOrNull(r.utm_campaign),
-      utm_content: nonEmptyOrNull(r.utm_content),
-      ad_id: nonEmptyOrNull(r.ad_id),
-      referrer: nonEmptyOrNull(r.referrer),
-      is_synthetic: false,
-    };
-  });
-
-  const exposures = (
-    (expRes?.results ?? []) as Array<{
-      attempt_id: string;
-      step_index: number;
-      question_key: string;
-      branch_key: string;
-      answer_index: number | null;
-      shown_at: number | null;
-      answered_at: number | null;
-      latency_ms: number | null;
-    }>
-  ).map((r) => ({
-    attempt_id: r.attempt_id,
-    visit_id: r.attempt_id,
-    visitor_id: attemptToVisitor.get(r.attempt_id) ?? "",
-    step_index: Math.max(0, r.step_index),
-    question_key: r.question_key,
-    branch_key: r.branch_key,
-    shown_at: r.shown_at ?? r.answered_at ?? ts,
-    answered_at: r.answered_at,
-    answer_index: r.answer_index !== null ? Math.max(0, r.answer_index) : null,
-    latency_ms: r.latency_ms,
-    is_synthetic: false,
-  }));
-
-  const offers = (
-    (offerRes?.results ?? []) as Array<{
-      offer_id: string;
-      first_attempt_id: string;
-      person_id: string;
-      email_normalized: string;
-      code: string;
-      arm: string;
-      discount_cents: number;
-      list_price_cents: number;
-      propensity_score: number;
-      policy_version: string;
-      issued_at: number;
-      retake_count: number;
-      reminder_opt_in: number;
-      unsubscribed_at: number | null;
-      answers_json: string;
-      rem_status: string | null;
-    }>
-  ).map((r) => ({
-    offer_id: r.offer_id,
-    attempt_id: r.first_attempt_id,
-    visit_id: r.first_attempt_id,
-    person_id: r.person_id,
-    email: r.email_normalized,
-    offer_code: r.code,
-    arm: r.arm,
-    discount_cents: r.discount_cents,
-    list_price_cents: r.list_price_cents,
-    final_price_cents: Math.max(0, r.list_price_cents - r.discount_cents),
-    propensity_score: r.propensity_score,
-    policy_version: r.policy_version,
-    answers: parseAnswersMap(r.answers_json),
-    offered_at: r.issued_at,
-    reminder_opt_in: r.reminder_opt_in === 1,
-    unsubscribed: r.unsubscribed_at !== null,
-    reminder_status:
-      r.unsubscribed_at !== null
-        ? "unsubscribed"
-        : r.rem_status
-          ? r.rem_status
-          : r.reminder_opt_in === 1
-            ? "opted_in"
-            : "no_opt_in",
-    is_retake_return: r.retake_count > 0,
-  }));
-
-  const orders = (
-    (orderRes?.results ?? []) as Array<{
-      order_id: string;
-      offer_id: string;
-      person_id: string;
-      first_attempt_id: string;
-      code: string;
-      gross_cents: number;
-      discount_cents: number;
-      net_cents: number;
-      cogs_cents: number;
-      purchased_at: number;
-    }>
-  ).map((r) => ({
-    order_id: r.order_id,
-    offer_id: r.offer_id,
-    person_id: r.person_id,
-    visit_id: r.first_attempt_id,
-    offer_code: r.code,
-    list_price_cents: r.gross_cents,
-    discount_cents: r.discount_cents,
-    net_paid_cents: r.net_cents,
-    cogs_cents: r.cogs_cents,
-    ordered_at: r.purchased_at,
-    advisor_call_booked: false,
-    system_ordered: false,
-    system_revenue_cents: 0,
-    is_synthetic: false,
-  }));
-
-  const attemptByPerson = new Map(offers.map((o) => [o.person_id, o.attempt_id]));
-  const events = (
-    (eventRes?.results ?? []) as Array<{
-      id: number;
-      visitor_id: string;
-      person_id: string | null;
-      attempt_id: string | null;
-      event_type: string;
-      detail_json: string;
-      occurred_at: number;
-    }>
-  ).map((r) => {
-    let offerId: string | null = null;
+function parseTelemetryFromBatch(
+  jobsRes: D1Result | undefined,
+  polRes: D1Result | undefined,
+  gateRes: D1Result | undefined,
+  webhookHealth: Array<{ outcome: string; count: number; observed_at: number }>
+) {
+  const emailCounts: Record<string, number> = { sent: 0, preview: 0, failed: 0, queued: 0, suppressed: 0 };
+  for (const r of (jobsRes?.results ?? []) as Array<{ status: string; cnt: number }>) {
+    emailCounts[r.status] = Number(r.cnt ?? 0);
+  }
+  let policyVersion = PRIOR_POLICY_VERSION;
+  let policyUpdatedAt: number | null = null;
+  const polRow = polRes?.results?.[0] as { value_json: string; updated_at: number } | undefined;
+  if (polRow) {
+    policyUpdatedAt = polRow.updated_at;
     try {
-      const d = JSON.parse(r.detail_json) as { offer_id?: string };
-      if (typeof d.offer_id === "string" && d.offer_id) offerId = d.offer_id;
+      const p = JSON.parse(polRow.value_json) as { policy_version?: string };
+      if (p.policy_version) policyVersion = p.policy_version;
     } catch {
       // ignore
     }
-    return {
-      event_id: String(r.id),
-      person_id: r.person_id,
-      visit_id: attemptByPerson.get(r.person_id ?? "") ?? r.attempt_id,
-      offer_id: offerId,
-      event_type: r.event_type,
-      occurred_at: r.occurred_at,
-      is_synthetic: false,
-    };
-  }).reverse();
-
-  const policyHistory: unknown[] = [];
-  for (const s of (snapRes?.results ?? []) as Array<{ weights_json: string; day_index: number }>) {
+  }
+  let refitGate: {
+    srm_blocked: boolean;
+    srm_reason: string;
+    evaluated_at: number;
+    sequential_srm_e_value?: number;
+    sequential_srm_always_valid_p?: number;
+    sequential_srm_alert?: boolean;
+    pricing_mode?: string;
+  } | null = null;
+  const gateRow = gateRes?.results?.[0] as { value_json: string } | undefined;
+  if (gateRow) {
     try {
-      policyHistory.push({ ...(JSON.parse(s.weights_json) as object), day_index: s.day_index });
+      refitGate = JSON.parse(gateRow.value_json) as {
+        srm_blocked: boolean;
+        srm_reason: string;
+        evaluated_at: number;
+        sequential_srm_e_value?: number;
+        sequential_srm_always_valid_p?: number;
+        sequential_srm_alert?: boolean;
+        pricing_mode?: string;
+      };
     } catch {
-      // Ignore malformed historical snapshot rows.
+      // ignore
     }
   }
+  return {
+    email_counts: emailCounts,
+    policy_version: policyVersion,
+    policy_updated_at: policyUpdatedAt,
+    refit_gate: refitGate,
+    stripe_webhooks: webhookHealth,
+  };
+}
 
-  // The event read above is capped, so checkout starts come from the full history.
-  for (const c of onboarding.checkout_starts as Array<{ offer_id: string; started_at: number }>) {
-    events.push({
-      event_id: `checkout_${c.offer_id}`,
-      person_id: null,
-      visit_id: null,
-      offer_id: c.offer_id,
-      event_type: "checkout_started",
-      occurred_at: c.started_at,
-      is_synthetic: false,
-    });
+async function computeRealReportWatermark(db: D1Database, ts: number): Promise<string> {
+  const [coreRow, landingMark, webhookMark] = await Promise.all([
+    db
+      .prepare(
+        `SELECT
+           (SELECT COALESCE(MAX(id), 0) || ':' || COUNT(*) FROM v2_events WHERE is_synthetic = 0) AS ev,
+           (SELECT COUNT(*) || ':' || COALESCE(MAX(issued_at), 0) || ':' || COALESCE(SUM(retake_count), 0) || ':' || COALESCE(SUM(CASE WHEN arm = 'random_holdout' THEN 1 ELSE 0 END), 0) || ':' || COALESCE(SUM(discount_cents), 0) FROM v2_offers WHERE is_synthetic = 0) AS off,
+           (SELECT COUNT(*) || ':' || COALESCE(MAX(purchased_at), 0) FROM v2_orders WHERE is_synthetic = 0) AS ord,
+           (SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at), 0) FROM v2_runtime_state WHERE key IN ('real_policy', 'refit_gate')) AS rt,
+           (SELECT COUNT(*) || ':' || COALESCE(MAX(last_active_at), 0) FROM v2_quiz_attempts WHERE is_synthetic = 0) AS att,
+           (SELECT COUNT(*) || ':' || COALESCE(SUM(CASE WHEN unsubscribed_at IS NOT NULL THEN 1 ELSE 0 END), 0) || ':' || COALESCE(SUM(reminder_opt_in), 0) FROM v2_people WHERE is_synthetic = 0) AS ppl,
+           (SELECT COUNT(*) || ':' || COALESCE(MAX(first_seen_at), 0) FROM v2_visitors WHERE is_synthetic = 0) AS vis,
+           (SELECT COUNT(*) || ':' || COALESCE(MAX(id), 0) || ':' || COALESCE(MAX(answered_at), 0) FROM v2_question_exposures WHERE is_synthetic = 0) AS exp,
+           (SELECT COUNT(*) || ':' || COALESCE(MAX(created_at), 0) || ':' || COALESCE(MAX(sent_at), 0) || ':' || COALESCE(MAX(delivered_at), 0) || ':' || COALESCE(MAX(opened_at), 0) || ':' || COALESCE(MAX(clicked_at), 0) || ':' || COALESCE(SUM(CASE status WHEN 'sent' THEN 1 WHEN 'preview' THEN 3 WHEN 'failed' THEN 7 WHEN 'suppressed' THEN 13 ELSE 0 END), 0) FROM v2_email_jobs WHERE is_synthetic = 0) AS emj,
+           (SELECT COUNT(*) || ':' || COALESCE(MAX(id), 0) FROM v2_policy_snapshots WHERE is_synthetic = 0) AS snap`
+      )
+      .first<Record<string, unknown>>(),
+    db
+      .prepare("SELECT COALESCE(SUM(views), 0) AS views FROM v2_landing_views")
+      .first<{ views: number }>()
+      .then((r) => String(r?.views ?? 0))
+      .catch(() => "missing"),
+    db
+      .prepare("SELECT COALESCE(SUM(count), 0) AS total, COALESCE(MAX(observed_at), 0) AS max_ts FROM stripe_webhook_health")
+      .first<{ total: number; max_ts: number }>()
+      .then((r) => `${r?.total ?? 0}:${r?.max_ts ?? 0}`)
+      .catch(() => "missing"),
+  ]);
+
+  const parts = Object.values(coreRow ?? {}).map((v) => String(v ?? ""));
+  const utcDay = Math.floor(ts / DAY_MS);
+  return `${utcDay}|${parts.join("|")}|L=${landingMark}|W=${webhookMark}`;
+}
+
+export async function buildRealReportEntry(db: D1Database): Promise<RealReportCacheEntry> {
+  const ts = nowMs();
+  const watermark = await computeRealReportWatermark(db, ts);
+  if (
+    realReportCache &&
+    realReportCache.watermark === watermark &&
+    ts - realReportCache.cachedAt < REAL_REPORT_CACHE_TTL_MS
+  ) {
+    return realReportCache;
   }
 
-  const report = wrapWasm<EngineReport>("build_real_report", {
-    now_ms: ts,
-    visits,
-    exposures,
-    offers,
-    orders,
-    events,
-    policy_history: policyHistory,
-    onboarding,
+  const inflight = realReportInflight.get(watermark);
+  if (inflight) return inflight;
+
+  const promise = (async (): Promise<RealReportCacheEntry> => {
+    const [
+      [
+        visitRes,
+        expRes,
+        offerRes,
+        orderRes,
+        eventRes,
+        snapRes,
+        attemptRes,
+        jobsRes,
+        polRes,
+        gateRes,
+        changesRes,
+        checkoutsRes,
+        repeatsRes,
+      ],
+      webhookHealth,
+      landing,
+    ] = await Promise.all([
+      db.batch([
+        db.prepare(
+          `SELECT a.id AS attempt_id, ${ATTEMPT_IDENTITY} AS visitor_id, a.started_at,
+                  v.utm_source, v.utm_medium, v.utm_campaign, v.utm_content, v.ad_id, v.referrer
+           FROM v2_quiz_attempts a
+           JOIN v2_visitors v ON v.id = a.visitor_id
+           WHERE a.is_synthetic = 0 AND v.is_synthetic = 0 AND ${ONE_ATTEMPT_PER_PERSON}
+           ORDER BY a.started_at ASC`
+        ),
+        // A branch change clears Q2 but keeps later answers for reuse. Until
+        // the new Q2 is answered those rows cannot complete the current path.
+        db.prepare(
+          `SELECT e.attempt_id, e.step_index, e.question_key, e.branch_key, e.answer_index, e.shown_at,
+                  CASE WHEN e.step_index = ${TOTAL_QUIZ_STEPS - 1} AND e.answered_at IS NOT NULL
+                       THEN COALESCE(a.completed_at, e.answered_at) ELSE e.answered_at END AS answered_at,
+                  e.latency_ms
+           FROM v2_question_exposures e
+           JOIN v2_quiz_attempts a ON a.id = e.attempt_id
+           JOIN v2_visitors v ON v.id = a.visitor_id
+           WHERE e.is_synthetic = 0 AND a.is_synthetic = 0 AND v.is_synthetic = 0
+             AND e.state IN ('shown', 'answered') AND ${ONE_ATTEMPT_PER_PERSON}
+             AND (e.step_index < 2 OR json_extract(a.answers_json, '$."1"') IS NOT NULL)`
+        ),
+        db.prepare(
+          `SELECT o.id AS offer_id, o.first_attempt_id, o.person_id, o.email_normalized,
+                  o.code, o.arm, o.discount_cents, o.list_price_cents, o.propensity_score,
+                  o.policy_version, o.issued_at, o.retake_count,
+                  p.reminder_opt_in, p.unsubscribed_at, a.answers_json,
+                  (SELECT status FROM v2_email_jobs ej WHERE ej.offer_id = o.id AND ej.is_synthetic = 0 AND ej.job_type = 'reminder_48h' ORDER BY ej.created_at DESC LIMIT 1) AS rem_status
+           FROM v2_offers o
+           JOIN v2_people p ON p.id = o.person_id
+           JOIN v2_quiz_attempts a ON a.id = o.first_attempt_id
+           JOIN v2_visitors v ON v.id = a.visitor_id
+           WHERE o.is_synthetic = 0 AND a.is_synthetic = 0 AND v.is_synthetic = 0 AND p.is_synthetic = 0
+           ORDER BY o.issued_at ASC`
+        ),
+        db.prepare(
+          `SELECT ord.id AS order_id, ord.offer_id, ord.person_id, o.first_attempt_id, o.code,
+                  ord.gross_cents, ord.discount_cents, ord.net_cents, ord.cogs_cents, ord.purchased_at
+           FROM v2_orders ord
+           JOIN v2_offers o ON o.id = ord.offer_id
+           WHERE ord.is_synthetic = 0 AND o.is_synthetic = 0
+           ORDER BY ord.purchased_at ASC`
+        ),
+        db.prepare(
+          `SELECT id, visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at
+           FROM v2_events
+           WHERE is_synthetic = 0
+           ORDER BY occurred_at DESC, id DESC
+           LIMIT 25000`
+        ),
+        // The last update of each day since the first one (SQLite takes the other columns from the MAX row).
+        db.prepare(
+          `SELECT weights_json, MAX(created_at) AS created_at,
+                  (created_at - (SELECT MIN(created_at) FROM v2_policy_snapshots WHERE is_synthetic = 0)) / ${DAY_MS} + 1 AS day_index
+           FROM v2_policy_snapshots WHERE is_synthetic = 0
+           GROUP BY day_index ORDER BY day_index ASC`
+        ),
+        // Every attempt that showed a question, before ONE_ATTEMPT_PER_PERSON leaves retakes out.
+        db.prepare(
+          `SELECT COUNT(DISTINCT attempt_id) AS n FROM v2_question_exposures
+           WHERE is_synthetic = 0 AND step_index = 0 AND state IN ('shown', 'answered')`
+        ),
+        // Live telemetry (merged into this single roundtrip)
+        db.prepare("SELECT status, COUNT(*) AS cnt FROM v2_email_jobs WHERE is_synthetic = 0 GROUP BY status"),
+        db.prepare("SELECT value_json, updated_at FROM v2_runtime_state WHERE key = 'real_policy'"),
+        db.prepare("SELECT value_json FROM v2_runtime_state WHERE key = 'refit_gate'"),
+        // Onboarding signals (merged into this single roundtrip)
+        db.prepare(
+          `WITH answered AS (
+             SELECT id, attempt_id, occurred_at,
+                    json_extract(detail_json, '$.question_key') AS question_key,
+                    json_extract(detail_json, '$.answer_index') AS answer
+             FROM v2_events
+             WHERE is_synthetic = 0 AND event_type = 'question_answered' AND attempt_id IS NOT NULL
+           ), ordered AS (
+             SELECT *, LAG(answer) OVER (PARTITION BY attempt_id, question_key ORDER BY occurred_at, id) AS previous
+             FROM answered WHERE question_key IS NOT NULL AND answer IS NOT NULL
+           )
+           SELECT attempt_id, question_key, previous AS from_answer, answer AS to_answer
+           FROM ordered WHERE previous <> answer
+           ORDER BY attempt_id, occurred_at, id`
+        ),
+        db.prepare(
+          `SELECT o.id AS offer_id, MIN(e.occurred_at) AS started_at
+           FROM v2_events e
+           JOIN v2_offers o ON o.id = json_extract(e.detail_json, '$.offer_id')
+           WHERE e.is_synthetic = 0 AND o.is_synthetic = 0 AND e.event_type = 'checkout_started'
+             AND e.occurred_at >= o.issued_at
+           GROUP BY o.id ORDER BY o.id`
+        ),
+        db.prepare(
+          `SELECT a.id FROM v2_quiz_attempts a
+           JOIN v2_visitors v ON v.id = a.visitor_id
+           WHERE a.is_synthetic = 0 AND v.is_synthetic = 0
+             AND (NOT ${ONE_ATTEMPT_PER_PERSON} OR a.id IN (
+               SELECT attempt_id FROM v2_events
+               WHERE is_synthetic = 0 AND event_type = 'retake_detected' AND attempt_id IS NOT NULL
+             ))
+             AND EXISTS (SELECT 1 FROM v2_question_exposures e WHERE e.attempt_id = a.id
+                         AND e.step_index = 0 AND e.is_synthetic = 0 AND e.state IN ('shown', 'answered'))
+           ORDER BY a.id`
+        ),
+      ]),
+      loadStripeWebhookHealth(db),
+      loadLandingViews(db, ts),
+    ]);
+
+    const telemetry = parseTelemetryFromBatch(jobsRes, polRes, gateRes, webhookHealth);
+    const onboarding = {
+      answer_changes: changesRes?.results ?? [],
+      checkout_starts: checkoutsRes?.results ?? [],
+      repeat_attempt_ids: ((repeatsRes?.results ?? []) as Array<{ id: string }>).map((r) => r.id),
+      landing,
+    };
+
+    const attemptToVisitor = new Map<string, string>();
+    const visits = (
+      (visitRes?.results ?? []) as Array<{
+        attempt_id: string;
+        visitor_id: string;
+        started_at: number;
+        utm_source: string;
+        utm_medium: string;
+        utm_campaign: string;
+        utm_content: string;
+        ad_id: string;
+        referrer: string;
+      }>
+    ).map((r) => {
+      attemptToVisitor.set(r.attempt_id, r.visitor_id);
+      return {
+        visit_id: r.attempt_id,
+        visitor_id: r.visitor_id,
+        started_at: r.started_at,
+        utm_source: nonEmptyOrNull(r.utm_source),
+        utm_medium: nonEmptyOrNull(r.utm_medium),
+        utm_campaign: nonEmptyOrNull(r.utm_campaign),
+        utm_content: nonEmptyOrNull(r.utm_content),
+        ad_id: nonEmptyOrNull(r.ad_id),
+        referrer: nonEmptyOrNull(r.referrer),
+        is_synthetic: false,
+      };
+    });
+
+    const exposures = (
+      (expRes?.results ?? []) as Array<{
+        attempt_id: string;
+        step_index: number;
+        question_key: string;
+        branch_key: string;
+        answer_index: number | null;
+        shown_at: number | null;
+        answered_at: number | null;
+        latency_ms: number | null;
+      }>
+    ).map((r) => ({
+      attempt_id: r.attempt_id,
+      visit_id: r.attempt_id,
+      visitor_id: attemptToVisitor.get(r.attempt_id) ?? "",
+      step_index: Math.max(0, r.step_index),
+      question_key: r.question_key,
+      branch_key: r.branch_key,
+      shown_at: r.shown_at ?? r.answered_at ?? ts,
+      answered_at: r.answered_at,
+      answer_index: r.answer_index !== null ? Math.max(0, r.answer_index) : null,
+      latency_ms: r.latency_ms,
+      is_synthetic: false,
+    }));
+
+    const offers = (
+      (offerRes?.results ?? []) as Array<{
+        offer_id: string;
+        first_attempt_id: string;
+        person_id: string;
+        email_normalized: string;
+        code: string;
+        arm: string;
+        discount_cents: number;
+        list_price_cents: number;
+        propensity_score: number;
+        policy_version: string;
+        issued_at: number;
+        retake_count: number;
+        reminder_opt_in: number;
+        unsubscribed_at: number | null;
+        answers_json: string;
+        rem_status: string | null;
+      }>
+    ).map((r) => ({
+      offer_id: r.offer_id,
+      attempt_id: r.first_attempt_id,
+      visit_id: r.first_attempt_id,
+      person_id: r.person_id,
+      email: r.email_normalized,
+      offer_code: r.code,
+      arm: r.arm,
+      discount_cents: r.discount_cents,
+      list_price_cents: r.list_price_cents,
+      final_price_cents: Math.max(0, r.list_price_cents - r.discount_cents),
+      propensity_score: r.propensity_score,
+      policy_version: r.policy_version,
+      answers: parseAnswersMap(r.answers_json),
+      offered_at: r.issued_at,
+      reminder_opt_in: r.reminder_opt_in === 1,
+      unsubscribed: r.unsubscribed_at !== null,
+      reminder_status:
+        r.unsubscribed_at !== null
+          ? "unsubscribed"
+          : r.rem_status
+            ? r.rem_status
+            : r.reminder_opt_in === 1
+              ? "opted_in"
+              : "no_opt_in",
+      is_retake_return: r.retake_count > 0,
+    }));
+
+    const orders = (
+      (orderRes?.results ?? []) as Array<{
+        order_id: string;
+        offer_id: string;
+        person_id: string;
+        first_attempt_id: string;
+        code: string;
+        gross_cents: number;
+        discount_cents: number;
+        net_cents: number;
+        cogs_cents: number;
+        purchased_at: number;
+      }>
+    ).map((r) => ({
+      order_id: r.order_id,
+      offer_id: r.offer_id,
+      person_id: r.person_id,
+      visit_id: r.first_attempt_id,
+      offer_code: r.code,
+      list_price_cents: r.gross_cents,
+      discount_cents: r.discount_cents,
+      net_paid_cents: r.net_cents,
+      cogs_cents: r.cogs_cents,
+      ordered_at: r.purchased_at,
+      advisor_call_booked: false,
+      system_ordered: false,
+      system_revenue_cents: 0,
+      is_synthetic: false,
+    }));
+
+    const attemptByPerson = new Map(offers.map((o) => [o.person_id, o.attempt_id]));
+    const events = (
+      (eventRes?.results ?? []) as Array<{
+        id: number;
+        visitor_id: string;
+        person_id: string | null;
+        attempt_id: string | null;
+        event_type: string;
+        detail_json: string;
+        occurred_at: number;
+      }>
+    ).map((r) => {
+      let offerId: string | null = null;
+      try {
+        const d = JSON.parse(r.detail_json) as { offer_id?: string };
+        if (typeof d.offer_id === "string" && d.offer_id) offerId = d.offer_id;
+      } catch {
+        // ignore
+      }
+      return {
+        event_id: String(r.id),
+        person_id: r.person_id,
+        visit_id: attemptByPerson.get(r.person_id ?? "") ?? r.attempt_id,
+        offer_id: offerId,
+        event_type: r.event_type,
+        occurred_at: r.occurred_at,
+        is_synthetic: false,
+      };
+    }).reverse();
+
+    const policyHistory: unknown[] = [];
+    for (const s of (snapRes?.results ?? []) as Array<{ weights_json: string; day_index: number }>) {
+      try {
+        policyHistory.push({ ...(JSON.parse(s.weights_json) as object), day_index: s.day_index });
+      } catch {
+        // Ignore malformed historical snapshot rows.
+      }
+    }
+
+    // The event read above is capped, so checkout starts come from the full history.
+    for (const c of onboarding.checkout_starts as Array<{ offer_id: string; started_at: number }>) {
+      events.push({
+        event_id: `checkout_${c.offer_id}`,
+        person_id: null,
+        visit_id: null,
+        offer_id: c.offer_id,
+        event_type: "checkout_started",
+        occurred_at: c.started_at,
+        is_synthetic: false,
+      });
+    }
+
+    const report = wrapWasm<EngineReport>("build_real_report", {
+      now_ms: ts,
+      visits,
+      exposures,
+      offers,
+      orders,
+      events,
+      policy_history: policyHistory,
+      onboarding,
+    });
+    const { basis } = report.onboarding;
+    basis.attempts = (attemptRes?.results?.[0] as { n: number } | undefined)?.n ?? basis.attempts;
+    basis.extra_attempts_excluded = basis.attempts - basis.people;
+    const result: RealReportPayload = { ...publishReport(report), telemetry };
+    const entry: RealReportCacheEntry = {
+      watermark,
+      report: result,
+      bodyJson: JSON.stringify(result),
+      cachedAt: ts,
+    };
+    realReportCache = entry;
+    return entry;
+  })().finally(() => {
+    realReportInflight.delete(watermark);
   });
-  const { basis } = report.onboarding;
-  basis.attempts = (attemptRes?.results?.[0] as { n: number } | undefined)?.n ?? basis.attempts;
-  basis.extra_attempts_excluded = basis.attempts - basis.people;
-  return { ...publishReport(report), telemetry };
+
+  realReportInflight.set(watermark, promise);
+  return promise;
+}
+
+export async function buildRealReport(db: D1Database): Promise<RealReportPayload> {
+  return (await buildRealReportEntry(db)).report;
+}
+
+export async function buildTeamIntelligence(
+  db: D1Database,
+  scope: "real" | "synthetic",
+  prebuiltSyntheticReport?: Record<string, unknown>
+) {
+  const bucketMs = Math.floor(nowMs() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
+  let report: Record<string, unknown>;
+  let telemetry: Awaited<ReturnType<typeof getLiveTelemetry>> | null = null;
+  let refitGate: Record<string, unknown> | null = null;
+
+  if (scope === "real") {
+    const real = await buildRealReport(db);
+    report = real as unknown as Record<string, unknown>;
+    telemetry = real.telemetry;
+    refitGate = (real.telemetry.refit_gate as Record<string, unknown> | null) ?? null;
+  } else {
+    const [synReport, gate] = await Promise.all([
+      prebuiltSyntheticReport
+        ? Promise.resolve(prebuiltSyntheticReport)
+        : getSyntheticExtraBatches(db).then((extraBatches) =>
+            wrapWasm<Record<string, unknown>>("synthetic_report", {
+              now_ms: bucketMs,
+              extra_batches: extraBatches,
+            })
+          ),
+      getRefitGate(db),
+    ]);
+    report = synReport;
+    refitGate = gate;
+  }
+
+  const banditComparison = isRecord(report["bandit_comparison"]) ? report["bandit_comparison"] : null;
+  const proof = isRecord(report["proof"]) ? report["proof"] : null;
+  return {
+    scope,
+    generated_at: report["generated_at"] ?? nowMs(),
+    intelligence: report["intelligence"] ?? null,
+    media_intelligence: report["media_intelligence"] ?? null,
+    srm: report["srm"] ?? null,
+    model_calibration: report["model_calibration"] ?? null,
+    off_policy_eval: banditComparison?.["off_policy_eval"] ?? report["off_policy_eval"] ?? null,
+    proof_summary: proof?.["summary"] ?? null,
+    refit_gate: refitGate,
+    telemetry: scope === "real" ? telemetry : null,
+    cache_ttl_ms: REAL_REPORT_CACHE_TTL_MS,
+  };
 }
 
 interface RealVisitorRow {
@@ -2561,21 +2865,33 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
   };
 }
 
+const SYNTHETIC_BATCHES_CACHE_TTL_MS = 5_000;
+let syntheticExtraBatchesCache: { value: number; cachedAt: number } | null = null;
+
 export async function getSyntheticExtraBatches(db: D1Database): Promise<number> {
+  const now = nowMs();
+  if (syntheticExtraBatchesCache && now - syntheticExtraBatchesCache.cachedAt < SYNTHETIC_BATCHES_CACHE_TTL_MS) {
+    return syntheticExtraBatchesCache.value;
+  }
   const row = await db
     .prepare("SELECT value_json FROM v2_runtime_state WHERE key = 'synthetic_extra_batches'")
     .first<{ value_json: string }>();
-  if (!row) return 0;
-  try {
-    const parsed = JSON.parse(row.value_json) as { batches?: number };
-    return Math.max(0, Math.min(MAX_SYNTHETIC_EXTRA_BATCHES, parsed.batches ?? 0));
-  } catch {
-    return 0;
+  let value = 0;
+  if (row) {
+    try {
+      const parsed = JSON.parse(row.value_json) as { batches?: number };
+      value = Math.max(0, Math.min(MAX_SYNTHETIC_EXTRA_BATCHES, parsed.batches ?? 0));
+    } catch {
+      value = 0;
+    }
   }
+  syntheticExtraBatchesCache = { value, cachedAt: now };
+  return value;
 }
 
 /** Adds one batch, or restarts at batch 1 once the sandbox is full. One statement, so clicks at the same moment all count. */
 export async function incrementSyntheticExtraBatches(db: D1Database): Promise<number> {
+  const now = nowMs();
   const row = await db
     .prepare(
       `INSERT INTO v2_runtime_state (key, value_json, updated_at)
@@ -2585,9 +2901,11 @@ export async function incrementSyntheticExtraBatches(db: D1Database): Promise<nu
          updated_at = excluded.updated_at
        RETURNING json_extract(value_json, '$.batches') AS batches`
     )
-    .bind(nowMs())
+    .bind(now)
     .first<{ batches: number }>();
-  return row?.batches ?? 1;
+  const value = row?.batches ?? 1;
+  syntheticExtraBatchesCache = { value, cachedAt: now };
+  return value;
 }
 
 /** Every finished update stamps refit_gate, so a later stamp means a newer update already won. */
@@ -2598,7 +2916,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
   const [obsRes, snapMetaRes, allOffersRes, curPolRes] = await db.batch([
     db
       .prepare(
-        `SELECT o.arm, o.discount_cents, o.list_price_cents, a.answers_json,
+        `SELECT o.arm, o.discount_cents, o.list_price_cents, o.issued_at, a.answers_json,
                 EXISTS(
                   SELECT 1 FROM v2_orders ord
                   WHERE ord.offer_id = o.id
@@ -2620,6 +2938,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     arm: string;
     discount_cents: number;
     list_price_cents: number;
+    issued_at: number;
     answers_json: string;
     converted: number;
   }>;
@@ -2683,11 +3002,16 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     promoted: boolean;
     srm_blocked: boolean;
     srm_reason: string;
+    sequential_srm_e_value?: number;
+    sequential_srm_always_valid_p?: number;
+    sequential_srm_alert?: boolean;
+    pricing_mode?: string;
   }>("refit_policy", {
     observations: obsRows.map((r) => ({
       answers: parseAnswersMap(r.answers_json),
       discount_cents: r.discount_cents,
       converted_7d: r.converted === 1,
+      age_days: Math.max(0, (ts - r.issued_at) / DAY_MS),
     })),
     policy_version: version,
     existing_snapshot_count: daysSinceFirst, // The engine numbers this update as day N + 1.
@@ -2699,10 +3023,24 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     current_policy: currentPolicy,
   });
 
+  const telemetryExtras = {
+    ...(refit.sequential_srm_e_value !== undefined
+      ? { sequential_srm_e_value: refit.sequential_srm_e_value }
+      : {}),
+    ...(refit.sequential_srm_always_valid_p !== undefined
+      ? { sequential_srm_always_valid_p: refit.sequential_srm_always_valid_p }
+      : {}),
+    ...(refit.sequential_srm_alert !== undefined
+      ? { sequential_srm_alert: refit.sequential_srm_alert }
+      : {}),
+    ...(refit.pricing_mode !== undefined ? { pricing_mode: refit.pricing_mode } : {}),
+  };
+
   const gatePayload = JSON.stringify({
     srm_blocked: refit.srm_blocked,
     srm_reason: refit.srm_reason,
     evaluated_at: ts,
+    ...telemetryExtras,
   });
 
   if (refit.srm_blocked) {
@@ -2715,6 +3053,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
       )
       .bind(gatePayload, ts)
       .run();
+    invalidateRealReportCache();
     return {
       ok: true,
       promoted: false,
@@ -2723,6 +3062,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
       policy_version: refit.policy.policy_version || "v1-srm-frozen",
       mature_observations: refit.snapshot.mature_observations,
       snapshot_saved: false,
+      ...telemetryExtras,
     };
   }
 
@@ -2755,6 +3095,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
   ]);
   const promoted = saved?.meta.changes === 1;
   const liveVersion = (live?.results?.[0] as { version: string | null } | undefined)?.version;
+  invalidateRealReportCache();
   return {
     ok: true,
     promoted,
@@ -2763,5 +3104,6 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     policy_version: promoted ? version : (liveVersion ?? PRIOR_POLICY_VERSION),
     mature_observations: refit.snapshot.mature_observations,
     snapshot_saved: promoted,
+    ...telemetryExtras,
   };
 }

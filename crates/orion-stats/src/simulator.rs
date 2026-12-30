@@ -1080,6 +1080,8 @@ where
                 segment: o.segment_key,
                 discount_cents: o.discount_cents,
                 converted_7d: conv,
+                age_days: None,
+                commercial_answers: None,
             }
         })
         .collect()

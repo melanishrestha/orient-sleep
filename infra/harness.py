@@ -16,6 +16,7 @@ import gzip
 import hashlib
 import hmac
 import html
+import math
 import http.client
 import io
 import json
@@ -68,7 +69,7 @@ FORBIDDEN_EXACT_LEAKS = (
 TEST_RESULT_RE = re.compile(
     r"test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;"
 )
-METRIC_RE = re.compile(r"^METRIC\s+([A-Za-z0-9_]+)=([-+]?\d+(?:\.\d+)?)$")
+METRIC_RE = re.compile(r"^METRIC\s+([A-Za-z0-9_]+)=([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)$")
 CSV_FORMULA_PREFIX_RE = re.compile(r"^[\t\r\n ]*[=+\-@]")
 VALID_FRICTION_LABELS = frozenset(
     {
@@ -516,6 +517,12 @@ def run_gate_2(repo: str, metrics: dict[str, float | int]) -> None:
         "primary_ms",
         "heavy_ranker_ndcg",
         "top_probe_info_gain_bits",
+        "cadr_abs_error_cents",
+        "sequential_srm_clean_p",
+        "sequential_srm_skew_evalue",
+        "laplace_ci_coverage",
+        "top_probe_voi_cents_per_min",
+        "media_fatigue_evalue",
     )
     for key in required_eval_keys:
         assert key in eval_metrics, f"Missing METRIC {key} in causal-engine eval output"
@@ -541,6 +548,24 @@ def run_gate_2(repo: str, metrics: dict[str, float | int]) -> None:
     assert eval_metrics["top_probe_info_gain_bits"] > 0.0, (
         f"Expected top_probe_info_gain_bits > 0.0, got {eval_metrics['top_probe_info_gain_bits']}"
     )
+    assert eval_metrics["cadr_abs_error_cents"] <= 120.0, (
+        f"Expected cadr_abs_error_cents <= 120.0, got {eval_metrics['cadr_abs_error_cents']}"
+    )
+    assert eval_metrics["sequential_srm_clean_p"] >= 0.05, (
+        f"Expected sequential_srm_clean_p >= 0.05, got {eval_metrics['sequential_srm_clean_p']}"
+    )
+    assert eval_metrics["sequential_srm_skew_evalue"] >= 100.0, (
+        f"Expected sequential_srm_skew_evalue >= 100.0, got {eval_metrics['sequential_srm_skew_evalue']}"
+    )
+    assert eval_metrics["laplace_ci_coverage"] >= 0.80, (
+        f"Expected laplace_ci_coverage >= 0.80, got {eval_metrics['laplace_ci_coverage']}"
+    )
+    assert eval_metrics["top_probe_voi_cents_per_min"] > 0.0, (
+        f"Expected top_probe_voi_cents_per_min > 0.0, got {eval_metrics['top_probe_voi_cents_per_min']}"
+    )
+    assert eval_metrics["media_fatigue_evalue"] >= 10.0, (
+        f"Expected media_fatigue_evalue >= 10.0, got {eval_metrics['media_fatigue_evalue']}"
+    )
     print(
         "  [OK] Eval SLAs: "
         f"AUC={eval_metrics['roc_auc']:.4f} (>=0.65), "
@@ -549,6 +574,11 @@ def run_gate_2(repo: str, metrics: dict[str, float | int]) -> None:
         f"BanditLift={eval_metrics['bandit_lift_cents']:.2f}c (>=25), "
         f"NDCG@10={eval_metrics['heavy_ranker_ndcg']:.4f} (>=0.85), "
         f"TopProbeIG={eval_metrics['top_probe_info_gain_bits']:.4f}b (>0), "
+        f"CADRErr={eval_metrics['cadr_abs_error_cents']:.2f}c (<=120), "
+        f"SeqSRM(clean_p={eval_metrics['sequential_srm_clean_p']:.4f}>=0.05, skew_e={eval_metrics['sequential_srm_skew_evalue']:.2e}>=100), "
+        f"LaplaceCov={eval_metrics['laplace_ci_coverage']:.4f} (>=0.80), "
+        f"VOI={eval_metrics['top_probe_voi_cents_per_min']:.2f}c/m (>0), "
+        f"FatigueE={eval_metrics['media_fatigue_evalue']:.2f} (>=10), "
         f"SRM=1/1, primary={eval_metrics['primary_ms']:.2f}ms (<100ms)"
     )
 
@@ -560,6 +590,12 @@ def run_gate_2(repo: str, metrics: dict[str, float | int]) -> None:
     metrics["gate2_eval_bandit_lift_cents"] = round(eval_metrics["bandit_lift_cents"], 2)
     metrics["gate2_eval_heavy_ranker_ndcg"] = round(eval_metrics["heavy_ranker_ndcg"], 4)
     metrics["gate2_eval_top_probe_info_gain_bits"] = round(eval_metrics["top_probe_info_gain_bits"], 4)
+    metrics["gate2_eval_cadr_abs_error_cents"] = round(eval_metrics["cadr_abs_error_cents"], 2)
+    metrics["gate2_eval_sequential_srm_clean_p"] = round(eval_metrics["sequential_srm_clean_p"], 4)
+    metrics["gate2_eval_sequential_srm_skew_evalue"] = round(eval_metrics["sequential_srm_skew_evalue"], 4)
+    metrics["gate2_eval_laplace_ci_coverage"] = round(eval_metrics["laplace_ci_coverage"], 4)
+    metrics["gate2_eval_top_probe_voi_cents_per_min"] = round(eval_metrics["top_probe_voi_cents_per_min"], 2)
+    metrics["gate2_eval_media_fatigue_evalue"] = round(eval_metrics["media_fatigue_evalue"], 4)
     print("[PASS GATE 2] Formal math tests & causal-engine offline eval verified")
 
 
@@ -679,6 +715,38 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         ],
         cwd=worker_dir,
         label="D1 migration 0006_landing_views.sql (pass 2 idempotency)",
+    )
+    run_checked(
+        [
+            "npx",
+            "wrangler",
+            "d1",
+            "execute",
+            "DB",
+            "--local",
+            "--persist-to",
+            PERSIST_DIR,
+            "--file",
+            "migrations/0007_backend_intelligence_indexes.sql",
+        ],
+        cwd=worker_dir,
+        label="D1 migration 0007_backend_intelligence_indexes.sql (pass 1)",
+    )
+    run_checked(
+        [
+            "npx",
+            "wrangler",
+            "d1",
+            "execute",
+            "DB",
+            "--local",
+            "--persist-to",
+            PERSIST_DIR,
+            "--file",
+            "migrations/0007_backend_intelligence_indexes.sql",
+        ],
+        cwd=worker_dir,
+        label="D1 migration 0007_backend_intelligence_indexes.sql (pass 2 idempotency)",
     )
 
     # 3.2 Start local wrangler dev on free port with isolated dummy keys (ZERO real mail/Stripe).
@@ -836,6 +904,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         # 3.3 Fail-closed TEAM_KEY matrix across ALL team routes (missing auth + wrong Bearer -> 401).
         team_routes: list[tuple[str, str, object]] = [
             ("GET", "/api/team/report?scope=synthetic", None),
+            ("GET", "/api/team/intelligence?scope=synthetic", None),
             ("POST", "/api/team/visitors", {"scope": "synthetic"}),
             ("POST", "/api/team/visitor", {"email": "test@example.invalid", "scope": "synthetic"}),
             ("GET", "/api/team/export?scope=synthetic&dataset=intent&format=csv", None),
@@ -991,9 +1060,68 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and refit.get("mature_observations") == 0
             and refit.get("srm_blocked") is False
         ), f"Unexpected /api/team/refit response: {st} {refit}"
+
+        st, syn_intel = client.req("GET", "/api/team/intelligence?scope=synthetic", headers=hdr)
+        assert st == 200 and isinstance(syn_intel, dict) and syn_intel.get("scope") == "synthetic", (
+            f"Synthetic /api/team/intelligence failed: {st} {syn_intel}"
+        )
+        syn_intel_meta = syn_intel.get("intelligence")
+        assert (
+            isinstance(syn_intel_meta, dict)
+            and isinstance(syn_intel_meta.get("engine_version"), str)
+            and bool(syn_intel_meta["engine_version"].strip())
+            and isinstance(syn_intel_meta.get("pricing_mode"), str)
+            and bool(syn_intel_meta["pricing_mode"].strip())
+            and isinstance(syn_intel_meta.get("cadr_best_policy_key"), str)
+            and bool(syn_intel_meta["cadr_best_policy_key"].strip())
+        ), f"Invalid synthetic intelligence summary: {syn_intel_meta}"
+        syn_media = syn_intel.get("media_intelligence")
+        assert (
+            isinstance(syn_media, dict)
+            and isinstance(syn_media.get("channels"), list)
+            and len(syn_media["channels"]) > 0
+            and isinstance(syn_media.get("zero_cac_share"), (int, float))
+            and not isinstance(syn_media.get("zero_cac_share"), bool)
+            and 0.0 <= float(syn_media["zero_cac_share"]) <= 1.0
+            and isinstance(syn_media.get("organic_leverage_multiplier"), (int, float))
+            and not isinstance(syn_media.get("organic_leverage_multiplier"), bool)
+            and float(syn_media["organic_leverage_multiplier"]) >= 1.0
+            and (syn_media.get("top_scale_channel") is None or isinstance(syn_media.get("top_scale_channel"), str))
+            and any(
+                isinstance(ch, dict)
+                and ch.get("channel_id") == "referral"
+                and ch.get("fatigue_status") == "fresh"
+                for ch in syn_media["channels"]
+            )
+        ), f"Invalid synthetic media_intelligence: {syn_media}"
+        syn_srm = syn_intel.get("srm")
+        syn_arm_seq = syn_srm.get("arm_sequential") if isinstance(syn_srm, dict) else None
+        assert (
+            isinstance(syn_arm_seq, dict)
+            and isinstance(syn_arm_seq.get("e_value"), (int, float))
+            and not isinstance(syn_arm_seq.get("e_value"), bool)
+            and math.isfinite(float(syn_arm_seq["e_value"]))
+            and float(syn_arm_seq["e_value"]) > 0.0
+            and isinstance(syn_arm_seq.get("always_valid_p"), (int, float))
+            and not isinstance(syn_arm_seq.get("always_valid_p"), bool)
+            and 0.0 <= float(syn_arm_seq["always_valid_p"]) <= 1.0
+            and isinstance(syn_arm_seq.get("alert"), bool)
+        ), f"Invalid synthetic srm.arm_sequential: {syn_srm}"
+        syn_ope = syn_intel.get("off_policy_eval")
+        syn_ope_policies = syn_ope.get("policies") if isinstance(syn_ope, dict) else None
+        assert (
+            isinstance(syn_ope_policies, list)
+            and len(syn_ope_policies) > 0
+            and isinstance(syn_ope_policies[0], dict)
+            and isinstance(syn_ope_policies[0].get("cadr_ev_cents"), (int, float))
+            and not isinstance(syn_ope_policies[0].get("cadr_ev_cents"), bool)
+            and math.isfinite(float(syn_ope_policies[0]["cadr_ev_cents"]))
+        ), f"Invalid synthetic off_policy_eval.policies[0].cadr_ev_cents: {syn_ope}"
         print(
             f"  [OK 3.4] Synthetic SLAs (cold={cold_ms:.0f}ms, warm={warm_ms:.1f}ms <150ms, "
-            f"visitors={vis_ms:.1f}ms <80ms, xray={xr_ms:.1f}ms <80ms), CAC-to-Zero, AI memo (3 bullets) & refit OK"
+            f"visitors={vis_ms:.1f}ms <80ms, xray={xr_ms:.1f}ms <80ms), CAC-to-Zero, AI memo (3 bullets), "
+            f"refit & /api/team/intelligence (pricing={syn_intel_meta['pricing_mode']}, "
+            f"cadr_best={syn_intel_meta['cadr_best_policy_key']}) OK"
         )
 
         # 3.5 Adversarial input & fuzz boundaries (never 500!).
@@ -1597,6 +1725,61 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         )
         assert onb["second_thoughts"]["people"]["count"] >= 1, "The Q1 answer change was not counted"
         assert onb["landing"]["recorded"] is False and onb["landing"]["started"]["rate"] is None
+
+        # Real-report cache hit + immediate invalidation on new real visit (/api/visit/start inserts v2_quiz_attempts).
+        base_real_visits = int(real_rep["kpis"]["total_visits"])
+        st, real_rep_cached = client.req("GET", "/api/team/report?scope=real", headers=hdr)
+        assert (
+            st == 200
+            and isinstance(real_rep_cached, dict)
+            and int(real_rep_cached.get("kpis", {}).get("total_visits", -1)) == base_real_visits
+        ), f"2nd GET /api/team/report?scope=real failed or drifted: {st} {real_rep_cached}"
+        st, v_cache = client.req("POST", "/api/visit/start", body={})
+        assert st == 200 and isinstance(v_cache, dict) and v_cache.get("attempt_id"), (
+            f"Cache-invalidation /api/visit/start failed: {st} {v_cache}"
+        )
+        st, real_rep_fresh = client.req("GET", "/api/team/report?scope=real", headers=hdr)
+        assert (
+            st == 200
+            and isinstance(real_rep_fresh, dict)
+            and int(real_rep_fresh.get("kpis", {}).get("total_visits", -1)) == base_real_visits + 1
+        ), (
+            f"Real report cache did not invalidate immediately after /api/visit/start "
+            f"(expected total_visits={base_real_visits + 1}, got {real_rep_fresh.get('kpis') if isinstance(real_rep_fresh, dict) else real_rep_fresh})"
+        )
+
+        st, real_intel = client.req("GET", "/api/team/intelligence?scope=real", headers=hdr)
+        assert st == 200 and isinstance(real_intel, dict) and real_intel.get("scope") == "real", (
+            f"Real /api/team/intelligence failed: {st} {real_intel}"
+        )
+        real_intel_meta = real_intel.get("intelligence")
+        assert (
+            isinstance(real_intel_meta, dict)
+            and isinstance(real_intel_meta.get("engine_version"), str)
+            and bool(real_intel_meta["engine_version"].strip())
+            and isinstance(real_intel_meta.get("pricing_mode"), str)
+            and bool(real_intel_meta["pricing_mode"].strip())
+            and isinstance(real_intel_meta.get("cadr_best_policy_key"), str)
+        ), f"Invalid real intelligence summary: {real_intel_meta}"
+        real_media = real_intel.get("media_intelligence")
+        assert (
+            isinstance(real_media, dict)
+            and isinstance(real_media.get("channels"), list)
+            and len(real_media["channels"]) > 0
+            and isinstance(real_media.get("zero_cac_share"), (int, float))
+            and not isinstance(real_media.get("zero_cac_share"), bool)
+            and 0.0 <= float(real_media["zero_cac_share"]) <= 1.0
+            and isinstance(real_media.get("organic_leverage_multiplier"), (int, float))
+            and not isinstance(real_media.get("organic_leverage_multiplier"), bool)
+            and float(real_media["organic_leverage_multiplier"]) >= 1.0
+        ), f"Invalid real media_intelligence: {real_media}"
+        real_tel = real_intel.get("telemetry")
+        assert (
+            isinstance(real_tel, dict)
+            and isinstance(real_tel.get("email_counts"), dict)
+            and isinstance(real_tel.get("policy_version"), str)
+            and bool(real_tel["policy_version"].strip())
+        ), f"Invalid real telemetry: {real_tel}"
 
         st, real_xr = client.req(
             "POST",

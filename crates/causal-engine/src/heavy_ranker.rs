@@ -197,6 +197,152 @@ impl HeavyRankerScorer {
 
         ordered
     }
+
+    /// Computes context-aware score with uncertainty penalty and recency freshness attenuation.
+    /// Freshness attenuation applies only when post-uncertainty score is positive so negative penalties are never softened by age.
+    pub fn score_with_context(
+        &self,
+        probs: &ActionProbs,
+        repeat_exposures: u32,
+        age_hours: f64,
+        half_life_hours: f64,
+        purchase_prob_std: f64,
+        risk_aversion: f64,
+    ) -> UncertaintyRankedScore {
+        let base = self.score(probs, repeat_exposures);
+        let freshness = freshness_multiplier(age_hours, half_life_hours, 0.55);
+        let uncertainty_penalty = sanitize_non_neg(
+            sanitize_non_neg(purchase_prob_std)
+                * sanitize_non_neg(self.weights.w_purchase)
+                * sanitize_non_neg(risk_aversion),
+        );
+        let post_uncertainty = sanitize_finite(base.final_score - uncertainty_penalty);
+        let adjusted_raw = if post_uncertainty > 0.0 {
+            post_uncertainty * freshness
+        } else {
+            post_uncertainty
+        };
+
+        UncertaintyRankedScore {
+            base,
+            freshness,
+            uncertainty_penalty,
+            risk_adjusted_score: sanitize_finite(adjusted_raw),
+        }
+    }
+
+    /// Greedily re-ranks `(original_idx, base_score, primary_key, secondary_key)` tuples
+    /// applying primary diversity decay and secondary axis decay simultaneously.
+    pub fn rerank_multi_axis(
+        &self,
+        items: &[(usize, f64, &str, &str)],
+        secondary_decay: f64,
+        secondary_floor: f64,
+    ) -> Vec<usize> {
+        let n = items.len();
+        if n == 0 {
+            return Vec::new();
+        }
+
+        let sec_decay = if secondary_decay.is_finite() {
+            secondary_decay.clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        let sec_floor = if secondary_floor.is_finite() {
+            secondary_floor.clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        let sec_mult = |seen: u32| -> f64 {
+            if seen == 0 {
+                return 1.0;
+            }
+            let decayed = sec_decay.powf(f64::from(seen));
+            if !decayed.is_finite() {
+                return sec_floor;
+            }
+            (sec_floor + (1.0 - sec_floor) * decayed).clamp(sec_floor, 1.0)
+        };
+
+        let mut chosen = vec![false; n];
+        let mut primary_counts: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut secondary_counts: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut ordered = Vec::with_capacity(n);
+
+        for _ in 0..n {
+            let mut best: Option<(usize, usize, f64, &str, &str)> = None;
+
+            for (slot, &(orig_idx, raw_score, primary_key, secondary_key)) in
+                items.iter().enumerate()
+            {
+                if chosen.get(slot).copied().unwrap_or(true) {
+                    continue;
+                }
+                let base_score = sanitize_finite(raw_score);
+                let primary_seen = primary_counts.get(primary_key).copied().unwrap_or(0);
+                let secondary_seen = secondary_counts.get(secondary_key).copied().unwrap_or(0);
+                let adjusted = if base_score > 0.0 {
+                    let combined_mult =
+                        self.diversity_multiplier(primary_seen) * sec_mult(secondary_seen);
+                    sanitize_finite(base_score * combined_mult)
+                } else {
+                    base_score
+                };
+
+                let is_better = if let Some((_, best_orig_idx, best_score, _, _)) = best {
+                    match adjusted.total_cmp(&best_score) {
+                        Ordering::Greater => true,
+                        Ordering::Equal => orig_idx < best_orig_idx,
+                        Ordering::Less => false,
+                    }
+                } else {
+                    true
+                };
+                if is_better {
+                    best = Some((slot, orig_idx, adjusted, primary_key, secondary_key));
+                }
+            }
+
+            let Some((best_slot, best_orig_idx, _, best_primary, best_secondary)) = best else {
+                break;
+            };
+            if let Some(flag) = chosen.get_mut(best_slot) {
+                *flag = true;
+            }
+            let p_entry = primary_counts.entry(best_primary).or_insert(0);
+            *p_entry = p_entry.saturating_add(1);
+            let s_entry = secondary_counts.entry(best_secondary).or_insert(0);
+            *s_entry = s_entry.saturating_add(1);
+            ordered.push(best_orig_idx);
+        }
+
+        ordered
+    }
+}
+
+/// Exponential recency decay bounded within `[sanitize_prob(floor), 1.0]`.
+pub fn freshness_multiplier(age_hours: f64, half_life_hours: f64, floor: f64) -> f64 {
+    if !age_hours.is_finite() || age_hours <= 0.0 {
+        return 1.0;
+    }
+    if !half_life_hours.is_finite() || half_life_hours <= 0.0 {
+        return 1.0;
+    }
+    let safe_floor = sanitize_prob(floor);
+    let raw = 0.5_f64.powf(age_hours / half_life_hours);
+    if !raw.is_finite() {
+        return safe_floor;
+    }
+    (safe_floor + (1.0 - safe_floor) * raw).clamp(safe_floor, 1.0)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UncertaintyRankedScore {
+    pub base: RankedScore,
+    pub freshness: f64,
+    pub uncertainty_penalty: f64,
+    pub risk_adjusted_score: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -321,6 +467,90 @@ pub fn rank_probes_by_info_gain(candidates: &[ProbeCandidate]) -> Vec<ProbeRanki
             .total_cmp(&a.info_gain_bits)
             .then_with(|| a.key.cmp(&b.key))
     });
+
+    rankings
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiProbeCandidate {
+    pub key: String,
+    pub median_seconds: f64,
+    pub survival_rate: f64,
+    pub options: Vec<ProbeOptionDist>,
+    pub margin_spread_cents: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiProbeRanking {
+    pub key: String,
+    pub info_gain_bits: f64,
+    pub expected_voi_cents: f64,
+    pub voi_cents_per_min: f64,
+    pub drop_adjusted_signal: f64,
+}
+
+/// Ranks probe candidates descending by drop-adjusted Value-of-Information per minute (`voi_cents_per_min`),
+/// tie-breaking by `drop_adjusted_signal` descending then `key` ascending.
+pub fn rank_probes_by_voi(candidates: &[VoiProbeCandidate]) -> Vec<VoiProbeRanking> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let probe_candidates: Vec<ProbeCandidate> = candidates
+        .iter()
+        .map(|c| ProbeCandidate {
+            key: c.key.clone(),
+            options: c.options.clone(),
+        })
+        .collect();
+    let info_rankings = rank_probes_by_info_gain(&probe_candidates);
+    let info_by_key: BTreeMap<&str, f64> = info_rankings
+        .iter()
+        .map(|r| (r.key.as_str(), r.info_gain_bits))
+        .collect();
+
+    let mut rankings: Vec<VoiProbeRanking> = candidates
+        .iter()
+        .map(|c| {
+            let info_gain_bits = info_by_key.get(c.key.as_str()).copied().unwrap_or(0.0);
+            let surv = sanitize_prob(c.survival_rate);
+            let spread = sanitize_non_neg(c.margin_spread_cents);
+            let minutes = (sanitize_non_neg(c.median_seconds) / 60.0).max(0.05);
+            let drop_adjusted_signal = sanitize_non_neg(info_gain_bits * surv);
+            let expected_voi_cents = sanitize_non_neg(drop_adjusted_signal * spread);
+            let voi_cents_per_min = sanitize_non_neg(expected_voi_cents / minutes);
+
+            VoiProbeRanking {
+                key: c.key.clone(),
+                info_gain_bits,
+                expected_voi_cents,
+                voi_cents_per_min,
+                drop_adjusted_signal,
+            }
+        })
+        .collect();
+
+    for i in 1..rankings.len() {
+        let mut j = i;
+        while j > 0 {
+            let (Some(prev), Some(curr)) = (rankings.get(j - 1), rankings.get(j)) else {
+                break;
+            };
+            let cmp = curr
+                .voi_cents_per_min
+                .total_cmp(&prev.voi_cents_per_min)
+                .then_with(|| {
+                    curr.drop_adjusted_signal
+                        .total_cmp(&prev.drop_adjusted_signal)
+                })
+                .then_with(|| prev.key.cmp(&curr.key));
+            if cmp != Ordering::Greater {
+                break;
+            }
+            rankings.swap(j - 1, j);
+            j -= 1;
+        }
+    }
 
     rankings
 }
@@ -678,5 +908,279 @@ mod tests {
 
         let neg_items = [(0, -10.0, "meta"), (1, -20.0, "meta"), (2, -15.0, "google")];
         assert_eq!(scorer.rerank_by_group(&neg_items), vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn freshness_multiplier_bounds_and_half_life() {
+        assert!(approx_eq(freshness_multiplier(0.0, 24.0, 0.55), 1.0, 1e-12));
+        assert!(approx_eq(
+            freshness_multiplier(-5.0, 24.0, 0.55),
+            1.0,
+            1e-12
+        ));
+        assert!(approx_eq(
+            freshness_multiplier(f64::NAN, 24.0, 0.55),
+            1.0,
+            1e-12
+        ));
+        assert!(approx_eq(
+            freshness_multiplier(f64::INFINITY, 24.0, 0.55),
+            1.0,
+            1e-12
+        ));
+        assert!(approx_eq(freshness_multiplier(12.0, 0.0, 0.55), 1.0, 1e-12));
+        assert!(approx_eq(
+            freshness_multiplier(12.0, f64::NAN, 0.55),
+            1.0,
+            1e-12
+        ));
+
+        let at_half_life = freshness_multiplier(24.0, 24.0, 0.55);
+        assert!(approx_eq(at_half_life, 0.775, 1e-12));
+
+        let at_two_half_lives = freshness_multiplier(48.0, 24.0, 0.55);
+        assert!(approx_eq(at_two_half_lives, 0.6625, 1e-12));
+        assert!(at_two_half_lives < at_half_life);
+
+        let very_old = freshness_multiplier(10_000.0, 24.0, 0.55);
+        assert!(very_old >= 0.55);
+        assert!(approx_eq(very_old, 0.55, 1e-12));
+
+        assert!(approx_eq(
+            freshness_multiplier(24.0, 24.0, -0.5),
+            0.5,
+            1e-12
+        ));
+        assert!(approx_eq(freshness_multiplier(24.0, 24.0, 1.5), 1.0, 1e-12));
+        assert!(approx_eq(
+            freshness_multiplier(24.0, 24.0, f64::NAN),
+            0.5,
+            1e-12
+        ));
+    }
+
+    #[test]
+    fn score_with_context_applies_uncertainty_and_freshness() {
+        let scorer = HeavyRankerScorer::new(base_weights());
+        let probs = base_probs();
+        let base = scorer.score(&probs, 0);
+
+        let fresh_certain = scorer.score_with_context(&probs, 0, 0.0, 24.0, 0.0, 1.0);
+        assert!(approx_eq(fresh_certain.freshness, 1.0, 1e-12));
+        assert!(approx_eq(fresh_certain.uncertainty_penalty, 0.0, 1e-12));
+        assert!(approx_eq(
+            fresh_certain.risk_adjusted_score,
+            base.final_score,
+            1e-12
+        ));
+
+        let uncertain = scorer.score_with_context(&probs, 0, 0.0, 24.0, 0.1, 0.5);
+        let expected_penalty = 0.1 * base_weights().w_purchase * 0.5;
+        assert!(approx_eq(
+            uncertain.uncertainty_penalty,
+            expected_penalty,
+            1e-12
+        ));
+        assert!(approx_eq(
+            uncertain.risk_adjusted_score,
+            base.final_score - expected_penalty,
+            1e-12
+        ));
+        assert!(uncertain.risk_adjusted_score < fresh_certain.risk_adjusted_score);
+
+        let aged_uncertain = scorer.score_with_context(&probs, 0, 24.0, 24.0, 0.1, 0.5);
+        assert!(approx_eq(aged_uncertain.freshness, 0.775, 1e-12));
+        assert!(approx_eq(
+            aged_uncertain.risk_adjusted_score,
+            (base.final_score - expected_penalty) * 0.775,
+            1e-12
+        ));
+        assert!(aged_uncertain.risk_adjusted_score < uncertain.risk_adjusted_score);
+
+        let high_uncertainty_neg = scorer.score_with_context(&probs, 0, 48.0, 24.0, 0.8, 1.0);
+        let neg_post = base.final_score - 0.8 * base_weights().w_purchase;
+        assert!(neg_post < 0.0);
+        assert!(approx_eq(
+            high_uncertainty_neg.risk_adjusted_score,
+            neg_post,
+            1e-12
+        ));
+
+        let bad_ctx = scorer.score_with_context(&probs, 1, f64::NAN, -10.0, f64::INFINITY, -2.0);
+        assert!(bad_ctx.freshness.is_finite());
+        assert!(bad_ctx.uncertainty_penalty.is_finite());
+        assert!(bad_ctx.risk_adjusted_score.is_finite());
+    }
+
+    #[test]
+    fn rerank_multi_axis_balances_primary_and_secondary_axes() {
+        let scorer = HeavyRankerScorer::new(base_weights());
+        assert!(scorer.rerank_multi_axis(&[], 0.8, 0.5).is_empty());
+
+        let items = [
+            (0, 100.0, "meta", "apnea"),
+            (1, 96.0, "meta", "snore"),
+            (2, 95.0, "google", "apnea"),
+            (3, 90.0, "referral", "insomnia"),
+        ];
+        let ordered = scorer.rerank_multi_axis(&items, 0.80, 0.50);
+        assert_eq!(ordered, vec![0, 3, 2, 1]);
+
+        let dominant = [
+            (0, 500.0, "meta", "apnea"),
+            (1, 400.0, "meta", "apnea"),
+            (2, 100.0, "google", "snore"),
+        ];
+        assert_eq!(
+            scorer.rerank_multi_axis(&dominant, 0.80, 0.50),
+            vec![0, 1, 2]
+        );
+
+        let ties = [
+            (8, 50.0, "a", "x"),
+            (2, 50.0, "b", "y"),
+            (5, 50.0, "c", "z"),
+        ];
+        assert_eq!(scorer.rerank_multi_axis(&ties, 0.80, 0.50), vec![2, 5, 8]);
+
+        let neg_and_nan = [
+            (0, -10.0, "meta", "apnea"),
+            (1, -20.0, "meta", "apnea"),
+            (2, -15.0, "google", "snore"),
+        ];
+        assert_eq!(
+            scorer.rerank_multi_axis(&neg_and_nan, f64::NAN, f64::INFINITY),
+            vec![0, 2, 1]
+        );
+    }
+
+    #[test]
+    fn rank_probes_by_voi_penalizes_slow_high_drop_and_orders_fast_informative() {
+        assert!(rank_probes_by_voi(&[]).is_empty());
+
+        let candidates = [
+            VoiProbeCandidate {
+                key: "slow_high_drop".to_string(),
+                median_seconds: 180.0,
+                survival_rate: 0.20,
+                options: vec![
+                    ProbeOptionDist {
+                        option_prob: 0.5,
+                        positive_rate: 0.0,
+                    },
+                    ProbeOptionDist {
+                        option_prob: 0.5,
+                        positive_rate: 1.0,
+                    },
+                ],
+                margin_spread_cents: 5_000.0,
+            },
+            VoiProbeCandidate {
+                key: "fast_informative".to_string(),
+                median_seconds: 6.0,
+                survival_rate: 0.95,
+                options: vec![
+                    ProbeOptionDist {
+                        option_prob: 0.4,
+                        positive_rate: 0.1,
+                    },
+                    ProbeOptionDist {
+                        option_prob: 0.6,
+                        positive_rate: 0.7,
+                    },
+                ],
+                margin_spread_cents: 5_000.0,
+            },
+            VoiProbeCandidate {
+                key: "flat_zero".to_string(),
+                median_seconds: 0.0,
+                survival_rate: 1.0,
+                options: vec![
+                    ProbeOptionDist {
+                        option_prob: 0.5,
+                        positive_rate: 0.3,
+                    },
+                    ProbeOptionDist {
+                        option_prob: 0.5,
+                        positive_rate: 0.3,
+                    },
+                ],
+                margin_spread_cents: 5_000.0,
+            },
+        ];
+
+        let ranked = rank_probes_by_voi(&candidates);
+        assert_eq!(ranked.len(), 3);
+
+        let keys: Vec<&str> = ranked.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["fast_informative", "slow_high_drop", "flat_zero"]);
+
+        if let Some(fast) = ranked.first() {
+            assert!(fast.info_gain_bits > 0.25);
+            assert!(approx_eq(
+                fast.drop_adjusted_signal,
+                fast.info_gain_bits * 0.95,
+                1e-12
+            ));
+            assert!(approx_eq(
+                fast.expected_voi_cents,
+                fast.drop_adjusted_signal * 5_000.0,
+                1e-9
+            ));
+            assert!(approx_eq(
+                fast.voi_cents_per_min,
+                fast.expected_voi_cents / 0.1,
+                1e-9
+            ));
+        }
+
+        if let Some(slow) = ranked.get(1) {
+            assert!(approx_eq(slow.info_gain_bits, 1.0, 1e-12));
+            assert!(approx_eq(slow.drop_adjusted_signal, 0.20, 1e-12));
+            assert!(approx_eq(slow.expected_voi_cents, 1_000.0, 1e-9));
+            assert!(approx_eq(slow.voi_cents_per_min, 1_000.0 / 3.0, 1e-9));
+        }
+
+        if let Some(flat) = ranked.get(2) {
+            assert!(approx_eq(flat.voi_cents_per_min, 0.0, 1e-15));
+        }
+
+        let tie_candidates = [
+            VoiProbeCandidate {
+                key: "zeta".to_string(),
+                median_seconds: 1.0,
+                survival_rate: 1.0,
+                options: vec![
+                    ProbeOptionDist {
+                        option_prob: 0.5,
+                        positive_rate: 0.0,
+                    },
+                    ProbeOptionDist {
+                        option_prob: 0.5,
+                        positive_rate: 1.0,
+                    },
+                ],
+                margin_spread_cents: 100.0,
+            },
+            VoiProbeCandidate {
+                key: "alpha".to_string(),
+                median_seconds: 2.0,
+                survival_rate: 1.0,
+                options: vec![
+                    ProbeOptionDist {
+                        option_prob: 0.5,
+                        positive_rate: 0.0,
+                    },
+                    ProbeOptionDist {
+                        option_prob: 0.5,
+                        positive_rate: 1.0,
+                    },
+                ],
+                margin_spread_cents: 100.0,
+            },
+        ];
+        let tie_ranked = rank_probes_by_voi(&tie_candidates);
+        let tie_keys: Vec<&str> = tie_ranked.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(tie_keys, ["alpha", "zeta"]);
     }
 }

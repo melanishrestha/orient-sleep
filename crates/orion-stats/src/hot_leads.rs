@@ -7,17 +7,27 @@ use orion_core::{
     all_branch_keys, branch_key_for_q1, q2_for_branch, question_for_step, DISCOUNT_TIERS_CENTS,
     ESTIMATED_COGS_CENTS, TOTAL_QUIZ_STEPS,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-pub use causal_engine::{logit, sigmoid};
 use causal_engine::{
-    stable_sort, ActionProbs, ActionWeights, CalibrationMetrics, HeavyRankerScorer, LogisticModel,
-    SparseExample,
+    freshness_multiplier, stable_sort, ActionProbs, ActionWeights, CalibrationMetrics,
+    HeavyRankerScorer, LaplaceLogisticModel, SparseExample,
 };
+pub use causal_engine::{logit, sigmoid};
 
 const DOWNSTREAM_SHRINKAGE_M: f64 = 10.0;
+const MAX_LAPLACE_FEATURES: usize = 128;
+const CROSS_FEATURE_COUNT: usize = 40;
+const BEHAVIORAL_SHRINKAGE_M: f64 = 20.0;
+const FRESHNESS_HALF_LIFE_HOURS: f64 = 18.0;
+const FRESHNESS_FLOOR: f64 = 0.55;
+const RISK_AVERSION: f64 = 0.25;
+const SEGMENT_DIVERSITY_DECAY: f64 = 0.88;
+const SEGMENT_DIVERSITY_FLOOR: f64 = 0.60;
+const Z95: f64 = 1.959_963_984_540_054;
+const FALLBACK_UNCERTAINTY_PP: f64 = 12.0;
 
 #[allow(clippy::identity_op)]
 const EV_CHECKOUT: u8 = 1 << 0;
@@ -34,6 +44,16 @@ const BEHAVIORAL_SIGNALS: [(u8, &str, f64); 5] = [
     (EV_OPENED, "Opened Sleep Brief email", 0.35),
     (EV_RETAKE, "Returned & retook quiz", 0.45),
 ];
+
+fn default_behavioral_lifts() -> [f64; 5] {
+    [
+        BEHAVIORAL_SIGNALS[0].2,
+        BEHAVIORAL_SIGNALS[1].2,
+        BEHAVIORAL_SIGNALS[2].2,
+        BEHAVIORAL_SIGNALS[3].2,
+        BEHAVIORAL_SIGNALS[4].2,
+    ]
+}
 
 /// Conservative prior expected advisory pipeline value per booked 1:1 Sleep Advisor call ($15.00).
 pub const ADVISOR_CALL_VALUE_CENTS: f64 = 1_500.0;
@@ -89,7 +109,91 @@ fn ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn quiz_feature_index(step: usize, branch: &str, ans: usize) -> Option<usize> {
+    if ans >= 4 {
+        return None;
+    }
+    if step == 0 && branch == "core" {
+        Some(ans)
+    } else if step == 1 {
+        let b_idx = match branch {
+            "heat_trap" => 0,
+            "wake_3am" => 1,
+            "sleep_onset" => 2,
+            "morning_fog" => 3,
+            _ => return None,
+        };
+        Some(4 + b_idx * 4 + ans)
+    } else if (2..TOTAL_QUIZ_STEPS).contains(&step) && branch == "core" {
+        Some(20 + (step - 2) * 4 + ans)
+    } else {
+        None
+    }
+}
+
+fn discount_feature_pos(discount_cents: i64) -> Option<usize> {
+    DISCOUNT_TIERS_CENTS
+        .iter()
+        .position(|&d| d == discount_cents)
+}
+
+fn encode_offer_features(
+    answers: &BTreeMap<usize, usize>,
+    discount_cents: i64,
+    src_opt: Option<&str>,
+    src_feat_idx: &BTreeMap<String, usize>,
+    cross_feature_offset: usize,
+    include_discount_crosses: bool,
+) -> Vec<usize> {
+    let mut feats = Vec::with_capacity(12);
+    let q1_branch = answers
+        .get(&0)
+        .copied()
+        .map_or("heat_trap", branch_key_for_q1);
+    for (&step, &ans) in answers {
+        let branch = if step == 1 { q1_branch } else { "core" };
+        if let Some(idx) = quiz_feature_index(step, branch, ans) {
+            feats.push(idx);
+        }
+    }
+    let d_pos = discount_feature_pos(discount_cents);
+    if let Some(pos) = d_pos {
+        feats.push(40 + pos);
+    }
+    if cross_feature_offset > 0 {
+        let q6 = answers.get(&5).copied().filter(|&v| v < 4);
+        let q7 = answers.get(&6).copied().filter(|&v| v < 4);
+        if include_discount_crosses {
+            if let (Some(q6_val), Some(dp)) = (q6, d_pos) {
+                feats.push(cross_feature_offset + q6_val * 3 + dp);
+            }
+            if let (Some(q7_val), Some(dp)) = (q7, d_pos) {
+                feats.push(cross_feature_offset + 12 + q7_val * 3 + dp);
+            }
+        }
+        if let (Some(q7_val), Some(q6_val)) = (q7, q6) {
+            feats.push(cross_feature_offset + 24 + q7_val * 4 + q6_val);
+        }
+    }
+    if let Some(src) = src_opt {
+        let lower = ascii_lowercase_cow(src);
+        if let Some(&idx) = src_feat_idx.get(lower.as_ref()) {
+            feats.push(idx);
+        }
+    }
+    feats
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LeadUncertaintyMeta {
+    pub buy_prob_ci_low: f64,
+    pub buy_prob_ci_high: f64,
+    pub uncertainty_pp: f64,
+    pub freshness_multiplier: f64,
+    pub risk_adjusted_ev_cents: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct HotLeadModel {
     pub trained_sample_n: usize,
     pub base_rate: f64,
@@ -111,6 +215,13 @@ pub struct HotLeadModel {
     pub system_rate_by_source: BTreeMap<String, f64>,
     /// Empirical or prior-backed `P(unsubscribe)`
     pub unsub_rate: f64,
+    pub laplace_model: Option<LaplaceLogisticModel>,
+    pub cross_feature_offset: usize,
+    pub has_discount_crosses: bool,
+    pub uses_ips_aux: bool,
+    pub n_features: usize,
+    pub behavioral_lifts: [f64; 5],
+    pub src_feat_idx: BTreeMap<String, usize>,
 }
 
 fn friendly_source_label(source: &str) -> String {
@@ -171,6 +282,13 @@ impl HotLeadModel {
             advisor_rate_by_source: BTreeMap::new(),
             system_rate_by_source: BTreeMap::new(),
             unsub_rate: PRIOR_UNSUB_RATE,
+            laplace_model: None,
+            cross_feature_offset: 43,
+            has_discount_crosses: false,
+            uses_ips_aux: false,
+            n_features: 0,
+            behavioral_lifts: default_behavioral_lifts(),
+            src_feat_idx: BTreeMap::new(),
         }
     }
 
@@ -188,18 +306,227 @@ impl HotLeadModel {
                 z += w;
             }
         }
+
+        if let Some(laplace) = self
+            .laplace_model
+            .as_ref()
+            .filter(|_| self.cross_feature_offset > 0)
+        {
+            let temperature = laplace.safe_temperature();
+            let weights = &laplace.calibrated.model.weights;
+            let cross_w =
+                |idx: usize| -> f64 { weights.get(idx).copied().unwrap_or(0.0) / temperature };
+            let q6 = answers.get(&5).copied().filter(|&v| v < 4);
+            let q7 = answers.get(&6).copied().filter(|&v| v < 4);
+            if let (Some(q7_val), Some(q6_val)) = (q7, q6) {
+                z += cross_w(self.cross_feature_offset + 24 + q7_val * 4 + q6_val);
+            }
+            if self.has_discount_crosses && !DISCOUNT_TIERS_CENTS.is_empty() {
+                let n_tiers = DISCOUNT_TIERS_CENTS.len() as f64;
+                let mut tier_cross_sum = 0.0_f64;
+                for dp in 0..DISCOUNT_TIERS_CENTS.len() {
+                    if let Some(q6_val) = q6 {
+                        tier_cross_sum += cross_w(self.cross_feature_offset + q6_val * 3 + dp);
+                    }
+                    if let Some(q7_val) = q7 {
+                        tier_cross_sum += cross_w(self.cross_feature_offset + 12 + q7_val * 3 + dp);
+                    }
+                }
+                z += tier_cross_sum / n_tiers;
+            }
+        }
+
         sigmoid(z)
     }
 }
 
-/// Train an auto-calibrated L2-regularized Newton-Raphson logistic propensity model strictly from
-/// the mature `random_holdout` cohort (via `causal-engine`, 5-fold CV lambda grid + 1D Newton
+#[allow(clippy::type_complexity)]
+fn index_behavioral_events(
+    events: &[RecordEvent],
+) -> (
+    HashSet<(&str, bool)>,
+    HashSet<(&str, bool)>,
+    HashMap<(&str, bool), u8>,
+    HashMap<(&str, bool), u8>,
+    HashMap<(&str, bool), u32>,
+    HashMap<(&str, bool), u32>,
+) {
+    let mut unsubscribed_people: HashSet<(&str, bool)> = HashSet::new();
+    let mut unsubscribed_offers: HashSet<(&str, bool)> = HashSet::new();
+    let mut events_by_person: HashMap<(&str, bool), u8> = HashMap::new();
+    let mut events_by_offer: HashMap<(&str, bool), u8> = HashMap::new();
+    let mut retakes_by_person: HashMap<(&str, bool), u32> = HashMap::new();
+    let mut retakes_by_offer: HashMap<(&str, bool), u32> = HashMap::new();
+
+    for ev in events {
+        let ev_type = ev.event_type.as_str();
+        let is_unsub_ev = matches!(
+            ev_type,
+            "unsubscribe" | "unsubscribed" | "email_complained" | "email_bounced"
+        );
+        if is_unsub_ev {
+            if let Some(ref pid) = ev.person_id {
+                unsubscribed_people.insert((pid.as_str(), ev.is_synthetic));
+            }
+            if let Some(ref oid) = ev.offer_id {
+                unsubscribed_offers.insert((oid.as_str(), ev.is_synthetic));
+            }
+        }
+        let bit = event_bit(ev_type);
+        if bit != 0 {
+            if let Some(ref pid) = ev.person_id {
+                *events_by_person
+                    .entry((pid.as_str(), ev.is_synthetic))
+                    .or_insert(0) |= bit;
+                if bit == EV_RETAKE {
+                    let count = retakes_by_person
+                        .entry((pid.as_str(), ev.is_synthetic))
+                        .or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            }
+            if let Some(ref oid) = ev.offer_id {
+                *events_by_offer
+                    .entry((oid.as_str(), ev.is_synthetic))
+                    .or_insert(0) |= bit;
+                if bit == EV_RETAKE {
+                    let count = retakes_by_offer
+                        .entry((oid.as_str(), ev.is_synthetic))
+                        .or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    (
+        unsubscribed_people,
+        unsubscribed_offers,
+        events_by_person,
+        events_by_offer,
+        retakes_by_person,
+        retakes_by_offer,
+    )
+}
+
+fn offer_event_bits_and_retakes(
+    offer: &RecordOffer,
+    events_by_offer: &HashMap<(&str, bool), u8>,
+    events_by_person: &HashMap<(&str, bool), u8>,
+    retakes_by_offer: &HashMap<(&str, bool), u32>,
+    retakes_by_person: &HashMap<(&str, bool), u32>,
+) -> (u8, u32) {
+    let synth = offer.is_synthetic;
+    let offer_bits = events_by_offer
+        .get(&(offer.offer_id.as_str(), synth))
+        .copied()
+        .unwrap_or(0);
+    let person_bits = events_by_person
+        .get(&(offer.person_id.as_str(), synth))
+        .copied()
+        .unwrap_or(0);
+    let offer_retakes = retakes_by_offer
+        .get(&(offer.offer_id.as_str(), synth))
+        .copied()
+        .unwrap_or(0);
+    let person_retakes = retakes_by_person
+        .get(&(offer.person_id.as_str(), synth))
+        .copied()
+        .unwrap_or(0);
+    let retake_count = offer_retakes
+        .max(person_retakes)
+        .max(u32::from(offer.is_retake_return));
+
+    let mut ev_bits = offer_bits | person_bits;
+    if retake_count == 1 {
+        ev_bits |= EV_RETAKE;
+    } else {
+        ev_bits &= !EV_RETAKE;
+    }
+    (ev_bits, retake_count)
+}
+
+fn compute_behavioral_lifts(
+    mature_offers: &[(&RecordOffer, bool)],
+    events: &[RecordEvent],
+) -> [f64; 5] {
+    let mut lifts = default_behavioral_lifts();
+    if mature_offers.is_empty() || events.is_empty() {
+        return lifts;
+    }
+    let (_, _, events_by_person, events_by_offer, retakes_by_person, retakes_by_offer) =
+        index_behavioral_events(events);
+
+    let m_total = mature_offers.len();
+    let m_conv = mature_offers.iter().filter(|&&(_, conv)| conv).count();
+    let p_base = ((m_conv as f64) + 1.0) / ((m_total as f64) + 2.0);
+    let base_logit = logit(p_base);
+
+    let mut sig_n = [0_usize; 5];
+    let mut sig_k = [0_usize; 5];
+    for &(offer, conv) in mature_offers {
+        let (ev_bits, _) = offer_event_bits_and_retakes(
+            offer,
+            &events_by_offer,
+            &events_by_person,
+            &retakes_by_offer,
+            &retakes_by_person,
+        );
+        for (idx, &(bit, _, _)) in BEHAVIORAL_SIGNALS.iter().enumerate() {
+            if (ev_bits & bit) != 0 {
+                if let (Some(n_slot), Some(k_slot)) = (sig_n.get_mut(idx), sig_k.get_mut(idx)) {
+                    *n_slot += 1;
+                    if conv {
+                        *k_slot += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    for (idx, &(_, _, default_boost)) in BEHAVIORAL_SIGNALS.iter().enumerate() {
+        let n_with = sig_n.get(idx).copied().unwrap_or(0);
+        if n_with < 5 {
+            continue;
+        }
+        let k_with = sig_k.get(idx).copied().unwrap_or(0);
+        let p_with = ((k_with as f64) + 2.0 * p_base) / ((n_with as f64) + 2.0);
+        let emp_delta = logit(p_with) - base_logit;
+        let n_f = n_with as f64;
+        let shrunk = (n_f * emp_delta + BEHAVIORAL_SHRINKAGE_M * default_boost)
+            / (n_f + BEHAVIORAL_SHRINKAGE_M);
+        if let Some(slot) = lifts.get_mut(idx) {
+            *slot = if shrunk.is_finite() {
+                shrunk.clamp(0.0, 2.5)
+            } else {
+                default_boost
+            };
+        }
+    }
+    lifts
+}
+
+/// Train an auto-calibrated L2-regularized Newton-Raphson Laplace logistic propensity model
+/// from the mature `random_holdout` cohort (via `causal-engine`, 5-fold CV lambda grid + 1D Newton
 /// temperature scaling).
 pub fn train_hot_lead_model(
     now_ms: i64,
     visits: &[RecordVisit],
     offers: &[RecordOffer],
     orders: &[RecordOrder],
+) -> HotLeadModel {
+    train_hot_lead_model_with_events(now_ms, visits, offers, orders, &[])
+}
+
+/// Train a Laplace logistic propensity model with pairwise commercial interaction crosses,
+/// holdout-validated auxiliary IPS transfer from mature bandit observations, and empirical
+/// behavioral lift shrinkage.
+pub fn train_hot_lead_model_with_events(
+    now_ms: i64,
+    visits: &[RecordVisit],
+    offers: &[RecordOffer],
+    orders: &[RecordOrder],
+    events: &[RecordEvent],
 ) -> HotLeadModel {
     let mut order_ts_by_offer: HashMap<&str, i64> = HashMap::new();
     for ord in orders {
@@ -218,19 +545,25 @@ pub fn train_hot_lead_model(
         .filter_map(|v| v.utm_source.as_deref().map(|s| (v.visit_id.as_str(), s)))
         .collect();
 
+    let converted_7d = |o: &RecordOffer| -> bool {
+        order_ts_by_offer
+            .get(o.offer_id.as_str())
+            .is_some_and(|&ts| {
+                ts >= o.offered_at && ts.saturating_sub(o.offered_at) <= SEVEN_DAYS_MS
+            })
+    };
+
     let training: Vec<(&RecordOffer, bool, Option<&str>)> = offers
         .iter()
         .filter(|o| {
             o.arm == "random_holdout" && now_ms.saturating_sub(o.offered_at) >= SEVEN_DAYS_MS
         })
         .map(|o| {
-            let conv = order_ts_by_offer
-                .get(o.offer_id.as_str())
-                .is_some_and(|&ts| {
-                    ts >= o.offered_at && ts.saturating_sub(o.offered_at) <= SEVEN_DAYS_MS
-                });
-            let src = visit_source.get(o.visit_id.as_str()).copied();
-            (o, conv, src)
+            (
+                o,
+                converted_7d(o),
+                visit_source.get(o.visit_id.as_str()).copied(),
+            )
         })
         .collect();
 
@@ -249,110 +582,164 @@ pub fn train_hot_lead_model(
 
     let base_rate = ((positives as f64) + 2.0) / ((n_total as f64) + 20.0);
 
-    // Deterministic feature dictionary: quiz options + normalized ad sources + discount tiers.
-    let mut quiz_feat_idx: BTreeMap<(usize, &'static str, usize), (usize, String)> =
+    // Deterministic feature dictionary: quiz options (0..40) + discounts (40..43) + pairwise crosses (43..83) + capped ad sources (83..=128).
+    let mut quiz_feat_labels: BTreeMap<(usize, &'static str, usize), (usize, String)> =
         BTreeMap::new();
-    let mut next_idx = 0_usize;
-
     if let Some(q1) = question_for_step(0, None) {
         for opt in q1.options {
-            quiz_feat_idx.insert((0, "core", opt.index), (next_idx, opt.short_tag));
-            next_idx += 1;
+            if let Some(idx) = quiz_feature_index(0, "core", opt.index) {
+                quiz_feat_labels.insert((0, "core", opt.index), (idx, opt.short_tag));
+            }
         }
     }
     for b in all_branch_keys() {
         let q2 = q2_for_branch(b);
         for opt in q2.options {
-            quiz_feat_idx.insert((1, b, opt.index), (next_idx, opt.short_tag));
-            next_idx += 1;
+            if let Some(idx) = quiz_feature_index(1, b, opt.index) {
+                quiz_feat_labels.insert((1, b, opt.index), (idx, opt.short_tag));
+            }
         }
     }
     for step in 2..TOTAL_QUIZ_STEPS {
         if let Some(q) = question_for_step(step, None) {
             for opt in q.options {
-                quiz_feat_idx.insert((step, "core", opt.index), (next_idx, opt.short_tag));
-                next_idx += 1;
+                if let Some(idx) = quiz_feature_index(step, "core", opt.index) {
+                    quiz_feat_labels.insert((step, "core", opt.index), (idx, opt.short_tag));
+                }
             }
         }
     }
 
-    let mut src_feat_idx: BTreeMap<Cow<'_, str>, usize> = BTreeMap::new();
-    for &(_, _, src_opt) in &training {
+    let cross_feature_offset = 40 + DISCOUNT_TIERS_CENTS.len();
+    let mut next_idx = cross_feature_offset + CROSS_FEATURE_COUNT;
+
+    let bandit_training: Vec<(&RecordOffer, bool, Option<&str>)> = offers
+        .iter()
+        .filter(|o| {
+            o.arm == "bandit"
+                && now_ms.saturating_sub(o.offered_at) >= SEVEN_DAYS_MS
+                && o.propensity_score.is_finite()
+                && o.propensity_score >= 0.05
+        })
+        .map(|o| {
+            (
+                o,
+                converted_7d(o),
+                visit_source.get(o.visit_id.as_str()).copied(),
+            )
+        })
+        .collect();
+
+    let mut src_feat_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for &(_, _, src_opt) in training.iter().chain(bandit_training.iter()) {
+        if next_idx >= MAX_LAPLACE_FEATURES {
+            break;
+        }
         if let Some(src) = src_opt {
-            if let std::collections::btree_map::Entry::Vacant(e) =
-                src_feat_idx.entry(ascii_lowercase_cow(src))
-            {
-                e.insert(next_idx);
+            let lower = ascii_lowercase_cow(src);
+            if !src_feat_idx.contains_key(lower.as_ref()) {
+                src_feat_idx.insert(lower.into_owned(), next_idx);
                 next_idx += 1;
             }
         }
     }
 
-    let mut disc_feat_idx: BTreeMap<i64, usize> = BTreeMap::new();
-    for &d in &DISCOUNT_TIERS_CENTS {
-        disc_feat_idx.insert(d, next_idx);
-        next_idx += 1;
+    let mut tier_seen = [false; DISCOUNT_TIERS_CENTS.len()];
+    for &(o, _, _) in &training {
+        if let Some(pos) = discount_feature_pos(o.discount_cents) {
+            if let Some(slot) = tier_seen.get_mut(pos) {
+                *slot = true;
+            }
+        }
     }
+    let active_tiers = tier_seen.into_iter().filter(|&seen| seen).count();
+    let has_discount_crosses = active_tiers >= 2;
 
     let n_features = next_idx;
-    let mut sparse_examples = Vec::with_capacity(n_total);
-    for &(o, conv, src_opt) in &training {
-        let mut feats = Vec::with_capacity(9);
-        let q1_branch = o
-            .answers
-            .get(&0)
-            .copied()
-            .map_or("heat_trap", branch_key_for_q1);
-        for (&step, &ans) in &o.answers {
-            let branch = if step == 1 { q1_branch } else { "core" };
-            if let Some((idx, _)) = quiz_feat_idx.get(&(step, branch, ans)) {
-                feats.push(*idx);
-            }
-        }
-        if let Some(src) = src_opt {
-            if let Some(&idx) = src_feat_idx.get(&ascii_lowercase_cow(src)) {
-                feats.push(idx);
-            }
-        }
-        if let Some(&idx) = disc_feat_idx.get(&o.discount_cents) {
-            feats.push(idx);
-        }
-        sparse_examples.push(SparseExample {
-            features: feats,
+    let holdout_examples: Vec<SparseExample> = training
+        .iter()
+        .map(|&(o, conv, src_opt)| SparseExample {
+            features: encode_offer_features(
+                &o.answers,
+                o.discount_cents,
+                src_opt,
+                &src_feat_idx,
+                cross_feature_offset,
+                has_discount_crosses,
+            ),
             label: conv,
             weight: 1.0,
-        });
-    }
+        })
+        .collect();
 
-    // Auto-calibrated L2 logistic MLE (5-fold CV lambda grid + 1D Newton temperature scaling).
-    let calibrated = LogisticModel::train_auto_calibrated(n_features, &sparse_examples, 80);
-    let temperature = if calibrated.temperature.is_finite() && calibrated.temperature > 0.0 {
-        calibrated.temperature.clamp(0.5, 2.5)
+    let bandit_examples: Vec<SparseExample> = if bandit_training.len() >= 30 {
+        bandit_training
+            .iter()
+            .map(|&(o, conv, src_opt)| {
+                let ips_w = 0.5 * ((1.0 / 3.0) / o.propensity_score).clamp(0.25, 3.0);
+                SparseExample {
+                    features: encode_offer_features(
+                        &o.answers,
+                        o.discount_cents,
+                        src_opt,
+                        &src_feat_idx,
+                        cross_feature_offset,
+                        has_discount_crosses,
+                    ),
+                    label: conv,
+                    weight: ips_w,
+                }
+            })
+            .collect()
     } else {
-        1.0
+        Vec::new()
     };
-    let trained = calibrated.model;
-    let calibration = calibrated.calibration;
+
+    let (final_laplace, uses_ips_aux) = LaplaceLogisticModel::train_laplace_with_aux_transfer(
+        n_features,
+        &holdout_examples,
+        &bandit_examples,
+        60,
+    );
+    let final_sample_n = if uses_ips_aux {
+        holdout_examples.len() + bandit_examples.len()
+    } else {
+        n_total
+    };
+
+    let temperature = final_laplace.safe_temperature();
+    let trained = &final_laplace.calibrated.model;
+    let calibration = final_laplace.calibrated.calibration.clone();
     let calibrated_intercept = trained.intercept / temperature;
 
     let mut quiz_weights = BTreeMap::new();
-    for ((step, branch, opt_idx), (idx, label)) in quiz_feat_idx {
+    for ((step, branch, opt_idx), (idx, label)) in quiz_feat_labels {
         let w = trained.weights.get(idx).copied().unwrap_or(0.0) / temperature;
         quiz_weights.insert((step, Cow::Borrowed(branch), opt_idx), (w, label));
     }
 
     let mut ad_source_weights = BTreeMap::new();
-    for (src, idx) in src_feat_idx {
+    for (src, &idx) in &src_feat_idx {
         let w = trained.weights.get(idx).copied().unwrap_or(0.0) / temperature;
-        let label = friendly_source_label(src.as_ref());
-        ad_source_weights.insert(src.into_owned(), (w, label));
+        let label = friendly_source_label(src.as_str());
+        ad_source_weights.insert(src.clone(), (w, label));
     }
 
     let mut discount_weights = BTreeMap::new();
-    for (d, idx) in disc_feat_idx {
-        let w = trained.weights.get(idx).copied().unwrap_or(0.0) / temperature;
+    for (pos, &d) in DISCOUNT_TIERS_CENTS.iter().enumerate() {
+        let w = trained.weights.get(40 + pos).copied().unwrap_or(0.0) / temperature;
         discount_weights.insert(d, w);
     }
+
+    let mut mature_all: Vec<(&RecordOffer, bool)> =
+        Vec::with_capacity(training.len() + bandit_training.len());
+    for &(o, conv, _) in &training {
+        mature_all.push((o, conv));
+    }
+    for &(o, conv, _) in &bandit_training {
+        mature_all.push((o, conv));
+    }
+    let behavioral_lifts = compute_behavioral_lifts(&mature_all, events);
 
     let unsub_k = offers.iter().filter(|o| o.unsubscribed).count();
     let unsub_rate = (((unsub_k as f64) + 1.0) / ((offers.len() as f64) + 20.0)).clamp(0.0, 1.0);
@@ -408,7 +795,7 @@ pub fn train_hot_lead_model(
     }
 
     HotLeadModel {
-        trained_sample_n: n_total,
+        trained_sample_n: final_sample_n,
         base_rate,
         calibrated_intercept,
         calibration,
@@ -420,11 +807,18 @@ pub fn train_hot_lead_model(
         advisor_rate_by_source,
         system_rate_by_source,
         unsub_rate,
+        laplace_model: Some(final_laplace),
+        cross_feature_offset,
+        has_discount_crosses,
+        uses_ips_aux,
+        n_features,
+        behavioral_lifts,
+        src_feat_idx,
     }
 }
 
 /// Score and rank today's unpurchased, non-unsubscribed leads using the calibrated
-/// empirical log-odds model plus live behavioral event boosts.
+/// Laplace log-odds model plus live behavioral event boosts.
 /// All joins are scoped by `is_synthetic` so real and synthetic records never mix.
 pub fn score_hot_leads(
     now_ms: i64,
@@ -434,6 +828,25 @@ pub fn score_hot_leads(
     events: &[RecordEvent],
     model: &HotLeadModel,
 ) -> Vec<HotLeadRow> {
+    score_hot_leads_with_meta(now_ms, visits, offers, orders, events, model).0
+}
+
+struct ScoredLeadCandidate {
+    row: HotLeadRow,
+    segment_key: &'static str,
+    risk_adjusted_ev_cents: f64,
+}
+
+/// Score and rank today's unpurchased, non-unsubscribed leads, returning both ranked `HotLeadRow`s
+/// and aligned `LeadUncertaintyMeta` entries (Laplace credible intervals, freshness multipliers, and risk-adjusted EVs).
+pub fn score_hot_leads_with_meta(
+    now_ms: i64,
+    visits: &[RecordVisit],
+    offers: &[RecordOffer],
+    orders: &[RecordOrder],
+    events: &[RecordEvent],
+    model: &HotLeadModel,
+) -> (Vec<HotLeadRow>, Vec<LeadUncertaintyMeta>) {
     let purchased_offers: HashSet<(&str, bool)> = orders
         .iter()
         .map(|o| (o.offer_id.as_str(), o.is_synthetic))
@@ -443,53 +856,14 @@ pub fn score_hot_leads(
         .map(|o| (o.person_id.as_str(), o.is_synthetic))
         .collect();
 
-    let mut unsubscribed_people: HashSet<(&str, bool)> = HashSet::new();
-    let mut unsubscribed_offers: HashSet<(&str, bool)> = HashSet::new();
-    let mut events_by_person: HashMap<(&str, bool), u8> = HashMap::new();
-    let mut events_by_offer: HashMap<(&str, bool), u8> = HashMap::new();
-    let mut retakes_by_person: HashMap<(&str, bool), u32> = HashMap::new();
-    let mut retakes_by_offer: HashMap<(&str, bool), u32> = HashMap::new();
-
-    for ev in events {
-        let ev_type = ev.event_type.as_str();
-        let is_unsub_ev = matches!(
-            ev_type,
-            "unsubscribe" | "unsubscribed" | "email_complained" | "email_bounced"
-        );
-        if is_unsub_ev {
-            if let Some(ref pid) = ev.person_id {
-                unsubscribed_people.insert((pid.as_str(), ev.is_synthetic));
-            }
-            if let Some(ref oid) = ev.offer_id {
-                unsubscribed_offers.insert((oid.as_str(), ev.is_synthetic));
-            }
-        }
-        let bit = event_bit(ev_type);
-        if bit != 0 {
-            if let Some(ref pid) = ev.person_id {
-                *events_by_person
-                    .entry((pid.as_str(), ev.is_synthetic))
-                    .or_insert(0) |= bit;
-                if bit == EV_RETAKE {
-                    let count = retakes_by_person
-                        .entry((pid.as_str(), ev.is_synthetic))
-                        .or_insert(0);
-                    *count = count.saturating_add(1);
-                }
-            }
-            if let Some(ref oid) = ev.offer_id {
-                *events_by_offer
-                    .entry((oid.as_str(), ev.is_synthetic))
-                    .or_insert(0) |= bit;
-                if bit == EV_RETAKE {
-                    let count = retakes_by_offer
-                        .entry((oid.as_str(), ev.is_synthetic))
-                        .or_insert(0);
-                    *count = count.saturating_add(1);
-                }
-            }
-        }
-    }
+    let (
+        unsubscribed_people,
+        unsubscribed_offers,
+        events_by_person,
+        events_by_offer,
+        retakes_by_person,
+        retakes_by_offer,
+    ) = index_behavioral_events(events);
 
     let visit_source: HashMap<(&str, bool), &str> = visits
         .iter()
@@ -529,11 +903,11 @@ pub fn score_hot_leads(
             .or_insert(offer);
     }
 
-    let mut leads = Vec::with_capacity(latest_today_by_person.len());
+    let mut scored_leads = Vec::with_capacity(latest_today_by_person.len());
 
     for offer in latest_today_by_person.into_values() {
         let synth = offer.is_synthetic;
-        let mut total_logit = model.calibrated_intercept;
+        let mut base_logit = model.calibrated_intercept;
         let mut contributors: Vec<(Cow<'_, str>, f64)> = Vec::with_capacity(14);
 
         // 1. Quiz feature log-odds
@@ -545,7 +919,7 @@ pub fn score_hot_leads(
         for (&step, &ans) in &offer.answers {
             let branch = if step == 1 { q1_branch } else { "core" };
             if let Some((w, label)) = model.quiz_weights.get(&(step, Cow::Borrowed(branch), ans)) {
-                total_logit += *w;
+                base_logit += *w;
                 contributors.push((Cow::Borrowed(label.as_str()), *w));
             }
         }
@@ -558,14 +932,14 @@ pub fn score_hot_leads(
         let src_opt = src_cow.as_deref();
         if let Some(src) = src_opt {
             if let Some((w, label)) = model.ad_source_weights.get(src) {
-                total_logit += *w;
+                base_logit += *w;
                 contributors.push((Cow::Borrowed(label.as_str()), *w));
             }
         }
 
         // 3. Assigned discount tier log-odds
         if let Some(&dw) = model.discount_weights.get(&offer.discount_cents) {
-            total_logit += dw;
+            base_logit += dw;
             if dw.abs() >= 0.08 {
                 let d_dollars = offer.discount_cents / 100;
                 contributors.push((Cow::Owned(format!("${d_dollars} off offer tier")), dw));
@@ -573,41 +947,76 @@ pub fn score_hot_leads(
         }
 
         // 4. Live behavioral boosts (scope-isolated)
-        let offer_bits = events_by_offer
-            .get(&(offer.offer_id.as_str(), synth))
-            .copied()
-            .unwrap_or(0);
-        let person_bits = events_by_person
-            .get(&(offer.person_id.as_str(), synth))
-            .copied()
-            .unwrap_or(0);
-        let offer_retakes = retakes_by_offer
-            .get(&(offer.offer_id.as_str(), synth))
-            .copied()
-            .unwrap_or(0);
-        let person_retakes = retakes_by_person
-            .get(&(offer.person_id.as_str(), synth))
-            .copied()
-            .unwrap_or(0);
-        let retake_count = offer_retakes
-            .max(person_retakes)
-            .max(u32::from(offer.is_retake_return));
+        let (ev_bits, retake_count) = offer_event_bits_and_retakes(
+            offer,
+            &events_by_offer,
+            &events_by_person,
+            &retakes_by_offer,
+            &retakes_by_person,
+        );
 
-        let mut ev_bits = offer_bits | person_bits;
-        if retake_count == 1 {
-            ev_bits |= EV_RETAKE;
-        } else {
-            ev_bits &= !EV_RETAKE;
-        }
-
-        for (bit, label, boost) in BEHAVIORAL_SIGNALS {
+        let mut behav_delta = 0.0_f64;
+        for (idx, (bit, label, default_boost)) in BEHAVIORAL_SIGNALS.iter().enumerate() {
             if (ev_bits & bit) != 0 {
-                total_logit += boost;
-                contributors.push((Cow::Borrowed(label), boost));
+                let boost = model
+                    .behavioral_lifts
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(*default_boost);
+                behav_delta += boost;
+                contributors.push((Cow::Borrowed(*label), boost));
             }
         }
 
-        let buy_probability = sigmoid(total_logit).clamp(0.01, 0.99);
+        let (
+            total_logit,
+            mackay_denom,
+            buy_probability,
+            buy_prob_ci_low,
+            buy_prob_ci_high,
+            uncertainty_pp,
+            prob_std,
+        ) = if let Some(ref laplace) = model.laplace_model {
+            let feats = encode_offer_features(
+                &offer.answers,
+                offer.discount_cents,
+                src_opt,
+                &model.src_feat_idx,
+                model.cross_feature_offset,
+                model.has_discount_crosses,
+            );
+            let interval = laplace.predict_with_interval(&feats);
+            let logit_mean = if interval.logit_mean.is_finite() {
+                interval.logit_mean
+            } else {
+                base_logit
+            };
+            let logit_std = if interval.logit_std.is_finite() && interval.logit_std >= 0.0 {
+                interval.logit_std
+            } else {
+                0.0
+            };
+            let total_z = logit_mean + behav_delta;
+            let logit_var = logit_std * logit_std;
+            let denom = (1.0 + std::f64::consts::FRAC_PI_8 * logit_var).sqrt();
+            let buy_p = sigmoid(total_z / denom).clamp(0.01, 0.99);
+            let raw_low = sigmoid(total_z - Z95 * logit_std);
+            let raw_high = sigmoid(total_z + Z95 * logit_std);
+            let ci_low = raw_low.min(buy_p).clamp(0.0, 1.0);
+            let ci_high = raw_high.max(buy_p).clamp(0.0, 1.0);
+            let unc_pp = ((ci_high - ci_low) * 50.0).max(0.0);
+            let p_std = ((ci_high - ci_low) / (2.0 * Z95)).max(0.0);
+            (total_z, denom, buy_p, ci_low, ci_high, unc_pp, p_std)
+        } else {
+            let total_z = base_logit + behav_delta;
+            let buy_p = sigmoid(total_z).clamp(0.01, 0.99);
+            let unc_pp = FALLBACK_UNCERTAINTY_PP;
+            let half = unc_pp / 100.0;
+            let ci_low = (buy_p - half).clamp(0.0, buy_p);
+            let ci_high = (buy_p + half).clamp(buy_p, 1.0);
+            let p_std = half / Z95;
+            (total_z, 1.0, buy_p, ci_low, ci_high, unc_pp, p_std)
+        };
 
         let p_call_given_order = src_opt
             .and_then(|s| model.advisor_rate_by_source.get(s).copied())
@@ -694,15 +1103,24 @@ pub fn score_hot_leads(
             diversity_floor,
             diversity_decay: RETAKE_DIVERSITY_DECAY,
         });
-        let expected_ltv_cents = ltv_scorer
-            .score(&action_probs, retake_count)
-            .final_score
-            .max(0.0);
+
+        let age_hours = (now_ms.saturating_sub(offer.offered_at) as f64 / 3_600_000.0).max(0.0);
+        let freshness = freshness_multiplier(age_hours, FRESHNESS_HALF_LIFE_HOURS, FRESHNESS_FLOOR);
+        let context_score = ltv_scorer.score_with_context(
+            &action_probs,
+            retake_count,
+            age_hours,
+            FRESHNESS_HALF_LIFE_HOURS,
+            prob_std,
+            RISK_AVERSION,
+        );
+        let expected_ltv_cents = context_score.base.final_score.max(0.0);
+        let risk_adjusted_ev_cents = context_score.risk_adjusted_score.max(0.0);
 
         let mut ranked_chips: Vec<(Cow<'_, str>, f64)> = contributors
             .into_iter()
             .map(|(label, w)| {
-                let p_without = sigmoid(total_logit - w).clamp(0.01, 0.99);
+                let p_without = sigmoid((total_logit - w) / mackay_denom).clamp(0.01, 0.99);
                 let delta_pp = (buy_probability - p_without) * 100.0;
                 (label, delta_pp)
             })
@@ -720,43 +1138,62 @@ pub fn score_hot_leads(
             })
             .collect();
 
-        leads.push(HotLeadRow {
-            person_id: offer.person_id.clone(),
-            email: offer.email.clone(),
-            offer_code: offer.offer_code.clone(),
-            arm: offer.arm.clone(),
-            source: src_cow.map_or_else(|| "direct".to_string(), Cow::into_owned),
-            reminder_opt_in: offer.reminder_opt_in,
-            discount_cents: offer.discount_cents,
-            buy_probability,
-            expected_test_margin_cents,
-            expected_ltv_cents,
-            reasons: chips,
-            offered_at: offer.offered_at,
-            reminder_status: offer.reminder_status.clone(),
-            is_synthetic: offer.is_synthetic,
+        scored_leads.push(ScoredLeadCandidate {
+            row: HotLeadRow {
+                person_id: offer.person_id.clone(),
+                email: offer.email.clone(),
+                offer_code: offer.offer_code.clone(),
+                arm: offer.arm.clone(),
+                source: src_cow.map_or_else(|| "direct".to_string(), Cow::into_owned),
+                reminder_opt_in: offer.reminder_opt_in,
+                discount_cents: offer.discount_cents,
+                buy_probability,
+                expected_test_margin_cents,
+                expected_ltv_cents,
+                reasons: chips,
+                offered_at: offer.offered_at,
+                reminder_status: offer.reminder_status.clone(),
+                is_synthetic: offer.is_synthetic,
+                buy_prob_ci_low,
+                buy_prob_ci_high,
+                uncertainty_pp,
+                freshness_multiplier: freshness,
+                risk_adjusted_ev_cents,
+            },
+            segment_key: offer.segment_key.as_str(),
+            risk_adjusted_ev_cents,
         });
     }
 
-    // Rank highest buy probability first, breaking ties by net multi-action LTV then recency,
-    // and apply X-Algorithm `HeavyRankerScorer::rerank_by_group` across `utm_source` within
-    // equal-`buy_probability` runs so outbound queues stay diverse without breaking monotonicity.
-    stable_sort(&mut leads, &|a, b| {
-        b.buy_probability
-            .total_cmp(&a.buy_probability)
-            .then_with(|| b.expected_ltv_cents.total_cmp(&a.expected_ltv_cents))
-            .then_with(|| b.offered_at.cmp(&a.offered_at))
+    // Rank highest buy probability first, breaking ties by risk-adjusted EV, net multi-action LTV,
+    // then recency, and apply X-Algorithm `HeavyRankerScorer::rerank_multi_axis` across
+    // `(utm_source, segment_key)` within equal-`buy_probability` runs so neither a single channel
+    // nor a single buyer archetype monopolizes the queue without breaking monotonicity.
+    stable_sort(&mut scored_leads, &|a, b| {
+        b.row
+            .buy_probability
+            .total_cmp(&a.row.buy_probability)
+            .then_with(|| {
+                b.risk_adjusted_ev_cents
+                    .total_cmp(&a.risk_adjusted_ev_cents)
+            })
+            .then_with(|| {
+                b.row
+                    .expected_ltv_cents
+                    .total_cmp(&a.row.expected_ltv_cents)
+            })
+            .then_with(|| b.row.offered_at.cmp(&a.row.offered_at))
     });
 
     let group_scorer = source_diversity_scorer();
-    let mut slots: Vec<Option<HotLeadRow>> = leads.into_iter().map(Some).collect();
+    let mut slots: Vec<Option<ScoredLeadCandidate>> = scored_leads.into_iter().map(Some).collect();
     let mut reranked: Vec<HotLeadRow> = Vec::with_capacity(slots.len());
     let mut idx = 0_usize;
     while idx < slots.len() {
         let mut end = idx + 1;
         while let (Some(Some(head)), Some(Some(next))) = (slots.get(idx), slots.get(end)) {
-            let p_head = head.buy_probability;
-            let p_next = next.buy_probability;
+            let p_head = head.row.buy_probability;
+            let p_next = next.row.buy_probability;
             if p_head.total_cmp(&p_next).is_eq() {
                 end += 1;
             } else {
@@ -764,31 +1201,51 @@ pub fn score_hot_leads(
             }
         }
         if end - idx == 1 {
-            if let Some(row) = slots.get_mut(idx).and_then(Option::take) {
-                reranked.push(row);
+            if let Some(cand) = slots.get_mut(idx).and_then(Option::take) {
+                reranked.push(cand.row);
             }
         } else {
             let order = {
-                let mut items: Vec<(usize, f64, &str)> = Vec::with_capacity(end - idx);
+                let mut items: Vec<(usize, f64, &str, &str)> = Vec::with_capacity(end - idx);
                 if let Some(run) = slots.get(idx..end) {
                     for (offset, slot) in run.iter().enumerate() {
-                        if let Some(lead) = slot {
-                            items.push((offset, lead.expected_ltv_cents, lead.source.as_str()));
+                        if let Some(cand) = slot {
+                            items.push((
+                                offset,
+                                cand.risk_adjusted_ev_cents,
+                                cand.row.source.as_str(),
+                                cand.segment_key,
+                            ));
                         }
                     }
                 }
-                group_scorer.rerank_by_group(&items)
+                group_scorer.rerank_multi_axis(
+                    &items,
+                    SEGMENT_DIVERSITY_DECAY,
+                    SEGMENT_DIVERSITY_FLOOR,
+                )
             };
             for pos in order {
-                if let Some(row) = slots.get_mut(idx + pos).and_then(Option::take) {
-                    reranked.push(row);
+                if let Some(cand) = slots.get_mut(idx + pos).and_then(Option::take) {
+                    reranked.push(cand.row);
                 }
             }
         }
         idx = end;
     }
 
-    reranked
+    let meta: Vec<LeadUncertaintyMeta> = reranked
+        .iter()
+        .map(|row| LeadUncertaintyMeta {
+            buy_prob_ci_low: row.buy_prob_ci_low,
+            buy_prob_ci_high: row.buy_prob_ci_high,
+            uncertainty_pp: row.uncertainty_pp,
+            freshness_multiplier: row.freshness_multiplier,
+            risk_adjusted_ev_cents: row.risk_adjusted_ev_cents,
+        })
+        .collect();
+
+    (reranked, meta)
 }
 
 /// Re-ranks scored leads directly by net multi-action `expected_ltv_cents` with X-Algorithm
@@ -1089,5 +1546,214 @@ mod tests {
         let p_high = model.quiz_only_propensity(&high_ans);
         let p_low = model.quiz_only_propensity(&low_ans);
         assert!(p_high.is_finite() && p_low.is_finite() && p_high > p_low + 0.30);
+    }
+
+    #[test]
+    fn laplace_features_stay_within_128_and_intervals_bound_probabilities() {
+        let mature_ts = TEST_NOW_MS - SEVEN_DAYS_MS - 3_600_000;
+        let mut visits = Vec::with_capacity(64);
+        let mut offers = Vec::with_capacity(64);
+        let mut orders = Vec::new();
+
+        // Inject >50 distinct UTM sources to ensure dynamic source cap keeps n_features <= 128.
+        for i in 0..64_usize {
+            let id = format!("cap-{i}");
+            let pid = format!("p-cap-{i}");
+            let src = format!("partner_src_{i}");
+            visits.push(mk_test_visit(&id, &src));
+
+            let mut offer = mk_test_offer(&id, &pid, 600, true, false);
+            offer.offered_at = mature_ts;
+            offer.answers.insert(0, i % 4);
+            offer.answers.insert(5, if i % 2 == 0 { 3 } else { 0 });
+            offer.answers.insert(6, if i % 2 == 0 { 0 } else { 3 });
+            offers.push(offer);
+
+            if (i % 2 == 0 && i % 8 != 0) || (i % 16 == 1) {
+                orders.push(RecordOrder {
+                    order_id: format!("ord-{id}"),
+                    offer_id: id.clone(),
+                    person_id: pid,
+                    visit_id: format!("vis-{id}"),
+                    offer_code: format!("CODE-{id}"),
+                    list_price_cents: 2500,
+                    discount_cents: 600,
+                    net_paid_cents: 1900,
+                    cogs_cents: ESTIMATED_COGS_CENTS,
+                    ordered_at: mature_ts + 1_800_000,
+                    advisor_call_booked: false,
+                    system_ordered: false,
+                    system_revenue_cents: 0,
+                    is_synthetic: false,
+                });
+            }
+        }
+
+        // Add today's leads for Laplace interval scoring.
+        let mut lead_hi = mk_test_offer("live-hi", "p-live-hi", 600, true, false);
+        lead_hi.answers.insert(0, 0);
+        lead_hi.answers.insert(5, 3);
+        lead_hi.answers.insert(6, 0);
+        let mut lead_lo = mk_test_offer("live-lo", "p-live-lo", 600, true, false);
+        lead_lo.answers.insert(0, 1);
+        lead_lo.answers.insert(5, 0);
+        lead_lo.answers.insert(6, 3);
+        offers.push(lead_hi);
+        offers.push(lead_lo);
+        visits.push(mk_test_visit("live-hi", "partner_src_0"));
+        visits.push(mk_test_visit("live-lo", "unseen_src"));
+
+        let model = train_hot_lead_model_with_events(TEST_NOW_MS, &visits, &offers, &orders, &[]);
+        assert!(model.n_features <= MAX_LAPLACE_FEATURES);
+        assert!(model.laplace_model.is_some());
+        if let Some(ref lap) = model.laplace_model {
+            assert!(!lap.is_diagonal);
+        }
+
+        let (leads, meta) =
+            score_hot_leads_with_meta(TEST_NOW_MS, &visits, &offers, &orders, &[], &model);
+        assert_eq!(leads.len(), 2);
+        assert_eq!(meta.len(), 2);
+        assert!(leads.iter().any(|l| l.person_id == "p-live-hi"));
+        assert!(leads.iter().any(|l| l.person_id == "p-live-lo"));
+        for (lead, m) in leads.iter().zip(meta.iter()) {
+            assert!(m.buy_prob_ci_low.is_finite() && m.buy_prob_ci_high.is_finite());
+            assert!(m.buy_prob_ci_low <= lead.buy_probability);
+            assert!(lead.buy_probability <= m.buy_prob_ci_high);
+            assert!(m.uncertainty_pp.is_finite() && m.uncertainty_pp > 0.0);
+            assert!(m.freshness_multiplier > 0.55 && m.freshness_multiplier <= 1.0);
+            assert!(m.risk_adjusted_ev_cents.is_finite() && m.risk_adjusted_ev_cents >= 0.0);
+        }
+    }
+
+    #[test]
+    fn freshness_decay_and_multi_axis_diversity_order_hot_leads() {
+        let model = HotLeadModel::prior_fallback();
+
+        // 1. Newer lead beats older identical lead via freshness decay & risk-adjusted EV.
+        let mut fresh = mk_test_offer("o-new", "p-new", 600, false, false);
+        fresh.offered_at = TEST_NOW_MS - 3_600_000; // 1h old
+        let mut stale = mk_test_offer("o-old", "p-old", 600, false, false);
+        stale.offered_at = TEST_NOW_MS - 20 * 3_600_000; // 20h old
+
+        let (fresh_leads, fresh_meta) =
+            score_hot_leads_with_meta(TEST_NOW_MS, &[], &[stale, fresh], &[], &[], &model);
+        let fresh_ids: Vec<&str> = fresh_leads.iter().map(|l| l.person_id.as_str()).collect();
+        assert_eq!(fresh_ids, vec!["p-new", "p-old"]);
+        assert_eq!(fresh_meta.len(), 2);
+        if let (Some(m_new), Some(m_old)) = (fresh_meta.first(), fresh_meta.get(1)) {
+            assert!((m_new.uncertainty_pp - FALLBACK_UNCERTAINTY_PP).abs() < 1e-12);
+            assert!(m_new.freshness_multiplier > m_old.freshness_multiplier);
+            assert!(m_new.risk_adjusted_ev_cents > m_old.risk_adjusted_ev_cents);
+        }
+
+        // 2. Multi-axis diversity prevents a single segment from monopolizing the same channel.
+        let visits = [
+            mk_test_visit("o-s1a", "instagram"),
+            mk_test_visit("o-s1b", "instagram"),
+            mk_test_visit("o-s2", "instagram"),
+        ];
+        let mut o_s1a = mk_test_offer("o-s1a", "p-s1a", 600, false, false);
+        o_s1a.segment_key = SegmentKey::PriceSensitiveReady;
+        let mut o_s1b = mk_test_offer("o-s1b", "p-s1b", 600, false, false);
+        o_s1b.segment_key = SegmentKey::PriceSensitiveReady;
+        let mut o_s2 = mk_test_offer("o-s2", "p-s2", 600, true, false);
+        o_s2.segment_key = SegmentKey::SkepticalComparing;
+
+        let events = [mk_test_event(
+            "ev-s1a",
+            "p-s1a",
+            "o-s1a",
+            "partner_link_shared",
+        )];
+        let leads = score_hot_leads(
+            TEST_NOW_MS,
+            &visits,
+            &[o_s1a, o_s1b, o_s2],
+            &[],
+            &events,
+            &model,
+        );
+        let seg_ids: Vec<&str> = leads.iter().map(|l| l.person_id.as_str()).collect();
+        assert_eq!(seg_ids, vec!["p-s1a", "p-s2", "p-s1b"]);
+    }
+
+    #[test]
+    fn train_hot_lead_model_with_events_cold_start_and_behavioral_shrinkage() {
+        let cold = train_hot_lead_model_with_events(TEST_NOW_MS, &[], &[], &[], &[]);
+        assert_eq!(cold.trained_sample_n, 0);
+        assert!(cold.laplace_model.is_none());
+        assert!(!cold.uses_ips_aux);
+        assert_eq!(cold.behavioral_lifts, default_behavioral_lifts());
+
+        let mature_ts = TEST_NOW_MS - SEVEN_DAYS_MS - 3_600_000;
+        let mut visits = Vec::with_capacity(80);
+        let mut offers = Vec::with_capacity(80);
+        let mut orders = Vec::new();
+        let mut events = Vec::new();
+
+        for i in 0..80_usize {
+            let id = format!("ev-{i}");
+            let pid = format!("p-ev-{i}");
+            let is_bandit = i >= 40;
+            visits.push(mk_test_visit(
+                &id,
+                if i % 2 == 0 { "google" } else { "youtube" },
+            ));
+
+            let mut offer =
+                mk_test_offer(&id, &pid, if i % 3 == 0 { 300 } else { 600 }, true, false);
+            offer.offered_at = mature_ts;
+            offer.arm = if is_bandit {
+                "bandit".into()
+            } else {
+                "random_holdout".into()
+            };
+            offer.propensity_score = if is_bandit { 0.5 } else { 1.0 / 3.0 };
+            offer.answers.insert(0, 0);
+            offer.answers.insert(5, if i % 2 == 0 { 3 } else { 0 });
+            offer.answers.insert(6, if i % 2 == 0 { 0 } else { 3 });
+            offers.push(offer);
+
+            let has_checkout = i < 12;
+            if has_checkout {
+                events.push(RecordEvent {
+                    event_id: format!("chk-{i}"),
+                    person_id: Some(pid.clone()),
+                    visit_id: Some(format!("vis-{id}")),
+                    offer_id: Some(id.clone()),
+                    event_type: "checkout_started".into(),
+                    occurred_at: mature_ts + 600_000,
+                    is_synthetic: false,
+                });
+            }
+            if has_checkout || i % 4 == 0 {
+                orders.push(RecordOrder {
+                    order_id: format!("ord-{id}"),
+                    offer_id: id.clone(),
+                    person_id: pid,
+                    visit_id: format!("vis-{id}"),
+                    offer_code: format!("CODE-{id}"),
+                    list_price_cents: 2500,
+                    discount_cents: 600,
+                    net_paid_cents: 1900,
+                    cogs_cents: ESTIMATED_COGS_CENTS,
+                    ordered_at: mature_ts + 1_800_000,
+                    advisor_call_booked: false,
+                    system_ordered: false,
+                    system_revenue_cents: 0,
+                    is_synthetic: false,
+                });
+            }
+        }
+
+        let trained =
+            train_hot_lead_model_with_events(TEST_NOW_MS, &visits, &offers, &orders, &events);
+        assert!(trained.laplace_model.is_some());
+        assert!(trained.n_features <= MAX_LAPLACE_FEATURES);
+        for &lift in &trained.behavioral_lifts {
+            assert!(lift.is_finite() && (0.0..=2.5).contains(&lift));
+        }
+        assert!(trained.behavioral_lifts[0] > default_behavioral_lifts()[0]);
     }
 }

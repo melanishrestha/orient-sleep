@@ -6,19 +6,22 @@ pub mod proof;
 pub mod simulator;
 
 pub use analysis::{
-    compute_team_report, AdAttributionRow, ArmMetrics, BanditComparison, DailyPoint,
-    ElasticitySegment, FunnelDropoff, HotLeadRow, IntentSignalRow, LeadReasonChip,
-    OffPolicyEstimate, OffPolicyEval, PolicyPoint, PriceTierMetrics, RecordEvent, RecordExposure,
-    RecordOffer, RecordOrder, RecordVisit, SrmReport, StageCount, StepDropoffRow, TeamKpis,
-    TeamReport, DROP_IDLE_MS, ONE_DAY_MS, SEVEN_DAYS_MS,
+    compute_team_report, AdAttributionRow, ArmMetrics, BackendIntelligenceSummary,
+    BanditComparison, DailyPoint, ElasticitySegment, FunnelDropoff, HotLeadRow, IntentSignalRow,
+    IsotonicTierAudit, LeadReasonChip, OffPolicyEstimate, OffPolicyEval, PolicyPoint,
+    PriceTierMetrics, RecordEvent, RecordExposure, RecordOffer, RecordOrder, RecordVisit,
+    SrmReport, StageCount, StepDropoffRow, TeamKpis, TeamReport, DROP_IDLE_MS, ONE_DAY_MS,
+    SEVEN_DAYS_MS,
 };
 pub use bandit::{
-    assign_discount, assign_discount_for_context, policy_allocation_summary, prior_for_discount,
-    refit_from_observations, thompson_win_probabilities, AssignmentDecision, BanditPolicy, BetaArm,
+    assign_discount, assign_discount_for_context, assign_discount_with_answers,
+    policy_allocation_summary, prior_for_discount, refit_from_observations,
+    thompson_win_probabilities, AssignmentDecision, BanditPolicy, BetaArm, ContextualPricingModel,
     OfferObservation, PolicySegmentAllocation, SegmentKey, PRIOR_ALPHA, PRIOR_BETA,
 };
 pub use hot_leads::{
-    score_hot_leads, train_hot_lead_model, HotLeadModel, ADVISOR_CALL_VALUE_CENTS,
+    score_hot_leads, score_hot_leads_with_meta, train_hot_lead_model,
+    train_hot_lead_model_with_events, HotLeadModel, LeadUncertaintyMeta, ADVISOR_CALL_VALUE_CENTS,
     SYSTEM_MARGIN_RATE, UNSUB_PENALTY_CENTS,
 };
 pub use onboarding::{
@@ -31,9 +34,12 @@ pub use simulator::{
 };
 
 pub use causal_engine::{
-    benjamini_hochberg, erfc_approx, sample_beta, sample_gamma, sample_standard_normal,
-    srm_chi_square, stable_sort, wilson_95, CalibrationMetrics, CheckStatus, LogisticModel,
-    PromotionDecision, SparseExample, SrmCheck, SrmPromotionGate, WilsonInterval, PROMOTION_MIN_N,
+    benjamini_hochberg, erfc_approx, evaluate_media_intelligence, evaluate_policy_cadr,
+    pava_isotonic_nondecreasing, sample_beta, sample_gamma, sample_standard_normal,
+    sequential_srm_evalue, srm_chi_square, stable_sort, wilson_95, CadrSummary, CalibrationMetrics,
+    CheckStatus, ConfidenceSequence, FatigueStatus, LoggedBanditEvent, LogisticModel, MediaAction,
+    MediaChannelInput, MediaChannelScore, MediaIntelligenceReport, PromotionDecision,
+    SequentialSrm, SparseExample, SrmCheck, SrmPromotionGate, WilsonInterval, PROMOTION_MIN_N,
     SRM_MIN_N,
 };
 
@@ -142,16 +148,22 @@ mod tests {
                 segment: SegmentKey::HighIntentLowFriction,
                 discount_cents: 300,
                 converted_7d: i < 64,
+                age_days: None,
+                commercial_answers: None,
             });
             obs.push(OfferObservation {
                 segment: SegmentKey::HighIntentLowFriction,
                 discount_cents: 600,
                 converted_7d: i < 68,
+                age_days: None,
+                commercial_answers: None,
             });
             obs.push(OfferObservation {
                 segment: SegmentKey::HighIntentLowFriction,
                 discount_cents: 1000,
                 converted_7d: i < 72,
+                age_days: None,
+                commercial_answers: None,
             });
         }
         // Segment 2: PriceSensitiveReady -> $3 converts 4% ($0.44), $6 converts 9% ($0.72), $10 converts 30% ($1.20 EV)
@@ -160,16 +172,22 @@ mod tests {
                 segment: SegmentKey::PriceSensitiveReady,
                 discount_cents: 300,
                 converted_7d: i < 8,
+                age_days: None,
+                commercial_answers: None,
             });
             obs.push(OfferObservation {
                 segment: SegmentKey::PriceSensitiveReady,
                 discount_cents: 600,
                 converted_7d: i < 18,
+                age_days: None,
+                commercial_answers: None,
             });
             obs.push(OfferObservation {
                 segment: SegmentKey::PriceSensitiveReady,
                 discount_cents: 1000,
                 converted_7d: i < 60,
+                age_days: None,
+                commercial_answers: None,
             });
         }
         // Segment 3: ModerateIntentInvested -> $3 converts 10% ($1.10), $6 converts 23% ($1.84 EV), $10 converts 26% ($1.04)
@@ -178,16 +196,22 @@ mod tests {
                 segment: SegmentKey::ModerateIntentInvested,
                 discount_cents: 300,
                 converted_7d: i < 20,
+                age_days: None,
+                commercial_answers: None,
             });
             obs.push(OfferObservation {
                 segment: SegmentKey::ModerateIntentInvested,
                 discount_cents: 600,
                 converted_7d: i < 46,
+                age_days: None,
+                commercial_answers: None,
             });
             obs.push(OfferObservation {
                 segment: SegmentKey::ModerateIntentInvested,
                 discount_cents: 1000,
                 converted_7d: i < 52,
+                age_days: None,
+                commercial_answers: None,
             });
         }
 

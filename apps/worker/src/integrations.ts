@@ -1,6 +1,6 @@
 import { MIN_SAMPLE, readableRate } from "./rates";
 import { randomHex } from "./crypto";
-import { callWasm } from "./wasm";
+import { callWasm, getCachedQuizSchema } from "./wasm";
 
 export interface SleepBrief {
   headline: string;
@@ -452,6 +452,7 @@ export interface TeamExecutiveMemoInput {
   bandit_lift_cents: number;
   lift_readable: boolean;
   srm: { arm_split: SrmState; random_price_split: SrmState };
+  sequential_srm_alert?: boolean;
   top_drop_step: string;
   zero_cac_share_pct: number;
   best_ad: TeamExecutiveMemoAdChannel | null;
@@ -580,11 +581,11 @@ export async function writeSleepBrief(
     return fallback;
   }
 
-  const schema = callWasm<{
+  const { data: schema } = getCachedQuizSchema<{
     q1: { title: string; options: { label: string }[] };
     q2_branches: Record<string, { title: string; options: { label: string }[] }>;
     shared_questions: { step_index: number; title: string; options: { label: string }[] }[];
-  }>("quiz_schema");
+  }>();
 
   const lines: string[] = [
     "7-step Orient Night Audit answers (ground every field in these exact specifics and obey every word cap):",
@@ -866,8 +867,19 @@ function buildTeamMemoFallback(input: TeamExecutiveMemoInput): TeamExecutiveMemo
  * group size. Q2 branch sizes are unknown here, so live Q2 findings are always withheld.
  */
 function withholdThinFindings(input: TeamExecutiveMemoInput): TeamExecutiveMemoInput {
-  if (input.scope.trim().toLowerCase() !== "real") return input;
-  const total = (key: string): boolean => readFiniteNumber(input.kpis, key) >= MIN_SAMPLE;
+  const base: TeamExecutiveMemoInput =
+    input.sequential_srm_alert === true
+      ? {
+          ...input,
+          lift_readable: false,
+          srm: {
+            arm_split: "failed",
+            random_price_split: input.srm.random_price_split,
+          },
+        }
+      : input;
+  if (base.scope.trim().toLowerCase() !== "real") return base;
+  const total = (key: string): boolean => readFiniteNumber(base.kpis, key) >= MIN_SAMPLE;
   const completed = total("quiz_completed");
   const stepReadable = (label: string): boolean => completed && !/^Q2\b/.test(label.trim());
   const leakReadable = (label: string): boolean => {
@@ -877,10 +889,10 @@ function withholdThinFindings(input: TeamExecutiveMemoInput): TeamExecutiveMemoI
     if (from === "Email Gate") return total("total_offers");
     return from === "Checkout" && total("total_orders");
   };
-  const ob = input.onboarding;
+  const ob = base.onboarding;
   return {
-    ...input,
-    top_drop_step: stepReadable(input.top_drop_step) ? input.top_drop_step : "",
+    ...base,
+    top_drop_step: stepReadable(base.top_drop_step) ? base.top_drop_step : "",
     onboarding: ob && {
       ...ob,
       median_quiz_seconds: completed ? ob.median_quiz_seconds : 0,
@@ -901,7 +913,7 @@ function buildMemoSnapshot(input: TeamExecutiveMemoInput) {
   const mature = count("mature_offers");
   const conv7d = readableRate(mature, input.kpis.conv_rate_7d);
   const { arm_split, random_price_split } = input.srm;
-  const failed = arm_split === "failed" || random_price_split === "failed";
+  const failed = arm_split === "failed" || random_price_split === "failed" || input.sequential_srm_alert === true;
   const readable = !failed && arm_split === "passed" && input.lift_readable;
   const ad = (channel: TeamExecutiveMemoAdChannel | null, token: string) => {
     const row = normalizeAdChannel(channel);

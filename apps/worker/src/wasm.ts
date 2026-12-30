@@ -20,6 +20,16 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 let cachedExports: WasmExports | null = null;
+let cachedQuizSchema: { data: unknown; json: string; etag: string } | null = null;
+
+function fnv1aHex(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
 
 function getWasmExports(): WasmExports {
   if (!cachedExports) {
@@ -50,6 +60,7 @@ export function callWasm<T>(op: string, payload: unknown = null): T {
     }
   } catch (err) {
     cachedExports = null;
+    cachedQuizSchema = null;
     throw err;
   }
 
@@ -61,6 +72,7 @@ export function callWasm<T>(op: string, payload: unknown = null): T {
     resJson = decoder.decode(view);
   } catch (err) {
     cachedExports = null;
+    cachedQuizSchema = null;
     throw err;
   } finally {
     if (cachedExports) {
@@ -76,4 +88,14 @@ export function callWasm<T>(op: string, payload: unknown = null): T {
     throw new WasmDispatchError(parsed.status || 500, parsed.error || "WASM dispatch error");
   }
   return parsed.data;
+}
+
+/** Returns the immutable quiz schema parsed once per isolate along with pre-serialized JSON and weak ETag. */
+export function getCachedQuizSchema<T = unknown>(): { data: T; json: string; etag: string } {
+  if (!cachedQuizSchema) {
+    const data = callWasm<T>("quiz_schema");
+    const json = JSON.stringify(data);
+    cachedQuizSchema = { data, json, etag: `W/"qs-${fnv1aHex(json)}-${json.length}"` };
+  }
+  return cachedQuizSchema as { data: T; json: string; etag: string };
 }

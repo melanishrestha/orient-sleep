@@ -1,9 +1,12 @@
 //! Fast deterministic offline replay and autoresearch benchmark for causal-engine (Cosene METRIC format).
 
 use causal_engine::{
-    evaluate_policy_counterfactual, rank_probes_by_info_gain, sigmoid, ActionProbs, ActionWeights,
-    BanditArmSpec, ContextualBanditEngine, EngineObservation, HeavyRankerScorer, LoggedBanditEvent,
-    LogisticModel, ProbeCandidate, ProbeOptionDist, SparseExample, SrmPromotionGate,
+    empirical_bayes_beta_prior, evaluate_media_intelligence, evaluate_policy_cadr,
+    evaluate_policy_counterfactual, rank_probes_by_info_gain, rank_probes_by_voi,
+    sequential_srm_evalue, sigmoid, ActionProbs, ActionWeights, BanditArmSpec,
+    ContextualBanditEngine, EngineObservation, HeavyRankerScorer, LaplaceLogisticModel,
+    LoggedBanditEvent, LogisticModel, MediaChannelInput, ProbeCandidate, ProbeOptionDist,
+    SparseExample, SrmPromotionGate, VoiProbeCandidate,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -71,6 +74,7 @@ fn main() {
     let prior = ContextualBanditEngine::new("v0", 0.30, 0.10, 400.0, contexts);
     let mut train_obs = Vec::with_capacity(1500);
     let mut ml_examples = Vec::with_capacity(1500);
+    let mut laplace_examples = Vec::with_capacity(1500);
     let mut arm_counts = [0_usize; 2];
     let mut holdout_counts = [0_usize; 3];
 
@@ -81,15 +85,15 @@ fn main() {
             continue;
         };
         let conv = rng.gen_bool(true_rate(ctx, dec.arm_id));
+        let arm_slot = match dec.arm_id {
+            300 => 0,
+            600 => 1,
+            _ => 2,
+        };
         if dec.channel == "random_holdout" {
             arm_counts[0] += 1;
-            let h_slot = match dec.arm_id {
-                300 => 0,
-                600 => 1,
-                _ => 2,
-            };
-            holdout_counts[h_slot] += 1;
-            let arm_feat = 5 + h_slot;
+            holdout_counts[arm_slot] += 1;
+            let arm_feat = 5 + arm_slot;
             ml_examples.push(SparseExample {
                 features: vec![c_idx, arm_feat],
                 label: conv,
@@ -98,6 +102,11 @@ fn main() {
         } else {
             arm_counts[1] += 1;
         }
+        laplace_examples.push(SparseExample {
+            features: vec![c_idx * 3 + arm_slot],
+            label: conv,
+            weight: 1.0,
+        });
         train_obs.push(EngineObservation {
             context_id: ctx.to_string(),
             arm_id: dec.arm_id,
@@ -162,7 +171,7 @@ fn main() {
 
     let calibrated = LogisticModel::train_auto_calibrated(8, &ml_examples, 80);
     let cv = calibrated.calibration;
-    let ope = evaluate_policy_counterfactual(&logged, |ctx, arm| {
+    let target_policy = |ctx: &str, arm: i64| -> f64 {
         let best_arm = match ctx {
             "sure_thing" | "browser" => 300,
             "price_sensitive" => 1000,
@@ -173,7 +182,44 @@ fn main() {
         } else {
             0.0
         }
-    });
+    };
+    let ope = evaluate_policy_counterfactual(&logged, target_policy);
+    let cadr = evaluate_policy_cadr(&logged, &[300, 600, 1000], target_policy, 1100.0);
+    let target_oracle_ev = names
+        .iter()
+        .map(|&ctx| {
+            let best_arm = match ctx {
+                "sure_thing" | "browser" => 300,
+                "price_sensitive" => 1000,
+                _ => 600,
+            };
+            true_rate(ctx, best_arm) * (2500 - 1100 - best_arm) as f64
+        })
+        .sum::<f64>()
+        / (names.len() as f64);
+    let cadr_abs_error_cents = (cadr.cadr_ev_cents - target_oracle_ev).abs();
+    let seq_srm_clean = sequential_srm_evalue(&arm_counts, &[0.3, 0.7], 20.0);
+    let seq_srm_skew = sequential_srm_evalue(&[120, 1380], &[0.3, 0.7], 20.0);
+
+    let laplace = LaplaceLogisticModel::train_laplace_auto_calibrated(15, &laplace_examples, 40);
+    let arms = [300_i64, 600, 1000];
+    let mut covered = 0_usize;
+    let mut total_cells = 0_usize;
+    for (c_idx, &ctx) in names.iter().enumerate() {
+        for (arm_slot, &arm_id) in arms.iter().enumerate() {
+            let pred = laplace.predict_with_interval(&[c_idx * 3 + arm_slot]);
+            let truth = true_rate(ctx, arm_id);
+            if pred.ci_low <= truth && truth <= pred.ci_high {
+                covered += 1;
+            }
+            total_cells += 1;
+        }
+    }
+    let laplace_ci_coverage = if total_cells > 0 {
+        (covered as f64) / (total_cells as f64)
+    } else {
+        0.0
+    };
 
     let bandit_avg = bandit_sum / bandit_n.max(1.0);
     let random_avg = random_sum / random_n.max(1.0);
@@ -182,6 +228,9 @@ fn main() {
     let _sanity = sigmoid(0.0);
     let heavy_ranker_ndcg = bench_heavy_ranker_ndcg();
     let top_probe_info_gain_bits = bench_top_probe_info_gain();
+    let hierarchical_eb_mse_reduction = bench_hierarchical_eb_mse_reduction();
+    let top_probe_voi_cents_per_min = bench_top_probe_voi_cents_per_min();
+    let (media_allocation_hhi, media_fatigue_evalue) = bench_media_intelligence();
 
     println!("---");
     println!("METRIC primary_ms={elapsed_ms:.3}");
@@ -204,6 +253,20 @@ fn main() {
     );
     println!("METRIC heavy_ranker_ndcg={heavy_ranker_ndcg:.4}");
     println!("METRIC top_probe_info_gain_bits={top_probe_info_gain_bits:.4}");
+    println!("METRIC cadr_abs_error_cents={cadr_abs_error_cents:.2}");
+    println!(
+        "METRIC sequential_srm_clean_p={:.4}",
+        seq_srm_clean.always_valid_p
+    );
+    println!(
+        "METRIC sequential_srm_skew_evalue={:.4e}",
+        seq_srm_skew.e_value
+    );
+    println!("METRIC laplace_ci_coverage={laplace_ci_coverage:.4}");
+    println!("METRIC hierarchical_eb_mse_reduction={hierarchical_eb_mse_reduction:.4}");
+    println!("METRIC top_probe_voi_cents_per_min={top_probe_voi_cents_per_min:.2}");
+    println!("METRIC media_allocation_hhi={media_allocation_hhi:.4}");
+    println!("METRIC media_fatigue_evalue={media_fatigue_evalue:.4}");
 }
 
 fn jitter_prob(rng: &mut StdRng, val: f64, span: f64) -> f64 {
@@ -336,4 +399,165 @@ fn bench_top_probe_info_gain() -> f64 {
 
     let ranked = rank_probes_by_info_gain(&candidates);
     ranked.first().map_or(0.0, |top| top.info_gain_bits)
+}
+
+fn bench_hierarchical_eb_mse_reduction() -> f64 {
+    let mut rng = StdRng::seed_from_u64(2026_1231);
+    let specs: [(f64, usize); 10] = [
+        (0.24, 150),
+        (0.26, 150),
+        (0.25, 150),
+        (0.23, 150),
+        (0.22, 10),
+        (0.27, 10),
+        (0.24, 8),
+        (0.26, 12),
+        (0.25, 10),
+        (0.28, 10),
+    ];
+    let mut counts = Vec::with_capacity(specs.len());
+    for &(true_p, n) in &specs {
+        let mut succ = 0_usize;
+        for _ in 0..n {
+            if rng.gen_bool(true_p) {
+                succ += 1;
+            }
+        }
+        counts.push((succ as f64, (n - succ) as f64));
+    }
+
+    let prior = empirical_bayes_beta_prior(&counts, 1.0, 1.0, 1.0, 200.0);
+    let mut unpooled_sq_err = 0.0_f64;
+    let mut eb_sq_err = 0.0_f64;
+    let mut sparse_n = 0_usize;
+    for (&(true_p, n), &(succ, fail)) in specs.iter().zip(counts.iter()) {
+        if n > 20 {
+            continue;
+        }
+        let nf = succ + fail;
+        let unpooled = (1.0 + succ) / (2.0 + nf);
+        let eb = (prior.alpha + succ) / (prior.alpha + prior.beta + nf);
+        unpooled_sq_err += (unpooled - true_p) * (unpooled - true_p);
+        eb_sq_err += (eb - true_p) * (eb - true_p);
+        sparse_n += 1;
+    }
+    if sparse_n == 0 || unpooled_sq_err <= 1e-12 {
+        return 0.0;
+    }
+    (unpooled_sq_err - eb_sq_err) / unpooled_sq_err
+}
+
+fn bench_top_probe_voi_cents_per_min() -> f64 {
+    let candidates = [
+        VoiProbeCandidate {
+            key: "q7_timeline".to_string(),
+            median_seconds: 12.0,
+            survival_rate: 0.94,
+            margin_spread_cents: 700.0,
+            options: vec![
+                probe_opt(0.25, 0.52),
+                probe_opt(0.30, 0.24),
+                probe_opt(0.25, 0.11),
+                probe_opt(0.20, 0.03),
+            ],
+        },
+        VoiProbeCandidate {
+            key: "q6_barrier".to_string(),
+            median_seconds: 18.0,
+            survival_rate: 0.88,
+            margin_spread_cents: 650.0,
+            options: vec![
+                probe_opt(0.30, 0.14),
+                probe_opt(0.25, 0.09),
+                probe_opt(0.20, 0.26),
+                probe_opt(0.25, 0.44),
+            ],
+        },
+        VoiProbeCandidate {
+            key: "q3_bed_partner".to_string(),
+            median_seconds: 24.0,
+            survival_rate: 0.82,
+            margin_spread_cents: 450.0,
+            options: vec![
+                probe_opt(0.35, 0.19),
+                probe_opt(0.35, 0.32),
+                probe_opt(0.20, 0.22),
+                probe_opt(0.10, 0.14),
+            ],
+        },
+    ];
+    let ranked = rank_probes_by_voi(&candidates);
+    ranked.first().map_or(0.0, |top| top.voi_cents_per_min)
+}
+
+fn bench_media_intelligence() -> (f64, f64) {
+    let inputs = [
+        MediaChannelInput {
+            channel_id: "paid_search_brand".to_string(),
+            creative_id: "headline_a".to_string(),
+            is_organic: false,
+            visits: 200,
+            mature_visits: 0,
+            mature_offers: 160,
+            conversions_7d: 40,
+            net_contribution_cents: 96_000.0,
+            recent_visits: 80,
+            recent_conversions: 20,
+            prior_visits: 80,
+            prior_conversions: 20,
+            intent_score: 0.85,
+        },
+        MediaChannelInput {
+            channel_id: "paid_social_video".to_string(),
+            creative_id: "reel_b".to_string(),
+            is_organic: false,
+            visits: 200,
+            mature_visits: 0,
+            mature_offers: 160,
+            conversions_7d: 24,
+            net_contribution_cents: 43_200.0,
+            recent_visits: 80,
+            recent_conversions: 12,
+            prior_visits: 80,
+            prior_conversions: 12,
+            intent_score: 0.55,
+        },
+        MediaChannelInput {
+            channel_id: "paid_display_retarget".to_string(),
+            creative_id: "banner_v1".to_string(),
+            is_organic: false,
+            visits: 240,
+            mature_visits: 0,
+            mature_offers: 200,
+            conversions_7d: 30,
+            net_contribution_cents: 36_000.0,
+            recent_visits: 120,
+            recent_conversions: 6,
+            prior_visits: 120,
+            prior_conversions: 24,
+            intent_score: 0.45,
+        },
+        MediaChannelInput {
+            channel_id: "organic_seo_guide".to_string(),
+            creative_id: "sleep_guide".to_string(),
+            is_organic: true,
+            visits: 300,
+            mature_visits: 0,
+            mature_offers: 200,
+            conversions_7d: 50,
+            net_contribution_cents: 100_000.0,
+            recent_visits: 80,
+            recent_conversions: 20,
+            prior_visits: 80,
+            prior_conversions: 20,
+            intent_score: 0.75,
+        },
+    ];
+    let report = evaluate_media_intelligence(&inputs, 800.0);
+    let max_fatigue_evalue = report
+        .channels
+        .iter()
+        .map(|c| c.fatigue_e_value)
+        .fold(0.0_f64, f64::max);
+    (report.budget_concentration_hhi, max_fatigue_evalue)
 }

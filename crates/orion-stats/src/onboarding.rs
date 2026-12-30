@@ -8,7 +8,10 @@ use crate::analysis::{
     RecordEvent, RecordExposure, RecordOffer, RecordOrder, RecordVisit, DROP_IDLE_MS, SEVEN_DAYS_MS,
 };
 use crate::{benjamini_hochberg, erfc_approx, wilson_95, CheckStatus};
-use causal_engine::{binary_entropy_bits, stable_order, stable_sort};
+use causal_engine::{
+    binary_entropy_bits, rank_probes_by_voi, stable_order, stable_sort, ProbeOptionDist,
+    VoiProbeCandidate,
+};
 use orion_core::{
     all_branch_keys, branch_key_for_q1, q1_question, q2_for_branch, question_for_step,
     QuizQuestion, TOTAL_QUIZ_STEPS,
@@ -326,6 +329,10 @@ pub struct QuestionValueRow {
     pub q_value: Option<f64>,
     pub signal_proven: bool,
     pub advice: Option<QuestionAdvice>,
+    #[serde(default)]
+    pub voi_cents_per_min: Option<f64>,
+    #[serde(default)]
+    pub drop_adjusted_signal: Option<f64>,
     #[serde(skip)]
     p_value: f64,
 }
@@ -1217,6 +1224,7 @@ fn compute_question_value(
     questions: &[QuizQuestion],
     hesitation: &[HesitationRow],
 ) -> Vec<QuestionValueRow> {
+    let mut voi_candidates: Vec<VoiProbeCandidate> = Vec::new();
     let mut rows: Vec<QuestionValueRow> = questions
         .iter()
         .enumerate()
@@ -1277,6 +1285,8 @@ fn compute_question_value(
                 q_value: None,
                 signal_proven: false,
                 advice: None,
+                voi_cents_per_min: None,
+                drop_adjusted_signal: None,
                 p_value: 1.0,
             };
             if !ready {
@@ -1314,9 +1324,24 @@ fn compute_question_value(
             row.bits_per_minute = median_ms
                 .filter(|&ms| ms > 0)
                 .map(|ms| tidy(signal * MINUTE_MS as f64 / ms as f64));
+            voi_candidates.push(VoiProbeCandidate {
+                key: format!("{}:{}", row.question.question_key, row.question.branch_key),
+                median_seconds: median_ms.map_or(8.0, |ms| (ms.max(100) as f64) / 1000.0),
+                survival_rate: (1.0 - row.left_here.rate.unwrap_or(0.0)).clamp(0.0, 1.0),
+                options: usable
+                    .iter()
+                    .map(|&(k, m)| ProbeOptionDist {
+                        option_prob: m as f64 / total,
+                        positive_rate: k as f64 / m as f64,
+                    })
+                    .collect(),
+                margin_spread_cents: 1100.0,
+            });
             row
         })
         .collect();
+
+    let voi_rankings = rank_probes_by_voi(&voi_candidates);
 
     let ready: Vec<usize> = (0..rows.len())
         .filter(|&i| rows[i].status.is_ready())
@@ -1361,6 +1386,11 @@ fn compute_question_value(
         } else {
             QuestionAdvice::Keep
         });
+        let key = format!("{}:{}", r.question.question_key, r.question.branch_key);
+        if let Some(voi_rank) = voi_rankings.iter().find(|rank| rank.key == key) {
+            r.voi_cents_per_min = Some(tidy(voi_rank.voi_cents_per_min));
+            r.drop_adjusted_signal = Some(tidy(voi_rank.drop_adjusted_signal));
+        }
     }
     rows
 }
@@ -3119,5 +3149,30 @@ mod tests {
             .map(|q| q.question.question_key.as_str())
             .collect();
         assert!(proven.contains(&"q7_readiness"), "{proven:?}");
+    }
+
+    #[test]
+    fn question_value_populates_voi_only_for_ready_rows() {
+        let r = cohort(80, &|i| vec![0, 1, 0, 0, 0, 0, i % 2], &|i| {
+            (i / 2) % 4 < if i % 2 == 0 { 3 } else { 1 }
+        })
+        .report();
+        for q in &r.question_value {
+            if q.status.is_ready() {
+                assert!(q
+                    .voi_cents_per_min
+                    .is_some_and(|v| v.is_finite() && v >= 0.0));
+                assert!(q
+                    .drop_adjusted_signal
+                    .is_some_and(|s| s.is_finite() && s >= 0.0));
+            } else {
+                assert_eq!(q.voi_cents_per_min, None);
+                assert_eq!(q.drop_adjusted_signal, None);
+            }
+        }
+        let q7 = &r.question_value[9];
+        assert!(q7.status.is_ready());
+        assert!(q7.voi_cents_per_min.is_some_and(|v| v > 0.0));
+        assert!(q7.drop_adjusted_signal.is_some_and(|s| s > 0.0));
     }
 }

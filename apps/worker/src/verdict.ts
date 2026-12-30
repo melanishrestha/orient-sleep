@@ -1092,6 +1092,43 @@ function statOf(f: Finding, shown: boolean): VerdictStat {
   };
 }
 
+/**
+ * Deterministic fingerprint of everything that affects the Claude-worded verdict
+ * (explicitly omitting `generated_at` so identical findings hit cache across timestamps).
+ */
+export function verdictInputFingerprint(env: IntegrationSecrets, scope: Scope, rep: TeamReport): string {
+  const v = buildFindings(scope, rep);
+  const model = env.ANTHROPIC_MODEL?.trim() || "claude-haiku-4-5-20251001";
+  return JSON.stringify({
+    scope: v.scope,
+    model,
+    overall: v.overall,
+    rule: v.rule.text,
+    headline: v.headline,
+    shown: v.shown.map((f) => ({
+      id: f.id,
+      list: f.list,
+      topic: f.topic,
+      subject: f.subject,
+      value: f.value,
+      unit: f.unit,
+      low: f.low,
+      high: f.high,
+      n: f.n,
+      evidence: f.evidence,
+      basis: f.basis,
+      caveat: f.caveat,
+      says: f.say(f.subject),
+    })),
+    actions: v.actions.map((a) => ({
+      key: a.key,
+      why_id: a.why.id,
+      says: a.say(a.why.subject),
+    })),
+    pending: v.pending,
+  });
+}
+
 export async function writeTeamVerdict(env: IntegrationSecrets, scope: Scope, rep: TeamReport): Promise<TeamVerdictResponse> {
   const v = buildFindings(scope, rep);
   const words = (isAiLive(env) ? await claudeWording(env, v, rep) : null) ?? rulesWording(v);

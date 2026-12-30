@@ -6,6 +6,8 @@ import {
 import {
   applyCode,
   buildRealReport,
+  buildRealReportEntry,
+  buildTeamIntelligence,
   bumpStripeWebhookHealth,
   claimOffer,
   completeCheckout,
@@ -26,9 +28,11 @@ import {
   recordOnboardingEvent,
   recordStripeTestOrder,
   refitAndPersistRealPolicy,
+  registerRealReportInvalidator,
   searchRealVisitors,
   sendDueReminders,
   startVisit,
+  SYNTHETIC_BUCKET_MS,
   TEST_PRICE_CENTS,
   unsubscribeByToken,
 } from "./db";
@@ -44,8 +48,8 @@ import {
   writeTeamExecutiveMemo,
 } from "./integrations";
 import { type EngineReport, MIN_SAMPLE, type PublishedReport, publishReport } from "./rates";
-import { writeTeamVerdict } from "./verdict";
-import { callWasm, WasmDispatchError } from "./wasm";
+import { verdictInputFingerprint, writeTeamVerdict } from "./verdict";
+import { callWasm, getCachedQuizSchema, WasmDispatchError } from "./wasm";
 
 interface SecretBindings {
   RESEND_API_KEY?: string;
@@ -86,21 +90,100 @@ const ALLOWED_ONBOARDING_EVENTS = new Set<string>([
   "checkout_page_viewed",
 ]);
 
-// Bounded 2-entry isolate cache for deterministic synthetic WASM reports (5-min bucket, zero PII).
-const SYNTHETIC_CACHE = new Map<string, PublishedReport>();
-const SYNTHETIC_BUCKET_MS = 5 * 60_000;
+interface SyntheticReportEntry {
+  report: PublishedReport;
+  bodyJson: string;
+}
 
-function getCachedSyntheticReport(extraBatches: number): PublishedReport {
-  const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
-  const key = `${bucketMs}:${extraBatches}`;
-  const hit = SYNTHETIC_CACHE.get(key);
-  if (hit) return hit;
-  const report = publishReport(callWasm<EngineReport>("synthetic_report", {
-    now_ms: bucketMs,
-    extra_batches: extraBatches,
-  }));
+interface VerdictCacheEntry {
+  hash: string;
+  scope: "real" | "synthetic";
+  generatedAt: number;
+  bodyJson: string;
+  cachedAt: number;
+}
+
+interface SpaShellEntry {
+  html: string;
+  etag: string;
+  contentType: string;
+  linkHeader: string;
+}
+
+const SYNTHETIC_CACHE = new Map<string, SyntheticReportEntry>();
+const SYNTHETIC_INFLIGHT = new Map<string, Promise<SyntheticReportEntry>>();
+const SYNTHETIC_VISITORS_CACHE = new Map<string, string>();
+const SYNTHETIC_XRAY_CACHE = new Map<string, string>();
+const VERDICT_CACHE = new Map<string, VerdictCacheEntry>();
+const VERDICT_INFLIGHT = new Map<string, Promise<{ bodyJson: string }>>();
+const VERDICT_SYNTHETIC_TTL_MS = 60 * 60_000;
+const VERDICT_REAL_TTL_MS = 5 * 60_000;
+let cachedSpaShell: SpaShellEntry | null = null;
+
+function setBoundedMap<V>(map: Map<string, V>, key: string, value: V, maxSize: number): void {
+  if (map.has(key)) map.delete(key);
+  while (map.size >= maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+function clearRealVerdictCache(): void {
+  for (const [k, entry] of VERDICT_CACHE.entries()) {
+    if (entry.scope === "real") VERDICT_CACHE.delete(k);
+  }
+}
+
+registerRealReportInvalidator(clearRealVerdictCache);
+
+function getDefaultCache(): Cache | null {
+  try {
+    const store = (globalThis as { caches?: { default?: Cache } }).caches?.default;
+    return store ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  const bytes = new Uint8Array(digest);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function fnv1aHex(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+function currentSyntheticBucketMs(): number {
+  return Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
+}
+
+function scheduleBg(ctx: ExecutionContext | undefined, task: Promise<unknown>): void {
+  const guarded = task.catch(() => {});
+  if (ctx) ctx.waitUntil(guarded);
+}
+
+function buildSyntheticReportEntry(bucketMs: number, extraBatches: number): SyntheticReportEntry {
+  const report = publishReport(
+    callWasm<EngineReport>("synthetic_report", {
+      now_ms: bucketMs,
+      extra_batches: extraBatches,
+    })
+  );
   const policy = report.bandit_comparison.policy_history.at(-1);
-  const fresh = {
+  const fresh: PublishedReport = {
     ...report,
     // The next step past the last batch starts the simulation over.
     simulation: { batches: extraBatches, max_batches: MAX_SYNTHETIC_EXTRA_BATCHES },
@@ -112,12 +195,231 @@ function getCachedSyntheticReport(extraBatches: number): PublishedReport {
       stripe_webhooks: [],
     },
   };
-  if (SYNTHETIC_CACHE.size >= 2) {
-    const oldest = SYNTHETIC_CACHE.keys().next().value;
-    if (oldest !== undefined) SYNTHETIC_CACHE.delete(oldest);
+  return { report: fresh, bodyJson: JSON.stringify(fresh) };
+}
+
+async function getCachedSyntheticReportEntry(
+  env: WorkerEnv,
+  ctx: ExecutionContext | undefined,
+  extraBatches: number
+): Promise<SyntheticReportEntry> {
+  const bucketMs = currentSyntheticBucketMs();
+  const key = `${bucketMs}:${extraBatches}`;
+  const hit = SYNTHETIC_CACHE.get(key);
+  if (hit) return hit;
+
+  const inflight = SYNTHETIC_INFLIGHT.get(key);
+  if (inflight) return inflight;
+
+  const promise = (async (): Promise<SyntheticReportEntry> => {
+    const releaseId = encodeURIComponent(env.RELEASE_ID || "orient-v2-wasm");
+    const cacheUrl = `https://cache.orientsleep.internal/synthetic-report/${releaseId}/${bucketMs}/${extraBatches}`;
+    const edgeCache = getDefaultCache();
+    if (edgeCache) {
+      try {
+        const edgeHit = await edgeCache.match(cacheUrl);
+        if (edgeHit) {
+          const bodyJson = await edgeHit.text();
+          const report = JSON.parse(bodyJson) as PublishedReport;
+          const entry = { report, bodyJson };
+          setBoundedMap(SYNTHETIC_CACHE, key, entry, 2);
+          return entry;
+        }
+      } catch {
+        // Ignore Cache API read failures and fall through to WASM compute.
+      }
+    }
+
+    const fresh = buildSyntheticReportEntry(bucketMs, extraBatches);
+    setBoundedMap(SYNTHETIC_CACHE, key, fresh, 2);
+    if (edgeCache) {
+      scheduleBg(
+        ctx,
+        edgeCache.put(
+          cacheUrl,
+          new Response(fresh.bodyJson, {
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "public, max-age=3600",
+            },
+          })
+        )
+      );
+    }
+    return fresh;
+  })().finally(() => {
+    SYNTHETIC_INFLIGHT.delete(key);
+  });
+
+  SYNTHETIC_INFLIGHT.set(key, promise);
+  return promise;
+}
+
+function getCachedSyntheticVisitorsJson(extraBatches: number, query: string): string {
+  const bucketMs = currentSyntheticBucketMs();
+  const key = `${bucketMs}:${extraBatches}:${query}`;
+  const hit = SYNTHETIC_VISITORS_CACHE.get(key);
+  if (hit !== undefined) return hit;
+  const bodyJson = JSON.stringify(
+    callWasm("synthetic_visitors", { now_ms: bucketMs, extra_batches: extraBatches, query })
+  );
+  setBoundedMap(SYNTHETIC_VISITORS_CACHE, key, bodyJson, 16);
+  return bodyJson;
+}
+
+function getCachedSyntheticXRayJson(extraBatches: number, email: string): string {
+  const bucketMs = currentSyntheticBucketMs();
+  const key = `${bucketMs}:${extraBatches}:${email.trim().toLowerCase()}`;
+  const hit = SYNTHETIC_XRAY_CACHE.get(key);
+  if (hit !== undefined) return hit;
+  const bodyJson = JSON.stringify(
+    callWasm("synthetic_xray", { now_ms: bucketMs, extra_batches: extraBatches, email })
+  );
+  setBoundedMap(SYNTHETIC_XRAY_CACHE, key, bodyJson, 32);
+  return bodyJson;
+}
+
+function hydrateVerdictGeneratedAt(bodyJson: string, cachedAtGen: number, reportGen: number): string {
+  if (cachedAtGen === reportGen) return bodyJson;
+  const parsed = JSON.parse(bodyJson) as Record<string, unknown>;
+  parsed["generated_at"] = reportGen;
+  return JSON.stringify(parsed);
+}
+
+async function getCachedTeamVerdictResponse(
+  env: WorkerEnv,
+  ctx: ExecutionContext | undefined,
+  scope: "real" | "synthetic",
+  report: PublishedReport
+): Promise<Response> {
+  if (!isAiLive(env)) {
+    return jsonResponse(await writeTeamVerdict(env, scope, report));
   }
-  SYNTHETIC_CACHE.set(key, fresh);
-  return fresh;
+  const fpHash = await sha256Hex(verdictInputFingerprint(env, scope, report));
+  const cacheKey = `${scope}:${fpHash}`;
+  const ttlMs = scope === "synthetic" ? VERDICT_SYNTHETIC_TTL_MS : VERDICT_REAL_TTL_MS;
+  const now = Date.now();
+
+  const memHit = VERDICT_CACHE.get(cacheKey);
+  if (memHit && now - memHit.cachedAt < ttlMs) {
+    return rawJsonResponse(hydrateVerdictGeneratedAt(memHit.bodyJson, memHit.generatedAt, report.generated_at));
+  }
+
+  const inflight = VERDICT_INFLIGHT.get(cacheKey);
+  if (inflight) {
+    const shared = await inflight;
+    return rawJsonResponse(shared.bodyJson);
+  }
+
+  const promise = (async (): Promise<{ bodyJson: string }> => {
+    const releaseId = encodeURIComponent(env.RELEASE_ID || "orient-v2-wasm");
+    const edgeUrl = `https://cache.orientsleep.internal/team-verdict/${releaseId}/${scope}/${fpHash}`;
+    const d1Key = scope === "synthetic" ? "verdict_cache_synthetic" : "verdict_cache_real";
+    const edgeCache = getDefaultCache();
+
+    if (edgeCache) {
+      try {
+        const hit = await edgeCache.match(edgeUrl);
+        if (hit) {
+          const cached = JSON.parse(await hit.text()) as { hash?: string; payload?: Record<string, unknown> };
+          if (cached.hash === fpHash && isRecord(cached.payload) && cached.payload["source"] === "claude") {
+            const origGen = typeof cached.payload["generated_at"] === "number" ? cached.payload["generated_at"] : report.generated_at;
+            cached.payload["generated_at"] = report.generated_at;
+            const bodyJson = JSON.stringify(cached.payload);
+            setBoundedMap(VERDICT_CACHE, cacheKey, { hash: fpHash, scope, generatedAt: origGen, bodyJson, cachedAt: Date.now() }, 16);
+            return { bodyJson };
+          }
+        }
+      } catch {
+        // Ignore Cache API errors and check D1.
+      }
+    }
+
+    try {
+      const row = await env.DB.prepare("SELECT value_json, updated_at FROM v2_runtime_state WHERE key = ?1")
+        .bind(d1Key)
+        .first<{ value_json: string; updated_at: number }>();
+      if (row?.value_json && Date.now() - row.updated_at < ttlMs) {
+        const cached = JSON.parse(row.value_json) as { hash?: string; payload?: Record<string, unknown> };
+        if (cached.hash === fpHash && isRecord(cached.payload) && cached.payload["source"] === "claude") {
+          const origGen = typeof cached.payload["generated_at"] === "number" ? cached.payload["generated_at"] : report.generated_at;
+          cached.payload["generated_at"] = report.generated_at;
+          const bodyJson = JSON.stringify(cached.payload);
+          setBoundedMap(VERDICT_CACHE, cacheKey, { hash: fpHash, scope, generatedAt: origGen, bodyJson, cachedAt: Date.now() }, 16);
+          if (edgeCache) {
+            scheduleBg(
+              ctx,
+              edgeCache.put(
+                edgeUrl,
+                new Response(row.value_json, {
+                  headers: {
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Cache-Control": `public, max-age=${Math.floor(ttlMs / 1000)}`,
+                  },
+                })
+              )
+            );
+          }
+          return { bodyJson };
+        }
+      }
+    } catch {
+      // Ignore D1 cache read errors and compute fresh verdict.
+    }
+
+    const fresh = await writeTeamVerdict(env, scope, report);
+    const bodyJson = JSON.stringify(fresh);
+    if (fresh.source === "claude") {
+      const envelope = JSON.stringify({ hash: fpHash, payload: fresh });
+      const tsNow = Date.now();
+      setBoundedMap(VERDICT_CACHE, cacheKey, { hash: fpHash, scope, generatedAt: fresh.generated_at, bodyJson, cachedAt: tsNow }, 16);
+      if (edgeCache) {
+        scheduleBg(
+          ctx,
+          edgeCache.put(
+            edgeUrl,
+            new Response(envelope, {
+              headers: {
+                "Content-Type": "application/json; charset=utf-8",
+                "Cache-Control": `public, max-age=${Math.floor(ttlMs / 1000)}`,
+              },
+            })
+          )
+        );
+      }
+      scheduleBg(
+        ctx,
+        env.DB.prepare(
+          `INSERT INTO v2_runtime_state (key, value_json, updated_at)
+           VALUES (?1, ?2, ?3)
+           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+        )
+          .bind(d1Key, envelope, tsNow)
+          .run()
+      );
+    }
+    return { bodyJson };
+  })().finally(() => {
+    VERDICT_INFLIGHT.delete(cacheKey);
+  });
+
+  VERDICT_INFLIGHT.set(cacheKey, promise);
+  const res = await promise;
+  return rawJsonResponse(res.bodyJson);
+}
+
+function extractEarlyHintLinks(html: string): string {
+  const hints: string[] = [];
+  const jsRe = /<script\b[^>]*\bsrc="(\/assets\/[^"]+\.js)"[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = jsRe.exec(html)) !== null && hints.length < 4) {
+    hints.push(`<${m[1]}>; rel=modulepreload; crossorigin`);
+  }
+  const cssRe = /<link\b[^>]*\brel="stylesheet"[^>]*\bhref="(\/assets\/[^"]+\.css)"[^>]*>/gi;
+  while ((m = cssRe.exec(html)) !== null && hints.length < 6) {
+    hints.push(`<${m[1]}>; rel=preload; as=style; crossorigin`);
+  }
+  return hints.join(", ");
 }
 
 function effectiveCheckoutMode(env: WorkerEnv): CheckoutMode {
@@ -145,16 +447,21 @@ function withTransportSecurity(res: Response, isHttps: boolean): Response {
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
+function rawJsonResponse(bodyJson: string, status = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(bodyJson, {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "private, no-store",
       "Content-Security-Policy": API_CSP,
       ...SECURITY_HEADERS,
+      ...extraHeaders,
     },
   });
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return rawJsonResponse(JSON.stringify(body), status);
 }
 
 function decodeUriParam(raw: string): string {
@@ -378,6 +685,10 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     return status === "passed" || status === "failed" ? status : "pending";
   };
   const srm = { arm_split: srmState("arm_split"), random_price_split: srmState("random_price_split") };
+  const armSeqAlert = isRecord(rawSrm) && isRecord(rawSrm["arm_sequential"]) && rawSrm["arm_sequential"]["alert"] === true;
+  const priceSeqAlert = isRecord(rawSrm) && isRecord(rawSrm["price_sequential"]) && rawSrm["price_sequential"]["alert"] === true;
+  const intelUnsafe = isRecord(report["intelligence"]) && report["intelligence"]["sequential_srm_safe"] === false;
+  const sequential_srm_alert = armSeqAlert || priceSeqAlert || intelUnsafe;
 
   const rawFunnel = report["funnel_dropoff"];
   const rawSteps = isRecord(rawFunnel) ? rawFunnel["steps"] : null;
@@ -574,6 +885,7 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     bandit_lift_cents,
     lift_readable,
     srm,
+    sequential_srm_alert,
     top_drop_step,
     zero_cac_share_pct,
     best_ad,
@@ -582,7 +894,13 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
   };
 }
 
-async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Response> {
+async function handleApi(
+  request: Request,
+  env: WorkerEnv,
+  url: URL,
+  ctx: ExecutionContext | undefined,
+  isInviteMode: boolean
+): Promise<Response> {
   const path = url.pathname;
   const method = request.method.toUpperCase();
   // Local previews link back to the local site; everything that can really be mailed links to PUBLIC_ORIGIN.
@@ -648,10 +966,28 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   }
 
   if (path === "/api/quiz/schema" && method === "GET") {
-    return jsonResponse(callWasm("quiz_schema"));
+    const { json, etag } = getCachedQuizSchema();
+    const cacheControl = isInviteMode ? "private, no-store" : "public, max-age=300, stale-while-revalidate=3600";
+    if (!isInviteMode && request.headers.get("If-None-Match") === etag) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          ETag: etag,
+          "Cache-Control": cacheControl,
+          "Content-Security-Policy": API_CSP,
+          ...SECURITY_HEADERS,
+        },
+      });
+    }
+    return rawJsonResponse(json, 200, { ETag: etag, "Cache-Control": cacheControl });
   }
 
-  if (method === "POST" && path !== "/api/webhooks/resend" && path !== "/api/stripe/webhook") {
+  if (
+    method === "POST" &&
+    !path.startsWith("/api/team/") &&
+    path !== "/api/webhooks/resend" &&
+    path !== "/api/stripe/webhook"
+  ) {
     await checkRateLimit(env.REQUESTS, clientIp, "Too many requests. Please wait a moment and try again.");
   }
 
@@ -1084,8 +1420,18 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   if (path === "/api/team/report" && method === "GET") {
     await verifyTeamAccess(request, env, clientIp);
     const scope = readTeamScope(url.searchParams.get("scope"));
-    if (scope === "real") return jsonResponse(await buildRealReport(env.DB));
-    return jsonResponse(getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB)));
+    if (scope === "real") return rawJsonResponse((await buildRealReportEntry(env.DB)).bodyJson);
+    return rawJsonResponse((await getCachedSyntheticReportEntry(env, ctx, await getSyntheticExtraBatches(env.DB))).bodyJson);
+  }
+
+  if (path === "/api/team/intelligence" && method === "GET") {
+    await verifyTeamAccess(request, env, clientIp);
+    const scope = readTeamScope(url.searchParams.get("scope"));
+    const cachedSynthetic =
+      scope === "synthetic"
+        ? (await getCachedSyntheticReportEntry(env, ctx, await getSyntheticExtraBatches(env.DB))).report
+        : undefined;
+    return jsonResponse(await buildTeamIntelligence(env.DB, scope, cachedSynthetic));
   }
 
   if (path === "/api/team/visitors" && method === "POST") {
@@ -1095,8 +1441,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     const q = readOptionalString(body, "q");
     if (scope === "real") return jsonResponse(await searchRealVisitors(env.DB, q));
     const extraBatches = await getSyntheticExtraBatches(env.DB);
-    const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
-    return jsonResponse(callWasm("synthetic_visitors", { now_ms: bucketMs, extra_batches: extraBatches, query: q }));
+    return rawJsonResponse(getCachedSyntheticVisitorsJson(extraBatches, q));
   }
 
   if (path === "/api/team/visitor" && method === "POST") {
@@ -1107,8 +1452,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     const scope = readTeamScope(readRequiredString(body, "scope"));
     if (scope === "synthetic") {
       const extraBatches = await getSyntheticExtraBatches(env.DB);
-      const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
-      return jsonResponse(callWasm("synthetic_xray", { now_ms: bucketMs, extra_batches: extraBatches, email }));
+      return rawJsonResponse(getCachedSyntheticXRayJson(extraBatches, email));
     }
     return jsonResponse(await realVisitorXRay(env.DB, email));
   }
@@ -1116,7 +1460,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   if (path === "/api/team/simulate-step" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
     await readJsonObject(request);
-    return jsonResponse(getCachedSyntheticReport(await incrementSyntheticExtraBatches(env.DB)));
+    return rawJsonResponse((await getCachedSyntheticReportEntry(env, ctx, await incrementSyntheticExtraBatches(env.DB))).bodyJson);
   }
 
   if (path === "/api/team/refit" && method === "POST") {
@@ -1133,7 +1477,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     const report: Record<string, unknown> =
       scope === "real"
         ? await buildRealReport(env.DB)
-        : getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB));
+        : (await getCachedSyntheticReportEntry(env, ctx, await getSyntheticExtraBatches(env.DB))).report;
     const summary = buildTeamMemoSummary(scope, report);
     const memo = await writeTeamExecutiveMemo(env, summary);
     return jsonResponse({ ok: true, scope, ...memo });
@@ -1146,8 +1490,8 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     const report =
       scope === "real"
         ? await buildRealReport(env.DB)
-        : getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB));
-    return jsonResponse(await writeTeamVerdict(env, scope, report));
+        : (await getCachedSyntheticReportEntry(env, ctx, await getSyntheticExtraBatches(env.DB))).report;
+    return getCachedTeamVerdictResponse(env, ctx, scope, report);
   }
 
   if (path === "/api/team/trigger-reminder" && method === "POST") {
@@ -1167,7 +1511,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
 
     if (dataset === "visitors") {
       const extraBatches = scope === "synthetic" ? await getSyntheticExtraBatches(env.DB) : 0;
-      const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
+      const bucketMs = currentSyntheticBucketMs();
       const res =
         scope === "real"
           ? await exportRealVisitors(env.DB)
@@ -1201,7 +1545,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     const rep =
       scope === "real"
         ? await buildRealReport(env.DB)
-        : getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB));
+        : (await getCachedSyntheticReportEntry(env, ctx, await getSyntheticExtraBatches(env.DB))).report;
     const rows = rep.intent_leaderboard.map((r) => ({
       ...r,
       is_synthetic: scope === "synthetic",
@@ -1239,7 +1583,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
 }
 
 export default {
-  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+  async fetch(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const isHttps = url.protocol === "https:";
     let response: Response;
@@ -1332,8 +1676,45 @@ export default {
       }
 
       if (url.pathname.startsWith("/api/")) {
-        response = await handleApi(request, env, url);
+        response = await handleApi(request, env, url, ctx, isInviteMode);
       } else {
+        const isSpaRoute =
+          (request.method === "GET" || request.method === "HEAD") &&
+          !url.pathname.startsWith("/assets/") &&
+          !/\/[^/]+\.[a-zA-Z0-9]{1,8}$/.test(url.pathname);
+        if (isSpaRoute) {
+          if (!cachedSpaShell) {
+            const shellRes = await env.ASSETS.fetch(new Request(new URL("/", url)));
+            if (shellRes.ok) {
+              const html = await shellRes.text();
+              const contentType = shellRes.headers.get("Content-Type") || "text/html; charset=utf-8";
+              const etag = shellRes.headers.get("ETag") || `W/"spa-${fnv1aHex(html)}-${html.length}"`;
+              cachedSpaShell = {
+                html,
+                etag,
+                contentType,
+                linkHeader: extractEarlyHintLinks(html),
+              };
+            }
+          }
+          if (cachedSpaShell) {
+            const cacheControl = isInviteMode ? "private, no-store" : "public, max-age=0, must-revalidate";
+            const headers: Record<string, string> = {
+              "Content-Type": cachedSpaShell.contentType,
+              "Cache-Control": cacheControl,
+              ETag: cachedSpaShell.etag,
+              "Content-Security-Policy": SPA_CSP,
+              ...SECURITY_HEADERS,
+            };
+            if (cachedSpaShell.linkHeader) headers["Link"] = cachedSpaShell.linkHeader;
+            if (!isInviteMode && request.headers.get("If-None-Match") === cachedSpaShell.etag) {
+              response = new Response(null, { status: 304, headers });
+            } else {
+              response = new Response(request.method === "HEAD" ? null : cachedSpaShell.html, { status: 200, headers });
+            }
+            return withTransportSecurity(response, isHttps);
+          }
+        }
         let assetRes = await env.ASSETS.fetch(request);
         // Only page routes can fall back to HTML. Missing chunks must stay 404s.
         if (
@@ -1374,6 +1755,16 @@ export default {
         try {
           const rem = await sendDueReminders(env.DB, env, publicOrigin, null);
           const pol = await refitAndPersistRealPolicy(env.DB, false);
+          if (isAiLive(env)) {
+            try {
+              const syn = await getCachedSyntheticReportEntry(env, ctx, await getSyntheticExtraBatches(env.DB));
+              await getCachedTeamVerdictResponse(env, ctx, "synthetic", syn.report);
+              const real = await buildRealReport(env.DB);
+              await getCachedTeamVerdictResponse(env, ctx, "real", real);
+            } catch {
+              // Warm-up failures are non-fatal; live requests recompute cleanly.
+            }
+          }
           console.log(
             JSON.stringify({
               event: "scheduled_maintenance_complete",
