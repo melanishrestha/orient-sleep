@@ -215,9 +215,9 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
             title={<strong>{stage.label}</strong>}
             stats={[
               ['Count', fmtInt(stage.count)],
-              ['Of visits', fmtPct(stage.pct_of_visits / 100)],
+              ['Of visits', stage.pct_of_visits == null ? 'n/a' : fmtPct(stage.pct_of_visits / 100)],
               ...(before ? [
-                [`Of ${before.label}`, before.count > 0 ? fmtPct(stage.count / before.count) : 'n/a'] as const,
+                [`Of ${before.label}`, before.count > 0 && stage.step_conversion_pct != null ? fmtPct(stage.step_conversion_pct / 100) : 'n/a'] as const,
                 ['Did not go on', fmtInt(Math.max(0, before.count - stage.count))] as const,
               ] : []),
             ]}

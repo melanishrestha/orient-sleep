@@ -1,3 +1,4 @@
+import { type EngineReport, publishReport } from "./rates";
 import { randomHex, randomSeedPair } from "./crypto";
 import {
   emailSubject,
@@ -317,9 +318,16 @@ export async function recordOnboardingEvent(
   return { ok: true, recorded: (insertRes.meta?.changes ?? 0) === 1 };
 }
 
-/** The same trick for a claim: the attempt must still be complete, with the answers that priced the offer. */
-const UNCHANGED_COMPLETE_GUARD = `SELECT json(CASE WHEN EXISTS (
-  SELECT 1 FROM v2_quiz_attempts WHERE id = ?1 AND answers_json = ?2 AND completed_at IS NOT NULL
+// A retake is linked through person_id even though it never becomes first_attempt_id.
+const OTHER_CLAIM = `SELECT 1 FROM v2_offers o
+  WHERE o.is_synthetic = 0 AND o.email_normalized <> ?2
+    AND (o.first_attempt_id = ?1 OR o.person_id = (
+      SELECT person_id FROM v2_quiz_attempts WHERE id = ?1 AND is_synthetic = 0
+    ))`;
+
+// Check ownership again inside each write batch. A concurrent claim or edit rolls back all writes.
+const CLAIM_GUARD = `SELECT json(CASE WHEN NOT EXISTS (${OTHER_CLAIM}) AND EXISTS (
+  SELECT 1 FROM v2_quiz_attempts WHERE id = ?1 AND is_synthetic = 0 AND answers_json = ?3 AND completed_at IS NOT NULL
 ) THEN '1' ELSE 'stale' END)`;
 
 /** Raises "malformed JSON" when the update before it matched no row, which rolls back the whole batch. */
@@ -344,7 +352,7 @@ export async function recordAnswer(
         .prepare("SELECT id FROM v2_offers WHERE first_attempt_id = ?1 AND is_synthetic = 0")
         .bind(req.attempt_id),
       db
-        .prepare("SELECT question_key, shown_at FROM v2_question_exposures WHERE attempt_id = ?1")
+        .prepare("SELECT question_key, shown_at FROM v2_question_exposures WHERE is_synthetic = 0 AND attempt_id = ?1")
         .bind(req.attempt_id),
     ]);
 
@@ -402,7 +410,7 @@ export async function recordAnswer(
         .prepare(
           `UPDATE v2_quiz_attempts
            SET answers_json = ?1, branch_key = ?2, completed_at = ?3, last_active_at = ?4
-           WHERE id = ?5
+           WHERE id = ?5 AND is_synthetic = 0
              AND answers_json = ?6
              AND NOT EXISTS (SELECT 1 FROM v2_offers WHERE first_attempt_id = ?5 AND is_synthetic = 0)`
         )
@@ -410,13 +418,13 @@ export async function recordAnswer(
       db.prepare(STALE_ANSWERS_GUARD),
     ];
     if (attempt.completed_at !== null && attempt.answers_json !== answersJson) {
-      stmts.push(db.prepare("DELETE FROM v2_ai_results WHERE attempt_id = ?1").bind(attempt.id));
+      stmts.push(db.prepare("DELETE FROM v2_ai_results WHERE is_synthetic = 0 AND attempt_id = ?1").bind(attempt.id));
     }
 
     if (validated.branch_changed && validated.pruned_q2_key) {
       stmts.push(
         db
-          .prepare("DELETE FROM v2_question_exposures WHERE attempt_id = ?1 AND question_key = ?2")
+          .prepare("DELETE FROM v2_question_exposures WHERE is_synthetic = 0 AND attempt_id = ?1 AND question_key = ?2")
           .bind(attempt.id, validated.pruned_q2_key)
       );
     }
@@ -433,7 +441,8 @@ export async function recordAnswer(
              answer_index = excluded.answer_index,
              shown_at = COALESCE(v2_question_exposures.shown_at, excluded.shown_at),
              answered_at = excluded.answered_at,
-             latency_ms = excluded.latency_ms`
+             latency_ms = excluded.latency_ms
+           WHERE v2_question_exposures.is_synthetic = 0`
         )
         .bind(attempt.id, req.step_index, validated.question_key, expBranch, req.answer_index, shownAt, ts, latencyMs)
     );
@@ -451,7 +460,8 @@ export async function recordAnswer(
                  state = 'bypassed_by_branch',
                  answer_index = NULL,
                  answered_at = NULL,
-                 latency_ms = NULL`
+                 latency_ms = NULL
+               WHERE v2_question_exposures.is_synthetic = 0`
             )
             .bind(attempt.id, bypassedKey)
         );
@@ -468,7 +478,8 @@ export async function recordAnswer(
              ON CONFLICT(attempt_id, question_key) DO UPDATE SET
                branch_key = excluded.branch_key,
                state = CASE WHEN v2_question_exposures.state = 'answered' THEN 'answered' ELSE 'shown' END,
-               shown_at = COALESCE(v2_question_exposures.shown_at, excluded.shown_at)`
+               shown_at = COALESCE(v2_question_exposures.shown_at, excluded.shown_at)
+             WHERE v2_question_exposures.is_synthetic = 0`
           )
           .bind(
             attempt.id,
@@ -539,7 +550,7 @@ type SavedBriefRow = Omit<SleepBrief, "substituted"> & { created_at: number; ans
 const SAVED_BRIEF_SELECT = `SELECT r.headline, r.pattern_summary, r.physiology_insight, r.patch_value,
             r.tonight_experiment, r.advisor_question, r.curve_profile, r.result_source, r.model_id, r.created_at, a.answers_json
      FROM v2_ai_results r JOIN v2_quiz_attempts a ON a.id = r.attempt_id
-     WHERE r.attempt_id = ?1`;
+     WHERE r.attempt_id = ?1 AND r.is_synthetic = 0 AND a.is_synthetic = 0`;
 
 /**
  * The only way a saved brief leaves the database. One that fails today's safety check is swapped for the
@@ -569,7 +580,7 @@ function briefEmailFields(result: D1Result | undefined) {
 
 export async function generateOrGetResult(db: D1Database, env: IntegrationSecrets, attemptId: string) {
   const readBrief = db.prepare(
-    `${SAVED_BRIEF_SELECT} AND r.is_synthetic = 0 AND (?2 IS NULL OR a.answers_json = ?2)`
+    `${SAVED_BRIEF_SELECT} AND (?2 IS NULL OR a.answers_json = ?2)`
   );
   const [attRes, cachedRes] = await db.batch([
     db
@@ -624,7 +635,7 @@ export async function generateOrGetResult(db: D1Database, env: IntegrationSecret
       .prepare(
         `INSERT INTO v2_events (visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at, is_synthetic)
          SELECT visitor_id, person_id, id, 'result_viewed', ?2, ?3, 0
-         FROM v2_quiz_attempts WHERE id = ?1 AND changes() = 1`
+         FROM v2_quiz_attempts WHERE id = ?1 AND is_synthetic = 0 AND changes() = 1`
       )
       .bind(
         attempt.id,
@@ -691,9 +702,7 @@ export async function claimOffer(
          FROM v2_offers WHERE email_normalized = ?1 AND is_synthetic = 0`
       )
       .bind(emailNorm),
-    db
-      .prepare("SELECT email_normalized FROM v2_offers WHERE first_attempt_id = ?1 AND is_synthetic = 0")
-      .bind(req.attempt_id),
+    db.prepare(OTHER_CLAIM).bind(req.attempt_id, emailNorm),
     db.prepare(SAVED_BRIEF_SELECT).bind(req.attempt_id),
   ]);
 
@@ -701,6 +710,19 @@ export async function claimOffer(
     | { id: string; visitor_id: string; person_id: string | null; answers_json: string; branch_key: string | null }
     | undefined;
   if (!attempt) throw new HttpError(404, "Quiz attempt not found.", "not_found");
+
+  const alreadyClaimed = () => new HttpError(409, "A code has already been issued for this quiz attempt.", "attempt_already_claimed");
+  if (byAttemptRes?.results.length) throw alreadyClaimed();
+
+  const saveClaim = async (statements: D1PreparedStatement[]) => {
+    try {
+      return await db.batch([db.prepare(CLAIM_GUARD).bind(attempt.id, emailNorm, attempt.answers_json), ...statements]);
+    } catch (err) {
+      if (!String(err).includes("malformed JSON")) throw err;
+      if (await db.prepare(OTHER_CLAIM).bind(attempt.id, emailNorm).first()) throw alreadyClaimed();
+      throw new HttpError(409, "Quiz answers changed concurrently; please retry.", "conflict");
+    }
+  };
 
   const recordWelcome = async (jobId: string, personId: string, attempts: number, result: EmailSendResult) => {
     const eventType = result.status === "sent" ? "email_sent" : result.status === "failed" ? "email_failed" : "email_preview";
@@ -710,7 +732,7 @@ export async function claimOffer(
         .prepare(
           `UPDATE v2_email_jobs
            SET status = ?1, provider_message_id = ?2, last_error = ?3, sent_at = ?4
-           WHERE id = ?5 AND status = 'queued' AND attempts = ?6`
+           WHERE id = ?5 AND is_synthetic = 0 AND status = 'queued' AND attempts = ?6`
         )
         .bind(result.status, result.provider_message_id, result.error, result.status === "sent" ? sentAt : null, jobId, attempts),
       db
@@ -733,10 +755,10 @@ export async function claimOffer(
     const isGenuineRetake = attempt.id !== existing.first_attempt_id;
     const writeStmts: D1PreparedStatement[] = [
       db
-        .prepare("UPDATE v2_quiz_attempts SET person_id = ?1 WHERE (id = ?2 OR visitor_id = ?3) AND person_id IS NULL")
+        .prepare("UPDATE v2_quiz_attempts SET person_id = ?1 WHERE (id = ?2 OR visitor_id = ?3) AND person_id IS NULL AND is_synthetic = 0")
         .bind(existing.person_id, attempt.id, attempt.visitor_id),
       db
-        .prepare("UPDATE v2_events SET person_id = ?1 WHERE visitor_id = ?2 AND person_id IS NULL")
+        .prepare("UPDATE v2_events SET person_id = ?1 WHERE visitor_id = ?2 AND person_id IS NULL AND is_synthetic = 0")
         .bind(existing.person_id, attempt.visitor_id),
     ];
     if (isGenuineRetake) {
@@ -744,7 +766,7 @@ export async function claimOffer(
         db
           .prepare(
             `UPDATE v2_offers SET retake_count = retake_count + 1
-             WHERE id = ?1 AND NOT EXISTS (
+             WHERE id = ?1 AND is_synthetic = 0 AND NOT EXISTS (
                SELECT 1 FROM v2_events WHERE person_id = ?2 AND attempt_id = ?3
                  AND event_type = 'retake_detected' AND is_synthetic = 0
              )`
@@ -755,7 +777,7 @@ export async function claimOffer(
             `INSERT INTO v2_events (visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at, is_synthetic)
              SELECT ?1, person_id, ?2, 'retake_detected',
                     json_object('code', code, 'discount_cents', discount_cents, 'arm', arm, 'retake_count', retake_count), ?3, 0
-             FROM v2_offers WHERE id = ?4 AND changes() = 1`
+             FROM v2_offers WHERE id = ?4 AND is_synthetic = 0 AND changes() = 1`
           )
           .bind(attempt.visitor_id, attempt.id, ts, existing.id)
       );
@@ -765,24 +787,25 @@ export async function claimOffer(
     // the earlier one, and a later opt-in never overrides the first answer.
     if (!reminderOptIn) {
       writeStmts.push(
-        db.prepare("UPDATE v2_people SET reminder_opt_in = 0 WHERE id = ?1 AND reminder_opt_in = 1").bind(existing.person_id),
+        db.prepare("UPDATE v2_people SET reminder_opt_in = 0 WHERE id = ?1 AND is_synthetic = 0 AND reminder_opt_in = 1").bind(existing.person_id),
         db
-          .prepare("UPDATE v2_email_jobs SET status = 'suppressed' WHERE person_id = ?1 AND job_type = 'reminder_48h' AND status = 'queued'")
+          .prepare("UPDATE v2_email_jobs SET status = 'suppressed' WHERE person_id = ?1 AND is_synthetic = 0 AND job_type = 'reminder_48h' AND status = 'queued'")
           .bind(existing.person_id)
       );
     }
 
-    const [, , ...rest] = await db.batch([
+    const rest = await saveClaim([
       ...writeStmts,
       db
         .prepare(
           `SELECT p.reminder_opt_in, p.unsubscribed_at, o.retake_count
-           FROM v2_people p JOIN v2_offers o ON o.person_id = p.id WHERE o.id = ?1`
+           FROM v2_people p JOIN v2_offers o ON o.person_id = p.id
+           WHERE o.id = ?1 AND o.is_synthetic = 0 AND p.is_synthetic = 0`
         )
         .bind(existing.id),
-      db.prepare("SELECT id FROM v2_orders WHERE offer_id = ?1").bind(existing.id),
+      db.prepare("SELECT id FROM v2_orders WHERE is_synthetic = 0 AND offer_id = ?1").bind(existing.id),
       db
-        .prepare("SELECT status FROM v2_email_jobs WHERE offer_id = ?1 AND job_type = 'welcome_code' ORDER BY created_at DESC LIMIT 1")
+        .prepare("SELECT status FROM v2_email_jobs WHERE is_synthetic = 0 AND offer_id = ?1 AND job_type = 'welcome_code' ORDER BY created_at DESC LIMIT 1")
         .bind(existing.id),
       db.prepare(SAVED_BRIEF_SELECT).bind(existing.first_attempt_id),
     ]);
@@ -808,10 +831,10 @@ export async function claimOffer(
       const job = await db
         .prepare(
           `UPDATE v2_email_jobs SET status = 'queued', attempts = attempts + 1, created_at = ?3
-           WHERE offer_id = ?1 AND job_type = 'welcome_code' AND attempts < 3
+           WHERE is_synthetic = 0 AND offer_id = ?1 AND job_type = 'welcome_code' AND attempts < 3
              AND (status = 'failed' OR (status = 'queued' AND created_at <= ?2))
-             AND EXISTS (SELECT 1 FROM v2_people WHERE id = ?4 AND unsubscribed_at IS NULL)
-             AND NOT EXISTS (SELECT 1 FROM v2_orders WHERE offer_id = ?1)
+             AND EXISTS (SELECT 1 FROM v2_people WHERE id = ?4 AND is_synthetic = 0 AND unsubscribed_at IS NULL)
+             AND NOT EXISTS (SELECT 1 FROM v2_orders WHERE is_synthetic = 0 AND offer_id = ?1)
            RETURNING id, idempotency_key, attempts`
         )
         .bind(existing.id, ts - 30_000, ts, existing.person_id)
@@ -854,11 +877,6 @@ export async function claimOffer(
   const existingOffer = byEmailRes?.results?.[0] as ExistingOfferRow | undefined;
   const isSameAttemptDoubleSubmit = existingOffer?.first_attempt_id === attempt.id;
 
-  const claimedByOther = byAttemptRes?.results?.[0] as { email_normalized: string } | undefined;
-  if (claimedByOther && claimedByOther.email_normalized !== emailNorm) {
-    throw new HttpError(409, "A code has already been issued for this quiz attempt.", "attempt_already_claimed");
-  }
-
   const answers = parseAnswersMap(attempt.answers_json);
   if (!isSameAttemptDoubleSubmit && Object.keys(answers).length < TOTAL_QUIZ_STEPS) {
     throw new HttpError(400, "Complete all 7 quiz questions before claiming your code.", "quiz_incomplete");
@@ -884,8 +902,7 @@ export async function claimOffer(
 
   // Atomic single-batch write: v2_people + v2_offers + stitching + events + email job.
   try {
-    await db.batch([
-      db.prepare(UNCHANGED_COMPLETE_GUARD).bind(attempt.id, attempt.answers_json),
+    await saveClaim([
       db
         .prepare(
           `INSERT INTO v2_people
@@ -918,10 +935,10 @@ export async function claimOffer(
           ts
         ),
       db
-        .prepare("UPDATE v2_quiz_attempts SET person_id = ?1 WHERE visitor_id = ?2 AND person_id IS NULL")
+        .prepare("UPDATE v2_quiz_attempts SET person_id = ?1 WHERE visitor_id = ?2 AND person_id IS NULL AND is_synthetic = 0")
         .bind(personId, attempt.visitor_id),
       db
-        .prepare("UPDATE v2_events SET person_id = ?1 WHERE visitor_id = ?2 AND person_id IS NULL")
+        .prepare("UPDATE v2_events SET person_id = ?1 WHERE visitor_id = ?2 AND person_id IS NULL AND is_synthetic = 0")
         .bind(personId, attempt.visitor_id),
       eventStmt(db, attempt.visitor_id, personId, attempt.id, "email_submitted", { reminder_opt_in: reminderOptIn }, ts),
       eventStmt(
@@ -950,9 +967,6 @@ export async function claimOffer(
         .bind(jobId, idemKey, offerId, personId, ts),
     ]);
   } catch (err) {
-    if (String(err).includes("malformed JSON")) {
-      throw new HttpError(409, "Quiz answers changed concurrently; please retry.", "conflict");
-    }
     if (isUniqueConstraintError(err)) {
       const raced = await db
         .prepare(
@@ -964,21 +978,7 @@ export async function claimOffer(
         .first<ExistingOfferRow>();
       if (raced) return buildExistingReturn(raced);
 
-      const racedAttempt = await db
-        .prepare("SELECT email_normalized FROM v2_offers WHERE first_attempt_id = ?1 AND is_synthetic = 0")
-        .bind(attempt.id)
-        .first<{ email_normalized: string }>();
-      const errMsg = err instanceof Error ? err.message : String(err);
-      if (
-        (racedAttempt && racedAttempt.email_normalized !== emailNorm) ||
-        errMsg.includes("first_attempt_id")
-      ) {
-        throw new HttpError(
-          409,
-          "This quiz attempt already claimed a discount code.",
-          "attempt_already_claimed"
-        );
-      }
+      if (await db.prepare(OTHER_CLAIM).bind(attempt.id, emailNorm).first()) throw alreadyClaimed();
     }
     throw err;
   }
@@ -1045,7 +1045,7 @@ export async function applyCode(db: D1Database, attemptId: string, rawCode: stri
   const offer = await db
     .prepare(
       `SELECT o.id, o.first_visitor_id, o.first_attempt_id, o.person_id, o.code, o.list_price_cents, o.discount_cents,
-              EXISTS(SELECT 1 FROM v2_orders ord WHERE ord.offer_id = o.id) AS redeemed
+              EXISTS(SELECT 1 FROM v2_orders ord WHERE ord.offer_id = o.id AND ord.is_synthetic = 0) AS redeemed
        FROM v2_offers o WHERE o.code = ?1 AND o.is_synthetic = 0`
     )
     .bind(code)
@@ -1126,7 +1126,7 @@ export async function completeCheckout(
               o.code, o.list_price_cents, o.discount_cents,
               v.utm_source, v.utm_medium, v.utm_campaign, v.utm_content, v.ad_id
        FROM v2_offers o
-       JOIN v2_visitors v ON v.id = o.first_visitor_id
+       JOIN v2_visitors v ON v.id = o.first_visitor_id AND v.is_synthetic = 0
        WHERE o.code = ?1 AND o.is_synthetic = 0`
     )
     .bind(code)
@@ -1148,7 +1148,7 @@ export async function completeCheckout(
   if (!offer) throw new HttpError(404, "Discount code not found.", "not_found");
 
   const already = await db
-    .prepare("SELECT id FROM v2_orders WHERE offer_id = ?1 OR email_normalized = ?2")
+    .prepare("SELECT id FROM v2_orders WHERE is_synthetic = 0 AND (offer_id = ?1 OR email_normalized = ?2)")
     .bind(offer.id, offer.email_normalized)
     .first<{ id: string }>();
   if (already) throw new HttpError(409, "This discount code has already been redeemed.", "conflict");
@@ -1285,7 +1285,7 @@ export async function prepareStripeCheckoutOffer(db: D1Database, rawCode: string
   if (!offer) throw new HttpError(404, "Discount code not found.", "not_found");
 
   const existing = await db
-    .prepare("SELECT id FROM v2_orders WHERE offer_id = ?1 OR email_normalized = ?2")
+    .prepare("SELECT id FROM v2_orders WHERE is_synthetic = 0 AND (offer_id = ?1 OR email_normalized = ?2)")
     .bind(offer.id, offer.email_normalized)
     .first<{ id: string }>();
   if (existing) throw new HttpError(409, "This discount code has already been redeemed.", "conflict");
@@ -1336,7 +1336,7 @@ export async function recordStripeTestOrder(
               o.code, o.list_price_cents, o.discount_cents,
               v.utm_source, v.utm_medium, v.utm_campaign, v.utm_content, v.ad_id
        FROM v2_offers o
-       JOIN v2_visitors v ON v.id = o.first_visitor_id
+       JOIN v2_visitors v ON v.id = o.first_visitor_id AND v.is_synthetic = 0
        WHERE o.id = ?1 AND o.is_synthetic = 0`
     )
     .bind(params.offerId)
@@ -1395,7 +1395,7 @@ export async function recordStripeTestOrder(
   const existing = await db
     .prepare(
       `SELECT id, gross_cents, discount_cents, net_cents, payment_mode, payment_ref, purchased_at
-       FROM v2_orders WHERE offer_id = ?1 OR email_normalized = ?2`
+       FROM v2_orders WHERE is_synthetic = 0 AND (offer_id = ?1 OR email_normalized = ?2)`
     )
     .bind(offer.id, offer.email_normalized)
     .first<{ id: string; gross_cents: number; discount_cents: number; net_cents: number; payment_mode: string; payment_ref: string; purchased_at: number }>();
@@ -1453,7 +1453,7 @@ export async function recordStripeTestOrder(
       const raced = await db
         .prepare(
           `SELECT id, gross_cents, discount_cents, net_cents, payment_mode, payment_ref, purchased_at
-           FROM v2_orders WHERE offer_id = ?1 OR email_normalized = ?2`
+           FROM v2_orders WHERE is_synthetic = 0 AND (offer_id = ?1 OR email_normalized = ?2)`
         )
         .bind(offer.id, offer.email_normalized)
         .first<{ id: string; gross_cents: number; discount_cents: number; net_cents: number; payment_mode: string; payment_ref: string; purchased_at: number }>();
@@ -1486,7 +1486,7 @@ export async function getOrderReceiptByStripeSession(db: D1Database, stripeSessi
        FROM v2_orders ord
        JOIN v2_offers o ON o.id = ord.offer_id
        JOIN v2_visitors v ON v.id = ord.first_visitor_id
-       WHERE ord.payment_ref = ?1 AND ord.is_synthetic = 0`
+       WHERE ord.payment_ref = ?1 AND ord.is_synthetic = 0 AND o.is_synthetic = 0 AND v.is_synthetic = 0`
     )
     .bind(stripeSessionId)
     .first<{
@@ -1535,7 +1535,7 @@ export async function unsubscribeByToken(db: D1Database, token: string, mode: "c
       `SELECT o.id AS offer_id, o.person_id, o.first_visitor_id, o.first_attempt_id, p.email_normalized, p.unsubscribed_at
        FROM v2_offers o
        JOIN v2_people p ON p.id = o.person_id
-       WHERE o.unsubscribe_token = ?1 AND o.is_synthetic = 0`
+       WHERE o.unsubscribe_token = ?1 AND o.is_synthetic = 0 AND p.is_synthetic = 0`
     )
     .bind(clean)
     .first<{
@@ -1569,10 +1569,10 @@ export async function unsubscribeByToken(db: D1Database, token: string, mode: "c
     }
     await db.batch([
       db
-        .prepare("UPDATE v2_people SET unsubscribed_at = ?1, reminder_opt_in = 0 WHERE id = ?2 AND unsubscribed_at IS NULL")
+        .prepare("UPDATE v2_people SET unsubscribed_at = ?1, reminder_opt_in = 0 WHERE id = ?2 AND is_synthetic = 0 AND unsubscribed_at IS NULL")
         .bind(ts, row.person_id),
       db
-        .prepare("UPDATE v2_email_jobs SET status = 'suppressed' WHERE person_id = ?1 AND job_type = 'reminder_48h' AND status = 'queued'")
+        .prepare("UPDATE v2_email_jobs SET status = 'suppressed' WHERE person_id = ?1 AND is_synthetic = 0 AND job_type = 'reminder_48h' AND status = 'queued'")
         .bind(row.person_id),
       eventStmt(db, row.first_visitor_id, row.person_id, row.first_attempt_id, "unsubscribed", { offer_id: row.offer_id }, ts),
     ]);
@@ -1618,7 +1618,7 @@ export async function handleResendWebhook(db: D1Database, eventType: string, pro
       `SELECT j.id, j.person_id, o.id AS offer_id, o.first_visitor_id, o.first_attempt_id
        FROM v2_email_jobs j
        JOIN v2_offers o ON o.id = j.offer_id
-       WHERE j.provider_message_id = ?1`
+       WHERE j.provider_message_id = ?1 AND j.is_synthetic = 0 AND o.is_synthetic = 0`
     )
     .bind(providerMessageId)
     .first<{ id: string; person_id: string; offer_id: string; first_visitor_id: string; first_attempt_id: string }>();
@@ -1628,24 +1628,24 @@ export async function handleResendWebhook(db: D1Database, eventType: string, pro
   let recorded: string | null = null;
   switch (eventType) {
     case "email.delivered":
-      stmts.push(db.prepare("UPDATE v2_email_jobs SET delivered_at = COALESCE(delivered_at, ?1) WHERE id = ?2").bind(ts, job.id));
+      stmts.push(db.prepare("UPDATE v2_email_jobs SET delivered_at = COALESCE(delivered_at, ?1) WHERE id = ?2 AND is_synthetic = 0").bind(ts, job.id));
       recorded = "email_delivered";
       break;
     case "email.opened":
-      stmts.push(db.prepare("UPDATE v2_email_jobs SET opened_at = COALESCE(opened_at, ?1) WHERE id = ?2").bind(ts, job.id));
+      stmts.push(db.prepare("UPDATE v2_email_jobs SET opened_at = COALESCE(opened_at, ?1) WHERE id = ?2 AND is_synthetic = 0").bind(ts, job.id));
       recorded = "email_opened";
       break;
     case "email.clicked":
-      stmts.push(db.prepare("UPDATE v2_email_jobs SET clicked_at = COALESCE(clicked_at, ?1) WHERE id = ?2").bind(ts, job.id));
+      stmts.push(db.prepare("UPDATE v2_email_jobs SET clicked_at = COALESCE(clicked_at, ?1) WHERE id = ?2 AND is_synthetic = 0").bind(ts, job.id));
       recorded = "email_clicked";
       break;
     case "email.bounced":
     case "email.complained":
       recorded = eventType === "email.complained" ? "email_complained" : "email_bounced";
       stmts.push(
-        db.prepare("UPDATE v2_email_jobs SET status = 'failed', last_error = ?1 WHERE id = ?2").bind(eventType, job.id),
-        db.prepare("UPDATE v2_people SET reminder_opt_in = 0, unsubscribed_at = COALESCE(unsubscribed_at, ?1) WHERE id = ?2").bind(ts, job.person_id),
-        db.prepare("UPDATE v2_email_jobs SET status = 'suppressed' WHERE person_id = ?1 AND job_type = 'reminder_48h' AND status = 'queued'").bind(job.person_id)
+        db.prepare("UPDATE v2_email_jobs SET status = 'failed', last_error = ?1 WHERE id = ?2 AND is_synthetic = 0").bind(eventType, job.id),
+        db.prepare("UPDATE v2_people SET reminder_opt_in = 0, unsubscribed_at = COALESCE(unsubscribed_at, ?1) WHERE id = ?2 AND is_synthetic = 0").bind(ts, job.person_id),
+        db.prepare("UPDATE v2_email_jobs SET status = 'suppressed' WHERE person_id = ?1 AND is_synthetic = 0 AND job_type = 'reminder_48h' AND status = 'queued'").bind(job.person_id)
       );
       break;
     default:
@@ -1661,7 +1661,7 @@ export async function handleResendWebhook(db: D1Database, eventType: string, pro
         `INSERT INTO v2_events (visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at, is_synthetic)
          SELECT ?1, ?2, ?3, ?4, ?5, ?6, 0
          WHERE NOT EXISTS (
-           SELECT 1 FROM v2_events WHERE person_id = ?2 AND json_extract(detail_json, '$.svix_id') = ?7
+           SELECT 1 FROM v2_events WHERE is_synthetic = 0 AND person_id = ?2 AND json_extract(detail_json, '$.svix_id') = ?7
          )`
       )
       .bind(
@@ -1704,8 +1704,8 @@ export async function sendDueReminders(
            FROM v2_offers o
            JOIN v2_people p ON p.id = o.person_id
            WHERE o.is_synthetic = 0 AND o.email_normalized = ?1
-             AND p.reminder_opt_in = 1 AND p.unsubscribed_at IS NULL
-             AND NOT EXISTS (SELECT 1 FROM v2_orders ord WHERE ord.offer_id = o.id)`
+             AND p.is_synthetic = 0 AND p.reminder_opt_in = 1 AND p.unsubscribed_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM v2_orders ord WHERE ord.offer_id = o.id AND ord.is_synthetic = 0)`
         )
         .bind(targetEmail.trim().toLowerCase())
         .all()
@@ -1715,12 +1715,12 @@ export async function sendDueReminders(
                   o.code, o.list_price_cents, o.discount_cents, o.unsubscribe_token
            FROM v2_offers o
            JOIN v2_people p ON p.id = o.person_id
-           WHERE o.is_synthetic = 0 AND p.reminder_opt_in = 1 AND p.unsubscribed_at IS NULL
+           WHERE o.is_synthetic = 0 AND p.is_synthetic = 0 AND p.reminder_opt_in = 1 AND p.unsubscribed_at IS NULL
              AND o.issued_at <= ?1
-             AND NOT EXISTS (SELECT 1 FROM v2_orders ord WHERE ord.offer_id = o.id)
+             AND NOT EXISTS (SELECT 1 FROM v2_orders ord WHERE ord.offer_id = o.id AND ord.is_synthetic = 0)
              AND NOT EXISTS (
                SELECT 1 FROM v2_email_jobs ej
-               WHERE ej.offer_id = o.id AND ej.job_type = 'reminder_48h'
+               WHERE ej.offer_id = o.id AND ej.is_synthetic = 0 AND ej.job_type = 'reminder_48h'
                  AND (
                    ej.status IN ('sent', 'preview', 'suppressed')
                    OR ej.attempts >= 3
@@ -1758,7 +1758,7 @@ export async function sendDueReminders(
   for (const row of eligible) {
     const existing = await db
       .prepare(
-        "SELECT id, status, attempts, created_at, idempotency_key FROM v2_email_jobs WHERE offer_id = ?1 AND job_type = 'reminder_48h' ORDER BY created_at DESC LIMIT 1"
+        "SELECT id, status, attempts, created_at, idempotency_key FROM v2_email_jobs WHERE is_synthetic = 0 AND offer_id = ?1 AND job_type = 'reminder_48h' ORDER BY created_at DESC LIMIT 1"
       )
       .bind(row.offer_id)
       .first<{ id: string; status: string; attempts: number; created_at: number; idempotency_key: string }>();
@@ -1793,7 +1793,7 @@ export async function sendDueReminders(
         .prepare(
           `UPDATE v2_email_jobs
            SET status = 'queued', created_at = ?3
-           WHERE id = ?1
+           WHERE id = ?1 AND is_synthetic = 0
              AND attempts < 3
              AND (status = 'failed' OR (status = 'queued' AND created_at <= ?2))`
         )
@@ -1808,13 +1808,13 @@ export async function sendDueReminders(
     const stillEligible = await db
       .prepare(
         `SELECT 1 AS ok FROM v2_people p
-         WHERE p.id = ?1 AND p.reminder_opt_in = 1 AND p.unsubscribed_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM v2_orders ord WHERE ord.offer_id = ?2)`
+         WHERE p.id = ?1 AND p.is_synthetic = 0 AND p.reminder_opt_in = 1 AND p.unsubscribed_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM v2_orders ord WHERE ord.offer_id = ?2 AND ord.is_synthetic = 0)`
       )
       .bind(row.person_id, row.offer_id)
       .first<{ ok: number }>();
     if (!stillEligible) {
-      await db.prepare("UPDATE v2_email_jobs SET status = 'suppressed' WHERE id = ?1 AND status = 'queued'").bind(jobId).run();
+      await db.prepare("UPDATE v2_email_jobs SET status = 'suppressed' WHERE id = ?1 AND is_synthetic = 0 AND status = 'queued'").bind(jobId).run();
       skip(row, "not_eligible");
       continue;
     }
@@ -1842,7 +1842,7 @@ export async function sendDueReminders(
       .prepare(
         `UPDATE v2_email_jobs
          SET status = ?1, provider_message_id = ?2, attempts = attempts + 1, last_error = ?3, sent_at = ?4
-         WHERE id = ?5 AND status = 'queued'`
+         WHERE id = ?5 AND is_synthetic = 0 AND status = 'queued'`
       )
       .bind(
         sendRes.status,
@@ -2073,7 +2073,7 @@ export async function buildRealReport(db: D1Database) {
                 o.code, o.arm, o.discount_cents, o.list_price_cents, o.propensity_score,
                 o.policy_version, o.issued_at, o.retake_count,
                 p.reminder_opt_in, p.unsubscribed_at, a.answers_json,
-                (SELECT status FROM v2_email_jobs ej WHERE ej.offer_id = o.id AND ej.job_type = 'reminder_48h' ORDER BY ej.created_at DESC LIMIT 1) AS rem_status
+                (SELECT status FROM v2_email_jobs ej WHERE ej.offer_id = o.id AND ej.is_synthetic = 0 AND ej.job_type = 'reminder_48h' ORDER BY ej.created_at DESC LIMIT 1) AS rem_status
          FROM v2_offers o
          JOIN v2_people p ON p.id = o.person_id
          JOIN v2_quiz_attempts a ON a.id = o.first_attempt_id
@@ -2296,8 +2296,7 @@ export async function buildRealReport(db: D1Database) {
     });
   }
 
-  type OnboardingBasis = { attempts: number; people: number; extra_attempts_excluded: number };
-  const report = wrapWasm<{ onboarding: { basis: OnboardingBasis } }>("build_real_report", {
+  const report = wrapWasm<EngineReport>("build_real_report", {
     now_ms: ts,
     visits,
     exposures,
@@ -2310,7 +2309,7 @@ export async function buildRealReport(db: D1Database) {
   const { basis } = report.onboarding;
   basis.attempts = (attemptRes?.results?.[0] as { n: number } | undefined)?.n ?? basis.attempts;
   basis.extra_attempts_excluded = basis.attempts - basis.people;
-  return { ...report, telemetry };
+  return { ...publishReport(report), telemetry };
 }
 
 interface RealVisitorRow {
@@ -2328,13 +2327,15 @@ interface RealVisitorRow {
   purchased: number;
 }
 
+const REAL_VISITOR_FROM = `FROM v2_offers o
+         JOIN v2_people p ON p.id = o.person_id AND p.is_synthetic = 0
+         JOIN v2_visitors v ON v.id = o.first_visitor_id AND v.is_synthetic = 0
+         WHERE o.is_synthetic = 0`;
+
 const REAL_VISITOR_SELECT = `SELECT o.id AS offer_id, o.email_normalized, o.person_id, o.code, o.discount_cents, o.arm, o.issued_at,
                 p.unsubscribed_at, v.utm_source, v.utm_campaign, v.ad_id,
                 EXISTS(SELECT 1 FROM v2_orders ord WHERE ord.offer_id = o.id AND ord.is_synthetic = 0) AS purchased
-         FROM v2_offers o
-         JOIN v2_people p ON p.id = o.person_id
-         JOIN v2_visitors v ON v.id = o.first_visitor_id
-         WHERE o.is_synthetic = 0`;
+         ${REAL_VISITOR_FROM}`;
 
 function toVisitorMatch(r: RealVisitorRow) {
   return {
@@ -2355,28 +2356,12 @@ function toVisitorMatch(r: RealVisitorRow) {
 
 export async function searchRealVisitors(db: D1Database, query: string) {
   const q = `%${escapeLike(query.trim().toLowerCase())}%`;
+  const matching = `AND (o.email_normalized LIKE ?1 ESCAPE '\\'
+             OR LOWER(o.code) LIKE ?1 ESCAPE '\\'
+             OR LOWER(v.utm_source) LIKE ?1 ESCAPE '\\')`;
   const [countRes, rowsRes] = await db.batch([
-    db
-      .prepare(
-        `SELECT COUNT(*) AS total
-         FROM v2_offers o
-         JOIN v2_visitors v ON v.id = o.first_visitor_id
-         WHERE o.is_synthetic = 0
-           AND (o.email_normalized LIKE ?1 ESCAPE '\\'
-             OR LOWER(o.code) LIKE ?1 ESCAPE '\\'
-             OR LOWER(v.utm_source) LIKE ?1 ESCAPE '\\')`
-      )
-      .bind(q),
-    db
-      .prepare(
-        `${REAL_VISITOR_SELECT}
-           AND (o.email_normalized LIKE ?1 ESCAPE '\\'
-             OR LOWER(o.code) LIKE ?1 ESCAPE '\\'
-             OR LOWER(v.utm_source) LIKE ?1 ESCAPE '\\')
-         ORDER BY o.issued_at DESC
-         LIMIT 50`
-      )
-      .bind(q),
+    db.prepare(`SELECT COUNT(*) AS total ${REAL_VISITOR_FROM} ${matching}`).bind(q),
+    db.prepare(`${REAL_VISITOR_SELECT} ${matching} ORDER BY o.issued_at DESC LIMIT 50`).bind(q),
   ]);
 
   const total = Number(((countRes?.results?.[0] as { total?: number } | undefined)?.total) ?? 0);
@@ -2419,7 +2404,7 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
               o.propensity_score AS offer_propensity_score, o.is_exploration AS offer_is_exploration,
               o.retake_count AS offer_retake_count, o.issued_at AS offer_issued_at
        FROM v2_people p
-       JOIN v2_visitors v ON v.id = p.first_visitor_id
+       JOIN v2_visitors v ON v.id = p.first_visitor_id AND v.is_synthetic = 0
        LEFT JOIN v2_offers o ON o.person_id = p.id AND o.is_synthetic = 0
        WHERE p.email_normalized = ?1 AND p.is_synthetic = 0`
     )
@@ -2479,7 +2464,7 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
     db
       .prepare(
         `SELECT id, job_type, status, provider_message_id, last_error, created_at, sent_at, delivered_at, opened_at, clicked_at
-         FROM v2_email_jobs WHERE person_id = ?1 ORDER BY created_at ASC`
+         FROM v2_email_jobs WHERE is_synthetic = 0 AND person_id = ?1 ORDER BY created_at ASC`
       )
       .bind(person.id),
     db
@@ -2493,10 +2478,10 @@ export async function realVisitorXRay(db: D1Database, rawEmail: string) {
   ];
   if (attemptId) {
     batchStmts.push(
-      db.prepare("SELECT id, answers_json, branch_key FROM v2_quiz_attempts WHERE id = ?1").bind(attemptId),
+      db.prepare("SELECT id, answers_json, branch_key FROM v2_quiz_attempts WHERE id = ?1 AND is_synthetic = 0").bind(attemptId),
       db.prepare(SAVED_BRIEF_SELECT).bind(attemptId),
       db
-        .prepare("SELECT step_index, question_key, branch_key, answer_index, latency_ms FROM v2_question_exposures WHERE attempt_id = ?1 AND state = 'answered' ORDER BY step_index ASC")
+        .prepare("SELECT step_index, question_key, branch_key, answer_index, latency_ms FROM v2_question_exposures WHERE is_synthetic = 0 AND attempt_id = ?1 AND state = 'answered' ORDER BY step_index ASC")
         .bind(attemptId)
     );
   }
@@ -2623,7 +2608,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
                 ) AS converted
          FROM v2_offers o
          JOIN v2_quiz_attempts a ON a.id = o.first_attempt_id
-         WHERE o.is_synthetic = 0 AND o.issued_at <= ?2`
+         WHERE o.is_synthetic = 0 AND a.is_synthetic = 0 AND o.issued_at <= ?2`
       )
       .bind(SEVEN_DAYS_MS, ts - SEVEN_DAYS_MS),
     db.prepare("SELECT MIN(created_at) AS first_at FROM v2_policy_snapshots WHERE is_synthetic = 0"),

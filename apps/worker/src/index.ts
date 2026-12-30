@@ -43,9 +43,9 @@ import {
   UpstreamHttpError,
   writeTeamExecutiveMemo,
 } from "./integrations";
+import { type EngineReport, MIN_SAMPLE, type PublishedReport, publishReport } from "./rates";
 import { writeTeamVerdict } from "./verdict";
 import { callWasm, WasmDispatchError } from "./wasm";
-import type { TeamReport } from "../../web/src/api/types";
 
 interface SecretBindings {
   RESEND_API_KEY?: string;
@@ -87,22 +87,18 @@ const ALLOWED_ONBOARDING_EVENTS = new Set<string>([
 ]);
 
 // Bounded 2-entry isolate cache for deterministic synthetic WASM reports (5-min bucket, zero PII).
-const SYNTHETIC_CACHE = new Map<string, Record<string, unknown>>();
+const SYNTHETIC_CACHE = new Map<string, PublishedReport>();
 const SYNTHETIC_BUCKET_MS = 5 * 60_000;
 
-type SyntheticReport = Record<string, unknown> & {
-  bandit_comparison: { policy_history: Array<{ policy_version: string; timestamp_ms: number }> };
-};
-
-function getCachedSyntheticReport(extraBatches: number): Record<string, unknown> {
+function getCachedSyntheticReport(extraBatches: number): PublishedReport {
   const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
   const key = `${bucketMs}:${extraBatches}`;
   const hit = SYNTHETIC_CACHE.get(key);
   if (hit) return hit;
-  const report = callWasm<SyntheticReport>("synthetic_report", {
+  const report = publishReport(callWasm<EngineReport>("synthetic_report", {
     now_ms: bucketMs,
     extra_batches: extraBatches,
-  });
+  }));
   const policy = report.bandit_comparison.policy_history.at(-1);
   const fresh = {
     ...report,
@@ -216,6 +212,14 @@ function readTeamScope(raw: string | null | undefined): "real" | "synthetic" {
   throw new HttpError(400, "Scope must be 'real' or 'synthetic'.", "bad_request");
 }
 
+// Existing action clients omit scope. An explicit simulation must never act on live people.
+function requireLiveAction(url: URL, body: Record<string, unknown>) {
+  if ((url.searchParams.has("scope") && readTeamScope(url.searchParams.get("scope")) !== "real") ||
+      ("scope" in body && readTeamScope(readOptionalString(body, "scope")) !== "real")) {
+    throw new HttpError(400, "This action requires live scope.", "bad_request");
+  }
+}
+
 function readRequiredString(body: Record<string, unknown>, key: string): string {
   const val = body[key];
   if (typeof val !== "string" || !val.trim()) {
@@ -324,8 +328,6 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-const MIN_SAMPLE = 20;
-
 function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string, unknown>) {
   const rawKpis = report["kpis"];
   const kpis: Record<string, unknown> = isRecord(rawKpis) ? rawKpis : {};
@@ -351,7 +353,8 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     const label = shortTag || answerLabel || questionKey;
     if (!label) continue;
     const rawLift = item["lift_pp"];
-    const lift_pp = typeof rawLift === "number" && Number.isFinite(rawLift) ? rawLift : 0;
+    if (typeof rawLift !== "number" || !Number.isFinite(rawLift)) continue;
+    const lift_pp = rawLift;
     const significant = item["fdr_significant"] === true;
     parsedSignals.push({ label, lift_pp, significant });
   }
@@ -1118,7 +1121,8 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
 
   if (path === "/api/team/refit" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
-    await readJsonObject(request);
+    const body = await readJsonObject(request);
+    requireLiveAction(url, body);
     return jsonResponse(await refitAndPersistRealPolicy(env.DB, true));
   }
 
@@ -1143,12 +1147,13 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       scope === "real"
         ? await buildRealReport(env.DB)
         : getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB));
-    return jsonResponse(await writeTeamVerdict(env, scope, report as unknown as TeamReport));
+    return jsonResponse(await writeTeamVerdict(env, scope, report));
   }
 
   if (path === "/api/team/trigger-reminder" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
     const body = await readJsonObject(request);
+    requireLiveAction(url, body);
     // One named person per request. Only the scheduled job reminds everyone who is due.
     const email = readRequiredString(body, "email").trim();
     return jsonResponse(await sendDueReminders(env.DB, env, publicOrigin, email));
@@ -1193,11 +1198,11 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       });
     }
 
-    const rep: Record<string, unknown> =
+    const rep =
       scope === "real"
         ? await buildRealReport(env.DB)
         : getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB));
-    const rows = ((rep["intent_leaderboard"] as Array<Record<string, unknown>> | undefined) ?? []).map((r) => ({
+    const rows = rep.intent_leaderboard.map((r) => ({
       ...r,
       is_synthetic: scope === "synthetic",
     }));
@@ -1214,6 +1219,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       "ci_high_pp",
       "fdr_q_value",
       "fdr_significant",
+      "sample_n",
       "mature_random_n",
       "naive_misleading",
     ]);
@@ -1347,14 +1353,7 @@ export default {
       } else if (err instanceof WasmDispatchError) {
         response = jsonResponse({ error: err.message, code: "wasm_error" }, err.status);
       } else {
-        console.error(
-          JSON.stringify({
-            event: "unhandled_worker_error",
-            path: url.pathname,
-            method: request.method,
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
+        console.error(JSON.stringify({ event: "unhandled_worker_error", http_status: 500 }));
         response = jsonResponse({ error: "Internal server error.", code: "internal_error" }, 500);
       }
     }
@@ -1384,13 +1383,8 @@ export default {
               snapshot_saved: pol.snapshot_saved,
             })
           );
-        } catch (err) {
-          console.error(
-            JSON.stringify({
-              event: "scheduled_maintenance_failed",
-              error: err instanceof Error ? err.message : String(err),
-            })
-          );
+        } catch {
+          console.error(JSON.stringify({ event: "scheduled_maintenance_failed" }));
         }
       })()
     );

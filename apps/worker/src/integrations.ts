@@ -1,3 +1,4 @@
+import { MIN_SAMPLE, readableRate } from "./rates";
 import { randomHex } from "./crypto";
 import { callWasm } from "./wasm";
 
@@ -61,7 +62,6 @@ const FALLBACK_ANTHROPIC_MODEL = "claude-haiku-4-5";
 /** One deadline for the whole exchange: connect, model retry and body. Someone is watching a spinner. */
 const CLAUDE_TIMEOUT_MS = 7000;
 const MAX_FIELD_CHARS = 320;
-const MIN_SAMPLE = 20;
 const TEST_PRICE_CENTS = 2500;
 const DEFAULT_PUBLIC_ORIGIN = "https://orientsleep.com";
 
@@ -102,6 +102,7 @@ Product: $25 one-night sleep temperature test (test-mode demo), smart pricing ($
 Rules:
 - Use ONLY numbers in the JSON snapshot, copied exactly as written. Never convert, round, add, subtract or abbreviate them. An automated screen rejects the readout if any other number appears.
 - A null or missing field means there is not enough data yet. Never guess it, and never name a leak, signal or channel that is not in the snapshot.
+- Quote a buying rate only from seven_day_conversion. If it is null, report counts only. Never divide all orders by all offers.
 - smart_pricing.lift_per_claimant is null until it can be trusted. When it is null, give smart_pricing.status instead and never say or imply that smart pricing wins, loses or earns more.
 - Call a buyer signal proven only when proven is true; otherwise call it directional.
 - Channels appear only as the tokens BEST_AD and WORST_AD. Copy the token exactly; the real name is filled in later. Pause only WORST_AD. Scale only BEST_AD, or say expand when its action is "organic". If one is null, say there is no such call yet.
@@ -368,23 +369,22 @@ export async function sendOfferEmail(
         error: null,
       };
     }
-    const errText = (await res.text().catch(() => "")).slice(0, 240);
     return {
       status: "failed",
       provider_message_id: null,
       preview_html: html,
       preview_text: text,
       subject,
-      error: `Resend HTTP ${res.status}: ${errText}`,
+      error: `Resend HTTP ${res.status}`,
     };
-  } catch (err) {
+  } catch {
     return {
       status: "failed",
       provider_message_id: null,
       preview_html: html,
       preview_text: text,
       subject,
-      error: err instanceof Error ? err.message : "Resend request failed",
+      error: "Resend request failed",
     };
   }
 }
@@ -478,8 +478,8 @@ export async function askClaudeForJson(
   params: { event: string; system: string; userContent: string; maxTokens: number; temperature: number }
 ): Promise<{ model: string; json: Record<string, unknown> } | null> {
   let model = env.ANTHROPIC_MODEL?.trim() || DEFAULT_ANTHROPIC_MODEL;
-  const fail = (reason: string): null => {
-    logFallback(params.event, reason, model);
+  const fail = (reason: string, status?: number): null => {
+    logFallback(params.event, reason, status);
     return null;
   };
   const signal = AbortSignal.timeout(CLAUDE_TIMEOUT_MS);
@@ -505,12 +505,12 @@ export async function askClaudeForJson(
     let res = await send();
     if ((res.status === 404 || res.status === 400) && model !== FALLBACK_ANTHROPIC_MODEL) {
       const errText = (await res.text().catch(() => "")).slice(0, 300);
-      if (res.status === 400 && errText && !/\bmodel\b|not_found/i.test(errText)) return fail("http_400");
-      logFallback("anthropic_model_retry", `http_${res.status}`, model);
+      if (res.status === 400 && errText && !/\bmodel\b|not_found/i.test(errText)) return fail("http_error", res.status);
+      logFallback("anthropic_model_retry", "http_error", res.status);
       model = FALLBACK_ANTHROPIC_MODEL;
       res = await send();
     }
-    if (!res.ok) return fail(`http_${res.status}`);
+    if (!res.ok) return fail("http_error", res.status);
 
     const data = (await res.json()) as {
       stop_reason?: string;
@@ -520,13 +520,13 @@ export async function askClaudeForJson(
     const text = (data.content ?? []).map((c) => (c.type === "text" ? c.text ?? "" : "")).join("");
     const json = extractJsonObject(text);
     return json ? { model, json } : fail(data.stop_reason === "max_tokens" ? "truncated" : "invalid_json");
-  } catch (err) {
-    return fail(err instanceof Error ? err.message.slice(0, 120) : "unknown");
+  } catch {
+    return fail(signal.aborted ? "timeout" : "request_failed");
   }
 }
 
-export function logFallback(event: string, reason: string, model: string): void {
-  console.warn(JSON.stringify({ event, reason, model }));
+export function logFallback(event: string, reason: string, http_status: number | null = null): void {
+  console.warn(JSON.stringify({ event, reason, http_status }));
 }
 
 /** Finds the first complete JSON object, ignoring markdown fences and any prose around it. */
@@ -641,7 +641,7 @@ export async function writeSleepBrief(
         ? "safety_filter"
         : null;
   if (reason) {
-    logFallback("claude_brief_fallback", reason, model);
+    logFallback("claude_brief_fallback", reason);
     return fallback;
   }
   return { branch_key: fallback.branch_key, brief };
@@ -761,16 +761,10 @@ function buildTeamMemoFallback(input: TeamExecutiveMemoInput): TeamExecutiveMemo
   }
 
   const quizCompleted = count("quiz_completed");
-  const offers = count("total_offers");
   const orders = count("total_orders");
-  const conv7d = readFiniteNumber(input.kpis, "conv_rate_7d");
+  const conv7d = readableRate(count("mature_offers"), input.kpis.conv_rate_7d);
   const finishShare = visits >= MIN_SAMPLE ? ` (${((quizCompleted / visits) * 100).toFixed(0)}%)` : "";
-  const sellRate =
-    count("mature_offers") >= MIN_SAMPLE && conv7d > 0
-      ? ` ${pct(conv7d * 100)} of offers sell within 7 days.`
-      : offers >= MIN_SAMPLE
-        ? ` ${pct((orders / offers) * 100)} of offers have sold so far.`
-        : "";
+  const sellRate = conv7d === null ? "" : ` ${pct(conv7d * 100)} of offers sell within 7 days.`;
 
   const { arm_split: armSplit, random_price_split: priceSplit } = input.srm;
   const failedSplits = [
@@ -904,6 +898,7 @@ function buildMemoSnapshot(input: TeamExecutiveMemoInput) {
   const pct = (share: number): string => `${(share * 100).toFixed(1)}%`;
   const visits = count("total_visits");
   const mature = count("mature_offers");
+  const conv7d = readableRate(mature, input.kpis.conv_rate_7d);
   const { arm_split, random_price_split } = input.srm;
   const failed = arm_split === "failed" || random_price_split === "failed";
   const readable = !failed && arm_split === "passed" && input.lift_readable;
@@ -917,10 +912,11 @@ function buildMemoSnapshot(input: TeamExecutiveMemoInput) {
   return {
     visits,
     quiz_finishes: count("quiz_completed"),
-    quiz_finish_rate: visits > 0 ? pct(count("quiz_completed") / visits) : null,
+    quiz_finish_rate: visits >= MIN_SAMPLE ? pct(count("quiz_completed") / visits) : null,
     offers: count("total_offers"),
     orders: count("total_orders"),
-    seven_day_conversion: mature > 0 ? pct(readFiniteNumber(input.kpis, "conv_rate_7d")) : null,
+    mature_offers: mature,
+    seven_day_conversion: conv7d === null ? null : pct(conv7d),
     net_revenue: formatUsd(count("total_net_revenue_cents")),
     smart_pricing: {
       lift_per_claimant: readable ? formatSignedDollars(input.bandit_lift_cents) : null,
@@ -973,6 +969,14 @@ function memoProblem(lines: string[], snapshot: ReturnType<typeof buildMemoSnaps
   if (!(text.match(NUMBER) ?? []).every(backed)) return "unknown_number";
   const claims = (pattern: RegExp): boolean =>
     text.split(/[;\n]|[.,](?=\s|$)/).some((clause) => pattern.test(clause) && !HEDGE.test(clause));
+  // Product numbers and counts can coincide with an invented buying percentage.
+  for (const sentence of text.split(/[;\n]|[.!?](?=\s|$)/)) {
+    if (!/\b(?:buy|buys|buying|bought|sold|sell|sales|offers?|convert\w*|conversion\w*|purchases?|paid|orders?)\b/i.test(sentence)) continue;
+    for (const [, value] of sentence.matchAll(/(\d+(?:\.\d+)?)\s*(?:%|percent(?!age)\b)/gi)) {
+      if (snapshot.seven_day_conversion === null ||
+          Math.abs(Number(value) - parseFloat(snapshot.seven_day_conversion)) > 0.5) return "unbacked_conversion";
+    }
+  }
   if (snapshot.smart_pricing.lift_per_claimant === null) {
     if (/[+-]\s?\$\s?\d/.test(text)) return "unreadable_lift";
     if (claims(/smart pricing.*(?:\$|\b(?:beat|win|won|gain|earn|lift|add|lead|ahead|up|outperform|lose|losing))/i)) {
@@ -1010,7 +1014,7 @@ export async function writeTeamExecutiveMemo(
   const lines = [cleanModelText(json["headline"]), cleanModelText(json["next_action"]), ...bullets.slice(0, 3)];
   const reason = lines.length !== 5 || !lines.every(Boolean) ? "incomplete_json" : memoProblem(lines, snapshot);
   if (reason) {
-    logFallback("claude_team_memo_fallback", reason, model);
+    logFallback("claude_team_memo_fallback", reason);
     return fallback;
   }
 
@@ -1075,24 +1079,6 @@ export function assertStripeTestKey(rawKey: string | undefined): string {
   return key;
 }
 
-type StripeErrorPayload = {
-  error?: {
-    message?: string;
-    type?: string;
-    code?: string;
-  };
-};
-
-async function safeParseJsonWithRaw<T>(res: Response): Promise<{ data: T | null; rawText: string }> {
-  const rawText = await res.text().catch(() => "");
-  if (!rawText) return { data: null, rawText: "" };
-  try {
-    return { data: JSON.parse(rawText) as T, rawText };
-  } catch {
-    return { data: null, rawText };
-  }
-}
-
 const STRIPE_SESSION_FAILED = "Payment could not open. No charge was made.";
 
 export async function createStripeTestCheckoutSession(
@@ -1144,29 +1130,14 @@ export async function createStripeTestCheckoutSession(
       body: form.toString(),
       signal: AbortSignal.timeout(8000),
     });
-  } catch (err) {
-    console.error(
-      JSON.stringify({
-        event: "stripe_session_create_error",
-        offer_id: params.offerId,
-        error: err instanceof Error ? err.message : String(err),
-      })
-    );
+  } catch {
+    console.error(JSON.stringify({ event: "stripe_session_create_error", http_status: null }));
     throw new UpstreamHttpError(502, STRIPE_SESSION_FAILED, "stripe_session_failed");
   }
-  const { data, rawText } = await safeParseJsonWithRaw<Partial<StripeTestSessionResult> & StripeErrorPayload>(res);
+  const data = res.ok ? await res.json<Partial<StripeTestSessionResult>>().catch(() => null) : null;
   if (!res.ok || !data?.id || !data.url) {
     const status = res.status >= 400 && res.status < 500 ? 400 : 502;
-    console.error(
-      JSON.stringify({
-        event: "stripe_session_create_failed",
-        http_status: res.status,
-        offer_id: params.offerId,
-        stripe_error_type: data?.error?.type ?? null,
-        stripe_error_code: data?.error?.code ?? null,
-        stripe_error_message: data?.error?.message ?? (!res.ok && rawText ? rawText.slice(0, 500) : null),
-      })
-    );
+    console.error(JSON.stringify({ event: "stripe_session_create_failed", http_status: res.status }));
     throw new UpstreamHttpError(status, STRIPE_SESSION_FAILED, "stripe_session_failed");
   }
   if (data.livemode !== false || !data.id.startsWith("cs_test_")) {
@@ -1204,33 +1175,18 @@ export async function fetchStripeTestCheckoutSession(
         signal: AbortSignal.timeout(8000),
       }
     );
-  } catch (err) {
-    console.error(
-      JSON.stringify({
-        event: "stripe_session_lookup_error",
-        session_id: sessionId,
-        error: err instanceof Error ? err.message : String(err),
-      })
-    );
+  } catch {
+    console.error(JSON.stringify({ event: "stripe_session_lookup_error", http_status: null }));
     throw new UpstreamHttpError(
       502,
       "Unable to verify Stripe test checkout session right now. Please try again shortly.",
       "stripe_lookup_failed"
     );
   }
-  const { data, rawText } = await safeParseJsonWithRaw<Partial<StripeTestSessionResult> & StripeErrorPayload>(res);
+  const data = res.ok ? await res.json<Partial<StripeTestSessionResult>>().catch(() => null) : null;
   if (!res.ok || !data?.id) {
     const status = res.status === 404 ? 404 : res.status >= 400 && res.status < 500 ? 400 : 502;
-    console.error(
-      JSON.stringify({
-        event: "stripe_session_lookup_failed",
-        http_status: res.status,
-        session_id: sessionId,
-        stripe_error_type: data?.error?.type ?? null,
-        stripe_error_code: data?.error?.code ?? null,
-        stripe_error_message: data?.error?.message ?? (!res.ok && rawText ? rawText.slice(0, 500) : null),
-      })
-    );
+    console.error(JSON.stringify({ event: "stripe_session_lookup_failed", http_status: res.status }));
     const clientMessage =
       status === 404
         ? "Stripe test checkout session not found."

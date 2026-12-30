@@ -613,6 +613,186 @@ try {
   await team("POST", "/api/team/visitor", { email: "moving@example.invalid" }, { status: 400 });
   pass("an unknown scope is refused on every team route, and a person lookup must name one");
 
+  const secondTry = await quiz();
+  const owned = await claim(secondTry, "first@example.invalid");
+  for (const email of ["second@example.invalid", "never-issued@example.invalid"]) {
+    assert.equal((await claim(secondTry, email, { status: 409 })).code, "attempt_already_claimed");
+  }
+  assert.equal((await claim(secondTry, "first@example.invalid")).code, owned.code);
+  assert.equal(await countEvents("attempt_id = ? AND event_type = 'retake_detected'", secondTry.attempt_id), 1);
+  for (const email of ["second@example.invalid", "never-issued@example.invalid"]) {
+    const competing = await quiz();
+    const headers = during("/api/offer/claim", { attempt_id: competing.attempt_id, email: "first@example.invalid" });
+    assert.equal((await claim(competing, email, { app: "race", headers, status: 409 })).code, "attempt_already_claimed");
+    assert.equal((await claim(competing, "first@example.invalid")).code, owned.code);
+  }
+  assert.equal(await one("SELECT id FROM v2_people WHERE email_normalized = 'never-issued@example.invalid'"), undefined);
+  pass("a retake cannot claim another email's new or existing offer, even during a concurrent claim");
+
+  // Freeze the report clock across reads, including the simulation cache bucket and the exact seven-day boundary.
+  const clock = Date.UTC(2026, 11, 29, 12);
+  const fixedWorker = worker("main", {}, [{ type: "ESModule", path: "fixed.js", contents:
+    `import app from "./index.js"; Date.now = () => ${clock}; export default app;` }]);
+  await mf.setOptions(convertV4MiniflareOptions({ cf: false, workers: [fixedWorker] }));
+  const scopeDb = await mf.getD1Database("DB", "main");
+  const run = (sql, ...args) => scopeDb.prepare(sql).bind(...args).run();
+  const select = (sql, ...args) => scopeDb.prepare(sql).bind(...args).first();
+  // Discard earlier fixtures in this throwaway D1, keeping the migrated schema.
+  for (const table of ["orders", "email_jobs", "events", "offers", "ai_results", "question_exposures", "quiz_attempts",
+                       "people", "visitors", "policy_snapshots", "runtime_state", "landing_views"]) {
+    await run(`DELETE FROM v2_${table}`);
+  }
+  const download = (scope, dataset, format) => team("GET", `/api/team/export?scope=${scope}&dataset=${dataset}&format=${format}`);
+  const snapshot = async (scope) => {
+    const visitors = await team("POST", "/api/team/visitors", { scope, q: "" });
+    const email = visitors.matches[0].email;
+    return {
+      report: await team("GET", "/api/team/report?scope=" + scope), visitors,
+      person: await team("POST", "/api/team/visitor", { scope, email }),
+      visitorsJson: await download(scope, "visitors", "json"), visitorsCsv: await download(scope, "visitors", "csv"),
+      intentJson: await download(scope, "intent", "json"), intentCsv: await download(scope, "intent", "csv"),
+      memo: await team("POST", "/api/team/ai-memo", { scope }), verdict: await team("POST", "/api/team/verdict", { scope }),
+    };
+  };
+  const simBefore = await snapshot("synthetic");
+  const liveEmail = "isolation@example.invalid";
+  const liveVisit = await quiz();
+  const liveOffer = await claim(liveVisit, liveEmail);
+  await run("UPDATE v2_offers SET issued_at = ?", clock - 8 * DAY);
+  const plantOrder = (id, offer, flag) => run(
+    `INSERT INTO v2_orders (id, offer_id, person_id, email_normalized, attempt_id, first_visitor_id, gross_cents, discount_cents, net_cents, purchased_at, is_synthetic)
+     SELECT ?, id, person_id, email_normalized, first_attempt_id, first_visitor_id, 2500, discount_cents, 2500-discount_cents, issued_at+1, ?
+     FROM v2_offers WHERE id = ?`, id, flag, offer);
+  await plantOrder("live_sale", liveOffer.offer_id, 0);
+  const liveState = async () => select(`SELECT (SELECT COUNT(*) FROM v2_email_jobs) AS jobs,
+    (SELECT COUNT(*) FROM v2_policy_snapshots) AS snapshots, (SELECT COUNT(*) FROM v2_runtime_state) AS state`);
+  const beforeActions = await liveState();
+  for (const path of ["refit", "trigger-reminder"]) {
+    await team("POST", "/api/team/" + path, { scope: "synthetic", email: liveEmail }, { status: 400 });
+    await team("POST", "/api/team/" + path + "?scope=synthetic", { email: liveEmail }, { status: 400 });
+  }
+  assert.deepEqual(await liveState(), beforeActions);
+  assert.deepEqual(await snapshot("synthetic"), simBefore);
+  pass("live offers, orders, mail and events cannot change simulated reports, visitors, exports or AI, and simulated actions cannot refit or remind");
+
+  await run("DELETE FROM v2_orders");
+  const refitFacts = async () => {
+    const { policy_version, ...gate } = await refit();
+    assert.ok(gate.promoted && gate.mature_observations === 1);
+    const { weights_json } = await select("SELECT weights_json FROM v2_policy_snapshots WHERE policy_version = ?", policy_version);
+    const { policy_version: version, ...weights } = JSON.parse(weights_json);
+    assert.equal(version, policy_version);
+    return { gate, weights };
+  };
+  const beforeFit = await refitFacts();
+  const beforeLive = await snapshot("real");
+  const noisyVisit = await quiz();
+  await claim(noisyVisit, "noise@example.invalid");
+  for (const [table, column] of [["visitors", "id"], ["quiz_attempts", "visitor_id"], ["people", "first_visitor_id"],
+                                ["offers", "first_visitor_id"], ["events", "visitor_id"]]) {
+    await run(`UPDATE v2_${table} SET is_synthetic = 1 WHERE ${column} = ?`, noisyVisit.visitor_id);
+  }
+  await run("UPDATE v2_question_exposures SET is_synthetic = 1 WHERE attempt_id = ?", noisyVisit.attempt_id);
+  await run("UPDATE v2_email_jobs SET is_synthetic = 1 WHERE offer_id <> ?", liveOffer.offer_id);
+  await run("INSERT INTO v2_policy_snapshots (policy_version, weights_json, created_at, is_synthetic) VALUES ('other', '{}', ?, 1)", clock - 30 * DAY);
+  await plantOrder("synthetic_sale", liveOffer.offer_id, 1);
+  await run(`INSERT INTO v2_email_jobs (id, idempotency_key, offer_id, person_id, job_type, status, created_at, is_synthetic)
+             SELECT 'other_job', 'other_job', id, person_id, 'reminder_48h', 'sent', ?, 1 FROM v2_offers WHERE id = ?`, clock, liveOffer.offer_id);
+  await run(`INSERT INTO v2_events (visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at, is_synthetic)
+             SELECT first_visitor_id, person_id, first_attempt_id, 'checkout_started', json_object('offer_id', id), ?, 1 FROM v2_offers WHERE id = ?`,
+             clock, liveOffer.offer_id);
+  await run(`INSERT INTO v2_question_exposures (attempt_id, step_index, question_key, state, answer_index, is_synthetic)
+             VALUES (?, 1, 'other_scope', 'answered', 2, 1)`, liveVisit.attempt_id);
+  assert.deepEqual(await snapshot("real"), beforeLive);
+  assert.deepEqual(await refitFacts(), beforeFit);
+  pass("synthetic offers, orders, mail, events and policy history leave live reports, visitors, exports, AI and refits unchanged");
+
+  assert.equal((await remind(liveEmail, "main")).status, "preview");
+  await run("DELETE FROM v2_email_jobs WHERE job_type = 'reminder_48h' AND is_synthetic = 0");
+  await (await mf.getWorker("main")).scheduled();
+  assert.deepEqual(await select("SELECT COUNT(*) AS n, status FROM v2_email_jobs WHERE job_type = 'reminder_48h' AND is_synthetic = 0"),
+    { n: 1, status: "preview" });
+  assert.equal((await select("SELECT status FROM v2_email_jobs WHERE id = 'other_job'")).status, "sent");
+  pass("synthetic orders and reminder jobs cannot suppress either a named or scheduled live reminder");
+
+  // Flip only one joined row at a time, keeping its real foreign keys in place.
+  for (const [table, id] of [["people", beforeLive.person.person_id], ["visitors", liveVisit.visitor_id]]) {
+    await run(`UPDATE v2_${table} SET is_synthetic = 1 WHERE id = ?`, id);
+    const list = await team("POST", "/api/team/visitors", { scope: "real", q: liveEmail });
+    assert.deepEqual([list.total, list.matches, (await download("real", "visitors", "json")).total], [0, [], 0]);
+    await team("POST", "/api/team/visitor", { scope: "real", email: liveEmail }, { status: 404 });
+    await run(`UPDATE v2_${table} SET is_synthetic = 0 WHERE id = ?`, id);
+  }
+  await readResult(liveVisit, "main");
+  assert.ok((await xray(liveEmail)).ai_result);
+  await run("UPDATE v2_ai_results SET is_synthetic = 1 WHERE attempt_id = ?", liveVisit.attempt_id);
+  assert.equal((await xray(liveEmail)).ai_result, null);
+  await run("UPDATE v2_ai_results SET is_synthetic = 0 WHERE attempt_id = ?", liveVisit.attempt_id);
+  await run("UPDATE v2_quiz_attempts SET is_synthetic = 1 WHERE id = ?", liveVisit.attempt_id);
+  const hiddenAttempt = await xray(liveEmail);
+  assert.deepEqual([hiddenAttempt.answers, hiddenAttempt.ai_result, (await refit()).mature_observations], [{}, null, 0]);
+  await run("UPDATE v2_quiz_attempts SET is_synthetic = 0 WHERE id = ?", liveVisit.attempt_id);
+  pass("live visitor joins, saved briefs and refits exclude individually mis-scoped rows");
+
+  // One young buyer, then 0, 19 and 20 mature offers with no eligible purchases.
+  await run("UPDATE v2_offers SET issued_at = ? WHERE is_synthetic = 0", clock - 7 * DAY + 1);
+  await run("DELETE FROM v2_orders");
+  await plantOrder("young_purchase", liveOffer.offer_id, 0);
+  const addMature = async (i) => {
+    const at = clock - 7 * DAY;
+    await scopeDb.batch([
+      scopeDb.prepare("INSERT INTO v2_visitors (id, first_seen_at) VALUES (?, ?)").bind("v" + i, at),
+      scopeDb.prepare("INSERT INTO v2_people (id, email_normalized, first_visitor_id, created_at) VALUES (?, ?, ?, ?)").bind("p" + i, i + "@rate.invalid", "v" + i, at),
+      scopeDb.prepare(`INSERT INTO v2_quiz_attempts (id, visitor_id, person_id, started_at, completed_at, last_active_at, answers_json)
+         SELECT ?, ?, ?, ?, ?, ?, answers_json FROM v2_quiz_attempts WHERE id = ?`).bind("a" + i, "v" + i, "p" + i, at, at, at, liveVisit.attempt_id),
+      scopeDb.prepare(`INSERT INTO v2_offers (id, person_id, email_normalized, first_attempt_id, first_visitor_id, code,
+         discount_cents, arm, policy_version, propensity_score, unsubscribe_token, issued_at)
+         VALUES (?, ?, ?, ?, ?, ?, 300, 'random_holdout', 'v1', 1.0/3, ?, ?)`)
+         .bind("o" + i, "p" + i, i + "@rate.invalid", "a" + i, "v" + i, "code" + i, "u" + i, at),
+    ]);
+  };
+  for (const n of [0, 19, 20]) {
+    if (n === 19) for (let i = 1; i <= 19; i++) await addMature(i);
+    if (n === 20) await addMature(20);
+    const rep = await report();
+    const expected = n === 20 ? 0 : null;
+    assert.deepEqual([rep.kpis.total_orders, rep.kpis.mature_offers, rep.kpis.orders_7d, rep.kpis.conv_rate_7d], [1, n, 0, expected]);
+    assert.equal(rep.kpis.overall_conv_rate, n === 0 ? null : 1 / (n + 1));
+    const paid = rep.funnel_dropoff.stages.find((row) => row.stage_key === "order_completed");
+    assert.equal(paid.step_conversion_pct, null);
+    if (!n) assert.equal(paid.pct_of_visits, null);
+    const pricing = rep.bandit_comparison;
+    assert.equal(pricing.random_holdout.conv_rate_7d, expected);
+    assert.equal(pricing.price_tiers.find((t) => t.discount_cents === 300).deconfounded_conv_rate, expected);
+    for (const segment of pricing.elasticity_segments) {
+      assert.equal(segment.conv_300, segment.random_tier_offers[0] === 20 ? 0 : null);
+      assert.equal(segment.conv_600, null);
+    }
+    const intent = (await download("real", "intent", "json")).intent_leaderboard;
+    const [fields, ...cells] = (await download("real", "intent", "csv")).trim().split("\n").map((line) => line.split(","));
+    assert.equal(intent.length, 40);
+    for (const [i, row] of rep.intent_leaderboard.entries()) {
+      const rate = row.mature_random_n === 20 ? 0 : null;
+      assert.deepEqual([row.naive_rate, row.deconfounded_rate, row.lift_pp], [rate, rate, null]);
+      assert.deepEqual(intent[i], { ...row, is_synthetic: false });
+      for (const key of ["sample_n", "mature_random_n", "naive_rate", "deconfounded_rate", "lift_pp"]) {
+        assert.equal(cells[i][fields.indexOf(key)], String(row[key] ?? ""), key);
+      }
+    }
+    assert.equal(intent.filter((row) => row.mature_random_n === n).length, n ? 7 : 40);
+  }
+  await plantOrder("eligible_purchase", "o1", 0);
+  assert.equal((await report()).kpis.conv_rate_7d, 1 / 20);
+  pass("report and both exports keep counts at 0, 19 and 20 and exclude a buyer one millisecond short of seven days");
+
+  await run("UPDATE v2_offers SET arm = 'bandit' WHERE id = 'o1'");
+  const mixedArms = (await report()).intent_leaderboard.filter((row) => row.sample_n === 20);
+  assert.equal(mixedArms.length, 7);
+  for (const row of mixedArms) {
+    assert.deepEqual([row.naive_rate, row.mature_random_n, row.deconfounded_rate], [1 / 20, 19, null]);
+  }
+  pass("20 mature offers can show the overall answer rate while 19 random offers still hide the adjusted rate");
+
   console.log(`ALL ${passed} FUNNEL RULE CHECKS PASSED`);
 } finally {
   await mf.dispose();
