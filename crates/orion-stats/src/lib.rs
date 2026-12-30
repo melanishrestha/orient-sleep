@@ -1821,6 +1821,7 @@ mod tests {
             list_price_cents: 2500,
             final_price_cents: net_paid_cents,
             propensity_score: 1.0 / 3.0,
+            is_exploration: false,
             policy_version: "v1".into(),
             segment_key: SegmentKey::ModerateIntentInvested,
             answers: BTreeMap::from([(2, partner)]),

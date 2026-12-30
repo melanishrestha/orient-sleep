@@ -250,7 +250,8 @@ export interface FunnelStage {
   label: string;
   count: number;
   pct_of_visits: number;
-  step_conversion_pct: number;
+  /** Null when the step has no valid denominator, or too few people to read. */
+  step_conversion_pct: number | null;
 }
 
 export interface StepDropoffRow {
@@ -309,6 +310,9 @@ export interface AdAttributionRow {
   net_revenue_cents: number;
   net_rev_per_visitor_cents: number;
   net_contribution_per_visitor_cents?: number;
+  /** Visits whose offers have also had seven days to buy. */
+  settled_visits?: number;
+  settled_contribution_per_visitor_cents?: number;
   intent_index: number;
   max_cac_cents?: number;
   is_zero_cac?: boolean;
@@ -410,6 +414,8 @@ export interface OnboardingFinding {
   n: number;
   min_n: number;
   status: OnboardingStatus;
+  /** Behaviour comparisons are looked at many times, so they need a follow-up before they are relied on. */
+  exploratory?: boolean;
   /** False with status 'ready' means enough data and nothing found. */
   detected: boolean;
 }
@@ -632,6 +638,8 @@ export interface ProofStability {
 /** Random-price people only. Dates are ISO 8601 in UTC. */
 export interface ProofReport {
   randomization: CheckStatus;
+  /** Why the split failed or its assignment data is invalid. */
+  randomization_reason?: string | null;
   min_sample: number;
   clock: ProofGate<{
     percent: number;
