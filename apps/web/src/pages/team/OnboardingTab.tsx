@@ -20,7 +20,7 @@ function Pane({ title, simulated, legend, children }: { title: string; simulated
     <section className="ix-section" aria-label={title}>
       <div className="ix-head">
         <h2>{title}</h2>
-        {simulated && <span className="ix-fake">FAKE</span>}
+        {simulated && <span className="ix-fake">Simulated</span>}
         {legend}
       </div>
       {children}

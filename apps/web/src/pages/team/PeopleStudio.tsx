@@ -725,7 +725,7 @@ export function PeopleStudio({
                   <strong className="ci-person-email">{v.email}</strong>
                   {(simulated || v.is_synthetic) && <FakeBadge />}
                   <span className={`ci-pill ${v.purchased ? 'ci-pill-green' : v.unsubscribed ? 'ci-pill-red' : 'ci-pill-neutral'}`}>
-                    {v.purchased ? 'Paid' : v.unsubscribed ? 'Unsub' : fmtOff(v.discount_cents)}
+                    {v.purchased ? (simulated ? 'Paid' : 'Paid (test)') : v.unsubscribed ? 'Unsub' : fmtOff(v.discount_cents)}
                   </span>
                 </div>
                 <div className="ci-person-meta mono">
@@ -797,6 +797,7 @@ export function PeopleStudio({
                 )}
               </div>
 
+              {!simulated && xray.order && <p className="ci-card-sub">Test mode. No real charge, nothing ships.</p>}
               <ol className="ci-journey" aria-label="Journey">
                   {journeySteps.map((step) => (
                     <li key={step.key} data-status={step.status}>
@@ -809,7 +810,7 @@ export function PeopleStudio({
               {diagnosis && (
                 <div className="ci-diagnosis">
                   <span className={DIAGNOSIS_PILLS[diagnosis.tone]}>{diagnosis.tag}</span>
-                  <span>→ {diagnosis.nextMove}</span>
+                  <span>{simulated && 'Simulated '}→ {diagnosis.nextMove}</span>
                 </div>
               )}
 
