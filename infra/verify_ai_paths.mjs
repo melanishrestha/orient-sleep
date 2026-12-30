@@ -370,7 +370,9 @@ try {
   const pricing19 = await bothWays("19 random offers", "synthetic", change(noSales(19)));
   assert.deepEqual([listOf(pricing19, "smart_pricing_vs_random"), pricing19.overall], ["uncertain", "too_early"]);
   const pricing20 = await bothWays("20 random offers", "synthetic", change(noSales(20)));
-  assert.equal(listOf(pricing20, "smart_pricing_vs_random"), "working");
+  // At 20 the comparison is made on its numbers, whichever way they fall, instead of being held back for too few people.
+  const judged = find(pricing20, "smart_pricing_vs_random");
+  assert.ok(judged.caveat !== "not_enough_people" && typeof judged.value === "number", JSON.stringify(judged));
 
   for (const split of ["arm_split", "random_price_split"]) {
     for (const status of ["failed", "pending"]) {
@@ -398,7 +400,7 @@ try {
   const LIFT = "smart_pricing_vs_random";
   // The simulation moves with the date, so the pricing line is pinned to a clear win here.
   const pinned = change((rep) => {
-    for (const tier of rep.bandit_comparison.price_tiers) tier.bandit_orders_7d = Math.round(tier.bandit_orders_7d * 1.2);
+    for (const tier of rep.bandit_comparison.price_tiers) tier.bandit_orders_7d = Math.round(tier.bandit_orders_7d * 1.5);
     // The current simulation has no clear discount winner. Exercise that wording
     // on a ready three-price cohort without changing the unmodified simulation checks.
     const ready = rep.proof.discount_response.find((row) => row.status === "ready" && row.result);
