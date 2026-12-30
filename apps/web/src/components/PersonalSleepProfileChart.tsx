@@ -129,8 +129,8 @@ export function PartnerShareBar({ profileKey }: PartnerShareBarProps) {
     if (usesShareSheet) {
       try {
         await navigator.share({
-          title: 'Orient 45-Second Sleep Check',
-          text: 'A 45-second quiz about warmth and sleep.',
+          title: 'Orient Sleep Check',
+          text: 'A quiz about warmth and sleep.',
           url: shareUrl,
         });
         showShareStatus('shared');
@@ -151,7 +151,7 @@ export function PartnerShareBar({ profileKey }: PartnerShareBarProps) {
     <div className="rp-share-bar">
       <div className="rp-share-copy">
         <strong>Share with a partner</strong>
-        <span>Free 45-second quiz. The link says nothing about you.</span>
+        <span>Free quiz. The link says nothing about you.</span>
       </div>
       <button
         type="button"

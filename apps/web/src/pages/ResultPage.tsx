@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, MouseEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { hasUnsavedAnswers, session } from '../api/session';
+import { hasUnsavedAnswers, isCurrentAttempt, session } from '../api/session';
 import { trackOnboardingEvent } from '../api/track';
 import { useNightProfile } from '../api/quizSchema';
 import type { OfferSummary, QuizResultResponse, SleepBrief } from '../api/types';
@@ -376,6 +376,11 @@ export function ResultPage() {
         }
 
         if (!resolvedBrief?.headline || (!resolvedAnswers && !answers)) throw new Error();
+        // A reply for an attempt the browser has left, or for answers edited since, is not this result
+        if (!cancelled && (!isCurrentAttempt(attemptId) || hasUnsavedAnswers())) {
+          setRecovery('required');
+          return;
+        }
         if (!cancelled) {
           session.setItem(STORAGE_KEYS.brief, JSON.stringify(resolvedBrief));
           setBrief(resolvedBrief);

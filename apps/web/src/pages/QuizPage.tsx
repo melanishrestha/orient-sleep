@@ -1070,7 +1070,7 @@ export function QuizPage() {
             <OrientMark size={18} />
             <span className="cos-wordmark">orient</span>
             <span className="os-brand-sep" aria-hidden="true"> · </span>
-            <span className="os-brand-sub">45s Quiz</span>
+            <span className="os-brand-sub">Quiz</span>
           </Link>
           <span className="os-step-counter tabular">{stepCounter}</span>
         </div>
