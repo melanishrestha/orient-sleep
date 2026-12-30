@@ -417,12 +417,14 @@ fn assign_discount_with_segment<R: Rng>(
     policy_version: &str,
     segment: SegmentKey,
 ) -> AssignmentDecision {
+    // Draw indices as u32 on every target. A native usize advances StdRng
+    // differently from wasm32, changing all subsequent assignments.
     let n_tiers = DISCOUNT_TIERS_CENTS.len() as f64;
     let uniform_prob = 1.0 / n_tiers;
 
     // 30% pure uniform random holdout for unbiased causal inference & intent leaderboard.
     if rng.gen::<f64>() < RANDOM_HOLDOUT_PROB {
-        let idx = rng.gen_range(0..DISCOUNT_TIERS_CENTS.len());
+        let idx = rng.gen_range(0..DISCOUNT_TIERS_CENTS.len() as u32) as usize;
         return AssignmentDecision {
             arm: "random_holdout".to_string(),
             discount_cents: DISCOUNT_TIERS_CENTS[idx],
@@ -443,7 +445,7 @@ fn assign_discount_with_segment<R: Rng>(
     // 10% internal uniform exploration floor (pity timer) inside the bandit arm so no tier starves
     let explore_roll = rng.gen::<f64>() < BANDIT_EXPLORE_FLOOR;
     if eligible_count == 0 {
-        let idx = rng.gen_range(0..DISCOUNT_TIERS_CENTS.len());
+        let idx = rng.gen_range(0..DISCOUNT_TIERS_CENTS.len() as u32) as usize;
         return AssignmentDecision {
             arm: "bandit".to_string(),
             discount_cents: DISCOUNT_TIERS_CENTS[idx],
@@ -465,7 +467,7 @@ fn assign_discount_with_segment<R: Rng>(
     let eligible_uniform = 1.0 / (eligible_count as f64);
 
     if explore_roll {
-        let idx = rng.gen_range(0..eligible_count);
+        let idx = rng.gen_range(0..eligible_count as u32) as usize;
         let d = segment_posteriors
             .iter()
             .filter(|a| a.is_eligible())
@@ -775,6 +777,45 @@ mod tests {
         assert!(ov_probs.get(&1800).copied().unwrap_or(-1.0).abs() < 1e-12);
         let ov_total: f64 = ov_probs.values().sum();
         assert!((ov_total - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn uniform_assignments_advance_the_wasm_u32_stream() {
+        let segment = SegmentKey::PriceSensitiveReady;
+        let policy = BanditPolicy::default_prior("stream");
+        let mut seen = [false; 3];
+        for seed in 0..256 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut reference = rng.clone();
+            let holdout = reference.gen::<f64>() < RANDOM_HOLDOUT_PROB;
+            let explore = !holdout && reference.gen::<f64>() < BANDIT_EXPLORE_FLOOR;
+            let arms = if holdout || explore {
+                policy.arms_for(segment)
+            } else {
+                &[] // Exercise the uniform fallback when no arms qualify.
+            };
+            seen[if holdout {
+                0
+            } else if explore {
+                1
+            } else {
+                2
+            }] = true;
+            let expected = reference.gen_range(0..DISCOUNT_TIERS_CENTS.len() as u32);
+            let decision = assign_discount_with_segment(
+                &mut rng,
+                arms,
+                policy.cached_win_probs(segment),
+                "stream",
+                segment,
+            );
+            assert_eq!(
+                decision.discount_cents,
+                DISCOUNT_TIERS_CENTS[expected as usize]
+            );
+            assert_eq!(rng.gen::<u64>(), reference.gen::<u64>());
+        }
+        assert_eq!(seen, [true; 3]);
     }
 
     #[test]

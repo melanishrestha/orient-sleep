@@ -72,6 +72,8 @@ pub struct RecordOffer {
     pub reminder_opt_in: bool,
     pub unsubscribed: bool,
     pub reminder_status: String,
+    #[serde(default)]
+    pub is_exploration: bool,
     pub is_retake_return: bool,
     pub is_synthetic: bool,
 }
@@ -2751,6 +2753,7 @@ mod tests {
             reminder_opt_in: false,
             unsubscribed: false,
             reminder_status: "none".to_string(),
+            is_exploration: false,
             is_retake_return: false,
             is_synthetic: false,
         };
@@ -2820,6 +2823,7 @@ mod tests {
             reminder_opt_in: false,
             unsubscribed: false,
             reminder_status: "none".to_string(),
+            is_exploration: false,
             is_retake_return: false,
             is_synthetic: false,
         }];
@@ -2926,6 +2930,7 @@ mod tests {
             reminder_opt_in: false,
             unsubscribed: false,
             reminder_status: "none".to_string(),
+            is_exploration: false,
             is_retake_return: false,
             is_synthetic: false,
         }];
@@ -3064,6 +3069,7 @@ mod tests {
             reminder_opt_in: false,
             unsubscribed: false,
             reminder_status: "none".to_string(),
+            is_exploration: false,
             is_retake_return: false,
             is_synthetic: false,
         }];

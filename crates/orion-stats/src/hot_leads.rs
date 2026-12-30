@@ -857,6 +857,7 @@ mod tests {
             } else {
                 "none".into()
             },
+            is_exploration: false,
             is_retake_return,
             is_synthetic: false,
         }

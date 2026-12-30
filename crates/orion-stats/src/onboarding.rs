@@ -2271,6 +2271,7 @@ mod tests {
                 reminder_opt_in: false,
                 unsubscribed: false,
                 reminder_status: String::new(),
+                is_exploration: false,
                 is_retake_return: false,
                 is_synthetic: false,
             });

@@ -31,6 +31,8 @@ pub struct SyntheticDataset {
     pub policy_history: Vec<PolicyPoint>,
     pub current_policy: BanditPolicy,
     pub next_seed: u64,
+    #[serde(default)]
+    pub batch_sizes: Vec<usize>,
     pub total_generated_visitors: usize,
 }
 
@@ -142,7 +144,7 @@ const AD_PROFILES: [AdProfile; 6] = [
         ad_id: "creator-03",
         traffic_weight: 0.24,
         quiz_start_prob: 0.73,
-        offer_claim_mult: 0.82,
+        offer_claim_mult: 1.00,
         q1_probs: [0.16, 0.46, 0.26, 0.12],
         q2_heat_probs: [0.32, 0.34, 0.22, 0.12],
         q2_wake_probs: [0.18, 0.42, 0.14, 0.26],
@@ -220,7 +222,7 @@ const LAST_NAMES: [&str; 24] = [
 ];
 
 /// Reserved by RFC 2606, so a simulated address can never reach a real inbox.
-const EMAIL_DOMAIN: &str = "example.com";
+const EMAIL_DOMAIN: &str = "example.invalid";
 
 fn sample_categorical<R: Rng>(rng: &mut R, probs: &[f64]) -> usize {
     let sum: f64 = probs.iter().sum();
@@ -266,27 +268,22 @@ fn true_conversion_prob(
 
     // 1. Segment x Price structural elasticity core (determines true profit-maximizing arm)
     let base_prob_by_seg_price: f64 = match (seg, discount_cents) {
-        // Sure Things: high base conversion, flat elasticity -> $3 wins (32%*$11 = $3.52 vs 34%*$8 = $2.72 vs 36%*$4 = $1.44)
         (SegmentKey::HighIntentLowFriction, 300) => 0.320,
         (SegmentKey::HighIntentLowFriction, 600) => 0.340,
         (SegmentKey::HighIntentLowFriction, _) => 0.360,
 
-        // Price-Paused Ready Buyers: steep jump at $10 -> $10 wins (36%*$4 = $1.44 vs 8.5%*$8 = $0.68 vs 3.8%*$11 = $0.42)
         (SegmentKey::PriceSensitiveReady, 300) => 0.038,
         (SegmentKey::PriceSensitiveReady, 600) => 0.085,
         (SegmentKey::PriceSensitiveReady, _) => 0.360,
 
-        // Invested Mid-Intent Shoppers: sweet spot at $6 -> $6 wins (23.5%*$8 = $1.88 vs 9.5%*$11 = $1.05 vs 27%*$4 = $1.08)
         (SegmentKey::ModerateIntentInvested, 300) => 0.095,
         (SegmentKey::ModerateIntentInvested, 600) => 0.235,
         (SegmentKey::ModerateIntentInvested, _) => 0.270,
 
-        // Cautious Evaluators: sweet spot at $6 -> $6 wins (16.5%*$8 = $1.32 vs 6.5%*$11 = $0.72 vs 19%*$4 = $0.76)
         (SegmentKey::SkepticalComparing, 300) => 0.065,
         (SegmentKey::SkepticalComparing, 600) => 0.165,
         (SegmentKey::SkepticalComparing, _) => 0.190,
 
-        // Low-Intent Browsers: flat low conversion -> $3 wins (2.8%*$11 = $0.31 vs 3.4%*$8 = $0.27 vs 4.2%*$4 = $0.17)
         (SegmentKey::CuriousBrowser, 300) => 0.028,
         (SegmentKey::CuriousBrowser, 600) => 0.034,
         (SegmentKey::CuriousBrowser, _) => 0.042,
@@ -353,7 +350,10 @@ fn true_conversion_prob(
 
     z += ad.ad_logit_shift * 0.30;
 
-    sigmoid(z).clamp(0.01, 0.72)
+    // Only half of otherwise willing buyers follow through. Scaling all
+    // tiers equally halves absolute effects without changing which tier
+    // maximizes expected net contribution for any answer profile.
+    0.5 * sigmoid(z).clamp(0.01, 0.72)
 }
 
 fn step_keys(step: usize, q1: usize) -> (&'static str, &'static str) {
@@ -431,7 +431,6 @@ fn make_offer_code(visitor_seq: usize, discount_cents: i64) -> String {
 
 struct ResultEngagementCtx<'a> {
     seq: usize,
-    visit_ts: i64,
     result_ts: i64,
     share_anchor_ts: i64,
     now_ms: i64,
@@ -463,12 +462,11 @@ fn splitmix64_range_i64(state: &mut u64, lo: i64, hi_exclusive: i64) -> i64 {
 }
 
 /// Emit realistic `/result` heatmap-tap and partner-share micro-telemetry events using an
-/// independent deterministic SplitMix64 mixer derived from `(seq, visit_ts)` so the primary
+/// independent deterministic SplitMix64 mixer derived from `seq` so the primary
 /// visitor/offer/order RNG stream remains bit-for-bit unchanged.
 fn emit_result_engagement_events(ctx: &ResultEngagementCtx<'_>, events: &mut Vec<RecordEvent>) {
-    let mut ev_state = 0x51A0_EA17_2026_0001_u64
-        ^ (ctx.seq as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (ctx.visit_ts as u64).rotate_left(19);
+    let mut ev_state =
+        0x51A0_EA17_2026_0001_u64 ^ (ctx.seq as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
 
     let q1 = ctx.answers.get(&0).copied().unwrap_or(0);
     let q2 = ctx.answers.get(&1).copied().unwrap_or(0);
@@ -599,11 +597,7 @@ fn simulate_visitor<R: Rng>(
         let shown_at = cursor_ts;
         let cont_p = step_continue_prob(step, branch_key, ad);
 
-        // If the visit happened within the last 22 minutes, allow a few active in-progress pending steps
-        let is_very_recent = now_ms.saturating_sub(shown_at) < 22 * 60 * 1000;
-        let dropped_here = rng.gen::<f64>() > cont_p || (is_very_recent && rng.gen::<f64>() < 0.14);
-
-        if dropped_here {
+        if rng.gen::<f64>() > cont_p {
             exposures.push(RecordExposure {
                 attempt_id: attempt_id.clone(),
                 visit_id: visit_id.clone(),
@@ -672,7 +666,6 @@ fn simulate_visitor<R: Rng>(
         emit_result_engagement_events(
             &ResultEngagementCtx {
                 seq,
-                visit_ts,
                 result_ts: cursor_ts,
                 share_anchor_ts: cursor_ts,
                 now_ms,
@@ -687,32 +680,57 @@ fn simulate_visitor<R: Rng>(
         return;
     }
 
-    let offered_at = (cursor_ts + rng.gen_range(8_000..45_000)).min(now_ms.saturating_sub(1_000));
+    // Keep the original claim draw in the assignment stream. All additional
+    // timing variation comes from a separate per-visitor stream.
+    let mut timing = 0xB14E_903F_9A57_2408 ^ (seq as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let reading_ms = rng.gen_range(8_000_i64..45_000);
+    let claim_delay = if splitmix64_unit_f64(&mut timing) < 0.27 {
+        reading_ms + splitmix64_range_i64(&mut timing, 30_000, 240_000)
+    } else {
+        reading_ms + splitmix64_range_i64(&mut timing, 1_000, 25_000)
+    };
+    let offered_at = cursor_ts + claim_delay;
     let decision = assign_discount_for_context(rng, policy, &answers);
     let offer_id = format!("syn-off-{:05}", seq);
     let offer_code = make_offer_code(seq, decision.discount_cents);
 
     let first = FIRST_NAMES[seq % FIRST_NAMES.len()];
     let last = LAST_NAMES[(seq / FIRST_NAMES.len() + seq * 3) % LAST_NAMES.len()];
-    let email = format!("{}.{}{}@{}", first, last, (seq % 89) + 10, EMAIL_DOMAIN);
+    let email = format!("{}.{}{}@{}", first, last, seq, EMAIL_DOMAIN);
 
     let reminder_opt_in = rng.gen::<f64>() < 0.84;
-    let unsubscribed = !reminder_opt_in && rng.gen::<f64>() < 0.25 || rng.gen::<f64>() < 0.035;
-    let is_retake_return = rng.gen::<f64>() < 0.09;
+    let will_unsubscribe = !reminder_opt_in && rng.gen::<f64>() < 0.25 || rng.gen::<f64>() < 0.035;
+    let will_retake = rng.gen::<f64>() < 0.09;
+    let unsubscribe_at = will_unsubscribe.then(|| offered_at + rng.gen_range(600_000..7_200_000));
+    let unsubscribed = unsubscribe_at.is_some_and(|at| at <= now_ms);
 
-    let age_ms = now_ms.saturating_sub(offered_at);
-    let reminder_status = if unsubscribed {
-        "unsubscribed".to_string()
-    } else if !reminder_opt_in {
-        "opt_out".to_string()
-    } else if age_ms >= 3 * ONE_DAY_MS {
-        "sent_72h".to_string()
-    } else if age_ms >= ONE_DAY_MS {
-        "sent_24h".to_string()
-    } else if age_ms >= 4 * 3_600 * 1000 {
-        "queued_24h".to_string()
+    let p_buy_7d = true_conversion_prob(&answers, ad, decision.discount_cents);
+    let will_buy_7d = rng.gen::<f64>() < p_buy_7d;
+    // Keep the two existing purchase draws, splitting early purchases
+    // between same-session checkouts and visitors returning within 48h.
+    let purchase_delay_ms = if rng.gen::<f64>() < 0.78 {
+        let delay = rng.gen_range(120_000..2 * ONE_DAY_MS);
+        if splitmix64_unit_f64(&mut timing) < 0.60 {
+            120_000 + delay % (28 * 60_000)
+        } else {
+            (30 * 60_000) + delay % (2 * ONE_DAY_MS - 30 * 60_000)
+        }
     } else {
-        "brief_sent".to_string()
+        rng.gen_range((2 * ONE_DAY_MS)..SEVEN_DAYS_MS)
+    };
+    let ordered_at = offered_at + purchase_delay_ms;
+    let realized_buy = will_buy_7d && ordered_at <= now_ms;
+    let retake_at = offered_at + splitmix64_range_i64(&mut timing, 45 * 60_000, 2 * ONE_DAY_MS);
+    let is_retake_return =
+        will_retake && retake_at <= now_ms && (!will_buy_7d || retake_at < ordered_at);
+    let reminder_status = if unsubscribed {
+        "unsubscribed"
+    } else if !reminder_opt_in {
+        "no_opt_in"
+    } else if reminder_sent_at(offered_at, now_ms, realized_buy.then_some(ordered_at)).is_some() {
+        "sent"
+    } else {
+        "opted_in"
     };
 
     offers.push(RecordOffer {
@@ -733,7 +751,8 @@ fn simulate_visitor<R: Rng>(
         offered_at,
         reminder_opt_in,
         unsubscribed,
-        reminder_status,
+        reminder_status: reminder_status.into(),
+        is_exploration: decision.is_exploration,
         is_retake_return,
         is_synthetic: true,
     });
@@ -741,7 +760,6 @@ fn simulate_visitor<R: Rng>(
     emit_result_engagement_events(
         &ResultEngagementCtx {
             seq,
-            visit_ts,
             result_ts: cursor_ts,
             share_anchor_ts: offered_at,
             now_ms,
@@ -754,33 +772,12 @@ fn simulate_visitor<R: Rng>(
         events,
     );
 
-    if unsubscribed {
-        events.push(RecordEvent {
-            event_id: format!("syn-ev-unsub-{}", seq),
-            person_id: Some(person_id.clone()),
-            visit_id: Some(visit_id.clone()),
-            offer_id: Some(offer_id.clone()),
-            event_type: "unsubscribe".to_string(),
-            occurred_at: (offered_at + rng.gen_range(600_000..7_200_000)).min(now_ms),
-            is_synthetic: true,
-        });
-    }
-
-    // Structural 7-day purchase outcome
-    let p_buy_7d = true_conversion_prob(&answers, ad, decision.discount_cents);
-    let will_buy_7d = rng.gen::<f64>() < p_buy_7d;
-
-    // Sample purchase delay within 7 days (realistic DTC impulse + 24h reminder: ~78% within 48h, ~22% on days 3-7)
-    let purchase_delay_ms = if rng.gen::<f64>() < 0.78 {
-        rng.gen_range(120_000..(2 * ONE_DAY_MS))
-    } else {
-        rng.gen_range((2 * ONE_DAY_MS)..SEVEN_DAYS_MS)
-    };
-    let realized_buy = will_buy_7d && (offered_at + purchase_delay_ms <= now_ms);
-
     // Emit realistic engagement events (email_opened, email_clicked, code_applied, checkout_started, retake_detected)
     let mut ev_counter = 0_usize;
     let mut push_ev = |ev_type: &str, ts: i64| {
+        if ts > now_ms {
+            return;
+        }
         ev_counter += 1;
         events.push(RecordEvent {
             event_id: format!("syn-ev-{}-{}", seq, ev_counter),
@@ -788,61 +785,59 @@ fn simulate_visitor<R: Rng>(
             visit_id: Some(visit_id.clone()),
             offer_id: Some(offer_id.clone()),
             event_type: ev_type.to_string(),
-            occurred_at: ts.min(now_ms),
+            occurred_at: ts,
             is_synthetic: true,
         });
     };
 
-    // A retake is a later visit, after the email has had time to be opened and before any order.
-    let retake_at =
-        offered_at + 45 * 60_000 + (seq as i64).wrapping_mul(7_919_333) % (5 * 3_600_000);
-    if is_retake_return
-        && retake_at <= now_ms
-        && !(realized_buy && retake_at >= offered_at + purchase_delay_ms)
-    {
+    if let Some(at) = unsubscribe_at {
+        push_ev("unsubscribe", at);
+    }
+    if is_retake_return {
         push_ev("retake_detected", retake_at);
-    } else if let Some(offer) = offers.last_mut() {
-        offer.is_retake_return = false;
     }
 
-    // Engaged non-buyers & buyers alike open emails and start checkout at realistic rates correlated with intent
-    let open_prob = if realized_buy || will_buy_7d {
+    // Draw outcomes before censoring by time so advancing the clock does
+    // not change subsequent visitors' assignments or purchase decisions.
+    let open_prob = if will_buy_7d {
         0.82
     } else {
         (0.28 + p_buy_7d * 1.15).min(0.75)
     };
     if rng.gen::<f64>() < open_prob {
         let open_ts = offered_at + rng.gen_range(60_000..1_800_000);
-        if open_ts <= now_ms {
-            push_ev("email_opened", open_ts);
-            let click_prob = if realized_buy || will_buy_7d {
-                0.68
-            } else {
-                (0.20 + p_buy_7d * 0.95).min(0.62)
-            };
-            if rng.gen::<f64>() < click_prob {
-                let click_ts = open_ts + rng.gen_range(30_000..600_000);
-                let already_paid = realized_buy && click_ts >= offered_at + purchase_delay_ms;
-                if click_ts <= now_ms && !already_paid {
-                    push_ev("email_clicked", click_ts);
-                }
+        push_ev("email_opened", open_ts);
+        let click_prob = if will_buy_7d {
+            0.68
+        } else {
+            (0.20 + p_buy_7d * 0.95).min(0.62)
+        };
+        if rng.gen::<f64>() < click_prob {
+            let click_ts = open_ts + rng.gen_range(30_000..600_000);
+            if !will_buy_7d || click_ts < ordered_at {
+                push_ev("email_clicked", click_ts);
             }
         }
     }
 
-    if realized_buy {
-        let ordered_at = offered_at + purchase_delay_ms;
-        push_ev(
-            "code_applied",
-            ordered_at.saturating_sub(90_000).max(offered_at + 5_000),
-        );
-        push_ev(
-            "checkout_started",
-            ordered_at.saturating_sub(60_000).max(offered_at + 10_000),
-        );
+    if will_buy_7d {
+        let checkout_ms =
+            splitmix64_range_i64(&mut timing, 25_000, (purchase_delay_ms / 2).min(360_000));
+        let apply_ms =
+            splitmix64_range_i64(&mut timing, 4_000, (purchase_delay_ms / 4).min(90_000));
+        let checkout_at = ordered_at - checkout_ms;
+        push_ev("code_applied", checkout_at - apply_ms);
+        push_ev("checkout_started", checkout_at);
 
-        let advisor_call_booked = rng.gen::<f64>() < ad.advisor_call_prob;
-        let system_ordered = advisor_call_booked && rng.gen::<f64>() < ad.system_upgrade_prob;
+        let books = rng.gen::<f64>() < ad.advisor_call_prob;
+        let upgrades = books && rng.gen::<f64>() < ad.system_upgrade_prob;
+        if !realized_buy {
+            return;
+        }
+        let call_at = ordered_at + splitmix64_range_i64(&mut timing, ONE_DAY_MS, 5 * ONE_DAY_MS);
+        let upgrade_at = call_at + splitmix64_range_i64(&mut timing, ONE_DAY_MS, 8 * ONE_DAY_MS);
+        let advisor_call_booked = books && call_at <= now_ms;
+        let system_ordered = upgrades && upgrade_at <= now_ms;
         let system_revenue_cents = if system_ordered {
             SYSTEM_PRICE_CENTS
         } else {
@@ -865,22 +860,22 @@ fn simulate_visitor<R: Rng>(
             system_revenue_cents,
             is_synthetic: true,
         });
-    } else if !unsubscribed {
-        // High-intent unpurchased leads frequently apply their code or start checkout before hesitating!
-        let intent_boost = if will_buy_7d { 0.42 } else { p_buy_7d * 0.72 };
-        if rng.gen::<f64>() < intent_boost.min(0.55) {
-            let apply_ts = offered_at + rng.gen_range(120_000..3_600_000);
-            if apply_ts <= now_ms {
-                push_ev("code_applied", apply_ts);
-                if rng.gen::<f64>() < 0.62 {
-                    let chk_ts = apply_ts + rng.gen_range(20_000..300_000);
-                    if chk_ts <= now_ms {
-                        push_ev("checkout_started", chk_ts);
-                    }
-                }
-            }
+    } else if !will_unsubscribe && rng.gen::<f64>() < (p_buy_7d * 0.72).min(0.55) {
+        let apply_ts = offered_at + rng.gen_range(120_000..3_600_000);
+        push_ev("code_applied", apply_ts);
+        if rng.gen::<f64>() < 0.62 {
+            push_ev(
+                "checkout_started",
+                apply_ts + rng.gen_range(20_000..300_000),
+            );
         }
     }
+}
+
+/// The Worker checks for an unused code 48 hours after issue.
+pub fn reminder_sent_at(offered_at: i64, now_ms: i64, purchase: Option<i64>) -> Option<i64> {
+    let due = offered_at.saturating_add(2 * ONE_DAY_MS);
+    (due <= now_ms && purchase.is_none_or(|paid| paid > due)).then_some(due)
 }
 
 /// One claimer's whole journey in order: the steps already held by the visit, exposure, offer
@@ -944,19 +939,6 @@ fn converted_within_7d(ts: i64, offered_at: i64, as_of_ms: i64) -> bool {
     ts <= as_of_ms && ts >= offered_at && ts.saturating_sub(offered_at) <= SEVEN_DAYS_MS
 }
 
-fn index_new_orders_owned(order_ts: &mut HashMap<String, i64>, orders: &[RecordOrder]) {
-    for ord in orders {
-        order_ts
-            .entry(ord.offer_id.clone())
-            .and_modify(|ts| {
-                if ord.ordered_at < *ts {
-                    *ts = ord.ordered_at;
-                }
-            })
-            .or_insert(ord.ordered_at);
-    }
-}
-
 fn build_order_ts_index(orders: &[RecordOrder]) -> HashMap<&str, i64> {
     let mut order_ts: HashMap<&str, i64> = HashMap::with_capacity(orders.len());
     for ord in orders {
@@ -978,7 +960,6 @@ fn build_policy_point<K>(
     timestamp_ms: i64,
     offers: &[RecordOffer],
     order_ts: &HashMap<K, i64>,
-    eval_as_of_ms: i64,
 ) -> PolicyPoint
 where
     K: Borrow<str> + Eq + Hash,
@@ -992,15 +973,15 @@ where
     let mut r_contrib = 0_i64;
 
     for o in offers {
-        if o.offered_at > eval_as_of_ms {
+        if o.offered_at > timestamp_ms {
             continue;
         }
         *seg_counts.entry(o.segment_key).or_insert(0) += 1;
 
-        let is_mature = eval_as_of_ms.saturating_sub(o.offered_at) >= SEVEN_DAYS_MS;
+        let is_mature = timestamp_ms.saturating_sub(o.offered_at) >= SEVEN_DAYS_MS;
         let conv = order_ts
             .get(o.offer_id.as_str())
-            .is_some_and(|&ts| converted_within_7d(ts, o.offered_at, eval_as_of_ms));
+            .is_some_and(|&ts| converted_within_7d(ts, o.offered_at, timestamp_ms));
 
         if is_mature {
             mature_obs += 1;
@@ -1082,14 +1063,15 @@ fn collect_mature_observations<K>(
     offers: &[RecordOffer],
     order_ts: &HashMap<K, i64>,
     as_of_ms: i64,
-    min_age_ms: i64,
 ) -> Vec<OfferObservation>
 where
     K: Borrow<str> + Eq + Hash,
 {
     offers
         .iter()
-        .filter(|o| o.offered_at <= as_of_ms && as_of_ms.saturating_sub(o.offered_at) >= min_age_ms)
+        .filter(|o| {
+            o.offered_at <= as_of_ms && as_of_ms.saturating_sub(o.offered_at) >= SEVEN_DAYS_MS
+        })
         .map(|o| {
             let conv = order_ts
                 .get(o.offer_id.as_str())
@@ -1103,130 +1085,89 @@ where
         .collect()
 }
 
-/// Generate a deterministic 30-day structural causal synthetic dataset (default `n_visitors = 3600`).
-///
-/// Includes:
-/// - 6 distinct acquisition channels (`google`, `instagram/cooler-nights`, `instagram/menopause-relief`,
-///   `tiktok`, `youtube`, and zero-CAC `referral/partner_share`) with realistic audience & elasticity profiles
-/// - Weekly bandit refitting across Day 1 → Day 30 with `policy_history` snapshots
-/// - Deliberate realistic price-confounding on the bandit arm (exposed by de-confounded leaderboard)
-/// - ~18+ realistic unpurchased leads from TODAY so Today's Hot Leads is rich immediately.
+const SEED_STEP: u64 = 10_007;
+const BATCH_DAYS: usize = 4;
+
+/// Start with 30 days of traffic and weekly policy snapshots.
 pub fn generate_synthetic_dataset(now_ms: i64, n_visitors: usize, seed: u64) -> SyntheticDataset {
-    let mut rng = StdRng::seed_from_u64(seed);
+    generate_synthetic_dataset_with_batches(now_ms, n_visitors, seed, &[])
+}
+
+/// Replay the same visitors against a moving cutoff. Each extra 500 adds
+/// four days at 125 visits/day, close to the initial 3,600 / 30. Advancing
+/// the cutoff also lets earlier visitors finish checkout and receive mail.
+pub fn generate_synthetic_dataset_with_batches(
+    now_ms: i64,
+    initial_visitors: usize,
+    seed: u64,
+    batch_sizes: &[usize],
+) -> SyntheticDataset {
+    let n_visitors = initial_visitors + batch_sizes.iter().sum::<usize>();
     let mut visits = Vec::with_capacity(n_visitors);
     let mut exposures = Vec::with_capacity(n_visitors * 6);
     let mut offers = Vec::with_capacity(n_visitors / 2);
     let mut orders = Vec::with_capacity(n_visitors / 8);
     let mut events = Vec::with_capacity(n_visitors.saturating_mul(4));
-    let mut policy_history = Vec::with_capacity(5);
-    let mut order_ts: HashMap<String, i64> = HashMap::with_capacity(n_visitors / 8);
-    let mut indexed_orders = 0_usize;
-
-    let start_ms = now_ms.saturating_sub(30 * ONE_DAY_MS);
+    let mut policy_history = Vec::with_capacity(5 + batch_sizes.len());
+    let days = 30 + BATCH_DAYS * batch_sizes.len();
+    let start_ms = now_ms.saturating_sub(days as i64 * ONE_DAY_MS);
     let mut current_policy = BanditPolicy::default_prior("v1-day1");
-    policy_history.push(build_policy_point(
-        &current_policy,
-        1,
-        start_ms,
-        &offers,
-        &order_ts,
-        start_ms,
-    ));
-
-    // Reserve ~52 visitors for TODAY (last 24h) so ~18–22 realistic unpurchased hot leads exist immediately
-    let today_visitors = if n_visitors >= 300 {
-        52
-    } else {
-        (n_visitors / 5).max(12).min(n_visitors)
-    };
-    let hist_visitors = n_visitors.saturating_sub(today_visitors);
-
-    // 4 historical epochs across Days 1..=29:
-    // Epoch 0: Days 0..7   (v1-day1)
-    // Epoch 1: Days 7..14  (v2-day8)
-    // Epoch 2: Days 14..21 (v3-day15)
-    // Epoch 3: Days 21..29 (v4-day22)
-    let epoch_ranges: [(i64, i64, usize, &str); 4] = [
-        (0, 7, 8, "v2-day8"),
-        (7, 14, 15, "v3-day15"),
-        (14, 21, 22, "v4-day22"),
-        (21, 29, 30, "v5-day30"),
-    ];
-
-    let mut seq = 1_usize;
-    let mut assigned_hist = 0_usize;
-
-    for (ep_idx, &(d_start, d_end, next_day_label, next_ver)) in epoch_ranges.iter().enumerate() {
-        let ep_count = if ep_idx == epoch_ranges.len() - 1 {
-            hist_visitors.saturating_sub(assigned_hist)
+    let mut next_seed = seed;
+    let mut elapsed = 0;
+    for (batch, count) in std::iter::once(initial_visitors)
+        .chain(batch_sizes.iter().copied())
+        .enumerate()
+    {
+        let mut rng = StdRng::seed_from_u64(next_seed);
+        next_seed = next_seed.wrapping_add(SEED_STEP);
+        // Each period ends with a day under the newly refitted policy.
+        let boundaries: &[usize] = if batch == 0 {
+            &[0, 7, 14, 21, 29, 30]
         } else {
-            ((hist_visitors as f64) * ((d_end - d_start) as f64 / 29.0)).round() as usize
+            &[0, BATCH_DAYS - 1, BATCH_DAYS]
         };
-        assigned_hist += ep_count;
+        let duration = boundaries[boundaries.len() - 1];
+        for window in boundaries.windows(2) {
+            let from = window[0];
+            let to = window[1];
+            let day = elapsed + from;
+            let win_start = start_ms + day as i64 * ONE_DAY_MS;
+            let win_end = start_ms + (elapsed + to) as i64 * ONE_DAY_MS;
+            if batch == 0 || from > 0 {
+                let order_ts = build_order_ts_index(&orders);
+                if day > 0 {
+                    let obs = collect_mature_observations(&offers, &order_ts, win_start);
+                    let version = format!("v{}-day{}", policy_history.len() + 1, day + 1);
+                    current_policy = refit_from_observations(&obs, &version);
+                }
+                policy_history.push(build_policy_point(
+                    &current_policy,
+                    day + 1,
+                    win_start,
+                    &offers,
+                    &order_ts,
+                ));
+            }
 
-        let win_start = start_ms + d_start * ONE_DAY_MS;
-        let win_end = start_ms + d_end * ONE_DAY_MS;
-
-        for _ in 0..ep_count {
-            let ts = rng.gen_range(win_start..win_end);
-            simulate_visitor(
-                &mut rng,
-                seq,
-                ts,
-                now_ms,
-                &current_policy,
-                &mut visits,
-                &mut exposures,
-                &mut offers,
-                &mut orders,
-                &mut events,
-            );
-            seq += 1;
+            // Leave room for the longest quiz, claim and welcome delivery
+            // before the next policy or the simulation cutoff.
+            for _ in count * from / duration..count * to / duration {
+                let ts = rng.gen_range(win_start..win_end - 8 * 60_000);
+                simulate_visitor(
+                    &mut rng,
+                    visits.len() + 1,
+                    ts,
+                    now_ms,
+                    &current_policy,
+                    &mut visits,
+                    &mut exposures,
+                    &mut offers,
+                    &mut orders,
+                    &mut events,
+                );
+            }
         }
-
-        // Refit policy at the end of each week!
-        // At Day 8, allow 2-day early warm-start observations so Week 2 visibly starts learning;
-        // from Day 15 onward, use strictly 7-day mature observations!
-        let refit_ts = win_end;
-        let min_age = if ep_idx == 0 {
-            2 * ONE_DAY_MS
-        } else {
-            SEVEN_DAYS_MS
-        };
-        if let Some(new_orders) = orders.get(indexed_orders..) {
-            index_new_orders_owned(&mut order_ts, new_orders);
-        }
-        indexed_orders = orders.len();
-        let obs = collect_mature_observations(&offers, &order_ts, refit_ts, min_age);
-        current_policy = refit_from_observations(&obs, next_ver);
-        policy_history.push(build_policy_point(
-            &current_policy,
-            next_day_label,
-            refit_ts,
-            &offers,
-            &order_ts,
-            refit_ts,
-        ));
-    }
-
-    // Simulate TODAY (last 24 hours) under the converged Day-30 policy (`v5-day30`)
-    let today_start = now_ms.saturating_sub(ONE_DAY_MS - 60_000);
-    let today_end = now_ms.saturating_sub(120_000);
-    for _ in 0..today_visitors {
-        let ts = rng.gen_range(today_start..today_end);
-        simulate_visitor(
-            &mut rng,
-            seq,
-            ts,
-            now_ms,
-            &current_policy,
-            &mut visits,
-            &mut exposures,
-            &mut offers,
-            &mut orders,
-            &mut events,
-        );
-        seq += 1;
+        elapsed += duration;
     }
 
     SyntheticDataset {
@@ -1237,7 +1178,8 @@ pub fn generate_synthetic_dataset(now_ms: i64, n_visitors: usize, seed: u64) -> 
         events,
         policy_history,
         current_policy,
-        next_seed: seed.wrapping_add(10_007),
+        next_seed,
+        batch_sizes: batch_sizes.to_vec(),
         total_generated_visitors: n_visitors,
     }
 }
@@ -1273,94 +1215,53 @@ pub fn simulate_answer_changes(exposures: &[RecordExposure]) -> Vec<AnswerChange
         .collect()
 }
 
-/// Simulate an additional batch of visitors (e.g., `+500`) under the current policy,
-/// refit the Thompson-Sampling bandit from all mature 7-day observations, and append a new `PolicyPoint`.
+/// Advance the simulation and mature pending outcomes from earlier batches.
 pub fn append_synthetic_batch(
     dataset: &mut SyntheticDataset,
     now_ms: i64,
     additional_visitors: usize,
 ) -> PolicyPoint {
-    let mut rng = StdRng::seed_from_u64(dataset.next_seed);
-    dataset.next_seed = dataset.next_seed.wrapping_add(10_007);
-    dataset
-        .events
-        .reserve(additional_visitors.saturating_mul(4));
-
-    let mut seq = dataset.total_generated_visitors + 1;
-
-    // 88% of batch arrives in the mature evaluation window [now_ms - 15d, now_ms - 7d - 2h]
-    // so live refit immediately sharpens mature 7-day posteriors, plus 12% arrive TODAY for fresh leads.
-    let today_count = (additional_visitors / 12).max(6).min(additional_visitors);
-    let mature_count = additional_visitors.saturating_sub(today_count);
-
-    let mat_start = now_ms.saturating_sub(15 * ONE_DAY_MS);
-    let mat_end = now_ms.saturating_sub(SEVEN_DAYS_MS + 2 * 3_600 * 1000);
-    for _ in 0..mature_count {
-        let ts = rng.gen_range(mat_start..mat_end);
-        simulate_visitor(
-            &mut rng,
-            seq,
-            ts,
-            now_ms,
-            &dataset.current_policy,
-            &mut dataset.visits,
-            &mut dataset.exposures,
-            &mut dataset.offers,
-            &mut dataset.orders,
-            &mut dataset.events,
-        );
-        seq += 1;
-    }
-
-    let today_start = now_ms.saturating_sub(ONE_DAY_MS - 60_000);
-    let today_end = now_ms.saturating_sub(120_000);
-    for _ in 0..today_count {
-        let ts = rng.gen_range(today_start..today_end);
-        simulate_visitor(
-            &mut rng,
-            seq,
-            ts,
-            now_ms,
-            &dataset.current_policy,
-            &mut dataset.visits,
-            &mut dataset.exposures,
-            &mut dataset.offers,
-            &mut dataset.orders,
-            &mut dataset.events,
-        );
-        seq += 1;
-    }
-
-    dataset.total_generated_visitors += additional_visitors;
-
-    // Refit bandit from ALL mature 7-day observations
-    let next_ver_num = dataset.policy_history.len() + 1;
-    let next_day_index = dataset
-        .policy_history
-        .last()
-        .map(|p| p.day_index + 1)
-        .unwrap_or(31);
-    let next_version = format!("v{}-batch{}", next_ver_num, next_ver_num);
-
-    let order_ts = build_order_ts_index(&dataset.orders);
-    let obs = collect_mature_observations(&dataset.offers, &order_ts, now_ms, SEVEN_DAYS_MS);
-    dataset.current_policy = refit_from_observations(&obs, &next_version);
-
-    let point = build_policy_point(
-        &dataset.current_policy,
-        next_day_index,
-        now_ms,
-        &dataset.offers,
-        &order_ts,
-        now_ms,
-    );
-    dataset.policy_history.push(point.clone());
-    point
+    let initial = dataset.total_generated_visitors - dataset.batch_sizes.iter().sum::<usize>();
+    let seed = dataset
+        .next_seed
+        .wrapping_sub(SEED_STEP.wrapping_mul(dataset.batch_sizes.len() as u64 + 1));
+    dataset.batch_sizes.push(additional_visitors);
+    *dataset = generate_synthetic_dataset_with_batches(now_ms, initial, seed, &dataset.batch_sizes);
+    dataset.policy_history[dataset.policy_history.len() - 1].clone()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calibrated_outcomes_keep_each_segments_profit_maximizing_tier() {
+        for path in 0..4_usize.pow(TOTAL_QUIZ_STEPS as u32) {
+            let answers = (0..TOTAL_QUIZ_STEPS)
+                .map(|step| (step, (path >> (2 * step)) & 3))
+                .collect();
+            let expected = match SegmentKey::from_answers(&answers) {
+                SegmentKey::HighIntentLowFriction | SegmentKey::CuriousBrowser => 300,
+                SegmentKey::ModerateIntentInvested | SegmentKey::SkepticalComparing => 600,
+                SegmentKey::PriceSensitiveReady => 1000,
+            };
+            for ad in &AD_PROFILES {
+                let profit = |discount| {
+                    true_conversion_prob(&answers, ad, discount)
+                        * (TEST_PRICE_CENTS - discount - ESTIMATED_COGS_CENTS) as f64
+                };
+                for tier in DISCOUNT_TIERS_CENTS {
+                    if tier != expected {
+                        assert!(
+                            profit(expected) > profit(tier),
+                            "{path} {} {tier}",
+                            ad.ad_id
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn simulated_emails_are_unique_and_use_the_reserved_domain() {
@@ -1369,7 +1270,68 @@ mod tests {
             ds.offers.iter().map(|o| o.email.as_str()).collect();
         assert!(ds.offers.len() > 5_000);
         assert_eq!(emails.len(), ds.offers.len());
-        assert!(emails.iter().all(|e| e.ends_with("@example.com")));
+        assert!(emails.iter().all(|e| e.ends_with("@example.invalid")));
+    }
+
+    #[test]
+    fn extra_batches_advance_the_clock_without_backfilling_or_reassigning() {
+        let now = 1_798_500_000_000;
+        let base = generate_synthetic_dataset(now, 3600, 2026_1229);
+        let ds = generate_synthetic_dataset_with_batches(now, 3600, 2026_1229, &[500; 22]);
+        assert_eq!(ds.visits.len(), 14_600);
+        assert_eq!(ds.policy_history.len(), 27);
+        assert_eq!(ds.policy_history[1].mature_observations, 0);
+        assert!(ds.policy_history[2].mature_observations > 0);
+        let start = ds.policy_history[0].timestamp_ms;
+        let mut traffic = [0; 118];
+        for visit in &ds.visits {
+            assert!(visit.is_synthetic && visit.started_at <= now);
+            traffic[((visit.started_at - start) / ONE_DAY_MS) as usize] += 1;
+        }
+        assert!(traffic.iter().all(|&count| (60..200).contains(&count)));
+        assert!(ds.exposures.iter().all(|e| e.is_synthetic
+            && e.shown_at <= now
+            && e.answered_at.is_none_or(|at| at > e.shown_at && at <= now)));
+        assert!(ds
+            .events
+            .iter()
+            .all(|e| e.is_synthetic && e.occurred_at <= now));
+        assert!(ds
+            .orders
+            .iter()
+            .all(|o| o.is_synthetic && o.ordered_at <= now));
+        for (idx, point) in ds.policy_history.iter().enumerate() {
+            assert_eq!(
+                point.timestamp_ms,
+                start + (point.day_index as i64 - 1) * ONE_DAY_MS
+            );
+            assert!(point.timestamp_ms <= now);
+            if idx > 0 {
+                assert!(ds.policy_history[idx - 1].timestamp_ms < point.timestamp_ms);
+            }
+            let mature = ds
+                .offers
+                .iter()
+                .filter(|o| o.offered_at + SEVEN_DAYS_MS <= point.timestamp_ms)
+                .count();
+            assert_eq!(point.mature_observations, mature);
+        }
+        for offer in &ds.offers {
+            assert!(offer.is_synthetic && offer.offered_at <= now);
+            let active = ds
+                .policy_history
+                .iter()
+                .rev()
+                .find(|p| p.timestamp_ms <= offer.offered_at)
+                .unwrap();
+            assert_eq!(offer.policy_version, active.policy_version);
+        }
+        for (old, new) in base.offers.iter().zip(&ds.offers) {
+            assert_eq!(old.offer_id, new.offer_id);
+            assert_eq!(old.offered_at - new.offered_at, 88 * ONE_DAY_MS);
+            assert_eq!(old.offer_code, new.offer_code);
+            assert_eq!(old.propensity_score, new.propensity_score);
+        }
     }
 
     #[test]
@@ -1377,6 +1339,10 @@ mod tests {
         let now_ms = 1_767_000_000_000_i64;
         let ds = generate_synthetic_dataset(now_ms, 3_600, 2026);
         let mut retakes = 0_usize;
+        let mut fast = 0;
+        let mut checkout_delays = std::collections::HashSet::new();
+        let mut retake_delays = std::collections::HashSet::new();
+        let mut long_claims = 0;
         for offer in &ds.offers {
             let visit = ds.visits.iter().find(|v| v.visit_id == offer.visit_id);
             let exposures: Vec<&RecordExposure> = ds
@@ -1392,6 +1358,43 @@ mod tests {
                 .collect();
             let timeline = visitor_timeline(visit, &exposures, offer, order, None, &recorded);
             let at = |kind: &str| timeline.iter().position(|e| e.event_type == kind);
+
+            assert!(timeline
+                .iter()
+                .all(|e| e.is_synthetic && e.occurred_at <= now_ms));
+            let time = |kind: &str| timeline[at(kind).unwrap()].occurred_at;
+            let mut path = vec![
+                time("landing_viewed"),
+                time("quiz_started"),
+                time("question_answered"),
+                time("quiz_completed"),
+                time("result_viewed"),
+                offer.offered_at,
+            ];
+            long_claims += usize::from(offer.offered_at - time("result_viewed") > 60_000);
+            if at("code_applied").is_some() {
+                path.push(time("code_applied"));
+            }
+            if at("checkout_started").is_some() {
+                assert!(at("code_applied").is_some());
+                path.push(time("checkout_started"));
+            }
+            if let Some(ord) = order {
+                path.push(ord.ordered_at);
+                fast += usize::from(ord.ordered_at - offer.offered_at <= 30 * 60_000);
+                checkout_delays.insert(ord.ordered_at - time("checkout_started"));
+                assert!(!ord.advisor_call_booked || ord.ordered_at + ONE_DAY_MS <= now_ms);
+                assert!(
+                    !ord.system_ordered
+                        || (ord.advisor_call_booked && ord.ordered_at + 2 * ONE_DAY_MS <= now_ms)
+                );
+            }
+            if offer.is_retake_return {
+                let delay = time("retake_detected") - offer.offered_at;
+                assert!(delay > 0);
+                retake_delays.insert(delay);
+            }
+            assert!(path.windows(2).all(|pair| pair[0] < pair[1]), "{path:?}");
 
             // Every claimer landed, took the quiz, saw the result, then claimed.
             let journey = [
@@ -1423,6 +1426,10 @@ mod tests {
             retakes += usize::from(offer.is_retake_return);
         }
         assert!(retakes > 20);
+        assert!(retake_delays.len() * 10 > retakes * 9);
+        assert!(checkout_delays.len() * 10 > ds.orders.len() * 9);
+        assert!(long_claims > 100);
+        assert!(fast > ds.orders.len() / 4 && fast < ds.orders.len() * 3 / 4);
     }
 
     #[test]
