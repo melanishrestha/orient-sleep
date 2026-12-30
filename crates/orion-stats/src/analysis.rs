@@ -3,6 +3,7 @@ use crate::bandit::{
     BetaArm, OfferObservation, PolicySegmentAllocation, SegmentKey,
 };
 use crate::hot_leads::{score_hot_leads, train_hot_lead_model};
+use crate::proof::MIN_GROUP;
 use crate::{erfc_approx, wilson_95, CheckStatus, SrmCheck, SrmPromotionGate, PROMOTION_MIN_N};
 use causal_engine::{
     rank_probes_by_info_gain, stable_order, stable_sort, ProbeCandidate, ProbeOptionDist,
@@ -163,6 +164,17 @@ pub struct SrmReport {
     pub arm_split: SrmCheck,
     pub random_price_split: SrmCheck,
     pub promotion_gate: GateCheck,
+}
+
+impl SrmReport {
+    /// A split can already fail at 20 while promotion is still pending at 30.
+    pub(crate) fn randomization(&self) -> CheckStatus {
+        if [self.arm_split.status, self.random_price_split.status].contains(&CheckStatus::Failed) {
+            CheckStatus::Failed
+        } else {
+            self.promotion_gate.status
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,7 +351,8 @@ pub struct StageCount {
     pub label: String,
     pub count: usize,
     pub pct_of_visits: f64,
-    pub step_conversion_pct: f64,
+    /// Null at quiz start unless a measured landing denominator covers these starts.
+    pub step_conversion_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -375,6 +388,12 @@ pub struct AdAttributionRow {
     pub net_revenue_cents: i64,
     pub net_rev_per_visitor_cents: f64,
     pub net_contribution_per_visitor_cents: f64,
+    /// Visits and associated offers that have each had a full week to convert.
+    #[serde(default)]
+    pub settled_visits: usize,
+    /// Seven-day contribution over settled visits, used for CAC and channel actions.
+    #[serde(default)]
+    pub settled_contribution_per_visitor_cents: f64,
     pub intent_index: f64,
     pub simulated_advisor_calls: usize,
     pub simulated_system_orders: usize,
@@ -424,6 +443,33 @@ pub fn compute_team_report(
     events: &[RecordEvent],
     policy_history: &[PolicyPoint],
 ) -> TeamReport {
+    compute_team_report_with_landing(
+        scope,
+        now_ms,
+        visits,
+        exposures,
+        offers,
+        orders,
+        events,
+        policy_history,
+        None,
+    )
+}
+
+/// Live visit rows begin at quiz start. Only the separate landing counter
+/// supplies an arrival denominator, and it may cover a shorter recording period.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_team_report_with_landing(
+    scope: &str,
+    now_ms: i64,
+    visits: &[RecordVisit],
+    exposures: &[RecordExposure],
+    offers: &[RecordOffer],
+    orders: &[RecordOrder],
+    events: &[RecordEvent],
+    policy_history: &[PolicyPoint],
+    landing: Option<&crate::onboarding::Landing>,
+) -> TeamReport {
     // Index orders by offer_id (earliest order per offer)
     let mut order_by_offer: HashMap<&str, &RecordOrder> = HashMap::new();
     for ord in orders {
@@ -453,6 +499,9 @@ pub fn compute_team_report(
 
     // 1. SRM checks (evaluated across ALL assigned offers, not just mature, to catch bugs immediately)
     let srm = compute_srm(offers);
+    let randomization = srm.randomization();
+    let split_failed = randomization == CheckStatus::Failed
+        || !crate::proof::valid_draw(offers, scope == "synthetic");
 
     // 2. Bandit vs Random Holdout comparison, Price Tiers, and Elasticity Segments
     let bandit_comparison =
@@ -476,15 +525,38 @@ pub fn compute_team_report(
     let policy_summary = policy_allocation_summary(&fitted_policy);
 
     // 3. De-confounded Intent Leaderboard across all 7 questions & all 4 Q2 adaptive branches
-    let intent_leaderboard = compute_intent_leaderboard(offers, &is_mature, &converted_7d);
+    let mut intent_leaderboard = compute_intent_leaderboard(offers, &is_mature, &converted_7d);
+    if split_failed {
+        for row in &mut intent_leaderboard {
+            row.fdr_significant = false;
+            row.naive_misleading = false;
+            row.misleading_reason = None;
+        }
+    }
 
     // 4. Branch-aware Funnel Drop-off, Shannon question info-gain audit, and Onboarding Summary
     let mature_random_offers: Vec<(&RecordOffer, bool)> = offers
         .iter()
-        .filter(|o| o.arm == "random_holdout" && is_mature(o))
+        .filter(|o| !split_failed && o.arm == "random_holdout" && is_mature(o))
         .map(|o| (o, converted_7d(o).is_some()))
         .collect();
-    let funnel_dropoff = compute_funnel_dropoff(
+    let completed = completed_attempts(exposures);
+    let quiz_started = exposures
+        .iter()
+        .filter(|e| e.step_index == 0)
+        .map(|e| e.attempt_id.as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    // Simulated visits are landing views. In live traffic a shorter counter
+    // window or deduplicated people cannot be paired with all-time attempts.
+    let landing_views = if scope == "synthetic" {
+        Some(visits.len())
+    } else {
+        landing
+            .filter(|l| l.started.rate.is_some() && l.started.count == quiz_started)
+            .map(|l| l.views)
+    };
+    let mut funnel_dropoff = compute_funnel_dropoff(
         now_ms,
         visits,
         exposures,
@@ -492,6 +564,9 @@ pub fn compute_team_report(
         orders,
         events,
         &mature_random_offers,
+        &completed,
+        quiz_started,
+        landing_views,
     );
 
     // 5. Train calibrated hot-lead propensity model from mature randomized cohort
@@ -499,6 +574,7 @@ pub fn compute_team_report(
 
     // 6. Ad Attribution with deconfounded intent_index
     let ad_attribution = compute_ad_attribution(
+        now_ms,
         visits,
         exposures,
         offers,
@@ -506,6 +582,8 @@ pub fn compute_team_report(
         events,
         &hot_lead_model,
         &is_mature,
+        &converted_7d,
+        &completed,
     );
 
     // 7. Ranked Today's Hot Leads (unpurchased, non-unsubscribed, offered in last 24h)
@@ -513,7 +591,7 @@ pub fn compute_team_report(
 
     // 8. Top-line KPIs (both real-time operational totals and unbiased 7-day mature metrics)
     let total_visits = visits.len();
-    let quiz_completed = count_completed_attempts(exposures);
+    let quiz_completed = completed.len();
     let total_offers = offers.len();
     let total_orders = orders.len();
     let total_net_revenue_cents: i64 = orders
@@ -550,15 +628,19 @@ pub fn compute_team_report(
         .saturating_add(bandit_comparison.random_holdout.net_contribution_cents);
     let net_contribution_per_claimant_cents = if mature_offers > 0 {
         mature_net_contrib_cents as f64 / mature_offers as f64
-    } else if total_offers > 0 {
-        total_net_contribution_cents as f64 / total_offers as f64
     } else {
         0.0
     };
-    let bandit_lift_cents = bandit_comparison.bandit.net_contribution_per_claimant_cents
-        - bandit_comparison
-            .random_holdout
-            .net_contribution_per_claimant_cents;
+    let bandit_lift_cents = if bandit_comparison.bandit.mature_offers > 0
+        && bandit_comparison.random_holdout.mature_offers > 0
+    {
+        bandit_comparison.bandit.net_contribution_per_claimant_cents
+            - bandit_comparison
+                .random_holdout
+                .net_contribution_per_claimant_cents
+    } else {
+        0.0
+    };
 
     let kpis = TeamKpis {
         total_visits,
@@ -588,14 +670,20 @@ pub fn compute_team_report(
         &|o| converted_7d(o).is_some(),
         &intent_leaderboard,
         &funnel_dropoff.steps,
-        srm.promotion_gate.status,
+        randomization,
     );
+    if let Some(reason) = &proof.randomization_reason {
+        funnel_dropoff
+            .onboarding_summary
+            .plain_english_headline
+            .clone_from(reason);
+    }
 
     TeamReport {
         scope: scope.to_string(),
         generated_at: now_ms,
         kpis,
-        daily: compute_daily(now_ms, visits, exposures, offers, orders),
+        daily: compute_daily(now_ms, visits, &completed, offers, orders),
         srm,
         model_calibration: hot_lead_model.calibration,
         intent_leaderboard,
@@ -608,7 +696,7 @@ pub fn compute_team_report(
     }
 }
 
-fn compute_srm(offers: &[RecordOffer]) -> SrmReport {
+pub(crate) fn compute_srm(offers: &[RecordOffer]) -> SrmReport {
     let mut random_count = 0_usize;
     let mut bandit_count = 0_usize;
     let mut random_tier_counts = [0_usize; 3];
@@ -886,7 +974,11 @@ fn compute_bandit_comparison<'a>(
             bandit_share_300: b_n_tier[0] as f64 / b_denom,
             bandit_share_600: b_n_tier[1] as f64 / b_denom,
             bandit_share_1000: b_n_tier[2] as f64 / b_denom,
-            bandit_lift_vs_random_cents: b_ev - r_ev,
+            bandit_lift_vs_random_cents: if b_total > 0 && r_total > 0 {
+                b_ev - r_ev
+            } else {
+                0.0
+            },
         });
     }
 
@@ -1440,14 +1532,12 @@ fn stratified_two_sided_p(grp: &[(usize, usize)], comp: &[(usize, usize)]) -> f6
 }
 
 /// Benjamini-Hochberg (1995) step-up FDR q-values over eligible tested rows
-/// (`mature_random_n >= 15 && comp_random_n > 0`).
+/// (at least MIN_GROUP people on each side).
 fn apply_benjamini_hochberg_fdr(rows: &mut [IntentSignalRow], comp_random_ns: &[usize]) {
     let tested: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter(|&(idx, r)| {
-            r.mature_random_n >= 15 && comp_random_ns.get(idx).is_some_and(|&n| n > 0)
-        })
+        .filter(|&(idx, r)| r.mature_random_n >= MIN_GROUP && comp_random_ns[idx] >= MIN_GROUP)
         .map(|(idx, _)| idx)
         .collect();
     if tested.is_empty() {
@@ -1649,7 +1739,7 @@ fn compute_intent_leaderboard<'a>(
     }
 
     for (idx, row) in rows.iter_mut().enumerate() {
-        if row.mature_random_n < 15 || row.sample_n < 30 {
+        if row.mature_random_n < MIN_GROUP || comp_random_ns[idx] < MIN_GROUP || row.sample_n < 30 {
             continue;
         }
         let diff_pp = (row.naive_rate - row.deconfounded_rate) * 100.0;
@@ -1659,21 +1749,14 @@ fn compute_intent_leaderboard<'a>(
         let direct_confound = diff_pp.abs() >= 2.2 && discount_skew.abs() >= 75.0;
         let rank_confound = rank_shift >= 4 && diff_pp.abs() >= 1.5 && discount_skew.abs() >= 60.0;
 
-        if direct_confound || rank_confound {
+        if diff_pp * discount_skew > 0.0 && (direct_confound || rank_confound) {
             row.naive_misleading = true;
             let avg_d = row.avg_discount_bandit_cents / 100.0;
             let unif_d = uniform_avg_discount / 100.0;
-            let reason = if diff_pp > 0.0 {
-                format!(
-                    "Bandit assigned heavier discounts (avg ${:.2} vs ${:.2} uniform), inflating naive conversion by +{:.1} pp (naive rank #{} vs de-confounded #{})",
-                    avg_d, unif_d, diff_pp, naive_rank[idx], deconf_rank[idx]
-                )
-            } else {
-                format!(
-                    "Bandit preserved margin with smaller discounts (avg ${:.2} vs ${:.2} uniform), depressing naive conversion by {:.1} pp (naive rank #{} vs de-confounded #{})",
-                    avg_d, unif_d, diff_pp, naive_rank[idx], deconf_rank[idx]
-                )
-            };
+            let reason = format!(
+                "Average bandit discount ${avg_d:.2} vs ${unif_d:.2} uniform. Observed conversion {:.1}% (rank #{}) vs equal-price estimate {:.1}% (rank #{}).",
+                row.naive_rate * 100.0, naive_rank[idx], row.deconfounded_rate * 100.0, deconf_rank[idx]
+            );
             row.misleading_reason = Some(reason);
         }
     }
@@ -1688,25 +1771,24 @@ fn compute_intent_leaderboard<'a>(
     rows
 }
 
-/// First time each attempt answered the final question.
+/// An attempt reopened by changing Q1 can retain Q7 but lack its new Q2.
+/// Count it on the day the last outstanding answer arrived.
 fn completed_attempts(exposures: &[RecordExposure]) -> HashMap<&str, i64> {
-    let mut completed: HashMap<&str, i64> = HashMap::new();
+    let mut answers = HashMap::new();
     for e in exposures {
-        if e.step_index != TOTAL_QUIZ_STEPS - 1 {
-            continue;
-        }
-        if let Some(at) = e.answered_at {
-            completed
-                .entry(e.attempt_id.as_str())
-                .and_modify(|first| *first = at.min(*first))
-                .or_insert(at);
+        let Some(at) = e.answered_at else { continue };
+        let times = answers
+            .entry(e.attempt_id.as_str())
+            .or_insert([None; TOTAL_QUIZ_STEPS]);
+        if let Some(slot) = times.get_mut(e.step_index) {
+            *slot = Some(slot.map_or(at, |first: i64| first.min(at)));
         }
     }
-    completed
-}
-
-fn count_completed_attempts(exposures: &[RecordExposure]) -> usize {
-    completed_attempts(exposures).len()
+    answers
+        .into_iter()
+        .filter(|(_, times)| times.iter().all(Option::is_some))
+        .filter_map(|(attempt, times)| Some((attempt, times.into_iter().flatten().max()?)))
+        .collect()
 }
 
 /// ISO date (proleptic Gregorian) for a count of days since 1970-01-01.
@@ -1728,7 +1810,7 @@ fn iso_date(epoch_day: i64) -> String {
 fn compute_daily(
     now_ms: i64,
     visits: &[RecordVisit],
-    exposures: &[RecordExposure],
+    completed: &HashMap<&str, i64>,
     offers: &[RecordOffer],
     orders: &[RecordOrder],
 ) -> Vec<DailyPoint> {
@@ -1743,7 +1825,7 @@ fn compute_daily(
     for v in visits {
         record(v.started_at, &|p| p.visits += 1);
     }
-    for at in completed_attempts(exposures).into_values() {
+    for &at in completed.values() {
         record(at, &|p| p.quiz_completed += 1);
     }
     for o in offers {
@@ -1770,7 +1852,6 @@ struct AttemptTiming {
     min_shown: i64,
     max_answered: i64,
     sum_latency_ms: i64,
-    completed: bool,
 }
 
 fn step_display_label(step: &StepDropoffRow) -> String {
@@ -1789,6 +1870,7 @@ fn step_display_label(step: &StepDropoffRow) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_funnel_dropoff(
     now_ms: i64,
     visits: &[RecordVisit],
@@ -1797,16 +1879,17 @@ fn compute_funnel_dropoff(
     orders: &[RecordOrder],
     events: &[RecordEvent],
     mature_random_offers: &[(&RecordOffer, bool)],
+    completed: &HashMap<&str, i64>,
+    quiz_started: usize,
+    landing_views: Option<usize>,
 ) -> FunnelDropoff {
-    // Stage counts
-    let total_visits = visits.len();
-    let started_attempts: HashSet<&str> = exposures
-        .iter()
-        .filter(|e| e.step_index == 0)
-        .map(|e| e.attempt_id.as_str())
-        .collect();
-    let quiz_started = started_attempts.len();
-    let quiz_completed = count_completed_attempts(exposures);
+    let total_visits = landing_views.unwrap_or(visits.len());
+    let visit_label = if landing_views.is_some() {
+        "Landing Visits"
+    } else {
+        "Recorded Visits"
+    };
+    let quiz_completed = completed.len();
     let offer_claimed = offers.len();
 
     let offer_by_visit: HashMap<&str, &str> = offers
@@ -1846,7 +1929,7 @@ fn compute_funnel_dropoff(
     let order_completed = orders.len();
 
     let raw_stages = [
-        ("visits", "Landing Visits", total_visits),
+        ("visits", visit_label, total_visits),
         ("quiz_started", "Quiz Started", quiz_started),
         ("quiz_completed", "Quiz Completed (7/7)", quiz_completed),
         ("offer_claimed", "Offer Claimed", offer_claimed),
@@ -1855,19 +1938,18 @@ fn compute_funnel_dropoff(
     ];
 
     let mut stages = Vec::with_capacity(raw_stages.len());
-    let mut prev_count = total_visits.max(1);
+    let mut prev_count = total_visits;
     for (idx, (key, label, count)) in raw_stages.into_iter().enumerate() {
         let pct_of_visits = if total_visits > 0 {
             (count as f64 / total_visits as f64) * 100.0
         } else {
             0.0
         };
-        let step_conversion_pct = if idx == 0 {
-            100.0
-        } else if prev_count > 0 {
-            (count as f64 / prev_count as f64) * 100.0
-        } else {
-            0.0
+        let step_conversion_pct = match idx {
+            0 => Some(100.0),
+            1 if landing_views.is_none() || prev_count < MIN_GROUP || count > prev_count => None,
+            _ if prev_count > 0 => Some(count as f64 / prev_count as f64 * 100.0),
+            _ => Some(0.0),
         };
         stages.push(StageCount {
             stage_key: key.to_string(),
@@ -2131,22 +2213,17 @@ fn compute_funnel_dropoff(
             .latency_ms
             .unwrap_or_else(|| ans_ts.saturating_sub(e.shown_at).max(0))
             .max(0);
-        let is_final = e.step_index == TOTAL_QUIZ_STEPS - 1;
         attempt_timings
             .entry(e.attempt_id.as_str())
             .and_modify(|t| {
                 t.min_shown = t.min_shown.min(e.shown_at);
                 t.max_answered = t.max_answered.max(ans_ts);
                 t.sum_latency_ms = t.sum_latency_ms.saturating_add(lat);
-                if is_final {
-                    t.completed = true;
-                }
             })
             .or_insert(AttemptTiming {
                 min_shown: e.shown_at,
                 max_answered: ans_ts,
                 sum_latency_ms: lat,
-                completed: is_final,
             });
     }
     let attempt_duration_ms = |t: &AttemptTiming| -> i64 {
@@ -2158,9 +2235,9 @@ fn compute_funnel_dropoff(
         }
     };
     let completed_durations_ms: Vec<i64> = attempt_timings
-        .values()
-        .filter(|t| t.completed)
-        .map(attempt_duration_ms)
+        .iter()
+        .filter(|(id, _)| completed.contains_key(**id))
+        .map(|(_, t)| attempt_duration_ms(t))
         .collect();
     let median_quiz_ms = if !completed_durations_ms.is_empty() {
         median_i64(&completed_durations_ms)
@@ -2203,7 +2280,7 @@ fn compute_funnel_dropoff(
 
     // Deduplicate partner shares, heatmap taps, and preview taps by distinct visitor / attempt actor
     let mut visitor_by_key: HashMap<&str, &str> =
-        HashMap::with_capacity(visits.len() + started_attempts.len());
+        HashMap::with_capacity(visits.len() + quiz_started);
     for v in visits {
         visitor_by_key.insert(v.visit_id.as_str(), v.visitor_id.as_str());
     }
@@ -2215,7 +2292,7 @@ fn compute_funnel_dropoff(
         visitor_by_key
             .entry(e.visit_id.as_str())
             .or_insert(e.visitor_id.as_str());
-        if e.step_index == TOTAL_QUIZ_STEPS - 1 && e.answered_at.is_some() {
+        if completed.contains_key(e.attempt_id.as_str()) {
             completed_visitors.insert(e.visitor_id.as_str());
         }
     }
@@ -2318,7 +2395,7 @@ fn compute_funnel_dropoff(
     let mut best_macro_leak: Option<(&'static str, f64, usize)> = None;
     for (from_idx, to_idx, label) in macro_transitions {
         if let (Some(from_stage), Some(to_stage)) = (stages.get(from_idx), stages.get(to_idx)) {
-            if from_stage.count == 0 {
+            if from_stage.count == 0 || to_stage.step_conversion_pct.is_none() {
                 continue;
             }
             let dropped_count = from_stage.count.saturating_sub(to_stage.count);
@@ -2350,31 +2427,28 @@ fn compute_funnel_dropoff(
     let visit_word = if total_visits == 1 { "visit" } else { "visits" };
     let quiz_word = if quiz_started == 1 { "quiz" } else { "quizzes" };
     let plain_english_headline = if has_signal {
-        if macro_dominates {
+        let drop_summary = if macro_dominates {
+            let mut summary = format!(
+                "The biggest drop is {biggest_macro_leak_label} ({biggest_macro_leak_drop_pct:.1}%)."
+            );
             if biggest_drop_idx.is_some() {
-                format!(
-                    "Quiz takes {median_quiz_seconds:.0}s median; biggest leak is {biggest_macro_leak_label} ({biggest_macro_leak_drop_pct:.1}% drop), top quiz drop is {biggest_drop_step} ({drop_pct:.1}%), and {highest_signal_question} predicts buyers best ({highest_signal_bits:.3} bits)."
-                )
-            } else {
-                format!(
-                    "Quiz takes {median_quiz_seconds:.0}s median; biggest leak is {biggest_macro_leak_label} ({biggest_macro_leak_drop_pct:.1}% drop), and {highest_signal_question} predicts buyers best ({highest_signal_bits:.3} bits)."
-                )
+                summary.push_str(&format!(
+                    " Within the quiz, the biggest drop is {biggest_drop_step} ({drop_pct:.1}%)."
+                ));
             }
+            summary
         } else if biggest_drop_idx.is_some() {
             if biggest_drop_idx == slowest_idx {
-                format!(
-                    "Quiz takes {median_quiz_seconds:.0}s median; {biggest_drop_step} leads drop-off ({drop_pct:.1}%) and hesitation ({slowest_step_seconds:.1}s), while {highest_signal_question} predicts buyers best ({highest_signal_bits:.3} bits)."
-                )
+                format!("{biggest_drop_step} has the highest drop-off ({drop_pct:.1}%) and takes longest ({slowest_step_seconds:.1}s).")
             } else {
-                format!(
-                    "Quiz takes {median_quiz_seconds:.0}s median; {biggest_drop_step} leads drop-off ({drop_pct:.1}%), {slowest_step} takes longest ({slowest_step_seconds:.1}s), and {highest_signal_question} predicts buyers best ({highest_signal_bits:.3} bits)."
-                )
+                format!("{biggest_drop_step} has the highest drop-off ({drop_pct:.1}%). {slowest_step} takes longest ({slowest_step_seconds:.1}s).")
             }
         } else {
-            format!(
-                "Quiz takes {median_quiz_seconds:.0}s median with zero funnel drop-off; {highest_signal_question} predicts buyers best ({highest_signal_bits:.3} bits)."
-            )
-        }
+            "No drop-off was recorded.".to_string()
+        };
+        format!(
+            "Median quiz time is {median_quiz_seconds:.0}s. {drop_summary} {highest_signal_question} has the strongest observed association with buying ({highest_signal_bits:.3} bits)."
+        )
     } else if macro_dominates && quiz_started > 0 {
         format!(
             "Early live cohort ({total_visits} {visit_word}, {quiz_started} {quiz_word}, {median_quiz_seconds:.0}s median): biggest leak is {biggest_macro_leak_label} ({biggest_macro_leak_drop_pct:.1}% drop); question buyer signal unlocks after 7-day purchase maturity."
@@ -2453,12 +2527,17 @@ struct AdBucket {
     orders: usize,
     net_revenue_cents: i64,
     net_contribution_cents: i64,
+    settled_visits: usize,
+    settled_buyers: usize,
+    settled_contribution_cents: i64,
     advisor_calls: usize,
     system_orders: usize,
     system_revenue_cents: i64,
 }
 
-fn compute_ad_attribution(
+#[allow(clippy::too_many_arguments)]
+fn compute_ad_attribution<'a>(
+    now_ms: i64,
     visits: &[RecordVisit],
     exposures: &[RecordExposure],
     offers: &[RecordOffer],
@@ -2466,6 +2545,8 @@ fn compute_ad_attribution(
     events: &[RecordEvent],
     hot_lead_model: &crate::hot_leads::HotLeadModel,
     is_mature: &impl Fn(&RecordOffer) -> bool,
+    converted_7d: &impl Fn(&RecordOffer) -> Option<&'a RecordOrder>,
+    completed: &HashMap<&str, i64>,
 ) -> Vec<AdAttributionRow> {
     const DEFAULT_AD_KEY: (&str, &str, &str) = ("direct", "organic", "none");
 
@@ -2473,13 +2554,29 @@ fn compute_ad_attribution(
     let mut visit_key_map: HashMap<&str, (&str, &str, &str)> = HashMap::with_capacity(visits.len());
     let mut buckets: BTreeMap<(&str, &str, &str), AdBucket> = BTreeMap::new();
 
+    // A visit can predate its offer. Wait until each is seven days old
+    // before using either in acquisition decisions, even for early buyers.
+    let waiting: HashSet<_> = offers
+        .iter()
+        .filter(|o| !is_mature(o))
+        .map(|o| o.visit_id.as_str())
+        .collect();
+    let mut settled = HashSet::new();
+    let mut buyers = HashSet::new();
     for v in visits {
         let key = (
             v.utm_source.as_deref().unwrap_or("direct"),
             v.utm_campaign.as_deref().unwrap_or("organic"),
             v.ad_id.as_deref().unwrap_or("none"),
         );
-        buckets.entry(key).or_default().visits += 1;
+        let bucket = buckets.entry(key).or_default();
+        bucket.visits += 1;
+        if now_ms.saturating_sub(v.started_at) >= SEVEN_DAYS_MS
+            && !waiting.contains(v.visit_id.as_str())
+            && settled.insert(v.visit_id.as_str())
+        {
+            bucket.settled_visits += 1;
+        }
         visit_key_map.insert(v.visit_id.as_str(), key);
     }
 
@@ -2488,7 +2585,7 @@ fn compute_ad_attribution(
     let mut completed_visits: HashSet<&str> = HashSet::new();
     for e in exposures {
         started_visits.insert(e.visit_id.as_str());
-        if e.step_index == TOTAL_QUIZ_STEPS - 1 && e.answered_at.is_some() {
+        if completed.contains_key(e.attempt_id.as_str()) {
             completed_visits.insert(e.visit_id.as_str());
         }
     }
@@ -2539,6 +2636,14 @@ fn compute_ad_attribution(
         if let Some(bucket) = buckets.get_mut(&key) {
             bucket.offers += 1;
             bucket.mature_offers += usize::from(is_mature(o));
+            if settled.contains(o.visit_id.as_str()) {
+                if let Some(ord) = converted_7d(o) {
+                    bucket.settled_buyers += usize::from(buyers.insert(o.visit_id.as_str()));
+                    bucket.settled_contribution_cents = bucket
+                        .settled_contribution_cents
+                        .saturating_add(ord.net_paid_cents.saturating_sub(ord.cogs_cents));
+                }
+            }
             bucket.discount_sum = bucket.discount_sum.saturating_add(o.discount_cents);
             bucket.intent_sum += quiz_prob;
         }
@@ -2561,7 +2666,7 @@ fn compute_ad_attribution(
             bucket.net_revenue_cents = bucket.net_revenue_cents.saturating_add(ord.net_paid_cents);
             bucket.net_contribution_cents = bucket
                 .net_contribution_cents
-                .saturating_add(ord.net_paid_cents.saturating_sub(ESTIMATED_COGS_CENTS));
+                .saturating_add(ord.net_paid_cents.saturating_sub(ord.cogs_cents));
             if ord.advisor_call_booked {
                 bucket.advisor_calls += 1;
             }
@@ -2597,21 +2702,22 @@ fn compute_ad_attribution(
         } else {
             0.0
         };
-        let max_cac_cents = net_contribution_per_visitor_cents.round().max(0.0) as i64;
+        // All-visit revenue and contribution stay descriptive, on the same
+        // denominator as visits. CAC and actions use only settled visits.
+        let settled_margin =
+            bucket.settled_contribution_cents as f64 / bucket.settled_visits.max(1) as f64;
+        let max_cac_cents = settled_margin.round().max(0.0) as i64;
         let source_trimmed = source.trim();
         let is_zero_cac = source_trimmed.eq_ignore_ascii_case("referral")
             || source_trimmed.eq_ignore_ascii_case("direct")
             || source_trimmed.eq_ignore_ascii_case("organic");
         let conv_ci_low =
-            wilson_95(bucket.orders.min(bucket.visits), bucket.visits).map_or(0.0, |w| w.low);
+            wilson_95(bucket.settled_buyers, bucket.settled_visits).map_or(0.0, |w| w.low);
         let channel_action = if is_zero_cac {
             "organic"
-        } else if bucket.visits >= 30
-            && net_contribution_per_visitor_cents >= 150.0
-            && conv_ci_low >= 0.06
-        {
+        } else if bucket.settled_visits >= 30 && settled_margin >= 150.0 && conv_ci_low >= 0.06 {
             "scale"
-        } else if bucket.visits >= 40 && net_contribution_per_visitor_cents < 50.0 {
+        } else if bucket.settled_visits >= 40 && settled_margin < 50.0 {
             "pause"
         } else {
             "hold"
@@ -2632,6 +2738,8 @@ fn compute_ad_attribution(
             net_revenue_cents: bucket.net_revenue_cents,
             net_rev_per_visitor_cents,
             net_contribution_per_visitor_cents,
+            settled_visits: bucket.settled_visits,
+            settled_contribution_per_visitor_cents: settled_margin,
             intent_index,
             simulated_advisor_calls: bucket.advisor_calls,
             simulated_system_orders: bucket.system_orders,

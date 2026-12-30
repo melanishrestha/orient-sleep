@@ -281,6 +281,11 @@ mod tests {
         // Must cover all 7 questions + all 4 Q2 adaptive branches = 40 answer rows
         assert_eq!(report.intent_leaderboard.len(), 40);
 
+        assert!(report
+            .funnel_dropoff
+            .onboarding_summary
+            .plain_english_headline
+            .contains("observed association with buying"));
         let find_tag = |tag: &str| {
             report
                 .intent_leaderboard
@@ -310,10 +315,10 @@ mod tests {
         assert!(wearable.deconfounded_rate > nothing_yet.deconfounded_rate + 0.08);
         assert!(couple.lift_pp > 0.0);
 
-        // Naive rate on Price / ROI pause is inflated by $10 bandit discounting, triggering naive_misleading
+        // The observed rate and the average bandit discount are both higher.
         assert!(
             price_pause.naive_rate > price_pause.deconfounded_rate + 0.02,
-            "Price / ROI pause naive ({:.3}) should be inflated vs deconfounded ({:.3})",
+            "Price / ROI pause naive ({:.3}) should be higher than deconfounded ({:.3})",
             price_pause.naive_rate,
             price_pause.deconfounded_rate
         );
@@ -835,7 +840,7 @@ mod tests {
                 row.p_value
             );
             if row.fdr_significant {
-                assert!(row.fdr_q_value <= 0.05 && row.mature_random_n >= 15);
+                assert!(row.fdr_q_value <= 0.05 && row.mature_random_n >= SRM_MIN_N);
                 sig_count += 1;
             }
         }
@@ -1294,6 +1299,8 @@ mod tests {
         assert_eq!(report_20.srm.arm_split.status, CheckStatus::Failed);
         assert_eq!(report_20.srm.random_price_split.status, CheckStatus::Failed);
         assert_eq!(report_20.srm.promotion_gate.status, CheckStatus::Pending);
+        assert_eq!(report_20.proof.randomization, CheckStatus::Failed);
+        assert!(report_20.proof.randomization_reason.is_some());
 
         offers.extend((20..30).map(|i| mk_offer(i, "random_holdout", 300)));
         let report_30 = compute_team_report("real", TEST_NOW_MS, &[], &[], &offers, &[], &[], &[]);
@@ -1676,11 +1683,13 @@ mod tests {
             );
             assert_eq!(
                 row.max_cac_cents,
-                row.net_contribution_per_visitor_cents.round().max(0.0) as i64
+                row.settled_contribution_per_visitor_cents.round().max(0.0) as i64
             );
             assert!(row.net_contribution_per_visitor_cents < row.net_rev_per_visitor_cents);
             if row.channel_action == "scale" {
-                assert!(row.net_contribution_per_visitor_cents >= 150.0);
+                assert!(
+                    row.settled_visits >= 30 && row.settled_contribution_per_visitor_cents >= 150.0
+                );
             }
             assert!(
                 matches!(
@@ -1778,74 +1787,298 @@ mod tests {
         assert_eq!(real_paid_rows, 1);
     }
 
+    /// One visit whose offer went out at `offered_at`, with an order `buy_after` later if given.
+    fn claimant(
+        i: usize,
+        arm: &str,
+        offered_at: i64,
+        partner: usize,
+        net_paid_cents: i64,
+        buy_after: Option<i64>,
+    ) -> (RecordVisit, RecordOffer, Option<RecordOrder>) {
+        let discount_cents = 2500 - net_paid_cents;
+        let visit = RecordVisit {
+            visit_id: format!("vis-{i}"),
+            visitor_id: format!("v-{i}"),
+            started_at: offered_at,
+            utm_source: Some("google".into()),
+            utm_medium: None,
+            utm_campaign: Some("camp".into()),
+            utm_content: None,
+            ad_id: Some("ad".into()),
+            referrer: None,
+            is_synthetic: false,
+        };
+        let offer = RecordOffer {
+            offer_id: format!("off-{i}"),
+            attempt_id: format!("att-{i}"),
+            visit_id: format!("vis-{i}"),
+            person_id: format!("per-{i}"),
+            email: format!("{i}@example.invalid"),
+            offer_code: format!("CODE-{i}"),
+            arm: arm.into(),
+            discount_cents,
+            list_price_cents: 2500,
+            final_price_cents: net_paid_cents,
+            propensity_score: 1.0 / 3.0,
+            policy_version: "v1".into(),
+            segment_key: SegmentKey::ModerateIntentInvested,
+            answers: BTreeMap::from([(2, partner)]),
+            offered_at,
+            reminder_opt_in: false,
+            unsubscribed: false,
+            reminder_status: "no_opt_in".into(),
+            is_retake_return: false,
+            is_synthetic: false,
+        };
+        let order = buy_after.map(|after| RecordOrder {
+            order_id: format!("ord-{i}"),
+            offer_id: format!("off-{i}"),
+            person_id: format!("per-{i}"),
+            visit_id: format!("vis-{i}"),
+            offer_code: format!("CODE-{i}"),
+            list_price_cents: 2500,
+            discount_cents,
+            net_paid_cents,
+            cogs_cents: 1100,
+            ordered_at: offered_at + after,
+            advisor_call_booked: false,
+            system_ordered: false,
+            system_revenue_cents: 0,
+            is_synthetic: false,
+        });
+        (visit, offer, order)
+    }
+
+    fn report_on(people: Vec<(RecordVisit, RecordOffer, Option<RecordOrder>)>) -> TeamReport {
+        let (mut visits, mut offers, mut orders) = (Vec::new(), Vec::new(), Vec::new());
+        for (visit, offer, order) in people {
+            visits.push(visit);
+            offers.push(offer);
+            orders.extend(order);
+        }
+        compute_team_report(
+            "real",
+            TEST_NOW_MS,
+            &visits,
+            &[],
+            &offers,
+            &orders,
+            &[],
+            &[],
+        )
+    }
+
     #[test]
     fn channel_verdicts_use_contribution_after_kit_cost() {
-        let verdict = |visits: usize, buyers: usize, net_paid_cents: i64| {
-            let visit_rows: Vec<RecordVisit> = (0..visits)
-                .map(|i| RecordVisit {
-                    visit_id: format!("vis-{i}"),
-                    visitor_id: format!("v-{i}"),
-                    started_at: TEST_NOW_MS - 3_600_000,
-                    utm_source: Some("google".into()),
-                    utm_medium: None,
-                    utm_campaign: Some("camp".into()),
-                    utm_content: None,
-                    ad_id: Some("ad".into()),
-                    referrer: None,
-                    is_synthetic: false,
-                })
-                .collect();
-            let orders: Vec<RecordOrder> = (0..buyers)
-                .map(|i| RecordOrder {
-                    order_id: format!("ord-{i}"),
-                    offer_id: format!("off-{i}"),
-                    person_id: format!("per-{i}"),
-                    visit_id: format!("vis-{i}"),
-                    offer_code: format!("CODE-{i}"),
-                    list_price_cents: 2500,
-                    discount_cents: 2500 - net_paid_cents,
-                    net_paid_cents,
-                    cogs_cents: 1100,
-                    ordered_at: TEST_NOW_MS - 1_800_000,
-                    advisor_call_booked: false,
-                    system_ordered: false,
-                    system_revenue_cents: 0,
-                    is_synthetic: false,
-                })
-                .collect();
-            let report = compute_team_report(
-                "real",
-                TEST_NOW_MS,
-                &visit_rows,
-                &[],
-                &[],
-                &orders,
-                &[],
-                &[],
+        let verdict = |age: i64, visits: usize, buyers: usize, net_paid_cents: i64| {
+            let report = report_on(
+                (0..visits)
+                    .map(|i| {
+                        let bought = (i < buyers).then_some(3_600_000);
+                        claimant(i, "bandit", TEST_NOW_MS - age, 1, net_paid_cents, bought)
+                    })
+                    .collect(),
             );
             assert_eq!(report.ad_attribution.len(), 1);
             report.ad_attribution[0].clone()
         };
+        let settled = 8 * ONE_DAY_MS;
+        let mut delayed = claimant(0, "bandit", TEST_NOW_MS - ONE_DAY_MS, 1, 1900, Some(0));
+        delayed.0.started_at = TEST_NOW_MS - settled;
+        let mut older = claimant(1, "bandit", TEST_NOW_MS - settled, 1, 1900, Some(0));
+        older.2.as_mut().unwrap().cogs_cents = 1200;
+        let mixed = report_on(vec![delayed, older]);
+        let ad = &mixed.ad_attribution[0];
+        assert_eq!((ad.visits, ad.settled_visits, ad.orders), (2, 1, 2));
+        assert_eq!(ad.net_contribution_per_visitor_cents, 750.0);
+        assert_eq!(ad.max_cac_cents, 700);
 
-        let profitable = verdict(100, 30, 1900);
+        let profitable = verdict(settled, 100, 30, 1900);
         assert_eq!(profitable.channel_action, "scale");
         assert_eq!(profitable.max_cac_cents, 240);
         assert!((profitable.net_contribution_per_visitor_cents - 240.0).abs() < 1e-9);
         assert!((profitable.net_rev_per_visitor_cents - 570.0).abs() < 1e-9);
 
-        let thin = verdict(100, 20, 1500);
+        let thin = verdict(settled, 100, 20, 1500);
         assert!(thin.net_rev_per_visitor_cents >= 150.0);
         assert_eq!(thin.max_cac_cents, 80);
         assert_eq!(thin.channel_action, "hold");
 
         for (net_paid, contribution) in [(1100, 0.0), (1000, -50.0), (500, -300.0)] {
-            let losing = verdict(100, 50, net_paid);
+            let losing = verdict(settled, 100, 50, net_paid);
             assert!(losing.net_rev_per_visitor_cents >= 150.0);
             assert!((losing.net_contribution_per_visitor_cents - contribution).abs() < 1e-9);
             assert_eq!(losing.max_cac_cents, 0);
             assert_eq!(losing.channel_action, "pause");
         }
-        assert_eq!(verdict(39, 20, 500).channel_action, "hold");
+        assert_eq!(verdict(settled, 39, 20, 500).channel_action, "hold");
+
+        // People still inside their week decide nothing, whether or not some already bought.
+        for buyers in [0, 30] {
+            let fresh = verdict(ONE_DAY_MS, 100, buyers, 1900);
+            assert_eq!(fresh.channel_action, "hold");
+            assert_eq!(fresh.settled_visits, 0);
+            assert_eq!(fresh.max_cac_cents, 0);
+            assert_eq!(fresh.orders, buyers);
+        }
+    }
+
+    #[test]
+    fn an_offer_is_judged_from_exactly_seven_days() {
+        let at = |age: i64, buy_after: Option<i64>| {
+            report_on(vec![claimant(
+                0,
+                "random_holdout",
+                TEST_NOW_MS - age,
+                1,
+                1900,
+                buy_after,
+            )])
+            .kpis
+        };
+        for (age, buy_after, mature, bought) in [
+            (SEVEN_DAYS_MS - 1, None, 0, 0),
+            (SEVEN_DAYS_MS - 1, Some(0), 0, 0),
+            (SEVEN_DAYS_MS, None, 1, 0),
+            (SEVEN_DAYS_MS, Some(SEVEN_DAYS_MS), 1, 1),
+            (8 * ONE_DAY_MS, Some(SEVEN_DAYS_MS + 1), 1, 0),
+            (8 * ONE_DAY_MS, Some(-1), 1, 0),
+        ] {
+            let kpis = at(age, buy_after);
+            assert_eq!((kpis.mature_offers, kpis.orders_7d), (mature, bought));
+            assert_eq!(kpis.immature_offers, 1 - mature);
+            assert_eq!(
+                kpis.net_contribution_per_claimant_cents,
+                800.0 * bought as f64
+            );
+        }
+    }
+
+    #[test]
+    fn lift_needs_results_from_both_arms() {
+        let lift = |random_age: i64| {
+            let people = (0..40).map(|i| {
+                let (arm, age) = if i % 2 == 0 {
+                    ("random_holdout", random_age)
+                } else {
+                    ("bandit", 8 * ONE_DAY_MS)
+                };
+                claimant(
+                    i,
+                    arm,
+                    TEST_NOW_MS - age,
+                    1,
+                    1900,
+                    (i % 4 == 1).then_some(1000),
+                )
+            });
+            let report = report_on(people.collect());
+            let segments: f64 = report
+                .bandit_comparison
+                .elasticity_segments
+                .iter()
+                .map(|s| s.bandit_lift_vs_random_cents)
+                .sum();
+            (report.kpis.bandit_lift_cents, segments)
+        };
+        assert_eq!(lift(ONE_DAY_MS), (0.0, 0.0));
+        assert_eq!(lift(8 * ONE_DAY_MS), (400.0, 400.0));
+    }
+
+    #[test]
+    fn intent_requires_twenty_per_side_and_consistent_discount_direction() {
+        for (group, rest) in [(19, 60), (60, 19), (20, 20)] {
+            for discount in [300, 1000] {
+                let random = group + rest;
+                let people = (0..random * 10 / 3)
+                    .map(|i| {
+                        let holdout = i < random;
+                        let arm = if holdout { "random_holdout" } else { "bandit" };
+                        let tier = if holdout {
+                            [300, 600, 1000][i % 3]
+                        } else {
+                            discount
+                        };
+                        let partner = usize::from(i >= group && holdout);
+                        // Answer 0 has higher observed than equal-price conversion.
+                        let bought = (!holdout || partner == 1).then_some(1000);
+                        claimant(
+                            i,
+                            arm,
+                            TEST_NOW_MS - SEVEN_DAYS_MS,
+                            partner,
+                            2500 - tier,
+                            bought,
+                        )
+                    })
+                    .collect();
+                let report = report_on(people);
+                assert_eq!(report.proof.randomization, CheckStatus::Passed);
+                let row = report
+                    .intent_leaderboard
+                    .iter()
+                    .find(|r| r.question_key == "q3_partner" && r.answer_index == 0)
+                    .unwrap();
+                let eligible = group >= 20 && rest >= 20;
+                assert_eq!(row.fdr_significant, eligible);
+                assert_eq!(row.naive_misleading, eligible && discount == 1000);
+                assert_eq!(row.misleading_reason.is_some(), row.naive_misleading);
+                if let Some(reason) = &row.misleading_reason {
+                    assert!(reason.contains("$10.00 vs $6.33 uniform"));
+                    assert!(reason.contains("equal-price estimate 0.0%"));
+                    assert_eq!(reason.matches("rank #").count(), 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_quiz_reopened_by_changing_q1_is_not_finished() {
+        let exposure = |step: usize, answered: bool| RecordExposure {
+            attempt_id: "att-0".into(),
+            visit_id: "vis-0".into(),
+            visitor_id: "v-0".into(),
+            step_index: step,
+            question_key: if step == 1 {
+                "q2_wake_3am".into()
+            } else {
+                format!("q{}", step + 1)
+            },
+            branch_key: if step == 1 {
+                "wake_3am".into()
+            } else {
+                "core".into()
+            },
+            shown_at: TEST_NOW_MS - ONE_DAY_MS,
+            answered_at: answered.then_some(TEST_NOW_MS - ONE_DAY_MS + 1000 * step as i64),
+            answer_index: answered.then_some(1),
+            latency_ms: None,
+            is_synthetic: false,
+        };
+        let completed = |q2_answered: bool| {
+            let exposures: Vec<RecordExposure> =
+                (0..7).map(|s| exposure(s, s != 1 || q2_answered)).collect();
+            let (visit, ..) = claimant(0, "bandit", TEST_NOW_MS - ONE_DAY_MS, 1, 1900, None);
+            let r = compute_team_report(
+                "real",
+                TEST_NOW_MS,
+                &[visit],
+                &exposures,
+                &[],
+                &[],
+                &[],
+                &[],
+            );
+            assert_eq!(r.ad_attribution[0].quiz_completed, r.kpis.quiz_completed);
+            assert_eq!(
+                r.daily.iter().map(|d| d.quiz_completed).sum::<usize>(),
+                r.kpis.quiz_completed
+            );
+            r.kpis.quiz_completed
+        };
+        assert_eq!(completed(true), 1);
+        assert_eq!(completed(false), 0);
     }
 
     #[test]

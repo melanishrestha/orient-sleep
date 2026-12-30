@@ -55,6 +55,9 @@ pub enum ProofStatus {
 pub struct ProofReport {
     /// `failed` means the random split itself looks broken, so `findings` stays empty.
     pub randomization: CheckStatus,
+    /// Explains why a failed draw cannot support a buying conclusion.
+    #[serde(default)]
+    pub randomization_reason: Option<String>,
     pub min_sample: usize,
     pub clock: ProofClock,
     pub answers: Vec<AnswerProof>,
@@ -98,7 +101,7 @@ pub struct ProofClockResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    /// Holds even if the team looks every day.
+    /// Predictive association that holds under daily looks. Answers are not randomized.
     Proven,
     /// Survives the false-discovery control for a single planned look.
     Likely,
@@ -314,6 +317,7 @@ pub struct Combination {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Strength {
+    /// Reserved for a predictive association (AnswerPredictsBuying), never causation.
     Proven,
     Likely,
     Suggestive,
@@ -325,6 +329,7 @@ pub enum FindingKind {
     AnswerPredictsBuying,
     NeedsDiscount,
     GroupPricingGain,
+    /// Legacy reports only. Pairs remain in the exploratory table.
     CombinationPredictsBuying,
     QuestionWorthKeeping,
     ShortestQuiz,
@@ -643,6 +648,15 @@ fn replicate(
 // Assembly
 // ---------------------------------------------------------------------------
 
+pub(crate) fn valid_draw(offers: &[RecordOffer], synthetic: bool) -> bool {
+    offers.iter().all(|o| {
+        o.is_synthetic == synthetic
+            && (o.arm != "random_holdout"
+                || (o.propensity_score == 1.0 / TIERS as f64
+                    && tier_index(o.discount_cents).is_some()))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_proof(
     scope: &str,
@@ -657,12 +671,7 @@ pub(crate) fn compute_proof(
 ) -> ProofReport {
     // Simulated and real people are never mixed: a batch holding both is refused outright.
     let synthetic = scope == "synthetic";
-    let clean = offers.iter().all(|o| {
-        o.is_synthetic == synthetic
-            && (o.arm != "random_holdout"
-                || (o.propensity_score == 1.0 / TIERS as f64
-                    && tier_index(o.discount_cents).is_some()))
-    });
+    let clean = valid_draw(offers, synthetic);
     let randomization = if clean {
         randomization
     } else {
@@ -764,6 +773,13 @@ pub(crate) fn compute_proof(
 
     let mut report = ProofReport {
         randomization,
+        randomization_reason: (randomization == CheckStatus::Failed).then(|| {
+            if clean {
+                "The sample ratio check failed for the arm or random discount split. Buying comparisons are unreliable."
+            } else {
+                "The scope, discount tier or random assignment probability is invalid. Buying comparisons are unreliable."
+            }.to_string()
+        }),
         min_sample: MIN_GROUP,
         clock,
         answers,
@@ -776,6 +792,34 @@ pub(crate) fn compute_proof(
     };
     if randomization == CheckStatus::Passed {
         report.findings = findings(&report);
+    } else if randomization == CheckStatus::Failed {
+        // Answer verdicts and clock tallies already require a passing split. Preserve
+        // descriptive estimates, but withdraw decisions based on a compromised draw.
+        for d in report
+            .discount_response
+            .iter_mut()
+            .filter_map(|d| d.result.as_mut())
+        {
+            d.need = DiscountNeed::NotClearYet;
+            d.best_is_clear = false;
+        }
+        for g in report
+            .group_pricing
+            .iter_mut()
+            .filter_map(|g| g.result.as_mut())
+        {
+            g.gain_is_clear = false;
+        }
+        for q in report
+            .questions
+            .iter_mut()
+            .filter_map(|q| q.result.as_mut())
+        {
+            q.verdict = QuestionVerdict::NotClearYet;
+        }
+        report.shortest_quiz.result = None;
+        report.combinations.survived = 0;
+        report.combinations.top.clear();
     }
     report
 }
@@ -1074,10 +1118,10 @@ fn discount_responses(
                     let (other, var) = profit(cells, t);
                     top - other > critical * (top_var + var).sqrt()
                 });
-                let need = if q_value <= LEVEL && uplift > 0.0 {
-                    if !best_is_clear {
-                        DiscountNeed::NotClearYet
-                    } else if best > 0 {
+                let need = if !best_is_clear {
+                    DiscountNeed::NotClearYet
+                } else if q_value <= LEVEL && uplift > 0.0 {
+                    if best > 0 {
                         DiscountNeed::NeedsDiscount
                     } else {
                         DiscountNeed::LiftNotWorthIt
@@ -1680,7 +1724,7 @@ fn findings(r: &ProofReport) -> Vec<Finding> {
     }
     for d in &r.discount_response {
         if let Some(res) = &d.result {
-            if res.need == DiscountNeed::NeedsDiscount {
+            if res.best_is_clear && res.need == DiscountNeed::NeedsDiscount {
                 push(
                     FindingKind::NeedsDiscount,
                     &d.subject,
@@ -1706,17 +1750,8 @@ fn findings(r: &ProofReport) -> Vec<Finding> {
             );
         }
     }
-    for c in r.combinations.top.iter().filter(|c| c.survives) {
-        push(
-            FindingKind::CombinationPredictsBuying,
-            &c.subject,
-            c.lift_pp,
-            "pp",
-            Strength::Likely,
-            c.n,
-            c.stability.label,
-        );
-    }
+    // Pairs are exploratory. Their two half-sample checks compare with everyone
+    // else, so they do not independently confirm both single-answer contrasts.
     for q in &r.questions {
         let Some(res) = &q.result else { continue };
         let Some(share) = res.unique_share_pct else {
@@ -1910,7 +1945,7 @@ mod tests {
             let has = |k: FindingKind| usize::from(p.findings.iter().any(|f| f.kind == k));
             proven += p.clock.result.as_ref().unwrap().proven;
             any_answer += has(FindingKind::AnswerPredictsBuying);
-            any_combo += has(FindingKind::CombinationPredictsBuying);
+            any_combo += usize::from(p.combinations.survived > 0);
             any_discount += has(FindingKind::NeedsDiscount);
             assert_finite(&p);
         }
@@ -1999,7 +2034,33 @@ mod tests {
     }
 
     #[test]
-    fn planted_combination_is_found_among_all_pairs() {
+    fn significant_response_with_uncertain_profit_has_no_discount_headline() {
+        // Each tier gets about 300 people. Buying doubles, but the $6 and $10
+        // tiers have the same expected contribution.
+        let mut p = proof_of(&world(3600, 21, |_, d| match d {
+            300 => 0.10,
+            600 => 0.20,
+            _ => 0.40,
+        }));
+        assert!(p
+            .discount_response
+            .iter()
+            .filter_map(|r| r.result.as_ref())
+            .all(|r| r.best_is_clear || r.need == DiscountNeed::NotClearYet));
+        let d = &mut p.discount_response[0];
+        let result = d.result.as_mut().unwrap();
+        assert!(result.q_value < LEVEL && result.uplift_pp > 0.0 && !result.best_is_clear);
+        assert_eq!(result.need, DiscountNeed::NotClearYet);
+        // Even an inconsistent upstream classification cannot bypass the headline gate.
+        result.need = DiscountNeed::NeedsDiscount;
+        let subject = d.subject.clone();
+        assert!(!findings(&p)
+            .iter()
+            .any(|f| f.kind == FindingKind::NeedsDiscount && f.subject == subject));
+    }
+
+    #[test]
+    fn planted_combination_stays_exploratory_even_when_it_holds_up() {
         let p = proof_of(&world(2400, 5, |a, _| {
             if a[2] == 1 && a[6] == 0 {
                 0.60
@@ -2015,6 +2076,10 @@ mod tests {
         assert!(c.top[0].lift_pp > c.top[0].best_single_pp + 10.0);
         assert_eq!(c.top[0].stability.label, Some(StabilityLabel::HoldsUp));
         assert_eq!(c.top[0].stability.channels_checked, 3);
+        assert!(!p
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::CombinationPredictsBuying));
     }
 
     #[test]
@@ -2136,6 +2201,42 @@ mod tests {
         let report = compute_team_report("real", NOW, &visits, &[], &offers, &orders, &[], &[]);
         assert_eq!(report.proof.randomization, CheckStatus::Failed);
         assert!(report.proof.findings.is_empty());
+        assert!(report
+            .proof
+            .randomization_reason
+            .as_deref()
+            .unwrap()
+            .contains("sample ratio"));
+        assert!(report
+            .intent_leaderboard
+            .iter()
+            .all(|r| !r.fdr_significant && !r.naive_misleading));
+        assert!(report
+            .proof
+            .discount_response
+            .iter()
+            .filter_map(|d| d.result.as_ref())
+            .all(|r| !r.best_is_clear && r.need == DiscountNeed::NotClearYet));
+        assert!(report
+            .proof
+            .group_pricing
+            .iter()
+            .filter_map(|g| g.result.as_ref())
+            .all(|r| !r.gain_is_clear));
+        assert!(report
+            .proof
+            .questions
+            .iter()
+            .filter_map(|q| q.result.as_ref())
+            .all(|r| r.verdict == QuestionVerdict::NotClearYet));
+        assert!(
+            report.proof.shortest_quiz.result.is_none() && report.proof.combinations.top.is_empty()
+        );
+        assert!(report
+            .funnel_dropoff
+            .onboarding_summary
+            .highest_signal_question
+            .is_empty());
         let clock = report.proof.clock.result.unwrap();
         assert_eq!((clock.proven, clock.likely), (0, 0));
     }

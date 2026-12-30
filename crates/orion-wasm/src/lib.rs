@@ -509,16 +509,6 @@ fn op_build_real_report(payload: Value) -> String {
             }
         })
         .collect();
-    let report: TeamReport = compute_team_report(
-        "real",
-        input.now_ms,
-        &input.visits,
-        &input.exposures,
-        &offers,
-        &input.orders,
-        &input.events,
-        &input.policy_history,
-    );
     let onboarding = compute_onboarding(&OnboardingInput {
         now_ms: input.now_ms,
         visits: &input.visits,
@@ -531,6 +521,17 @@ fn op_build_real_report(payload: Value) -> String {
         repeat_attempt_ids: &input.onboarding.repeat_attempt_ids,
         landing: LandingSource::Counter(input.onboarding.landing.as_ref()),
     });
+    let report: TeamReport = orion_stats::analysis::compute_team_report_with_landing(
+        "real",
+        input.now_ms,
+        &input.visits,
+        &input.exposures,
+        &offers,
+        &input.orders,
+        &input.events,
+        &input.policy_history,
+        Some(&onboarding.landing),
+    );
     ok_json(&FullReport { report, onboarding })
 }
 
