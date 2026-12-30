@@ -8,7 +8,6 @@ import type {
   OnboardingComparison,
   OnboardingShare,
   Scope,
-  TeamReport,
   TeamVerdictResponse,
   VerdictAction,
   VerdictActionKey,
@@ -32,8 +31,8 @@ import {
   isAiLive,
   logFallback,
 } from "./integrations";
+import { MIN_SAMPLE as MIN_GROUP, type PublishedReport as TeamReport } from "./rates";
 
-const MIN_GROUP = 20;
 const OFFER_DAYS = 7;
 const LEVEL = 0.05;
 const STRONG_LEVEL = 0.001;
@@ -213,7 +212,7 @@ interface Verdict {
 /** Under 20 people a group shows its counts but no rate or average, here as everywhere on the dashboard. */
 const group = (label: string, n: number | null, rest: Partial<Group> = {}): Group => ({
   label, n, count: null, rate: null, rate_low: null, rate_high: null, mean_cents: null, ...rest,
-  ...(n !== null && n < MIN_GROUP ? { rate: null, rate_low: null, rate_high: null, mean_cents: null } : {}),
+  ...(n === null || n < MIN_GROUP ? { rate: null, rate_low: null, rate_high: null, mean_cents: null } : {}),
 });
 const shareGroup = (label: string, s: OnboardingShare): Group =>
   group(label, s.n, { count: s.count, rate: s.rate, rate_low: s.ci_low, rate_high: s.ci_high });
@@ -288,10 +287,12 @@ function pricingFindings(rep: TeamReport, questions: Question[]): Finding[] {
         return gap(a.mean - b.mean, a.variance + b.variance);
       })()
     : null;
-  const tierRate = (t: NonNullable<typeof small>): Rate => ({
-    n: t.random_mature_offers, count: t.random_orders_7d, rate: t.deconfounded_conv_rate, low: t.ci_low, high: t.ci_high,
-  });
-  const sold = tiersReady ? rateGap(tierRate(big), tierRate(small)) : null;
+  const tierRate = (t: typeof small): Rate | null => {
+    if (!t || t.random_mature_offers < MIN_GROUP || t.deconfounded_conv_rate === null || t.ci_low === null || t.ci_high === null) return null;
+    return { n: t.random_mature_offers, count: t.random_orders_7d, rate: t.deconfounded_conv_rate, low: t.ci_low, high: t.ci_high };
+  };
+  const [bigRate, smallRate] = [tierRate(big), tierRate(small)];
+  const sold = bigRate && smallRate ? rateGap(bigRate, smallRate) : null;
   const earned = tiersReady
     ? (() => {
         const one = (t: typeof small) =>
@@ -414,6 +415,7 @@ function pricingFindings(rep: TeamReport, questions: Question[]): Finding[] {
   // Which people a bigger discount works for. Random group only; the engine corrects across all answers.
   const trusted = passed && rep.proof.randomization === "passed";
   const wants = rep.proof.discount_response
+    .filter((row) => row.status === "ready" && row.n >= 3 * MIN_GROUP && rep.proof.min_sample >= MIN_GROUP)
     .flatMap((row) => (row.result?.need === "needs_discount" ? [{ ...row, result: row.result }] : []))
     .sort((a, b) => b.result.uplift_pp - a.result.uplift_pp);
   wants.forEach((row, i) => {
@@ -430,10 +432,8 @@ function pricingFindings(rep: TeamReport, questions: Question[]): Finding[] {
           ? `For people who answer "${answer}", $10 off raises buying by ${sized(r.uplift_pp, "pp")} over $3 off.`
           : `It is not clear yet who needs a bigger discount: the split is not confirmed as fair.`,
       method: "Difference in 7-day buy rate between $10 and $3 off within this answer, random group only.",
-      groups: [
-        group(`Answered "${answer}", random group`, row.n),
-        ...([[3, r.buy_rate_300], [6, r.buy_rate_600], [10, r.buy_rate_1000]] as const).map(([off, rate]) => group(`Random: $${off} off`, null, { rate })),
-      ],
+      // The proof gate checks every price, but only reports the combined count.
+      groups: [group(`Answered "${answer}", random group`, row.n)],
       q: r.q_value,
     });
   });
@@ -457,7 +457,10 @@ function quizFindings(rep: TeamReport, questions: Question[]): Finding[] {
   const { proof, onboarding: ob } = rep;
   const trusted = proof.randomization === "passed";
 
+  const otherAnswers = (a: (typeof proof.answers)[number]) => proof.answers.reduce((n, o) =>
+    n + (o !== a && o.question_key === a.question_key && o.branch_key === a.branch_key ? o.n : 0), 0);
   const standouts = proof.answers
+    .filter((a) => a.status === "ready" && a.n >= MIN_GROUP && otherAnswers(a) >= MIN_GROUP)
     .flatMap((a) => (a.result && ["proven", "likely", "could_be_luck"].includes(a.result.verdict) ? [{ ...a, row: a, result: a.result }] : []))
     .map((a) => {
       const steady = a.result.stability.label !== "not_stable_yet";
@@ -481,7 +484,7 @@ function quizFindings(rep: TeamReport, questions: Question[]): Finding[] {
           ? `People who answer "${answer}" buy ${sized(r.lift_pp, "pp")} ${more ? "more" : "less"} often than other people.`
           : `People who answer "${answer}" look ${more ? "more" : "less"} likely to buy, but it is too early to be sure.`,
       method: "7-day buy rate for this answer against the other answers, random group only, balanced by discount.",
-      groups: [group(`Answered "${answer}"`, a.n), group("Gave another answer", proof.answers.reduce((n, o) => n + (o !== a.row && o.question_key === a.question_key ? o.n : 0), 0))],
+      groups: [group(`Answered "${answer}"`, a.n), group("Gave another answer", otherAnswers(a.row))],
       p: r.p_value, q: r.q_value,
     });
   }
@@ -1044,7 +1047,7 @@ async function claudeWording(env: IntegrationSecrets, v: Verdict, rep: TeamRepor
   };
   const reason = problem();
   if (reason) {
-    logFallback(event, reason, model);
+    logFallback(event, reason);
     return null;
   }
   const named = (text: string): string => text.replace(/\bCHANNEL_(\d+)\b/g, (_, i: string) => names[Number(i) - 1] ?? "");

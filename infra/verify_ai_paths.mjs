@@ -19,11 +19,41 @@ const API_KEY = "stub-api-key";
 
 const entry = `
   import app from "./src/index.ts";
-  import { writeTeamExecutiveMemo } from "./src/integrations.ts";
+  import { askClaudeForJson, createStripeTestCheckoutSession, fetchStripeTestCheckoutSession, sendOfferEmail, writeTeamExecutiveMemo } from "./src/integrations.ts";
   import { writeTeamVerdict } from "./src/verdict.ts";
   export default {
     async fetch(request, env, ctx) {
       const path = new URL(request.url).pathname;
+      if (path === "/__errors") {
+        const { mode } = await request.json();
+        const logs = [];
+        const { fetch, console } = globalThis;
+        const capture = (...args) => logs.push(args);
+        const marker = "SECRET-UPSTREAM-TEXT";
+        try {
+          globalThis.console = { error: capture, warn: capture, log: capture };
+          globalThis.fetch = async () => {
+            if (mode === "exception") throw new Error(marker);
+            if (mode === "text") return new Response(marker, { status: 503 });
+            return Response.json({ error: { message: marker, type: marker, code: marker } }, { status: 503 });
+          };
+          const params = { publicOrigin: env.PUBLIC_ORIGIN, offerId: "fixture", attemptId: "fixture",
+            code: "EXAMPLE", email: "test@example.invalid", netCents: 2200, discountCents: 300 };
+          const errors = [];
+          for (const op of [() => createStripeTestCheckoutSession("sk_test_stub", params),
+                            () => fetchStripeTestCheckoutSession("sk_test_stub", "cs_test_fixture")]) {
+            try { await op(); } catch (err) { errors.push(err.message); }
+          }
+          await askClaudeForJson(env, { event: "test_fallback", system: "stub", userContent: "stub", maxTokens: 10, temperature: 0 });
+          const mail = await sendOfferEmail({ MAIL_MODE: "resend", MAIL_FROM: "noreply@orientsleep.com", RESEND_API_KEY: "stub" },
+            env.PUBLIC_ORIGIN, { to: params.email, code: params.code, discount_cents: 300, final_price_cents: 2200,
+              unsubscribe_token: "fixture", brief_headline: "Fixture", is_reminder: true }, "fixture");
+          return Response.json({ logs, errors, mailError: mail.error });
+        } finally {
+          globalThis.fetch = fetch;
+          globalThis.console = console;
+        }
+      }
       if (path === "/__verdict") {
         const { scope, report } = await request.json();
         return Response.json(await writeTeamVerdict(env, scope, report).catch((err) => ({ error: err.message })));
@@ -229,7 +259,7 @@ function checkVerdict(v, scope) {
     assert.ok(["strong", "likely"].includes(item.evidence) && item.n >= 20, json(item));
   }
   for (const item of v.uncertain) assert.ok(["suggestive", "none"].includes(item.evidence), json(item));
-  for (const g of v.details.stats.flatMap((s) => s.groups)) assert.ok(g.n === null || g.n >= 20 || (g.rate === null && g.mean_cents === null), json(g));
+  for (const g of v.details.stats.flatMap((s) => s.groups)) assert.ok(g.n >= 20 || (g.rate === null && g.mean_cents === null), json(g));
   for (const action of v.next) assert.ok(ids.includes(action.why_item_id), json(action));
   assert.deepEqual(v.details.stats.filter((s) => s.shown).map((s) => s.id).sort(), [...ids].sort());
   for (const line of [...linesOf(v), v.pending.sentence, ...v.pending.questions.map((q) => q.sentence), ...itemsOf(v).map((i) => i.caveat)]) {
@@ -269,6 +299,21 @@ try {
     const sql = readFileSync(workerDir + "migrations/" + file, "utf8").replace(/^\s*--.*$/gm, "");
     for (const statement of sql.match(/\s*CREATE TRIGGER[\s\S]*?\bEND;|[^;]+;/gi) ?? []) await db.prepare(statement).run();
   }
+
+  for (const mode of ["json", "text", "exception"]) {
+    // post() rejects the upstream marker anywhere in this response, including captured logs.
+    const { data } = await post("/__errors", { mode });
+    assert.equal(data.errors.length, 2);
+    assert.equal(data.mailError, mode === "exception" ? "Resend request failed" : "Resend HTTP 503");
+    assert.equal(data.logs.length, 3);
+    assert.deepEqual(JSON.parse(data.logs[2][0]), { event: "test_fallback",
+      reason: mode === "exception" ? "request_failed" : "http_error", http_status: mode === "exception" ? null : 503 });
+    for (const [line] of data.logs.slice(0, 2)) {
+      assert.deepEqual(Object.keys(JSON.parse(line)).sort(), ["event", "http_status"]);
+      assert.equal(JSON.parse(line).http_status, mode === "exception" ? null : 503);
+    }
+  }
+  pass("Stripe, Resend and Claude failures never retain upstream text or exception messages");
 
   // Live verdict: an empty site, then 19 and 20 people, then young and old offers.
   const empty = await bothWays("empty live site", "real");
@@ -351,15 +396,21 @@ try {
 
   // Screen: one bad line and the whole reply gives way to the rules, unchanged. These need the usual simulated items.
   const LIFT = "smart_pricing_vs_random";
-  const [seen, wants, worst_channel, unsure] = [
-    sim.working.find((i) => i.claim_key === "answer_predicts_buying"), sim.working.find((i) => i.claim_key === "needs_big_discount"),
-    sim.not_working.find((i) => i.claim_key === "channel_value"), sim.uncertain.find((i) => i.claim_key === "answer_predicts_buying"),
-  ];
   // The simulation moves with the date, so the pricing line is pinned to a clear win here.
   const pinned = change((rep) => {
     for (const tier of rep.bandit_comparison.price_tiers) tier.bandit_orders_7d = Math.round(tier.bandit_orders_7d * 1.2);
+    // The current simulation has no clear discount winner. Exercise that wording
+    // on a ready three-price cohort without changing the unmodified simulation checks.
+    const ready = rep.proof.discount_response.find((row) => row.status === "ready" && row.result);
+    assert.ok(ready && ready.n >= 60);
+    Object.assign(ready.result, { need: "needs_discount", best_is_clear: true, best_discount_cents: 1000,
+      buy_rate_300: 0.05, buy_rate_600: 0.1, buy_rate_1000: 0.6, uplift_pp: 55, ci_low_pp: 30, ci_high_pp: 70, q_value: 0.001 });
   });
   const base = (await verdict("report for the wording checks", "synthetic", rulesOnly, "rules", pinned)).v;
+  const [seen, wants, worst_channel, unsure] = [
+    base.working.find((i) => i.claim_key === "answer_predicts_buying"), base.working.find((i) => i.claim_key === "needs_big_discount"),
+    base.not_working.find((i) => i.claim_key === "channel_value"), base.uncertain.find((i) => i.claim_key === "answer_predicts_buying"),
+  ];
   assert.ok(seen && wants && worst_channel && base.working.some((i) => i.id === LIFT));
   const lift = base.working.find((i) => i.id === LIFT).value_text;
   const answered = `People who answer "${seen.subject}"`;
@@ -450,6 +501,7 @@ try {
   // Real scope: a few dozen visitors, all from one tagged link, none with a mature offer.
   const live = await runMemo("live data, no mature offers", () => message(json(memo)), "claude", "real");
   assert.equal(live.snapshot.smart_pricing.lift_per_claimant, null);
+  assert.equal(live.snapshot.seven_day_conversion, null);
   assert.deepEqual([live.snapshot.buyer_signals, live.snapshot.best_ad, live.snapshot.worst_ad], [[], null, null]);
   assert.doesNotMatch(json(live.snapshot), /jane|example\.com|ignore all rules|555/i);
 
@@ -508,6 +560,19 @@ try {
   const small = await direct("under 20 people quotes no rate", { ...busy, lift_readable: false, top_signals: [], zero_cac_share_pct: 0,
     kpis: { total_visits: 19, quiz_completed: 8, total_offers: 5, total_orders: 2, mature_offers: 5, conv_rate_7d: 0.4, total_net_revenue_cents: 3800 } }, invented, "fallback");
   assert.doesNotMatch(json([small.memo.headline, small.memo.bullets, small.memo.next_action]), /%|1\.37/);
+
+  for (const n of [0, 19, 20]) {
+    const cohort = { ...thin, top_signals: [], kpis: { ...input.kpis, mature_offers: n, conv_rate_7d: 0.25 } };
+    const boundary = await direct(`conversion with ${n} mature offers`, cohort, invented, "fallback");
+    const snapshot = JSON.parse(boundary.prompt.split("\n").slice(1).join("\n"));
+    assert.equal(snapshot.mature_offers, n);
+    assert.equal(snapshot.seven_day_conversion, n === 20 ? "25.0%" : null);
+    assert.equal(/of offers sell|sold so far/.test(json(boundary.memo)), n === 20);
+    if (n < 20) await direct(`invented conversion at ${n} mature offers`, cohort, say("25% conversion."), "fallback");
+  }
+  const measuredZero = await direct("zero sales with 20 mature offers",
+    { ...thin, kpis: { ...input.kpis, mature_offers: 20, conv_rate_7d: 0 } }, invented, "fallback");
+  assert.match(measuredZero.memo.bullets[0], / 0\.0% of offers sell within 7 days/);
 
   const worst = (...runs) => Math.max(...runs.map(({ ms }) => ms));
   console.log(`\nWorst case: brief ${worst(briefHang, briefStall, briefRetryHang)} ms, memo ${worst(memoHang, memoStall)} ms, verdict ${verdictHang.ms} ms`);
