@@ -6,12 +6,12 @@ import type { RankedRow } from './RankedBars';
 
 /** Cosene series palette (`insights/metrics.ts`). */
 export const KPI_COLORS = {
-  blue: '#2563eb',
+  blue: '#1d53bf',
   violet: '#8541c6',
-  teal: '#007d77',
-  coral: '#ed636e',
-  green: '#16a34a',
-  orange: '#e2681a',
+  teal: '#006c67',
+  coral: '#bb374b',
+  green: '#08753b',
+  orange: '#ad480b',
   slate: '#526a86',
 } as const;
 
@@ -47,6 +47,8 @@ interface PlotSpec {
   legend?: Legend;
   /** Fixed axis top, such as 100 for a share of everyone. */
   max?: number;
+  /** Axis bottom for lines that all sit far above zero. Needs `max`. */
+  min?: number;
   mark?: { index: number; text: string };
   tickGap?: number;
   series: ChartSeries[];
@@ -168,7 +170,7 @@ export function buildMetrics(rep: TeamReport, scope: Scope): Metric[] {
       chart: channels.length ? { kind: 'rank', title: 'Visits by Channel', rows: channels } : null,
     },
     {
-      id: 'orders', label: scope === 'real' ? 'Live Orders' : 'Simulated Orders', color: KPI_COLORS.orange,
+      id: 'orders', label: scope === 'real' ? 'Test Orders' : 'Simulated Orders', color: KPI_COLORS.orange,
       icon: <><path d="M3 5.2h10l.8 8.6H2.2Z" /><path d="M5.4 7V4.4a2.6 2.6 0 0 1 5.2 0V7" /></>,
       value: fmtInt(kpis.total_orders),
       note: kpis.total_orders > 0 ? fmtUsd(kpis.total_net_revenue_cents) : undefined,

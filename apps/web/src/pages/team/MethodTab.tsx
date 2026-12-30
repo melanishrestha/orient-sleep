@@ -42,14 +42,19 @@ function SplitPicture({ check, names, ran, off }: { check: SrmCheck; names: read
   const plan = check.expected_ratios ?? [];
   const parts = ran ? check.observed : plan;
   const total = parts.reduce((a, b) => a + b, 0);
+  const describe = (values: readonly number[]) => {
+    const sum = values.reduce((a, b) => a + b, 0);
+    return sum ? values.map((n, i) => `${names[i]} ${fmtPct(n / sum)}`).join(', ') : TOO_EARLY;
+  };
+  const reading = [plan.length && `Plan: ${describe(plan)}`, ran && `Actual: ${describe(parts)}`].filter(Boolean).join('. ');
   return (
     <>
-      <div className="ci-split" data-off={off || undefined} aria-hidden="true">
+      <div className="ci-split" data-off={off || undefined} role="img" aria-label={reading || TOO_EARLY}>
         {plan.length > 0 && <><span>Plan</span><Shares parts={plan} /></>}
         {ran && <><span>Actual</span><Shares parts={parts} /></>}
       </div>
       {total > 0 && (
-        <div className="ci-check-ends">
+        <div className="ci-check-ends" aria-hidden="true">
           {parts.map((n, i) => <span key={i}>{names[i]} <strong>{fmtPct(n / total, 0)}</strong></span>)}
         </div>
       )}
@@ -68,7 +73,7 @@ function FairTest({ summary }: { summary: ReturnType<typeof srmSummary> }) {
       tone={tone}
       answer={answer}
       details={(
-        <Details
+        <Details context="Is the test fair?"
           rows={splits.flatMap(({ check, mature, ran, minN }, i): Array<[string, string]> => [
             [SPLIT_LABELS[i]!, check.observed.map(fmtInt).join(' / ')],
             ['Chi-squared test (SRM)', ran ? `${fmtP(check.p_value)} · χ²=${check.chi_square.toFixed(2)}` : `Runs at n≥${minN}`],
@@ -95,7 +100,7 @@ function FairTest({ summary }: { summary: ReturnType<typeof srmSummary> }) {
 /** One dot per try out of 100, filled for each right pick. Half is a coin flip. */
 function PickDots({ picks }: { picks: number }) {
   return (
-    <div className="ci-dots" aria-hidden="true">
+    <div className="ci-dots" role="img" aria-label={`${picks} correct picks in 100. Coin flip: 50 in 100.`}>
       <div>{Array.from({ length: 100 }, (_, i) => <i key={i} data-on={i < picks || undefined} />)}</div>
       <span>Coin flip: 50</span>
     </div>
@@ -115,7 +120,7 @@ function ScoreTrust({ rep }: { rep: TeamReport }) {
         tone="wait"
         answer={TOO_EARLY}
         details={(
-          <Details
+          <Details context={question}
             rows={[['Trains at', `${RANDOM_GROUP} group, 7+ days old: n≥30, ≥3 orders, ≥3 non-orders`], ['Now', `n=${fmtInt(people)}, ${fmtInt(buyers)} orders`]]}
           />
         )}
@@ -144,7 +149,7 @@ function ScoreTrust({ rep }: { rep: TeamReport }) {
       tone={tone}
       answer={answer}
       details={(
-        <Details
+        <Details context={question}
           rows={[
             ['ROC-AUC', `${cal.roc_auc.toFixed(3)} · approx. 95% CI ${low.toFixed(2)} to ${high.toFixed(2)}`],
             ['Brier', cal.brier_score.toFixed(3)],
@@ -179,7 +184,7 @@ function PriceUpdates({ rep, summary }: { rep: TeamReport; summary: ReturnType<t
       tone={tone}
       answer={answer}
       details={(
-        <Details
+        <Details context="Is anything blocking price changes?"
           rows={[
             ['Rule', `Blocks if either split has p < 0.01, once n≥${need}`],
             ['Offers so far', `n=${fmtInt(total)}`],

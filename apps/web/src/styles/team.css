@@ -2,8 +2,11 @@
 @import './team/cards.css';
 @import './team/overview.css';
 @import './team/insights.css';
+@import './team/verdict.css';
 @import './team/pricing.css';
 @import './team/acquisition.css';
+@import './team/onboarding.css';
+@import './team/proof.css';
 @import './team/people.css';
 @import './team/charts.css';
 @import './team/method.css';

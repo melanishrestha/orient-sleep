@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { session } from '../api/session';
+import { session, settleOffer } from '../api/session';
 import { trackOnboardingEvent } from '../api/track';
 import { OrientMark } from '../components/OrientMark';
 import '../styles/consumer.css';
@@ -38,11 +38,11 @@ const STRIPE_TIMEOUT_MS = 15000;
 
 const PROBLEMS: Record<Problem, { title: string; text: string; canRetry: boolean }> = {
   invalid: { title: 'This receipt link isn’t valid.', text: 'It may have been cut short.', canRetry: false },
-  missing: { title: 'We can’t find this order.', text: 'Your checkout may not have finished.', canRetry: false },
-  unpaid: { title: 'Not paid yet.', text: 'Just paid? Check again. If not, return to checkout.', canRetry: true },
-  expired: { title: 'This checkout expired.', text: 'No charge was made. Return to checkout.', canRetry: false },
-  processing: { title: 'Still confirming.', text: 'This is taking longer than usual.', canRetry: true },
-  unreachable: { title: 'We couldn’t check your order.', text: 'Try again in a moment.', canRetry: true },
+  missing: { title: 'We can’t find this test order.', text: 'Your checkout may not have finished.', canRetry: false },
+  unpaid: { title: 'Test checkout incomplete.', text: 'Test-mode demo. No charge, nothing ships.', canRetry: true },
+  expired: { title: 'This test checkout expired.', text: 'No charge was made. Return to checkout.', canRetry: false },
+  processing: { title: 'Still confirming your test order.', text: 'This is taking longer than usual.', canRetry: true },
+  unreachable: { title: 'We couldn’t check your test order.', text: 'Try again in a moment.', canRetry: true },
 };
 
 const STORAGE_KEYS = {
@@ -97,29 +97,6 @@ function initialReceiptState(sessionId: string): StripeFetchState {
     session.removeItem(STORAGE_KEYS.receipt);
   }
   return sessionId ? { kind: 'loading', attempt: 1 } : { kind: 'idle' };
-}
-
-function markStoredOfferRedeemed(redeemedCode: string): void {
-  try {
-    const raw = session.getItem(STORAGE_KEYS.offer);
-    if (!raw) return;
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-    const record = parsed as Record<string, unknown>;
-    const storedCode =
-      typeof record['code'] === 'string'
-        ? record['code'].trim().toUpperCase()
-        : '';
-    const targetCode = redeemedCode.trim().toUpperCase();
-    if (storedCode && storedCode === targetCode) {
-      session.setItem(
-        STORAGE_KEYS.offer,
-        JSON.stringify({ ...record, redeemed: true })
-      );
-    }
-  } catch {
-    // ignore storage or JSON parse errors
-  }
 }
 
 export function ReceiptPage() {
@@ -180,6 +157,8 @@ function Receipt({ sessionId }: { sessionId: string }) {
         }
 
         const receipt = data?.receipt;
+        // A code paid for in another checkout comes back with that order's receipt
+        if (res.ok && data?.status === 'paid' && isReceipt(receipt)) settleOffer(receipt.code, 'used');
         if (
           res.ok &&
           data?.ok &&
@@ -189,7 +168,6 @@ function Receipt({ sessionId }: { sessionId: string }) {
         ) {
           session.setItem(STORAGE_KEYS.receipt, JSON.stringify(receipt));
           if (receipt.email) session.setItem(STORAGE_KEYS.email, receipt.email);
-          markStoredOfferRedeemed(receipt.code);
           setStripeState({ kind: 'resolved', receipt });
           return;
         }
@@ -232,9 +210,10 @@ function Receipt({ sessionId }: { sessionId: string }) {
     };
   }, [activeOrderId]);
 
+  const shareUrl = `${window.location.origin}/?utm_source=referral&utm_medium=buyer_share&utm_campaign=post_order&ad_id=buyer_share`;
+
   async function handleSharePartnerLink(): Promise<void> {
     if (!activeReceipt) return;
-    const shareUrl = `${window.location.origin}/?utm_source=referral&utm_medium=buyer_share&utm_campaign=post_order&ad_id=buyer_share`;
 
     function markShared(status: 'copied' | 'shared' | 'failed'): void {
       if (status !== 'failed') trackOnboardingEvent('partner_link_shared', { surface: 'receipt' });
@@ -242,6 +221,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
       if (shareTimerRef.current !== null) {
         window.clearTimeout(shareTimerRef.current);
       }
+      if (status === 'failed') return;
       shareTimerRef.current = window.setTimeout(() => {
         setShareStatus('idle');
         shareTimerRef.current = null;
@@ -260,8 +240,8 @@ function Receipt({ sessionId }: { sessionId: string }) {
     ) {
       try {
         await navigator.share({
-          title: 'Orient 45-Second Sleep Check',
-          text: 'Check if overnight bed heat is behind your wake-ups (45s quiz).',
+          title: 'Orient Sleep Check',
+          text: 'A quiz about warmth and sleep.',
           url: shareUrl,
         });
         markShared('shared');
@@ -301,7 +281,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
       el.style.opacity = '0';
       document.body.appendChild(el);
       try {
-        el.focus();
+        el.focus({ preventScroll: true });
         el.select();
         copiedOk = document.execCommand('copy');
       } catch {
@@ -333,7 +313,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
       <main className={`os-container-brief${activeReceipt ? '' : ' os-calm'}`}>
         {stripeLoading ? (
           <section className="os-surface-card" role="status" aria-busy="true">
-            <h1 className="os-serif-lg" ref={headingRef} tabIndex={-1}>Confirming your order…</h1>
+            <h1 className="os-serif-lg" ref={headingRef} tabIndex={-1}>Confirming your test order…</h1>
             <div className="os-wait" aria-hidden="true">
               {Array.from({ length: MAX_STRIPE_POLL_ATTEMPTS }, (_, i) => (
                 <span key={i} className={i < stripeState.attempt ? 'is-on' : undefined} />
@@ -363,7 +343,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
             <dl className="os-receipt-facts">
               <div>
                 <dt>Item</dt>
-                <dd>Overnight Sleep Test</dd>
+                <dd>One-night sleep test (demo)</dd>
               </div>
               {activeReceipt.code && (
                 <div>
@@ -395,9 +375,18 @@ function Receipt({ sessionId }: { sessionId: string }) {
                   : shareStatus === 'copied'
                     ? 'Link copied ✓'
                     : shareStatus === 'failed'
-                      ? 'Couldn’t copy. Try again.'
+                      ? 'Couldn’t copy. Select the link below.'
                       : 'Share with a partner'}
               </button>
+              {shareStatus === 'failed' && (
+                <input
+                  className="os-input"
+                  aria-label="Partner link"
+                  readOnly
+                  value={shareUrl}
+                  onClick={(event) => event.currentTarget.select()}
+                />
+              )}
               <button type="button" className="os-btn-ghost" onClick={handleStartNewVisit}>
                 Start Over
               </button>
@@ -407,7 +396,7 @@ function Receipt({ sessionId }: { sessionId: string }) {
           <section className="os-surface-card">
             <div className="os-message" role={problem ? 'alert' : undefined}>
               <h1 className="os-serif-lg" ref={headingRef} tabIndex={-1}>
-                {problem ? problem.title : 'No order here yet.'}
+                {problem ? problem.title : 'No test order here yet.'}
               </h1>
               {problem && <p>{problem.text}</p>}
             </div>

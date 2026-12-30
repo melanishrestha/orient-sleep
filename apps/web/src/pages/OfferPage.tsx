@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { session } from '../api/session';
+import { adoptAttempt, session } from '../api/session';
 import type { OfferSummary, SleepBrief } from '../api/types';
 import {
   flushPendingOnboardingEvents,
@@ -135,8 +135,8 @@ function CopyButton({
     if (share) {
       try {
         await navigator.share({
-          title: 'Orient 45-Second Sleep Check',
-          text: 'Check if overnight bed heat is behind your wake-ups (45s quiz).',
+          title: 'Orient Sleep Check',
+          text: 'A quiz about warmth and sleep.',
           url: value,
         });
         finish('shared');
@@ -216,7 +216,7 @@ export function OfferPage() {
 
   useEffect(() => {
     if (queryAttempt) {
-      session.setItem(STORAGE_KEYS.attemptId, queryAttempt);
+      adoptAttempt(queryAttempt);
       flushPendingOnboardingEvents('', queryAttempt);
     }
 
@@ -237,6 +237,7 @@ export function OfferPage() {
         code: queryCode,
         resume: true,
       }),
+      signal: AbortSignal.timeout(15_000),
     })
       .then(async (res) => {
         if (!res.ok) throw new Error();
@@ -281,7 +282,7 @@ export function OfferPage() {
           const hydratedAttemptId =
             typeof data.attempt_id === 'string' ? data.attempt_id.trim() : '';
           if (hydratedAttemptId) {
-            session.setItem(STORAGE_KEYS.attemptId, hydratedAttemptId);
+            adoptAttempt(hydratedAttemptId);
             flushPendingOnboardingEvents('', hydratedAttemptId);
           }
           setOffer(hydrated);
@@ -345,7 +346,7 @@ export function OfferPage() {
                 ? 'Code not found.'
                 : lookupError === 'unreachable'
                   ? 'Could not load your code.'
-                  : 'Take the 45-second quiz for your code.'}
+                  : 'Take the quiz for your code.'}
             </h1>
             {lookupError === 'unknown' && (
               <p className="os-offer-note">
@@ -386,8 +387,8 @@ export function OfferPage() {
                 {offer.redeemed
                   ? 'Code already used.'
                   : offer.discount_cents > 0
-                    ? `${formatWholeDollars(offer.discount_cents)} off your ${formatWholeDollars(offer.list_price_cents)} kit.`
-                    : `Your ${formatWholeDollars(offer.list_price_cents)} kit code.`}
+                    ? `${formatWholeDollars(offer.discount_cents)} off your ${formatWholeDollars(offer.list_price_cents)} test.`
+                    : `Your ${formatWholeDollars(offer.list_price_cents)} test code.`}
               </h1>
 
               <div className="os-code-row">
@@ -438,7 +439,7 @@ export function OfferPage() {
               <section className="os-surface-card" aria-label="Order">
                 <div className="os-price-rows">
                   <div className="os-price-row">
-                    <span>Sleep test kit</span>
+                    <span>One-night patch, report and call</span>
                     <span className="mono">{formatDollars(offer.list_price_cents)}</span>
                   </div>
                   <div className="os-price-row os-price-row-discount">
@@ -459,7 +460,7 @@ export function OfferPage() {
                   Checkout →
                 </Link>
 
-                <p className="os-offer-note">Stripe test mode · No charge</p>
+                <p className="os-offer-note">Test-mode demo. No charge, nothing ships.</p>
 
                 {(isEmailSent || isEmailFailed || emailPreviewHtml) && (
                   <div className="os-email-status-bar">
@@ -475,7 +476,7 @@ export function OfferPage() {
                           ? `${offer.is_retake_return ? 'Already emailed' : 'Sent'} to ${email || 'your email'}`
                           : isEmailFailed
                             ? 'Email failed. Your code still works.'
-                            : 'Email preview'}
+                            : 'Email preview · No email sent'}
                       </span>
                     </div>
 

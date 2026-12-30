@@ -35,59 +35,58 @@ const STORAGE_KEYS = {
   schemaCache: 'orient_sleep_schema_cache',
 };
 
-const KIT_STEPS = [
+const TEST_STEPS = [
   {
     num: '01',
-    title: 'Stick on the patch',
-    description: 'Wire-free underarm patch at bedtime. Nothing to charge or return.',
+    title: 'Wear the patch',
+    description: 'A wearable sensor patch tracks body-temperature patterns for one night.',
   },
   {
     num: '02',
-    title: 'See your curve',
-    description: 'Minute-by-minute overnight graph pinpointing exact heat spikes.',
+    title: 'Read the report',
+    description: 'It lines temperature changes up with wake-ups.',
   },
   {
     num: '03',
-    title: '30-min Advisor call',
-    description: '1:1 review with one clear fix.',
+    title: 'Talk it through',
+    description: 'An advisor call goes through the report with you.',
   },
 ] as const;
 
-const PATCH_VS_WEARABLES = [
+const QUIZ_VS_TEST = [
   {
-    metric: 'Placement',
-    orient: 'Underarm, inside covers',
-    wearable: 'Wrist/finger, exposed to air',
+    metric: 'Based on',
+    quiz: 'Your 7 answers',
+    test: 'One night with a sensor patch',
   },
   {
-    metric: 'Hand movement',
-    orient: 'Unaffected all night',
-    wearable: 'Drops outside blanket',
+    metric: 'Shows',
+    quiz: 'A likely pattern',
+    test: 'Changes near wake-ups',
   },
   {
-    metric: 'Resolution',
-    orient: '1-minute curve',
-    wearable: 'Single nightly average',
-  },
-  {
-    metric: 'Price & review',
-    orient: '$25 once + 30-min Advisor',
-    wearable: '$300–$450 + app only',
+    metric: 'Price',
+    quiz: 'Free',
+    test: '$25 (demo, no charge)',
   },
 ] as const;
 
 const FAQS = [
   {
-    q: 'What is in the $25 kit?',
-    a: 'One underarm patch, next-morning temperature graph, and a 30-min Sleep Advisor call.',
+    q: 'What is in the $25 test?',
+    a: 'A one-night wearable sensor patch, a report on your body-temperature patterns, and an advisor call to go through it.',
   },
   {
-    q: 'Why not Oura, Whoop, or Apple Watch?',
-    a: 'Hands leave covers and distort wrist/ring averages. Underarm stays inside the bed microclimate.',
+    q: 'Does it prove heat is the reason I wake up?',
+    a: 'No. A temperature change can line up with a wake-up without being the reason for it.',
   },
   {
     q: 'Is this a medical test?',
-    a: 'No. Non-diagnostic thermal data. Share your graph with a doctor if needed.',
+    a: 'No. It is not a sleep apnea test, not a diagnosis of any sleep disorder, and not medical advice.',
+  },
+  {
+    q: 'Will I be charged or sent a patch?',
+    a: 'No. This is a test-mode demo. No card is charged, nothing ships, and no call is booked.',
   },
 ] as const;
 
@@ -181,22 +180,22 @@ function resolveIntentPill(attribution: AttributionPayload | null): string | nul
   const campaign = attribution.utm_campaign ?? '';
 
   if (source === 'referral') {
-    return 'Shared by a partner · 45-second sleep check';
+    return 'Shared by a partner · Sleep quiz';
   }
   if (/3am|wake/i.test(campaign)) {
-    return 'Waking at 3 AM? See if bed heat is the cause';
+    return 'Waking at 3 AM? See what your answers suggest';
   }
   if (/wearable|oura|whoop/i.test(campaign)) {
-    return 'Wearable missing it? Measure overnight core heat';
+    return 'Have a wearable? Look at overnight temperature';
   }
   if (/sleep-disruption/i.test(campaign)) {
-    return 'Broken sleep? See if bed heat is the cause';
+    return 'Broken sleep? See what your answers suggest';
   }
   if (/cooler-nights/i.test(campaign)) {
-    return 'Too warm at night? See when it peaks';
+    return 'Too warm at night? Map when it happens';
   }
   if (/menopause/i.test(campaign)) {
-    return 'Night sweats? See when the heat peaks';
+    return 'Night sweats? Map when they happen';
   }
   return null;
 }
@@ -341,7 +340,7 @@ export function LandingPage() {
 
           <nav className="cos-nav" aria-label="Primary navigation">
             <a href="#how-it-works">How It Works</a>
-            <a href="#compare">vs. Wearables</a>
+            <a href="#compare">Quiz vs. Test</a>
             <a href="#faq">FAQ</a>
           </nav>
 
@@ -372,10 +371,10 @@ export function LandingPage() {
             </div>
           )}
           <h1 className="cos-hero-h1">
-            The $25 overnight sleep test that shows if heat wakes you up.
+            See your temperature patterns through one night.
           </h1>
           <p className="cos-hero-sub">
-            One wire-free underarm patch. Next-morning temperature graph + 30-min Advisor call.
+            A $25 test: a wearable sensor patch, a report that lines temperature changes up with wake-ups, and an advisor call. Demo: no charge, nothing ships.
           </p>
 
           <div className="cos-hero-actions">
@@ -386,15 +385,15 @@ export function LandingPage() {
               disabled={starting}
             >
               <OrientMark size={14} />
-              <span>{starting ? 'Starting Quiz…' : 'Take the 45-Second Quiz'}</span>
+              <span>{starting ? 'Starting Quiz…' : 'Take the Quiz'}</span>
             </button>
             <a href="#how-it-works" className="cos-btn-silver-lg">
-              What's Inside ($25)
+              How It Works
             </a>
           </div>
         </section>
 
-        <section className="cos-stage-section" aria-label="Sample Orient overnight report">
+        <section className="cos-stage-section" aria-label="Example overnight report">
           <div className="cos-stage-backdrop">
             <OrientDesktopPreview
               onStartQuiz={handleStartAudit}
@@ -407,7 +406,7 @@ export function LandingPage() {
           <div className="cos-workflow-grid">
             <div>
               <p className="cos-eyebrow">
-                How It Works
+                How It Works · Demo, nothing ships
               </p>
               <h2 className="cos-heading">
                 $25 once. One night.
@@ -415,7 +414,7 @@ export function LandingPage() {
             </div>
 
             <div className="cos-step-list">
-              {KIT_STEPS.map((step) => (
+              {TEST_STEPS.map((step) => (
                 <article key={step.num} className="cos-step-row">
                   <span className="cos-step-idx mono">{step.num}</span>
                   <div className="cos-step-body">
@@ -430,27 +429,27 @@ export function LandingPage() {
 
         <section id="compare" className="cos-section">
           <p className="cos-eyebrow">
-            vs. Wearables
+            Quiz vs. Test
           </p>
           <h2 className="cos-heading">
-            Why rings and watches miss 3 AM spikes.
+            The quiz estimates. The patch tracks.
           </h2>
 
           <div className="cos-table-wrap">
             <table className="cos-table">
               <thead>
                 <tr>
-                  <th scope="col">Measure</th>
-                  <th scope="col">Orient</th>
-                  <th scope="col">Oura / Whoop / Apple Watch</th>
+                  <th scope="col">Compare</th>
+                  <th scope="col">Quiz</th>
+                  <th scope="col">One-night test</th>
                 </tr>
               </thead>
               <tbody>
-                {PATCH_VS_WEARABLES.map((row) => (
+                {QUIZ_VS_TEST.map((row) => (
                   <tr key={row.metric}>
                     <th scope="row" className="cos-td-metric">{row.metric}</th>
-                    <td className="cos-td-orient">{row.orient}</td>
-                    <td className="cos-td-other">{row.wearable}</td>
+                    <td className="cos-td-other">{row.quiz}</td>
+                    <td className="cos-td-orient">{row.test}</td>
                   </tr>
                 ))}
               </tbody>
@@ -468,8 +467,8 @@ export function LandingPage() {
             </div>
 
             <div className="cos-faq-list">
-              {FAQS.map((item, idx) => (
-                <details key={item.q} className="cos-faq-item" open={idx === 0}>
+              {FAQS.map((item) => (
+                <details key={item.q} className="cos-faq-item" open>
                   <summary className="cos-faq-summary">
                     <span>{item.q}</span>
                     <span className="cos-faq-plus" aria-hidden="true" />
@@ -483,7 +482,7 @@ export function LandingPage() {
 
         <section className="cos-closing">
           <h2 className="cos-heading">
-            45-second quiz. Instant kit code.
+            Take the quiz for your code.
           </h2>
           <div className="cos-hero-actions">
             <button
@@ -493,7 +492,7 @@ export function LandingPage() {
               disabled={starting}
             >
               <OrientMark size={14} />
-              <span>{starting ? 'Starting Quiz…' : 'Take the 45-Second Quiz'}</span>
+              <span>{starting ? 'Starting Quiz…' : 'Take the Quiz'}</span>
             </button>
           </div>
         </section>
@@ -510,11 +509,11 @@ export function LandingPage() {
           <div className="cos-footer-brand">
             <OrientMark size={16} />
             <span className="cos-wordmark" style={{ fontSize: 16 }}>orient</span>
-            <span className="cos-footer-copy">Non-diagnostic · $25 Sleep Test</span>
+            <span className="cos-footer-copy">Test-mode demo · $25 Sleep Test</span>
           </div>
           <div className="cos-footer-links">
             <a href="#how-it-works">How It Works</a>
-            <a href="#compare">vs. Wearables</a>
+            <a href="#compare">Quiz vs. Test</a>
             <a href="#faq">FAQ</a>
             <Link to="/team">Team Studio</Link>
           </div>

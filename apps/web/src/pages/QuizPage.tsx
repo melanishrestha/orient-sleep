@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { session } from '../api/session';
+import { hasUnsavedAnswers, isCurrentAttempt, session } from '../api/session';
 import { api } from '../api/client';
+import { loadCachedSchema, nightProfileFor, saveCachedSchema } from '../api/quizSchema';
 import type { QuizQuestion, QuizSchemaResponse, SleepBrief } from '../api/types';
 import { OrientMark } from '../components/OrientMark';
 import { ThermalCurveSvg } from '../components/ThermalCurveSvg';
-import type { ThermalCurveProfile } from '../components/ThermalCurveSvg';
 import '../styles/consumer.css';
 
 interface StartVisitResponse {
@@ -28,7 +28,7 @@ interface ApiErrorPayload {
   message: string;
 }
 
-type PostAnswerOutcome = 'synced' | 'locked';
+type PostAnswerOutcome = 'synced' | 'locked' | 'stale';
 
 /** A failure whose message is already written for the visitor. */
 class QuizError extends Error {}
@@ -46,7 +46,6 @@ const STORAGE_KEYS = {
   step: 'orient_sleep_step',
   brief: 'orient_sleep_brief',
   offer: 'orient_sleep_offer',
-  schemaCache: 'orient_sleep_schema_cache',
 };
 
 const DEFAULT_TOTAL_STEPS = 7;
@@ -57,7 +56,7 @@ const ANSWER_TIMEOUT_MS = 8000;
 // Longer than the worker's own 12s limit on writing the brief
 const RESULT_TIMEOUT_MS = 20000;
 
-const TRANSITION_LINES = ['Answers', 'Heat window', 'Sleep profile'];
+const TRANSITION_LINES = ['Answers', 'Warmth check', 'Sleep profile'];
 
 const CONNECTION_MESSAGE = 'Connection lost. Your answers are safe.';
 const BUSY_MESSAGE = 'Busy right now. Try again in a minute.';
@@ -72,19 +71,6 @@ function branchKeyForQ1(q1Answer: number | undefined): string {
       return 'sleep_onset';
     default:
       return 'morning_fog';
-  }
-}
-
-function curveProfileForQ1(q1Answer: number | undefined): ThermalCurveProfile {
-  switch (q1Answer) {
-    case 0:
-      return 'heat_spike';
-    case 1:
-      return 'rem_3am';
-    case 2:
-      return 'delayed_onset';
-    default:
-      return 'flat_recovery';
   }
 }
 
@@ -152,34 +138,6 @@ function loadStoredStep(): number {
   const raw = session.getItem(STORAGE_KEYS.step);
   const parsed = raw ? Number(raw) : 0;
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
-}
-
-function loadCachedSchema(): QuizSchemaResponse | null {
-  try {
-    const raw = session.getItem(STORAGE_KEYS.schemaCache);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<QuizSchemaResponse> | null;
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      typeof parsed.total_steps !== 'number' ||
-      parsed.total_steps <= 0 ||
-      !parsed.q1 ||
-      !Array.isArray(parsed.q1.options) ||
-      !parsed.q2_branches ||
-      typeof parsed.q2_branches !== 'object' ||
-      !Array.isArray(parsed.shared_questions)
-    ) {
-      return null;
-    }
-    return parsed as QuizSchemaResponse;
-  } catch {
-    return null;
-  }
-}
-
-function saveCachedSchema(schema: QuizSchemaResponse): void {
-  session.setItem(STORAGE_KEYS.schemaCache, JSON.stringify(schema));
 }
 
 function extractAttribution() {
@@ -292,9 +250,6 @@ export function QuizPage() {
   const [schema, setSchema] = useState<QuizSchemaResponse | null>(
     initialSchema
   );
-  const [attemptId, setAttemptId] = useState<string | null>(() =>
-    session.getItem(STORAGE_KEYS.attemptId)
-  );
   const [answers, setAnswers] = useState<Record<number, number>>(loadStoredAnswers);
   const [stepIndex, setStepIndex] = useState<number>(() => {
     if (isReviewMode) return 0;
@@ -313,7 +268,9 @@ export function QuizPage() {
   const [attemptLocked, setAttemptLocked] = useState<boolean>(hasLockingOffer);
   const [focusedSlot, setFocusedSlot] = useState<number>(0);
 
-  const [loading, setLoading] = useState<boolean>(initialSchema === null);
+  // Keep this page's answers tied to the visit that supplied them, including during a tap.
+  const attemptIdRef = useRef(session.getItem(STORAGE_KEYS.attemptId));
+  const [loading, setLoading] = useState(initialSchema === null || !attemptIdRef.current);
   const [error, setError] = useState<string | null>(null);
 
   // Labor illusion transition state
@@ -330,6 +287,7 @@ export function QuizPage() {
   const lastTapRef = useRef<{ step: number; time: number } | null>(null);
   const answerTimedOutRef = useRef(false);
   const resultInFlightRef = useRef<boolean>(false);
+  const mountedRef = useRef(true);
   const confirmTimerRef = useRef<number | null>(null);
   const confirmingStepRef = useRef<number | null>(null);
   const confirmingOptionRef = useRef<number | null>(null);
@@ -354,20 +312,34 @@ export function QuizPage() {
     }
   }, [isReviewMode]);
 
-  useEffect(() => {
-    return () => {
-      if (confirmTimerRef.current !== null) {
-        window.clearTimeout(confirmTimerRef.current);
-      }
-    };
+  // A tap counts only when the timer fires. Both completion and cancellation clear its highlight.
+  const clearConfirm = useCallback((): boolean => {
+    if (confirmTimerRef.current === null) return false;
+    window.clearTimeout(confirmTimerRef.current);
+    confirmTimerRef.current = null;
+    confirmingStepRef.current = null;
+    confirmingOptionRef.current = null;
+    setIsConfirming(false);
+    setSelectedIndex(null);
+    return true;
   }, []);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearConfirm();
+    };
+  }, [clearConfirm]);
+
+  // Work started under another attempt, or by a page already left, must not send, store or navigate
+  const isLive = useCallback(
+    (forAttempt: string) => mountedRef.current && isCurrentAttempt(forAttempt),
+    []
+  );
+
   const ensureAttempt = useCallback(async (): Promise<string> => {
-    const existing = session.getItem(STORAGE_KEYS.attemptId);
-    if (existing) {
-      setAttemptId(existing);
-      return existing;
-    }
+    if (attemptIdRef.current) return attemptIdRef.current;
 
     if (!inFlightVisitRef.current) {
       inFlightVisitRef.current = (async () => {
@@ -385,6 +357,11 @@ export function QuizPage() {
           throw errorForStatus(res.status);
         }
         const data = (await res.json()) as StartVisitResponse;
+        if (!mountedRef.current || session.getItem(STORAGE_KEYS.attemptId)) {
+          // A competing visit cannot inherit this page's answers, even during a 404 replay.
+          throw new QuizError('Your quiz has changed. Reload to continue.');
+        }
+        attemptIdRef.current = data.attempt_id;
         session.setItem(STORAGE_KEYS.visitorId, data.visitor_id);
         session.setItem(STORAGE_KEYS.attemptId, data.attempt_id);
         if (Object.keys(answersRef.current).length === 0) {
@@ -395,7 +372,6 @@ export function QuizPage() {
           setHasStoredBrief(false);
           lastConfirmedRef.current = { answers: {}, briefRaw: null };
         }
-        setAttemptId(data.attempt_id);
         return data.attempt_id;
       })().finally(() => {
         inFlightVisitRef.current = null;
@@ -465,8 +441,10 @@ export function QuizPage() {
 
   useEffect(() => {
     stepShownAtRef.current = performance.now();
-    session.setItem(STORAGE_KEYS.step, String(stepIndex));
-  }, [stepIndex]);
+    if (attemptIdRef.current && isLive(attemptIdRef.current)) {
+      session.setItem(STORAGE_KEYS.step, String(stepIndex));
+    }
+  }, [isLive, stepIndex]);
 
   const currentQuestion: QuizQuestion | null = useMemo(() => {
     if (!schema) return null;
@@ -512,14 +490,7 @@ export function QuizPage() {
     attemptLockedRef.current = true;
     unsyncedStepsRef.current.clear();
     session.removeItem(STORAGE_KEYS.pendingAnswers);
-    if (confirmTimerRef.current !== null) {
-      window.clearTimeout(confirmTimerRef.current);
-      confirmTimerRef.current = null;
-      confirmingStepRef.current = null;
-      confirmingOptionRef.current = null;
-    }
-    setIsConfirming(false);
-    setSelectedIndex(null);
+    clearConfirm();
     const confirmed = { ...lastConfirmedRef.current.answers };
     answersRef.current = confirmed;
     setAnswers(confirmed);
@@ -528,7 +499,7 @@ export function QuizPage() {
       setHasStoredBrief(true);
     }
     setAttemptLocked(true);
-  }, []);
+  }, [clearConfirm]);
 
   const postAnswer = useCallback(
     async (
@@ -537,6 +508,7 @@ export function QuizPage() {
       committedOption: number,
       latencyMs: number
     ): Promise<PostAnswerOutcome> => {
+      if (!isLive(activeAttempt)) return 'stale';
       const res = await fetch('/api/quiz/answer', {
         signal: AbortSignal.timeout(ANSWER_TIMEOUT_MS),
         method: 'POST',
@@ -549,8 +521,9 @@ export function QuizPage() {
         }),
       });
 
-      if (!res.ok) {
-        const errBody = await readErrorPayload(res);
+      const errBody = res.ok ? null : await readErrorPayload(res);
+      if (!isLive(activeAttempt)) return 'stale';
+      if (errBody) {
         if (res.status === 409 && errBody.message.includes('locked')) {
           // Locked after an offer claim: restore the answers the server accepted
           handleAttemptLocked();
@@ -588,7 +561,7 @@ export function QuizPage() {
       }
       return 'synced';
     },
-    [handleAttemptLocked]
+    [handleAttemptLocked, isLive]
   );
 
   const flushUnsyncedAnswers = useCallback(
@@ -598,6 +571,7 @@ export function QuizPage() {
       const flushTask = answerQueueRef.current
         .catch(() => undefined)
         .then(async () => {
+          if (!isLive(activeAttempt) || attemptLockedRef.current) return;
           const stepsToFlush = new Set<number>();
 
           if (forceAll) {
@@ -637,7 +611,7 @@ export function QuizPage() {
               optionIndex,
               latencyMs
             );
-            if (outcome === 'locked') {
+            if (outcome !== 'synced') {
               break;
             }
           }
@@ -646,11 +620,11 @@ export function QuizPage() {
       answerQueueRef.current = flushTask.catch(() => undefined);
       await flushTask;
     },
-    [postAnswer, schema]
+    [isLive, postAnswer, schema]
   );
 
   const runResultTransition = useCallback(
-    async (providedAttemptId?: string) => {
+    async () => {
       if (resultInFlightRef.current) return;
       resultInFlightRef.current = true;
 
@@ -666,63 +640,53 @@ export function QuizPage() {
       });
 
       try {
-        let activeAttemptId =
-          providedAttemptId ||
-          session.getItem(STORAGE_KEYS.attemptId) ||
-          attemptId ||
-          (await ensureAttempt());
+        let activeAttemptId = await ensureAttempt();
+        const resultIsCurrent = () =>
+          isLive(activeAttemptId) && !attemptLockedRef.current && !hasUnsavedAnswers();
 
-        const requestResult = () =>
-          fetch('/api/quiz/result', {
+        const requestResult = async (replayAll: boolean): Promise<Response | null> => {
+          await flushUnsyncedAnswers(activeAttemptId, replayAll);
+          if (!resultIsCurrent()) return null;
+          const res = await fetch('/api/quiz/result', {
             signal: AbortSignal.timeout(RESULT_TIMEOUT_MS),
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ attempt_id: activeAttemptId }),
           });
+          return resultIsCurrent() ? res : null;
+        };
 
         const fetchBrief = async (replayAll = false): Promise<Response | null> => {
-          // Await the serialized answer queue and replay any unsynced steps in ascending order (0..6)
-          await flushUnsyncedAnswers(activeAttemptId, replayAll);
-          if (attemptLockedRef.current) {
-            return null;
-          }
-
-          let res = await requestResult();
-
-          if (res.status === 400) {
+          let res = await requestResult(replayAll);
+          if (res?.status === 400) {
             const errBody = await readErrorPayload(res);
+            if (!resultIsCurrent()) return null;
             if (errBody.code === 'quiz_incomplete') {
-              // Full ascending reconciliation if a prior tab/reload dropped any persisted step
-              await flushUnsyncedAnswers(activeAttemptId, true);
-              if (attemptLockedRef.current) {
-                return null;
-              }
-              res = await requestResult();
+              // A prior tab or reload may have dropped a step. Replay in ascending order.
+              res = await requestResult(true);
             }
           }
-
-          if (!res.ok) throw errorForStatus(res.status);
+          if (res && !res.ok) throw errorForStatus(res.status);
           return res;
         };
 
         const [res] = await Promise.all([
           fetchBrief().catch(async (err: unknown) => {
             if (!(err instanceof AttemptGoneError)) throw err;
+            if (!isLive(activeAttemptId)) return null;
             // Replay the same answers into a fresh attempt instead of failing every retry
             session.removeItem(STORAGE_KEYS.attemptId);
+            attemptIdRef.current = null;
             activeAttemptId = await ensureAttempt();
             return fetchBrief(true);
           }),
           minDuration,
         ]);
-        if (!res) {
-          window.clearTimeout(t1);
-          window.clearTimeout(t2);
+        const raw = res ? (await res.json()) as ResultApiResponse : null;
+        if (!raw || !resultIsCurrent()) {
           setAnalyzing(false);
           return;
         }
-
-        const raw = (await res.json()) as ResultApiResponse;
         const brief = normalizeBrief(raw);
         const serverAnswers =
           'brief' in raw ? normalizeAnswersMap(raw.answers) : null;
@@ -754,22 +718,20 @@ export function QuizPage() {
         };
         setHasStoredBrief(true);
 
-        window.clearTimeout(t1);
-        window.clearTimeout(t2);
         navigate('/result');
       } catch (err) {
-        window.clearTimeout(t1);
-        window.clearTimeout(t2);
         setResultError(visitorMessage(err));
       } finally {
+        window.clearTimeout(t1);
+        window.clearTimeout(t2);
         resultInFlightRef.current = false;
       }
     },
-    [attemptId, ensureAttempt, flushUnsyncedAnswers, navigate]
+    [ensureAttempt, flushUnsyncedAnswers, isLive, navigate]
   );
 
   const persistAnswerOptimistic = useCallback(
-    (committedStep: number, committedOption: number, latencyMs: number) => {
+    (activeAttempt: string, committedStep: number, committedOption: number, latencyMs: number) => {
       answerTimedOutRef.current = false;
       unsyncedStepsRef.current.add(committedStep);
       answerLatenciesRef.current[committedStep] = latencyMs;
@@ -788,11 +750,6 @@ export function QuizPage() {
           }
 
           try {
-            const activeAttempt =
-              session.getItem(STORAGE_KEYS.attemptId) ??
-              attemptId ??
-              (await ensureAttempt());
-
             // Q2 requires Q1 on the backend; if Q1 failed earlier, replay Q1 first
             if (committedStep === 1 && unsyncedStepsRef.current.has(0)) {
               const q1Option = answersRef.current[0];
@@ -805,7 +762,7 @@ export function QuizPage() {
                 q1Option,
                 answerLatenciesRef.current[0] ?? 0
               );
-              if (q1Outcome === 'locked') {
+              if (q1Outcome !== 'synced') {
                 return;
               }
             }
@@ -835,7 +792,7 @@ export function QuizPage() {
           }
         });
     },
-    [attemptId, ensureAttempt, postAnswer]
+    [postAnswer]
   );
 
   const hasAllAnswers = useMemo(() => {
@@ -850,38 +807,20 @@ export function QuizPage() {
 
   const handleReturnToProfile = useCallback(() => {
     if (analyzing || resultInFlightRef.current) return;
-    if (confirmTimerRef.current !== null) {
-      window.clearTimeout(confirmTimerRef.current);
-      confirmTimerRef.current = null;
-      confirmingStepRef.current = null;
-      confirmingOptionRef.current = null;
-      setIsConfirming(false);
-      setSelectedIndex(null);
-    }
-    if (hasStoredBrief && unsyncedStepsRef.current.size === 0) {
+    clearConfirm();
+    if (!attemptIdRef.current || !isLive(attemptIdRef.current)) return;
+    if ((hasStoredBrief || attemptLockedRef.current) && !hasUnsavedAnswers()) {
       navigate('/result');
-      return;
-    }
-    if (hasAllAnswers && !attemptLockedRef.current) {
+    } else if (hasAllAnswers && !attemptLockedRef.current) {
       void runResultTransition();
-      return;
     }
-    navigate('/result');
-  }, [analyzing, hasAllAnswers, hasStoredBrief, navigate, runResultTransition]);
+  }, [analyzing, clearConfirm, hasAllAnswers, hasStoredBrief, isLive, navigate, runResultTransition]);
 
   const handleBack = useCallback(() => {
     if (analyzing || resultInFlightRef.current) return;
 
     // If pressed during the 160ms hit-confirmation beat, cancel the forward commit cleanly
-    if (confirmTimerRef.current !== null) {
-      window.clearTimeout(confirmTimerRef.current);
-      confirmTimerRef.current = null;
-      confirmingStepRef.current = null;
-      confirmingOptionRef.current = null;
-      setIsConfirming(false);
-      setSelectedIndex(null);
-      return;
-    }
+    if (clearConfirm()) return;
 
     if (stepIndex === 0) {
       navigate('/');
@@ -889,11 +828,14 @@ export function QuizPage() {
     }
     setNavDirection('back');
     setStepIndex((prev) => Math.max(0, prev - 1));
-  }, [analyzing, navigate, stepIndex]);
+  }, [analyzing, clearConfirm, navigate, stepIndex]);
 
   const handleSelectOption = useCallback(
     (optionIndex: number, pointer = false) => {
+      const activeAttempt = attemptIdRef.current;
       if (
+        !activeAttempt ||
+        !isLive(activeAttempt) ||
         analyzing ||
         resultInFlightRef.current ||
         attemptLockedRef.current ||
@@ -919,8 +861,7 @@ export function QuizPage() {
         return;
       }
 
-      // Guard 2: favor-the-shooter drift correction — tapping a sibling option during the beat
-      // retargets confirmation on the same step without double-posting or skipping steps
+      // Tapping a sibling option retargets confirmation without posting twice.
       const isRetarget = confirmingStepRef.current === stepIndex;
       if (confirmTimerRef.current !== null) {
         window.clearTimeout(confirmTimerRef.current);
@@ -939,43 +880,39 @@ export function QuizPage() {
       setSelectedIndex(optionIndex);
       setError(null);
 
-      const prevAnswers = answersRef.current;
-      const answerChanged = prevAnswers[stepIndex] !== optionIndex;
-      const nextAnswers: Record<number, number> = {
-        ...prevAnswers,
-        [stepIndex]: optionIndex,
-      };
-
-      // If Q1 changed, reset Q2 since its adaptive branch changed
-      if (stepIndex === 0 && answerChanged) {
-        delete nextAnswers[1];
-        unsyncedStepsRef.current.delete(1);
-        delete answerLatenciesRef.current[1];
-      }
-
-      if (answerChanged) {
-        session.removeItem(STORAGE_KEYS.brief);
-        setHasStoredBrief(false);
-      }
-
-      answersRef.current = nextAnswers;
-      unsyncedStepsRef.current.add(stepIndex);
-      savePendingAnswers(unsyncedStepsRef.current, nextAnswers);
-      setAnswers(nextAnswers);
-
       const committedStep = stepIndex;
       const isLastStep = committedStep >= schema.total_steps - 1;
       const beatMs = isRetarget ? RETARGET_CONFIRM_MS : HIT_CONFIRM_MS;
 
       confirmTimerRef.current = window.setTimeout(() => {
-        confirmTimerRef.current = null;
-        confirmingStepRef.current = null;
-        confirmingOptionRef.current = null;
+        clearConfirm();
+        if (!isLive(activeAttempt)) return;
 
-        persistAnswerOptimistic(committedStep, optionIndex, latencyMs);
+        const prevAnswers = answersRef.current;
+        const answerChanged = prevAnswers[stepIndex] !== optionIndex;
+        const nextAnswers: Record<number, number> = {
+          ...prevAnswers,
+          [stepIndex]: optionIndex,
+        };
 
-        setIsConfirming(false);
-        setSelectedIndex(null);
+        // If Q1 changed, reset Q2 since its adaptive branch changed
+        if (stepIndex === 0 && answerChanged) {
+          delete nextAnswers[1];
+          unsyncedStepsRef.current.delete(1);
+          delete answerLatenciesRef.current[1];
+        }
+
+        if (answerChanged) {
+          session.removeItem(STORAGE_KEYS.brief);
+          setHasStoredBrief(false);
+        }
+
+        answersRef.current = nextAnswers;
+        unsyncedStepsRef.current.add(stepIndex);
+        savePendingAnswers(unsyncedStepsRef.current, nextAnswers);
+        setAnswers(nextAnswers);
+
+        persistAnswerOptimistic(activeAttempt, committedStep, optionIndex, latencyMs);
 
         if (isLastStep) {
           void runResultTransition();
@@ -987,47 +924,43 @@ export function QuizPage() {
         }
       }, beatMs);
     },
-    [analyzing, currentQuestion, persistAnswerOptimistic, runResultTransition, schema, stepIndex]
+    [analyzing, clearConfirm, currentQuestion, isLive, persistAnswerOptimistic, runResultTransition, schema, stepIndex]
   );
 
-  // Keyboard shortcuts: 1-4 select option, ArrowDown/ArrowRight next option, ArrowUp prev option, ArrowLeft/Backspace back
+  // Arrows move focus inside the group. Enter or Space confirms the focused option.
   useEffect(() => {
     if (loading || analyzing || error || !currentQuestion) return;
 
     function onKeyDown(e: KeyboardEvent) {
-      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
-      const target = e.target as HTMLElement | null;
       if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
+        e.defaultPrevented || e.repeat || e.isComposing ||
+        e.metaKey || e.ctrlKey || e.altKey || e.shiftKey
+      ) return;
+      const target = e.target instanceof HTMLElement ? e.target : document.activeElement;
+      if (
+        (target instanceof HTMLElement && target.isContentEditable) ||
+        target?.closest('input, textarea, select')
+      ) return;
 
-      if (e.key === 'Backspace' || e.key === 'ArrowLeft') {
+      const activeIdx = optionBtnRefs.current.findIndex((el) => el !== null && el === target);
+      if (e.key === 'Backspace' || (e.key === 'ArrowLeft' && activeIdx < 0)) {
         e.preventDefault();
         handleBack();
         return;
       }
 
+      if (activeIdx < 0 && target?.closest('button, a, [role="button"], [role="link"]')) return;
+
       const opts = currentQuestion?.options ?? [];
-      if (
-        opts.length > 0 &&
-        (e.key === 'ArrowDown' || e.key === 'ArrowRight' || e.key === 'ArrowUp')
-      ) {
+      if (opts.length > 0 && ['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft'].includes(e.key)) {
         e.preventDefault();
-        const activeIdx = optionBtnRefs.current.findIndex(
-          (el) => el !== null && el === document.activeElement
-        );
+        clearConfirm();
         const chosenOpt = answersRef.current[stepIndex];
         const selectedSlot =
           chosenOpt !== undefined
             ? opts.findIndex((o) => o.index === chosenOpt)
             : -1;
-        const delta = e.key === 'ArrowUp' ? -1 : 1;
+        const delta = e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 1;
         let nextSlot: number;
         if (activeIdx >= 0 && activeIdx < opts.length) {
           nextSlot = (activeIdx + delta + opts.length) % opts.length;
@@ -1041,7 +974,7 @@ export function QuizPage() {
         return;
       }
 
-      if (e.key >= '1' && e.key <= '4') {
+      if (/^[1-4]$/.test(e.key)) {
         const slot = Number(e.key) - 1;
         const option = opts[slot];
         if (option) {
@@ -1053,10 +986,10 @@ export function QuizPage() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [loading, analyzing, error, currentQuestion, stepIndex, handleBack, handleSelectOption]);
+  }, [loading, analyzing, error, currentQuestion, stepIndex, clearConfirm, handleBack, handleSelectOption]);
 
   if (analyzing) {
-    const inferredProfile = curveProfileForQ1(answers[0]);
+    const night = nightProfileFor(schema, answers);
 
     return (
       <div className="os-transition-screen">
@@ -1070,9 +1003,7 @@ export function QuizPage() {
             {resultError ? 'Not ready yet.' : 'Building your sleep profile.'}
           </h1>
 
-          {!resultError && (
-            <ThermalCurveSvg profile={inferredProfile} theme="light" animated />
-          )}
+          {!resultError && night && <ThermalCurveSvg night={night} />}
 
           {resultError ? (
             <>
@@ -1139,7 +1070,7 @@ export function QuizPage() {
             <OrientMark size={18} />
             <span className="cos-wordmark">orient</span>
             <span className="os-brand-sep" aria-hidden="true"> · </span>
-            <span className="os-brand-sub">45s Quiz</span>
+            <span className="os-brand-sub">Quiz</span>
           </Link>
           <span className="os-step-counter tabular">{stepCounter}</span>
         </div>
@@ -1289,7 +1220,7 @@ export function QuizPage() {
               <kbd className="os-kbd">↑↓</kbd>
               <kbd className="os-kbd">↵</kbd>
               <span>·</span>
-              <kbd className="os-kbd">←</kbd>
+              <kbd className="os-kbd">Backspace</kbd>
               <span>back</span>
             </div>
           </section>

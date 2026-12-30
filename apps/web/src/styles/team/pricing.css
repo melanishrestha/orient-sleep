@@ -34,7 +34,9 @@
   transition: filter 140ms ease, transform 90ms ease;
 }
 
-.px-update:active:not([aria-disabled='true']) { transform: scale(0.97); }
+@media (prefers-reduced-motion: no-preference) {
+  .px-update:active:not([aria-disabled='true']) { transform: scale(0.97); }
+}
 
 .px-update[aria-disabled='true'] {
   cursor: progress;
@@ -156,7 +158,14 @@
   box-shadow: var(--shadow-btn-light);
 }
 
-.px-stepper output {
+.px-shares {
+  margin-top: 6px;
+  max-width: 27ch;
+  font: 500 12px/1.5 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+}
+
+.px-current {
   display: grid;
   flex: 1;
   align-content: center;
@@ -276,7 +285,7 @@
 :is(.px-best, .px-none) .ci-need { justify-items: start; }
 
 .px-whatif { table-layout: fixed; }
-.px-whatif th:first-child { width: 18%; }
+.px-whatif thead th:first-child { width: 18%; }
 .ci-pricing-table .px-vs {
   width: 112px;
   text-align: right;
@@ -314,6 +323,13 @@
   height: 14px;
   border-radius: 3px;
   background: color-mix(in srgb, var(--tone) 34%, transparent);
+}
+
+@supports not (color: color-mix(in srgb, red, blue)) {
+  .ci-net-range i {
+    background: var(--tone);
+    opacity: 0.34;
+  }
 }
 
 .ci-net-range b {
@@ -389,7 +405,7 @@
 
   .ci-pricing-table tr + tr { border-top: 1px solid var(--color-hairline-soft); }
 
-  .ci-pricing-table tbody tr td {
+  .ci-pricing-table tbody tr :is(td, th) {
     width: auto;
     min-width: 0;
     padding: 0;
@@ -403,7 +419,7 @@
   }
 
   .px-buyers tbody tr { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .px-buyers td:not(.px-rate) { grid-column: 1 / -1; }
+  .px-buyers :is(td, th):not(.px-rate) { grid-column: 1 / -1; }
   .px-rate::before { margin-right: 6px; }
   .px-buyers .ci-discount-mix { margin-top: 4px; }
   .px-buyers .px-mix-key { justify-content: flex-start; gap: 14px; font-size: 12px; }

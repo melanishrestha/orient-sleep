@@ -6,13 +6,14 @@ use orion_core::{
     SleepBrief, DISCOUNT_TIERS_CENTS, ESTIMATED_COGS_CENTS, QUIZ_VERSION, RANDOM_HOLDOUT_PROB,
     TEST_PRICE_CENTS, TOTAL_QUIZ_STEPS,
 };
+use orion_stats::simulator::{generate_synthetic_dataset_with_batches, reminder_sent_at};
 use orion_stats::{
-    append_synthetic_batch, assign_discount_for_context, compute_onboarding, compute_team_report,
-    generate_synthetic_dataset, policy_allocation_summary, refit_from_observations,
-    simulate_answer_changes, stable_sort, AnswerChange, AssignmentDecision, BanditPolicy,
-    CheckoutStart, LandingSource, LandingViews, OfferObservation, OnboardingInput,
-    OnboardingReport, PolicyPoint, RecordEvent, RecordExposure, RecordOffer, RecordOrder,
-    RecordVisit, SegmentKey, SrmCheck, SyntheticDataset, TeamReport,
+    assign_discount_for_context, compute_onboarding, compute_team_report,
+    policy_allocation_summary, refit_from_observations, simulate_answer_changes, stable_sort,
+    visitor_timeline, AnswerChange, AssignmentDecision, BanditPolicy, CheckoutStart, LandingSource,
+    LandingViews, OfferObservation, OnboardingInput, OnboardingReport, PolicyPoint, RecordEvent,
+    RecordExposure, RecordOffer, RecordOrder, RecordVisit, SegmentKey, SrmCheck, SyntheticDataset,
+    TeamReport,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -443,6 +444,8 @@ struct BuildRealReportInput {
 
 #[derive(Deserialize)]
 struct RawRealOffer {
+    #[serde(default)]
+    is_synthetic: bool,
     offer_id: String,
     attempt_id: String,
     visit_id: String,
@@ -468,6 +471,14 @@ fn op_build_real_report(payload: Value) -> String {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid build_real_report payload: {e}")),
     };
+    if input.visits.iter().any(|v| v.is_synthetic)
+        || input.exposures.iter().any(|e| e.is_synthetic)
+        || input.offers.iter().any(|o| o.is_synthetic)
+        || input.orders.iter().any(|o| o.is_synthetic)
+        || input.events.iter().any(|e| e.is_synthetic)
+    {
+        return err_json(400, "Synthetic records in real report input.");
+    }
     let offers: Vec<RecordOffer> = input
         .offers
         .into_iter()
@@ -492,12 +503,25 @@ fn op_build_real_report(payload: Value) -> String {
                 reminder_opt_in: o.reminder_opt_in,
                 unsubscribed: o.unsubscribed,
                 reminder_status: o.reminder_status,
+                is_exploration: false,
                 is_retake_return: o.is_retake_return,
                 is_synthetic: false,
             }
         })
         .collect();
-    let report: TeamReport = compute_team_report(
+    let onboarding = compute_onboarding(&OnboardingInput {
+        now_ms: input.now_ms,
+        visits: &input.visits,
+        exposures: &input.exposures,
+        offers: &offers,
+        orders: &input.orders,
+        events: &input.events,
+        answer_changes: &input.onboarding.answer_changes,
+        checkout_starts: &input.onboarding.checkout_starts,
+        repeat_attempt_ids: &input.onboarding.repeat_attempt_ids,
+        landing: LandingSource::Counter(input.onboarding.landing.as_ref()),
+    });
+    let report: TeamReport = orion_stats::analysis::compute_team_report_with_landing(
         "real",
         input.now_ms,
         &input.visits,
@@ -506,18 +530,8 @@ fn op_build_real_report(payload: Value) -> String {
         &input.orders,
         &input.events,
         &input.policy_history,
+        Some(&onboarding.landing),
     );
-    let onboarding = compute_onboarding(&OnboardingInput {
-        now_ms: input.now_ms,
-        visits: &input.visits,
-        exposures: &input.exposures,
-        offers: &offers,
-        orders: &input.orders,
-        answer_changes: &input.onboarding.answer_changes,
-        checkout_starts: &input.onboarding.checkout_starts,
-        repeat_attempt_ids: &input.onboarding.repeat_attempt_ids,
-        landing: LandingSource::Counter(input.onboarding.landing.as_ref()),
-    });
     ok_json(&FullReport { report, onboarding })
 }
 
@@ -628,18 +642,19 @@ fn with_synthetic_cache<T>(
     SYNTHETIC_DS_CACHE.with(|cell| {
         let mut guard = cell.borrow_mut();
         let needs_rebuild = match guard.as_ref() {
-            Some(entry) => entry.now_ms != now_ms || clamped < entry.extra_batches,
+            Some(entry) => entry.now_ms != now_ms || clamped != entry.extra_batches,
             None => true,
         };
         if needs_rebuild {
             *guard = None;
         }
         let entry = guard.get_or_insert_with(|| {
-            let mut ds =
-                generate_synthetic_dataset(now_ms, SYNTHETIC_INITIAL_VISITORS, SYNTHETIC_SEED);
-            for _ in 0..clamped {
-                append_synthetic_batch(&mut ds, now_ms, 500);
-            }
+            let ds = generate_synthetic_dataset_with_batches(
+                now_ms,
+                SYNTHETIC_INITIAL_VISITORS,
+                SYNTHETIC_SEED,
+                &vec![500; clamped as usize],
+            );
             SyntheticCacheEntry {
                 now_ms,
                 extra_batches: clamped,
@@ -649,15 +664,6 @@ fn with_synthetic_cache<T>(
                 xray_index: None,
             }
         });
-        if entry.extra_batches < clamped {
-            while entry.extra_batches < clamped {
-                append_synthetic_batch(&mut entry.dataset, now_ms, 500);
-                entry.extra_batches += 1;
-            }
-            entry.report_json = None;
-            entry.search_index = None;
-            entry.xray_index = None;
-        }
         f(entry)
     })
 }
@@ -715,6 +721,7 @@ fn op_synthetic_report(payload: Value) -> String {
             exposures: &ds.exposures,
             offers: &ds.offers,
             orders: &ds.orders,
+            events: &ds.events,
             answer_changes: &simulate_answer_changes(&ds.exposures),
             checkout_starts: &checkout_starts,
             repeat_attempt_ids: &[],
@@ -984,40 +991,40 @@ fn op_synthetic_xray(payload: Value) -> String {
         stable_sort(&mut event_idxs, &usize::cmp);
         event_idxs.dedup();
 
-        let mut unsub_event_ts: Option<i64> = None;
-        let mut events: Vec<XRayEvent<'_>> = Vec::with_capacity(event_idxs.len());
-        for idx in event_idxs {
-            if let Some(e) = ds.events.get(idx) {
-                if e.event_type == "unsubscribe" && unsub_event_ts.is_none() {
-                    unsub_event_ts = Some(e.occurred_at);
-                }
-                events.push(XRayEvent {
-                    id: e.event_id.as_str(),
-                    event_type: e.event_type.as_str(),
-                    detail: SyntheticEventDetail { synthetic: true },
-                    occurred_at: e.occurred_at,
-                });
-            }
-        }
-        stable_sort(&mut events, &|a, b| a.occurred_at.cmp(&b.occurred_at));
+        let recorded: Vec<&RecordEvent> = event_idxs
+            .iter()
+            .filter_map(|&idx| ds.events.get(idx))
+            .collect();
+        let event_ts = |kind: &str| {
+            recorded
+                .iter()
+                .filter(|e| e.event_type == kind)
+                .map(|e| e.occurred_at)
+                .min()
+        };
 
-        let mut exposures: Vec<XRayExposure<'_>> = xray_idx
+        let mut attempt_exposures: Vec<&RecordExposure> = xray_idx
             .exposure_idxs_by_attempt
             .get(offer.attempt_id.as_str())
             .map(|idxs| {
                 idxs.iter()
                     .filter_map(|&idx| ds.exposures.get(idx))
-                    .map(|e| XRayExposure {
-                        step_index: e.step_index,
-                        question_key: e.question_key.as_str(),
-                        branch_key: e.branch_key.as_str(),
-                        answer_index: e.answer_index,
-                        latency_ms: e.latency_ms,
-                    })
                     .collect()
             })
             .unwrap_or_default();
-        stable_sort(&mut exposures, &|a, b| a.step_index.cmp(&b.step_index));
+        stable_sort(&mut attempt_exposures, &|a, b| {
+            a.step_index.cmp(&b.step_index)
+        });
+        let exposures: Vec<XRayExposure<'_>> = attempt_exposures
+            .iter()
+            .map(|e| XRayExposure {
+                step_index: e.step_index,
+                question_key: e.question_key.as_str(),
+                branch_key: e.branch_key.as_str(),
+                answer_index: e.answer_index,
+                latency_ms: e.latency_ms,
+            })
+            .collect();
 
         let brief = deterministic_sleep_brief(&offer.answers);
         let branch_key = offer.answers.get(&0).map(|&q1| branch_key_for_q1(q1));
@@ -1025,18 +1032,7 @@ fn op_synthetic_xray(payload: Value) -> String {
         let welcome_created_at = offer.offered_at.min(input.now_ms);
         let welcome_sent_at = welcome_created_at.saturating_add(1_200).min(input.now_ms);
         let welcome_delivered_at = welcome_created_at.saturating_add(4_500).min(input.now_ms);
-        let welcome_opened_at = welcome_created_at.saturating_add(120_000).min(input.now_ms);
-        let welcome_clicked_at =
-            order.map(|_| welcome_created_at.saturating_add(180_000).min(input.now_ms));
-        let unsubscribed_at = if offer.unsubscribed {
-            Some(
-                unsub_event_ts
-                    .unwrap_or_else(|| offer.offered_at.saturating_add(3_600_000))
-                    .clamp(welcome_created_at, input.now_ms),
-            )
-        } else {
-            None
-        };
+        let unsubscribed_at = event_ts("unsubscribe");
 
         let mut email_jobs = vec![XRayEmailJob {
             id: format!("sim-welcome-{}", offer.offer_id),
@@ -1046,30 +1042,42 @@ fn op_synthetic_xray(payload: Value) -> String {
             created_at: welcome_created_at,
             sent_at: welcome_sent_at,
             delivered_at: welcome_delivered_at,
-            opened_at: Some(welcome_opened_at),
-            clicked_at: welcome_clicked_at,
+            opened_at: event_ts("email_opened"),
+            clicked_at: event_ts("email_clicked"),
         }];
-        if offer.reminder_status.starts_with("sent") {
-            let rem_floor = offer.offered_at.min(input.now_ms);
-            let rem_cap = input.now_ms.saturating_sub(4_000).max(rem_floor);
-            let rem_created_at = offer
-                .offered_at
-                .saturating_add(48 * 3_600_000)
-                .clamp(rem_floor, rem_cap);
-            let rem_sent_at = rem_created_at.saturating_add(1_000).min(input.now_ms);
-            let rem_delivered_at = rem_created_at.saturating_add(4_000).min(input.now_ms);
+        let reminder_at =
+            reminder_sent_at(offer.offered_at, input.now_ms, order.map(|o| o.ordered_at));
+        if let Some(at) = reminder_at.filter(|_| offer.reminder_opt_in && !offer.unsubscribed) {
             email_jobs.push(XRayEmailJob {
                 id: format!("sim-rem-{}", offer.offer_id),
                 job_type: "reminder_48h",
                 status: "sent",
                 provider_message_id: format!("sim_rem_{}", offer.offer_id),
-                created_at: rem_created_at,
-                sent_at: rem_sent_at,
-                delivered_at: rem_delivered_at,
+                created_at: at,
+                sent_at: at,
+                delivered_at: at.saturating_add(4_000).min(input.now_ms),
                 opened_at: None,
                 clicked_at: None,
             });
         }
+
+        let timeline = visitor_timeline(
+            visit,
+            &attempt_exposures,
+            offer,
+            order,
+            email_jobs.get(1).map(|j| j.sent_at),
+            &recorded,
+        );
+        let events = timeline
+            .iter()
+            .map(|e| XRayEvent {
+                id: e.event_id.as_str(),
+                event_type: e.event_type.as_str(),
+                detail: SyntheticEventDetail { synthetic: true },
+                occurred_at: e.occurred_at.min(input.now_ms),
+            })
+            .collect();
 
         ok_json(&SyntheticXRayOutput {
             scope: "synthetic",
@@ -1103,7 +1111,7 @@ fn op_synthetic_xray(payload: Value) -> String {
                 arm: offer.arm.as_str(),
                 policy_version: offer.policy_version.as_str(),
                 propensity_score: offer.propensity_score,
-                is_exploration: offer.arm == "random_holdout",
+                is_exploration: offer.is_exploration,
                 retake_count: i64::from(offer.is_retake_return),
                 unsubscribe_token: format!("synthetic-{}", offer.offer_id),
                 issued_at: offer.offered_at,
@@ -1146,7 +1154,7 @@ fn op_generate_code(payload: Value) -> String {
         let idx = rng.gen_range(0..CODE_ALPHABET.len());
         suffix.push(CODE_ALPHABET[idx] as char);
     }
-    let code = format!("ORION-{suffix}");
+    let code = format!("ORIENT-{suffix}");
     ok_json(&GeneratedCodeOutput { code })
 }
 
@@ -1454,46 +1462,6 @@ mod tests {
         assert_eq!(xray_val["ok"], true);
         assert!(!xray_val["data"]["visitor_id"].as_str().unwrap().is_empty());
 
-        // Synthetic reminder_48h timestamps never exceed now_ms (including 24-48h offers)
-        let now_ms = 1_798_500_000_000_i64;
-        let recent_sent_offer = with_synthetic_dataset(now_ms, 0, |ds| {
-            ds.offers
-                .iter()
-                .find(|o| {
-                    o.reminder_status.starts_with("sent")
-                        && (now_ms - o.offered_at) < 48 * 3_600_000
-                        && ds
-                            .offers
-                            .iter()
-                            .find(|first| first.email.eq_ignore_ascii_case(&o.email))
-                            .is_some_and(|first| first.offer_id == o.offer_id)
-                })
-                .map(|o| (o.email.clone(), o.offered_at))
-        });
-        let (recent_email, recent_offered_at) = recent_sent_offer.unwrap();
-        let recent_xray: Value = serde_json::from_str(&dispatch_json(
-            &json!({
-                "op": "synthetic_xray",
-                "payload": { "now_ms": now_ms, "extra_batches": 0, "email": recent_email }
-            })
-            .to_string(),
-        ))
-        .unwrap();
-        assert_eq!(recent_xray["ok"], true);
-        let rem_job = recent_xray["data"]["email_jobs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|j| j["job_type"] == "reminder_48h")
-            .unwrap();
-        let rem_created = rem_job["created_at"].as_i64().unwrap();
-        let rem_sent = rem_job["sent_at"].as_i64().unwrap();
-        let rem_delivered = rem_job["delivered_at"].as_i64().unwrap();
-        assert!(rem_created >= recent_offered_at);
-        assert!(rem_created <= rem_sent);
-        assert!(rem_sent <= rem_delivered);
-        assert!(rem_delivered <= now_ms);
-
         // Synthetic report exposes 5-fold cross-validated L2 logistic model calibration metrics
         assert!(
             synth_val["data"]["model_calibration"]["roc_auc"]
@@ -1563,6 +1531,46 @@ mod tests {
     }
 
     #[test]
+    fn arrival_cells_gate_rates_and_intervals_in_json_and_reject_mixed_input() {
+        let mut payload = json!({
+            "now_ms": 1790000000000_i64, "visits": [], "offers": [], "orders": [], "events": [],
+            "policy_history": [], "onboarding": {"answer_changes": [], "checkout_starts": [],
+                "repeat_attempt_ids": [], "landing": null},
+            "exposures": (0..20).map(|i| json!({
+                "attempt_id": i.to_string(), "visit_id": i.to_string(), "visitor_id": i.to_string(),
+                "step_index": 0, "question_key": "q1_disruption", "branch_key": "core",
+                "shown_at": 1789900000000_i64, "is_synthetic": false
+            })).collect::<Vec<_>>()
+        });
+        let report = |p: &Value| -> Value {
+            serde_json::from_str(&op_build_real_report(p.clone())).unwrap()
+        };
+        let cell = |p: &Value| -> Value {
+            let r = report(p);
+            let a = &r["data"]["onboarding"]["arrivals"];
+            assert_eq!(a["timezone_label"], "PT");
+            a["cells"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["starts"] != 0)
+                .unwrap()
+                .clone()
+        };
+        let ready = cell(&payload);
+        assert_eq!(ready["finish_rate"], 0.0);
+        assert_eq!(ready["ci_high"], 0.161125);
+        payload["exposures"][19]["is_synthetic"] = json!(true);
+        assert_eq!(report(&payload)["ok"], false);
+        payload["exposures"].as_array_mut().unwrap().pop();
+        let pending = cell(&payload);
+        assert_eq!(pending["n"], 19);
+        for field in ["finish_rate", "ci_low", "ci_high"] {
+            assert_eq!(pending.get(field), Some(&Value::Null));
+        }
+    }
+
+    #[test]
     fn both_report_scopes_carry_the_onboarding_section() {
         let real = |onboarding: &str| -> Value {
             let raw = dispatch_json(&format!(
@@ -1590,6 +1598,9 @@ mod tests {
         assert_eq!(sim["data"]["scope"], "synthetic");
         assert_eq!(sim["data"]["onboarding"]["landing"]["recorded"], true);
         assert_eq!(sim["data"]["onboarding"]["pace"]["status"], "ready");
+        let findings = sim["data"]["onboarding"]["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 5);
+        assert!(findings.iter().all(|f| f["status"] == "ready"));
     }
 
     #[test]
@@ -1678,6 +1689,84 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_xray_matches_recorded_mail_consent_payment_and_exploration() {
+        let now = 1_798_500_000_000_i64;
+        let offers = with_synthetic_dataset(now, 0, |ds| ds.offers.clone());
+        let mut explored = 0;
+        let mut reminders = 0;
+        let mut unopened = 0;
+        for offer in &offers {
+            let raw = op_synthetic_xray(
+                json!({ "now_ms": now, "extra_batches": 0, "email": offer.email }),
+            );
+            let response: Value = serde_json::from_str(&raw).unwrap();
+            let x = &response["data"];
+            assert_eq!(x["is_synthetic"], true);
+            assert_eq!(x["offer"]["is_exploration"], offer.is_exploration);
+            if offer.arm == "bandit" && offer.is_exploration {
+                explored += 1;
+            }
+            let event_at = |kind: &str| {
+                x["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["event_type"] == kind)
+                    .and_then(|e| e["occurred_at"].as_i64())
+            };
+            let jobs = x["email_jobs"].as_array().unwrap();
+            assert_eq!(jobs[0]["opened_at"].as_i64(), event_at("email_opened"));
+            assert_eq!(jobs[0]["clicked_at"].as_i64(), event_at("email_clicked"));
+            assert_eq!(x["unsubscribed_at"].as_i64(), event_at("unsubscribe"));
+            unopened += usize::from(event_at("email_opened").is_none());
+            let due = offer.offered_at + 48 * 3_600_000;
+            let paid = x["order"]["purchased_at"].as_i64();
+            let sent = offer.reminder_opt_in
+                && !offer.unsubscribed
+                && due <= now
+                && paid.is_none_or(|ts| ts > due);
+            let status = if offer.unsubscribed {
+                "unsubscribed"
+            } else if !offer.reminder_opt_in {
+                "no_opt_in"
+            } else if sent {
+                "sent"
+            } else {
+                "opted_in"
+            };
+            assert_eq!(offer.reminder_status, status);
+            assert_eq!(event_at("reminder_sent"), sent.then_some(due));
+            assert_eq!(jobs.len(), 1 + usize::from(sent));
+            if sent {
+                reminders += 1;
+                assert_eq!(jobs[1]["job_type"], "reminder_48h");
+                assert_eq!(jobs[1]["created_at"], due);
+                assert_eq!(jobs[1]["sent_at"], due);
+                assert!(jobs[1]["delivered_at"].as_i64().unwrap() <= now);
+            }
+        }
+        assert!(explored > 0 && reminders > 0 && unopened > 0);
+        let mut legacy = serde_json::to_value(&offers[0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("is_exploration");
+        assert!(
+            !serde_json::from_value::<RecordOffer>(legacy)
+                .unwrap()
+                .is_exploration
+        );
+    }
+
+    #[test]
+    fn synthetic_cache_wraps_from_batch_22_to_worker_requested_batch_one() {
+        let now = 1_798_500_000_000_i64;
+        for batch in [0, 1, 22, 1] {
+            with_synthetic_dataset(now, batch, |ds| {
+                assert_eq!(ds.visits.len(), 3600 + batch as usize * 500);
+                assert_eq!(ds.policy_history.len(), 5 + batch as usize);
+            });
+        }
+    }
+
+    #[test]
     fn synthetic_xray_clamps_welcome_and_unsubscribe_timestamps_to_now_ms() {
         let now_ms = 1_798_500_000_000_i64;
         let target_emails: Vec<String> = with_synthetic_dataset(now_ms, 0, |ds| {
@@ -1733,13 +1822,14 @@ mod tests {
                     let created = job["created_at"].as_i64().unwrap();
                     let sent = job["sent_at"].as_i64().unwrap();
                     let delivered = job["delivered_at"].as_i64().unwrap();
-                    let opened = job["opened_at"].as_i64().unwrap();
                     assert!(created <= sent);
                     assert!(sent <= delivered);
-                    assert!(delivered <= opened);
-                    assert!(opened <= now_ms);
+                    if let Some(opened) = job["opened_at"].as_i64() {
+                        assert!(delivered <= opened);
+                        assert!(opened <= now_ms);
+                    }
                     if let Some(clicked) = job["clicked_at"].as_i64() {
-                        assert!(opened <= clicked);
+                        assert!(job["opened_at"].as_i64().unwrap() <= clicked);
                         assert!(clicked <= now_ms);
                     }
                 }
@@ -1768,7 +1858,7 @@ mod tests {
         );
         assert_eq!(simulated["clock"]["status"], "ready");
         assert!(simulated["clock"]["result"]["percent"].as_f64().unwrap() > 0.0);
-        assert!(!simulated["findings"].as_array().unwrap().is_empty());
+        assert!(simulated["findings"].as_array().unwrap().len() >= 3);
     }
 
     #[test]

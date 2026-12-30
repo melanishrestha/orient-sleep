@@ -126,12 +126,12 @@ const PATTERN_ORDER: readonly PatternId[] = [
 const PATTERNS: Record<PatternId, PatternSpec> = {
   spike_314: {
     id: 'spike_314',
-    tabLabel: '3:14 AM Spike',
-    leadLabel: 'Heat Rise',
+    tabLabel: '3:14 AM Rise',
+    leadLabel: 'Biggest Rise',
     leadValue: '+0.6°C',
     leadSub: 'Since 1 AM',
     coolZoneValue: '3h 49m',
-    coolZoneSub: 'Ideal 5h',
+    coolZoneSub: 'Reference 5h',
     spikesValue: '1',
     spikesSub: '3:14 AM',
     points: [
@@ -151,17 +151,17 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
     windowStartHour: 4.45,
     windowEndHour: 5.9,
     pillText: '3:14 AM · up 0.6°C',
-    finding: 'Body heat rose 0.6°C by 3:14 AM.',
-    nextStep: 'Test whether your bed is the cause.',
+    finding: 'Temperature rose 0.6°C by 3:14 AM.',
+    nextStep: 'Compare with wake-up times.',
   },
   heat_trap: {
     id: 'heat_trap',
-    tabLabel: 'Heat Trap',
-    leadLabel: 'Heat Rise',
+    tabLabel: 'Two Rises',
+    leadLabel: 'Biggest Rise',
     leadValue: '+0.8°C',
     leadSub: 'Since midnight',
-    coolZoneValue: '0h 40m',
-    coolZoneSub: 'Until 12:26 AM',
+    coolZoneValue: '0h 39m',
+    coolZoneSub: 'Until 12:25 AM',
     spikesValue: '2',
     spikesSub: '1:48, 4:09 AM',
     points: [
@@ -180,17 +180,17 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
     windowStartHour: 3.1,
     windowEndHour: 4.55,
     pillText: '1:48 AM · up 0.8°C',
-    finding: 'Covers trapped heat until 1:48 AM.',
-    nextStep: 'Fix bedding or room temperature first.',
+    finding: 'Temperature rose until 1:48 AM.',
+    nextStep: 'Compare with room temperature.',
   },
   slow_drop: {
     id: 'slow_drop',
     tabLabel: 'Slow Drop',
     leadLabel: 'Cooling Lag',
     leadValue: '1h 27m',
-    leadSub: 'Behind ideal',
-    coolZoneValue: '3h 24m',
-    coolZoneSub: 'From 1:02 AM',
+    leadSub: 'Behind reference',
+    coolZoneValue: '3h 25m',
+    coolZoneSub: 'From 1:01 AM',
     spikesValue: '0',
     spikesSub: 'Just slow to cool',
     points: [
@@ -209,14 +209,14 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
     windowEndHour: 2.35,
     pillText: '11:45 PM · warm',
     finding: 'Still at bedtime temperature at 11:45 PM.',
-    nextStep: 'Start cooling down earlier.',
+    nextStep: 'Compare with time to fall asleep.',
   },
   shallow_trough: {
     id: 'shallow_trough',
     tabLabel: 'Shallow Trough',
     leadLabel: 'Lowest',
     leadValue: '-0.4°C',
-    leadSub: 'Ideal -1.0°C',
+    leadSub: 'Reference -1.0°C',
     coolZoneValue: '0h',
     coolZoneSub: 'Never reached',
     spikesValue: '2',
@@ -237,8 +237,8 @@ const PATTERNS: Record<PatternId, PatternSpec> = {
     windowStartHour: 1.6,
     windowEndHour: 6.6,
     pillText: '1:42 AM · -0.4°C',
-    finding: 'Never cooled enough all night.',
-    nextStep: 'Rule heat in or out before buying gear.',
+    finding: 'Dropped only 0.4°C all night.',
+    nextStep: 'Compare with a second night.',
   },
 };
 
@@ -545,18 +545,18 @@ export function OrientDesktopPreview({
     <div
       className="or-report"
       role="region"
-      aria-label="Sample Orient overnight thermal report"
+      aria-label="Example overnight temperature report, not real data"
     >
       <div className="or-report-head">
         <div className="or-report-brand">
           <OrientMark size={17} className="or-report-mark" />
-          <span className="or-report-title">Sample Overnight Report</span>
+          <span className="or-report-title">Example report · not a real person’s data</span>
         </div>
 
         <div
           className="or-report-tabs"
           role="tablist"
-          aria-label="Sample sleep patterns"
+          aria-label="Example temperature patterns"
           onKeyDown={handleTabKeyDown}
         >
           {PATTERN_ORDER.map((pid) => {
@@ -599,14 +599,14 @@ export function OrientDesktopPreview({
             <span className="or-kpi-sub">{pattern.coolZoneSub}</span>
           </div>
           <div className="or-kpi">
-            <span className="or-kpi-label">Heat Spikes</span>
+            <span className="or-kpi-label">Temp Rises</span>
             <strong className="or-kpi-val">{pattern.spikesValue}</strong>
             <span className="or-kpi-sub">{pattern.spikesSub}</span>
           </div>
           <div className="or-kpi">
-            <span className="or-kpi-label">Test Kit</span>
+            <span className="or-kpi-label">Sleep Test</span>
             <strong className="or-kpi-val">$25 once</strong>
-            <span className="or-kpi-sub">Less with quiz</span>
+            <span className="or-kpi-sub">Demo, no charge</span>
           </div>
         </div>
 
@@ -617,12 +617,12 @@ export function OrientDesktopPreview({
                 {scrub.clock} · {scrub.deltaLabel}
               </span>
             ) : (
-              <span className="or-chart-caption">Estimated core temperature change</span>
+              <span className="or-chart-caption">Example temperatures and markers</span>
             )}
             <div className="or-chart-legend" aria-hidden="true">
               <span><i className="or-sw-cool" />Cool zone</span>
-              <span><i className="or-sw-warm" />Too warm</span>
-              <span><i className="or-sw-ideal" />Ideal</span>
+              <span><i className="or-sw-warm" />Warmer</span>
+              <span><i className="or-sw-ideal" />Reference</span>
             </div>
           </div>
 
@@ -631,7 +631,7 @@ export function OrientDesktopPreview({
             viewBox={`0 0 ${geom.viewBoxW} ${geom.viewBoxH}`}
             className="or-chart-svg"
             role="img"
-            aria-label={`Overnight temperature curve: ${pattern.tabLabel}, ${pattern.pillText}`}
+            aria-label={`Example overnight temperature curve: ${pattern.tabLabel}, ${pattern.pillText}`}
             onPointerDown={handleSvgPointerDown}
             onPointerMove={handleSvgPointerMove}
             onPointerUp={handleSvgPointerUp}
@@ -849,7 +849,7 @@ export function OrientDesktopPreview({
             onClick={onStartQuiz}
             disabled={starting}
           >
-            {starting ? 'Starting…' : 'Take 45s Quiz →'}
+            {starting ? 'Starting…' : 'Take the Quiz →'}
           </button>
         </div>
       </div>

@@ -74,8 +74,10 @@
   transition: background 0.12s ease, color 0.12s ease;
 }
 
-.or-report-tab:hover {
-  color: #0a0a0a;
+@media (hover: hover) {
+  .or-report-tab:hover {
+    color: #0a0a0a;
+  }
 }
 
 .or-report-tab.is-active {
@@ -227,6 +229,9 @@
   display: block;
   cursor: crosshair;
   touch-action: pan-y;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 .or-report-foot {
@@ -276,8 +281,10 @@
   transition: opacity 0.14s ease;
 }
 
-.or-foot-cta:hover:not(:disabled) {
-  opacity: 0.88;
+@media (hover: hover) {
+  .or-foot-cta:hover:not(:disabled) {
+    opacity: 0.88;
+  }
 }
 
 .or-foot-cta:disabled {

@@ -30,11 +30,29 @@ const base = {
   CHECKOUT_MODE: "stripe-test", STRIPE_TEST_SECRET_KEY: "sk_test_stub", TEAM_KEY: TEAM["X-Team-Key"],
   RESEND_WEBHOOK_SECRET: "whsec_" + SVIX_KEY.toString("base64"),
 };
-const worker = (name, extra = {}) => ({
+// Runs the request in X-Interpose just before the second database batch, which is where a claim or a refit saves.
+const interposer = `import app from "./index.js";
+export default { fetch(request, env, ctx) {
+  const inner = JSON.parse(request.headers.get("X-Interpose"));
+  let batches = 0;
+  const batch = async (statements) => {
+    if (++batches === 2) {
+      await new Promise((done) => setTimeout(done, 5)); // the inner request is always the later one
+      const res = await app.fetch(new Request(new URL(inner.path, request.url), {
+        method: "POST", headers: { "Content-Type": "application/json", ...inner.headers }, body: JSON.stringify(inner.body),
+      }), env, ctx);
+      if (!res.ok) throw new Error("interposed request failed: " + (await res.text()));
+    }
+    return env.DB.batch(statements);
+  };
+  return app.fetch(request, { ...env, DB: { prepare: (sql) => env.DB.prepare(sql), batch } }, ctx);
+} };`;
+const worker = (name, extra = {}, entry = []) => ({
   name,
   compatibilityDate: config.compatibility_date,
   compatibilityFlags: config.compatibility_flags,
   modules: [
+    ...entry,
     { type: "ESModule", path: "index.js", contents: bundle },
     { type: "CompiledWasm", path: "orion_wasm.wasm", contents: readFileSync(workerDir + "src/orion_wasm.wasm") },
   ],
@@ -47,7 +65,9 @@ const mf = new Miniflare(convertV4MiniflareOptions({
   workers: [
     worker("main"),
     worker("mailer", { MAIL_MODE: "resend", RESEND_API_KEY: "stub", MAIL_FROM: "noreply@orientsleep.com" }),
+    worker("writer", { RESULT_WRITER: "claude", ANTHROPIC_API_KEY: "stub" }),
     worker("typo", { CHECKOUT_MODE: "stripe_test" }),
+    worker("race", {}, [{ type: "ESModule", path: "race.js", contents: interposer }]),
   ],
 }));
 
@@ -93,6 +113,7 @@ try {
 
   // Reports count people, not attempts.
   const start = await report();
+  await post("/api/landing", { utm_source: "Direct" });
   const first = await quiz();
   await claim(first, "counted@example.invalid");
   await claim(await quiz(), "counted@example.invalid"); // new tab
@@ -105,7 +126,35 @@ try {
     ["visits", "quiz_started", "quiz_completed", "offer_claimed"].map((key) => stage(counted, key)), [3, 3, 2, 1]);
   assert.equal(counted.ad_attribution.reduce((n, ad) => n + ad.visits, 0), 3);
   assert.equal(counted.kpis.total_visits, 3);
+  const onb = counted.onboarding;
+  assert.equal(onb.basis.attempts, 4);
+  assert.equal(onb.basis.extra_attempts_excluded, 2);
+  assert.equal(onb.basis.people, 2);
+  assert.equal(onb.basis.claimed, 1);
+  assert.equal(onb.landing.views, 1);
+  assert.equal(onb.landing.started.rate, null);
+  assert.equal(onb.channels[0].steps[0].left.n, 0, "a fresh view cannot be a loss");
   pass("a retake by the same person adds no visit or completion");
+
+  // An edited quiz never gets its old result back.
+  const edited = await quiz();
+  const answer = (step_index, answer_index, status = 200) =>
+    post("/api/quiz/answer", { attempt_id: edited.attempt_id, step_index, answer_index }, { status });
+  const result = (status = 200) => post("/api/quiz/result", { attempt_id: edited.attempt_id }, { status });
+  const firstResult = await result();
+  assert.equal((await result()).cached, true);
+  await answer(1, 9, 400); // refused, so the saved answers and their result still stand together
+  const kept = await result();
+  assert.deepEqual([kept.answers, kept.brief], [firstResult.answers, firstResult.brief]);
+  await answer(1, 2);
+  const newResult = await result();
+  assert.deepEqual([newResult.cached, newResult.answers[1]], [false, 2]);
+  assert.notEqual(newResult.brief.headline, firstResult.brief.headline);
+  await answer(0, 1); // a new first answer drops the follow-up, so there is no result to show yet
+  assert.equal((await result(400)).code, "quiz_incomplete");
+  await answer(1, 1);
+  assert.notEqual((await result()).brief.headline, newResult.brief.headline);
+  pass("an edited, refused or half-edited quiz never returns the result of earlier answers as current");
 
   // A shared tab keeps two people apart.
   const alex = await quiz();
@@ -119,7 +168,19 @@ try {
   assert.ok((await xray("second@example.invalid")).events.some((e) => e.event_type === share.event_type));
   await post("/api/event", { ...share, attempt_id: alex.attempt_id });
   assert.ok((await xray("first@example.invalid")).events.some((e) => e.event_type === share.event_type));
+  const shared = await report();
+  assert.equal(shared.onboarding.basis.claimed, 3);
+  assert.equal(shared.onboarding.basis.claimed, stage(shared, "offer_claimed"));
   pass("two people in one tab never share a timeline");
+
+  const switched = await quiz();
+  await post("/api/quiz/answer", { attempt_id: switched.attempt_id, step_index: 0, answer_index: 1 });
+  const pending = await report();
+  assert.equal(pending.onboarding.basis.finished, shared.onboarding.basis.finished);
+  assert.equal(stage(pending, "quiz_completed"), stage(shared, "quiz_completed"));
+  await post("/api/quiz/answer", { attempt_id: switched.attempt_id, step_index: 1, answer_index: 0 });
+  assert.equal((await report()).onboarding.basis.finished, shared.onboarding.basis.finished + 1);
+  pass("a replacement branch must be answered before the quiz counts as finished");
 
   // A retake returns the code and nothing private.
   const retake = await claim(await quiz(), "first@example.invalid");
@@ -162,7 +223,15 @@ try {
   pass("a resume link logs nothing, a checkout apply logs one code_applied, neither starts a checkout");
 
   // Emails: local links locally, production links when mail is live, readable small print, no em dash.
+  function checkDemoEmail(subject, html, text) {
+    assert.match(subject, /^Demo\b/);
+    assert.match(html, /<div style="display:none[^"]*">Test-mode demo\. No charge, nothing ships\./);
+    assert.match(html, /<a [^>]*>Apply Code at Demo Checkout /);
+    assert.match(text, /Apply code at demo checkout:/);
+    assert.doesNotMatch(html + text, /San Francisco, CA|45s sleep check/);
+  }
   const mailed = await claim(sam, "second@example.invalid");
+  checkDemoEmail(mailed.email_preview_subject, mailed.email_preview_html, mailed.email_preview_text);
   for (const body of [mailed.email_preview_html, mailed.email_preview_text, mailed.checkout_url]) {
     assert.ok(body.includes(LOCAL) && !body.includes("https://orientsleep.com"));
     assert.doesNotMatch(body, /\u2014|&mdash;/);
@@ -187,6 +256,7 @@ try {
   outbound = resend(200);
   assert.deepEqual(await outcome("second@example.invalid"), ["sent", null]);
   assert.ok(sentMail.html.includes("https://orientsleep.com/checkout") && !sentMail.html.includes(LOCAL));
+  checkDemoEmail(sentMail.subject, sentMail.html, sentMail.text);
   assert.deepEqual(await outcome("second@example.invalid"), ["skipped", "already_sent"]);
   assert.deepEqual(await outcome("first@example.invalid", "main"), ["preview", null]);
   assert.deepEqual(await outcome("first@example.invalid", "main"), ["skipped", "already_previewed"]);
@@ -239,6 +309,8 @@ try {
   assert.ok(idle.promoted === false && idle.mature_observations === 0 && idle.policy_version === "v1-prior" && idle.srm_reason);
   assert.deepEqual([await state(), await all("SELECT * FROM v2_policy_snapshots")], [[], []]);
   await db.prepare("UPDATE v2_offers SET issued_at = issued_at - ?").bind(8 * DAY).run();
+  assert.deepEqual(await all("SELECT DISTINCT policy_version FROM v2_offers"), [{ policy_version: idle.policy_version }]);
+  assert.equal((await report()).telemetry.policy_version, idle.policy_version);
   const [one1, two] = [await refit(), await refit()];
   assert.ok(one1.promoted && two.promoted && one1.policy_version !== two.policy_version);
   let history = (await report()).bandit_comparison.policy_history;
@@ -279,6 +351,453 @@ try {
   assert.equal(await batches(), 1);
   assert.ok(restarted.kpis.total_visits < full.kpis.total_visits && restarted.scope === "synthetic");
   pass("simulate counts simultaneous clicks and restarts at batch 1 when full");
+
+  const during = (path, body, headers = {}) => ({ "X-Interpose": JSON.stringify({ path, body, headers }) });
+
+  // A claim never locks answers that changed underneath it.
+  const moving = await quiz();
+  const change = (step_index, answer_index) => during("/api/quiz/answer", { attempt_id: moving.attempt_id, step_index, answer_index });
+  for (const headers of [change(2, 1), change(0, 1)]) { // still complete, then missing the new Q2
+    assert.equal((await claim(moving, "moving@example.invalid", { app: "race", status: 409, headers })).code, "conflict");
+  }
+  assert.equal((await claim(moving, "moving@example.invalid", { status: 400 })).code, "quiz_incomplete");
+  for (const table of ["v2_offers", "v2_people"]) {
+    assert.equal((await one(`SELECT COUNT(*) AS n FROM ${table} WHERE email_normalized = 'moving@example.invalid'`)).n, 0);
+  }
+  await post("/api/quiz/answer", { attempt_id: moving.attempt_id, step_index: 1, answer_index: 0 });
+  assert.equal((await claim(moving, "moving@example.invalid")).is_retake_return, false);
+  pass("a claim during an answer change is refused and saves nothing");
+
+  // One browser, two emails: two claimants. One email, two attempts: one claimant and one excluded retake.
+  const basis = async () => (await report()).onboarding.basis;
+  const grew = (from, to) => ["attempts", "people", "extra_attempts_excluded", "claimed"].map((key) => to[key] - from[key]);
+  const b0 = await basis();
+  const sharedTab = await quiz();
+  await claim(sharedTab, "shared-one@example.invalid");
+  await claim(await quiz(sharedTab.visitor_id), "shared-two@example.invalid");
+  const b1 = await basis();
+  assert.deepEqual(grew(b0, b1), [2, 2, 0, 2]);
+  await claim(await quiz(), "shared-one@example.invalid");
+  const b2 = await basis();
+  assert.deepEqual(grew(b1, b2), [1, 0, 1, 0]);
+  await quiz(sharedTab.visitor_id); // restarted in the same browser, never claimed
+  assert.deepEqual(grew(b2, await basis()), [1, 0, 1, 0]);
+  pass("onboarding counts two emails in one browser as two claimants and reports excluded retakes");
+
+  // Two pricing updates at once: distinct versions, and the older one changes nothing.
+  const snapshots = async () => (await one("SELECT COUNT(*) AS n FROM v2_policy_snapshots")).n;
+  const savedBefore = await snapshots();
+  const older = await team("POST", "/api/team/refit", {}, { app: "race", headers: { ...TEAM, ...during("/api/team/refit", {}, TEAM) } });
+  const newest = await one("SELECT policy_version, created_at FROM v2_policy_snapshots ORDER BY id DESC LIMIT 1");
+  assert.equal(await snapshots(), savedBefore + 1);
+  assert.match(newest.policy_version, /^v1-cf-\d+-[0-9a-f]{8}$/);
+  assert.deepEqual([older.promoted, older.snapshot_saved, older.policy_version], [false, false, newest.policy_version]);
+  const [livePolicy, liveGate] = await state();
+  assert.equal(JSON.parse(livePolicy.value_json).policy_version, newest.policy_version);
+  assert.deepEqual([livePolicy.updated_at, liveGate.updated_at], [newest.created_at, newest.created_at]);
+  await Promise.all(Array.from({ length: 6 }, refit));
+  const versions = await all("SELECT policy_version FROM v2_policy_snapshots");
+  assert.equal(new Set(versions.map((v) => v.policy_version)).size, versions.length);
+  pass("simultaneous pricing updates never share a version, and an older one never overwrites a newer one");
+
+  // Real and synthetic orders never mix, even when a row points across.
+  const buyer = await one("SELECT * FROM v2_offers WHERE email_normalized = 'counted@example.invalid'");
+  const order = (id, offer, synthetic) => db.prepare(
+    `INSERT INTO v2_orders (id, offer_id, person_id, email_normalized, attempt_id, first_visitor_id, gross_cents, discount_cents, net_cents, purchased_at, is_synthetic)
+     VALUES (?, ?, ?, ?, ?, ?, 2500, 300, 2200, ?, ?)`
+  ).bind(id, offer, buyer.person_id, id + "@example.invalid", buyer.first_attempt_id, buyer.first_visitor_id, buyer.issued_at + 1, synthetic).run();
+  await db.prepare("INSERT INTO v2_people (id, email_normalized, first_visitor_id, created_at, is_synthetic) VALUES ('fake_p', 'fake@example.invalid', ?, 1, 1)").bind(buyer.first_visitor_id).run();
+  await db.prepare(
+    `INSERT INTO v2_offers (id, person_id, email_normalized, first_attempt_id, first_visitor_id, code, discount_cents, arm, policy_version, propensity_score, unsubscribe_token, issued_at, is_synthetic)
+     VALUES ('fake_o', 'fake_p', 'fake@example.invalid', ?, ?, 'FAKE-1', 300, 'bandit', 'v1', 0.5, 'fake_t', 1, 1)`
+  ).bind((await quiz()).attempt_id, buyer.first_visitor_id).run();
+  await order("fake_order", buyer.id, 1);
+  await order("stray_order", "fake_o", 0);
+  const exported = await team("GET", "/api/team/export?scope=real&dataset=visitors&format=json");
+  assert.equal(exported.matches.find((m) => m.email === "counted@example.invalid").purchased, false);
+  assert.equal((await report()).kpis.total_orders, 0);
+  const learned = await refit();
+  assert.ok(learned.promoted && learned.mature_observations > 0);
+  const weights = JSON.parse((await one("SELECT weights_json FROM v2_policy_snapshots WHERE policy_version = ?", learned.policy_version)).weights_json);
+  assert.deepEqual([weights.bandit_net_contribution_cents, weights.random_net_contribution_cents], [0, 0]);
+  pass("an order in the other scope never marks a real offer as bought or trains live pricing");
+
+  // A brief saved under older safety rules is never shown, and never changed. A valid one is shown as saved.
+  const COPY = ["headline", "pattern_summary", "physiology_insight", "patch_value", "tonight_experiment", "advisor_question"];
+  const MAILED = COPY.filter((key) => key !== "patch_value");
+  const NEUTRAL = "Your Orient Sleep Brief & Personal Code";
+  const UNSAFE = {
+    headline: "Bed heat wakes you around 3 AM", pattern_summary: "OLD-COPY: heat is the cause of your wake-ups.",
+    physiology_insight: "OLD-COPY: this will cure your insomnia.", patch_value: "OLD-COPY: the patch can diagnose you.",
+    tonight_experiment: "OLD-COPY: stop your medication tonight.", advisor_question: "OLD-COPY: does heat cause your insomnia?",
+  };
+  const CLAUDE = {
+    headline: "Your answers suggest restless warm nights", pattern_summary: "You wake hot most nights, even after cooling sheets.",
+    physiology_insight: "Body temperature usually dips overnight.", patch_value: "A $25 one-night test would show temperature patterns near wake-ups.",
+    tonight_experiment: "Fold the duvet to your waist before lights out.", advisor_question: "When does my temperature start climbing?",
+    curve_profile: "heat_spike", result_source: "claude", model_id: "claude-haiku-4-5-20251001",
+  };
+  const plain = (text) => text.replace(/&(amp|quot|#39|#x27|lt|gt);/g, (_, e) => ({ amp: "&", quot: '"', lt: "<", gt: ">" })[e] ?? "'");
+  const savedRow = (visit) => one("SELECT * FROM v2_ai_results WHERE attempt_id = ?", visit.attempt_id);
+  const save = (visit, fields) => db.prepare(`UPDATE v2_ai_results SET ${Object.keys(fields).map((key) => key + " = ?").join(", ")} WHERE attempt_id = ?`)
+    .bind(...Object.values(fields), visit.attempt_id).run();
+  const readResult = (visit, app) => post("/api/quiz/result", { attempt_id: visit.attempt_id }, { app });
+
+  // Everything outside the database that a saved brief can reach, for one new claimant.
+  async function everyPath(visit, email) {
+    let modelCalls = 0;
+    outbound = () => { modelCalls++; return new Response(null, { status: 500 }); };
+    const result = await readResult(visit, "writer");
+    assert.equal(modelCalls, 0, "reading a saved brief never calls the model");
+    const mails = [];
+    const mailWith = (status) => async (request) => { mails.push(await request.json()); return Response.json({ id: "re_" + email }, { status }); };
+    outbound = mailWith(500);
+    const claimed = await claim(visit, email, { app: "mailer" }); // welcome, refused by the mail service
+    outbound = mailWith(200);
+    const resent = await claim(visit, email, { app: "mailer" }); // welcome, sent again
+    const again = await claim(visit, email); // preview of the same welcome
+    assert.deepEqual([claimed.email_status, resent.email_status, mails.length], ["failed", "sent", 2]);
+    const welcomes = [...mails.flatMap((m) => [m.html, m.text]), ...[claimed, resent, again].flatMap((c) => [c.email_preview_html, c.email_preview_text])].map(plain);
+    assert.deepEqual(await outcome(email), ["sent", null]);
+    const person = await xray(email);
+    const exports = [];
+    for (const format of ["csv", "json"]) exports.push(await team("GET", "/api/team/export?scope=real&dataset=visitors&format=" + format));
+    assert.ok(exports.every((file) => JSON.stringify(file).includes(email)));
+    return { result, welcomes, reminder: plain(mails[2].html + mails[2].text), person, exports };
+  }
+  const noOldCopy = (seen) => {
+    const text = plain(JSON.stringify(seen));
+    for (const old of ["OLD-COPY", UNSAFE.headline]) assert.ok(!text.includes(old), `showed "${old}"`);
+  };
+
+  const old = await quiz();
+  const { brief: ruleBrief } = await readResult(old);
+  await save(old, { ...UNSAFE, result_source: "claude", model_id: CLAUDE.model_id });
+  const oldRow = await savedRow(old);
+  const oldSeen = await everyPath(old, "old-brief@example.invalid");
+  assert.deepEqual(await savedRow(old), oldRow);
+  noOldCopy(oldSeen);
+  const standIn = { ...ruleBrief, substituted: true };
+  assert.deepEqual([oldSeen.result.cached, oldSeen.result.brief, oldSeen.person.ai_result], [true, standIn, standIn]);
+  for (const mail of oldSeen.welcomes) for (const key of MAILED) assert.ok(mail.includes(ruleBrief[key]), key);
+  for (const key of COPY) { // one bad field is enough
+    await save(old, { ...ruleBrief, [key]: UNSAFE[key] });
+    const row = await savedRow(old);
+    assert.deepEqual((await readResult(old)).brief, standIn, key);
+    assert.deepEqual(await savedRow(old), row);
+  }
+  await save(old, { ...UNSAFE, result_source: "claude", model_id: CLAUDE.model_id });
+  pass("an unsafe saved Sleep Brief reaches no result, email, reminder, visitor view or export, and its row is unchanged");
+
+  // Without the answers there is no rule-based brief to show, so the text is left out.
+  await db.prepare("UPDATE v2_quiz_attempts SET answers_json = '{}' WHERE id = ?").bind(old.attempt_id).run();
+  const bare = await claim(old, "old-brief@example.invalid");
+  const bareView = await xray("old-brief@example.invalid");
+  noOldCopy([bare, bareView]);
+  assert.equal(bareView.ai_result, null);
+  for (const mail of [bare.email_preview_html, bare.email_preview_text].map(plain)) {
+    assert.ok(mail.includes(NEUTRAL) && !mail.includes("Background:"));
+  }
+  assert.deepEqual(await savedRow(old), oldRow);
+  pass("an unsafe saved Sleep Brief with no answers left is omitted, not shown");
+
+  for (const [name, fields] of [["rules", null], ["claude", CLAUDE]]) {
+    const visit = await quiz();
+    const { brief: written } = await readResult(visit);
+    if (fields) await save(visit, fields);
+    const row = await savedRow(visit);
+    const seen = await everyPath(visit, `valid-${name}@example.invalid`);
+    const expected = fields ?? written;
+    assert.deepEqual([seen.result.cached, seen.result.brief, seen.person.ai_result], [true, expected, expected]);
+    for (const mail of seen.welcomes) for (const key of MAILED) assert.ok(mail.includes(expected[key]), key);
+    assert.ok(seen.reminder.includes("Your code is still ready") && !seen.reminder.includes(expected.headline));
+    assert.deepEqual(await savedRow(visit), row);
+  }
+  pass("a valid saved Sleep Brief, rule-based or Claude-written, is shown exactly as saved");
+
+  // An abandoned checkout stays in the funnel however many events follow.
+  const { id: offerId, first_visitor_id: visitorId, issued_at: issuedAt } = await one("SELECT * FROM v2_offers WHERE email_normalized = 'moving@example.invalid'");
+  const started = stage(await report(), "checkout_started");
+  await db.prepare("INSERT INTO v2_events (visitor_id, event_type, detail_json, occurred_at) VALUES (?, 'checkout_started', json_object('offer_id', ?), ?)").bind(visitorId, offerId, issuedAt).run();
+  await db.prepare(
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 25000)
+     INSERT INTO v2_events (visitor_id, event_type, occurred_at) SELECT ?, 'landing_viewed', ? + i FROM n`
+  ).bind(visitorId, Date.now()).run();
+  assert.equal(stage(await report(), "checkout_started"), started + 1);
+  pass("a checkout start still counts after 25,000 newer events");
+
+  // Declining reminders on a later claim withdraws the earlier opt-in; nothing re-enables it.
+  const consent = "consent@example.invalid";
+  const optIn = async () => (await one("SELECT reminder_opt_in FROM v2_people WHERE email_normalized = ?", consent)).reminder_opt_in;
+  const reclaim = (visit, body) => post("/api/offer/claim", { attempt_id: visit.attempt_id, email: consent, ...body });
+  const firstClaim = await claim(await quiz(), consent);
+  assert.equal(await optIn(), 1);
+  await reclaim(await quiz(), { reminder_opt_in: true });
+  assert.equal(await optIn(), 1);
+  await db.prepare(
+    `INSERT INTO v2_email_jobs (id, person_id, offer_id, job_type, status, idempotency_key, attempts, created_at)
+     SELECT 'consent-reminder', person_id, id, 'reminder_48h', 'queued', 'consent-reminder', 0, 1 FROM v2_offers WHERE id = ?`
+  ).bind(firstClaim.offer_id).run();
+  const declined = await reclaim(await quiz(), { reminder_opt_in: false });
+  assert.equal(declined.code, firstClaim.code);
+  assert.equal(await optIn(), 0);
+  assert.equal((await one("SELECT status FROM v2_email_jobs WHERE id = 'consent-reminder'")).status, "suppressed");
+  await reclaim(await quiz(), { reminder_opt_in: true });
+  assert.equal(await optIn(), 0, "a later opt-in never overrides an earlier answer");
+  pass("declining reminders on a retake stops them, and a retake cannot switch them back on");
+
+  // A retake with the same email retries a failed welcome email under the first claim's rules.
+  const sends = [];
+  const mailStatus = (status) => {
+    outbound = async (request) => {
+      sends.push({ key: request.headers.get("Idempotency-Key"), body: await request.text() });
+      return Response.json(status === 200 ? { id: "re_stub_retry" } : { message: "stub" }, { status });
+    };
+  };
+  const mailer = { app: "mailer" };
+  const job = (offer) => one("SELECT status, attempts FROM v2_email_jobs WHERE offer_id = ? AND job_type = 'welcome_code'", offer.offer_id);
+  mailStatus(500);
+  const failed = await claim(await quiz(), "retry@example.invalid", mailer);
+  assert.equal(failed.email_status, "failed");
+  mailStatus(200);
+  const retried = await claim(await quiz(), "retry@example.invalid", mailer);
+  assert.deepEqual([retried.is_retake_return, retried.code, retried.email_status], [true, failed.code, "sent"]);
+  for (const key of ["retake_count", "reminder_opt_in", "unsubscribe_token", "email_preview_html", "email_preview_text"]) assert.ok(!(key in retried), key);
+  assert.equal(sends.length, 2);
+  assert.deepEqual(sends[1], sends[0], "the retry is the same email under the same idempotency key");
+  assert.deepEqual(await job(failed), { status: "sent", attempts: 2 });
+  await claim(await quiz(), "retry@example.invalid", mailer);
+  assert.equal(sends.length, 2, "a sent email is never sent again");
+  mailStatus(500);
+  const capped = await claim(await quiz(), "capped@example.invalid", mailer);
+  for (let i = 0; i < 4; i++) await claim(await quiz(), "capped@example.invalid", mailer);
+  assert.deepEqual(await job(capped), { status: "failed", attempts: 3 });
+  assert.equal(sends.length, 5);
+  const silent = async (email, stop) => {
+    const offer = await claim(await quiz(), email, mailer);
+    await stop(offer);
+    const before = sends.length;
+    assert.equal((await claim(await quiz(), email, mailer)).email_status, "failed");
+    assert.equal(sends.length, before, `${email} must not be emailed`);
+  };
+  await silent("left@example.invalid", (offer) => post("/api/unsubscribe/" + offer.unsubscribe_token));
+  await silent("bought@example.invalid", (offer) => db.prepare(
+    `INSERT INTO v2_orders (id, offer_id, person_id, email_normalized, attempt_id, first_visitor_id, gross_cents, discount_cents, net_cents, purchased_at, is_synthetic)
+     SELECT 'bought_order', id, person_id, email_normalized, first_attempt_id, first_visitor_id, 2500, discount_cents, 2500 - discount_cents, issued_at + 1, 0 FROM v2_offers WHERE id = ?`
+  ).bind(offer.offer_id).run());
+  pass("a retake retries a failed welcome email at most 3 times, never after an unsubscribe or a purchase");
+  // Team controls refuse what they cannot read instead of acting on a guess.
+  const jobs = async () => (await one("SELECT COUNT(*) AS n FROM v2_email_jobs WHERE job_type = 'reminder_48h'")).n;
+  await db.prepare("UPDATE v2_offers SET issued_at = issued_at - ?").bind(3 * DAY).run();
+  const jobsBefore = await jobs();
+  for (const body of [{}, { email: "" }, { email: "   " }, { email: null }]) {
+    await team("POST", "/api/team/trigger-reminder", body, { status: 400 });
+  }
+  assert.equal(await jobs(), jobsBefore, "a reminder with no named person reaches nobody");
+  pass("a reminder request with a blank address is refused instead of reaching everyone who is due");
+
+  const simulated = async () => (await team("GET", "/api/team/report?scope=synthetic")).kpis.total_visits;
+  const policies = async () => (await one("SELECT COUNT(*) AS n FROM v2_policy_snapshots")).n;
+  const [visitsBefore, policiesBefore] = [await simulated(), await policies()];
+  await team("POST", "/api/team/simulate-step", "{", { status: 400 });
+  await team("POST", "/api/team/refit", "{", { status: 400 });
+  assert.deepEqual([await simulated(), await policies()], [visitsBefore, policiesBefore]);
+  pass("an unreadable request body changes neither the simulation nor live pricing");
+
+  await team("GET", "/api/team/report?scope=invalid", undefined, { status: 400 });
+  await team("GET", "/api/team/export?scope=invalid&dataset=intent&format=csv", undefined, { status: 400 });
+  for (const path of ["/api/team/visitors", "/api/team/ai-memo", "/api/team/verdict"]) {
+    await team("POST", path, { scope: "invalid" }, { status: 400 });
+  }
+  await team("POST", "/api/team/visitor", { email: "moving@example.invalid", scope: "invalid" }, { status: 400 });
+  await team("POST", "/api/team/visitor", { email: "moving@example.invalid" }, { status: 400 });
+  pass("an unknown scope is refused on every team route, and a person lookup must name one");
+
+  const secondTry = await quiz();
+  const owned = await claim(secondTry, "first@example.invalid");
+  for (const email of ["second@example.invalid", "never-issued@example.invalid"]) {
+    assert.equal((await claim(secondTry, email, { status: 409 })).code, "attempt_already_claimed");
+  }
+  assert.equal((await claim(secondTry, "first@example.invalid")).code, owned.code);
+  assert.equal(await countEvents("attempt_id = ? AND event_type = 'retake_detected'", secondTry.attempt_id), 1);
+  for (const email of ["second@example.invalid", "never-issued@example.invalid"]) {
+    const competing = await quiz();
+    const headers = during("/api/offer/claim", { attempt_id: competing.attempt_id, email: "first@example.invalid" });
+    assert.equal((await claim(competing, email, { app: "race", headers, status: 409 })).code, "attempt_already_claimed");
+    assert.equal((await claim(competing, "first@example.invalid")).code, owned.code);
+  }
+  assert.equal(await one("SELECT id FROM v2_people WHERE email_normalized = 'never-issued@example.invalid'"), undefined);
+  pass("a retake cannot claim another email's new or existing offer, even during a concurrent claim");
+
+  // Freeze the report clock across reads, including the simulation cache bucket and the exact seven-day boundary.
+  const clock = Date.UTC(2026, 11, 29, 12);
+  const fixedWorker = worker("main", {}, [{ type: "ESModule", path: "fixed.js", contents:
+    `import app from "./index.js"; Date.now = () => ${clock}; export default app;` }]);
+  await mf.setOptions(convertV4MiniflareOptions({ cf: false, workers: [fixedWorker] }));
+  const scopeDb = await mf.getD1Database("DB", "main");
+  const run = (sql, ...args) => scopeDb.prepare(sql).bind(...args).run();
+  const select = (sql, ...args) => scopeDb.prepare(sql).bind(...args).first();
+  // Discard earlier fixtures in this throwaway D1, keeping the migrated schema.
+  for (const table of ["orders", "email_jobs", "events", "offers", "ai_results", "question_exposures", "quiz_attempts",
+                       "people", "visitors", "policy_snapshots", "runtime_state", "landing_views"]) {
+    await run(`DELETE FROM v2_${table}`);
+  }
+  const download = (scope, dataset, format) => team("GET", `/api/team/export?scope=${scope}&dataset=${dataset}&format=${format}`);
+  const snapshot = async (scope) => {
+    const visitors = await team("POST", "/api/team/visitors", { scope, q: "" });
+    const email = visitors.matches[0].email;
+    return {
+      report: await team("GET", "/api/team/report?scope=" + scope), visitors,
+      person: await team("POST", "/api/team/visitor", { scope, email }),
+      visitorsJson: await download(scope, "visitors", "json"), visitorsCsv: await download(scope, "visitors", "csv"),
+      intentJson: await download(scope, "intent", "json"), intentCsv: await download(scope, "intent", "csv"),
+      memo: await team("POST", "/api/team/ai-memo", { scope }), verdict: await team("POST", "/api/team/verdict", { scope }),
+    };
+  };
+  const simBefore = await snapshot("synthetic");
+  const liveEmail = "isolation@example.invalid";
+  const liveVisit = await quiz();
+  const liveOffer = await claim(liveVisit, liveEmail);
+  await run("UPDATE v2_offers SET issued_at = ?", clock - 8 * DAY);
+  const plantOrder = (id, offer, flag) => run(
+    `INSERT INTO v2_orders (id, offer_id, person_id, email_normalized, attempt_id, first_visitor_id, gross_cents, discount_cents, net_cents, purchased_at, is_synthetic)
+     SELECT ?, id, person_id, email_normalized, first_attempt_id, first_visitor_id, 2500, discount_cents, 2500-discount_cents, issued_at+1, ?
+     FROM v2_offers WHERE id = ?`, id, flag, offer);
+  await plantOrder("live_sale", liveOffer.offer_id, 0);
+  const liveState = async () => select(`SELECT (SELECT COUNT(*) FROM v2_email_jobs) AS jobs,
+    (SELECT COUNT(*) FROM v2_policy_snapshots) AS snapshots, (SELECT COUNT(*) FROM v2_runtime_state) AS state`);
+  const beforeActions = await liveState();
+  for (const path of ["refit", "trigger-reminder"]) {
+    await team("POST", "/api/team/" + path, { scope: "synthetic", email: liveEmail }, { status: 400 });
+    await team("POST", "/api/team/" + path + "?scope=synthetic", { email: liveEmail }, { status: 400 });
+  }
+  assert.deepEqual(await liveState(), beforeActions);
+  assert.deepEqual(await snapshot("synthetic"), simBefore);
+  pass("live offers, orders, mail and events cannot change simulated reports, visitors, exports or AI, and simulated actions cannot refit or remind");
+
+  await run("DELETE FROM v2_orders");
+  const refitFacts = async () => {
+    const { policy_version, ...gate } = await refit();
+    assert.ok(gate.promoted && gate.mature_observations === 1);
+    const { weights_json } = await select("SELECT weights_json FROM v2_policy_snapshots WHERE policy_version = ?", policy_version);
+    const { policy_version: version, ...weights } = JSON.parse(weights_json);
+    assert.equal(version, policy_version);
+    return { gate, weights };
+  };
+  const beforeFit = await refitFacts();
+  const beforeLive = await snapshot("real");
+  const noisyVisit = await quiz();
+  await claim(noisyVisit, "noise@example.invalid");
+  for (const [table, column] of [["visitors", "id"], ["quiz_attempts", "visitor_id"], ["people", "first_visitor_id"],
+                                ["offers", "first_visitor_id"], ["events", "visitor_id"]]) {
+    await run(`UPDATE v2_${table} SET is_synthetic = 1 WHERE ${column} = ?`, noisyVisit.visitor_id);
+  }
+  await run("UPDATE v2_question_exposures SET is_synthetic = 1 WHERE attempt_id = ?", noisyVisit.attempt_id);
+  await run("UPDATE v2_email_jobs SET is_synthetic = 1 WHERE offer_id <> ?", liveOffer.offer_id);
+  await run("INSERT INTO v2_policy_snapshots (policy_version, weights_json, created_at, is_synthetic) VALUES ('other', '{}', ?, 1)", clock - 30 * DAY);
+  await plantOrder("synthetic_sale", liveOffer.offer_id, 1);
+  await run(`INSERT INTO v2_email_jobs (id, idempotency_key, offer_id, person_id, job_type, status, created_at, is_synthetic)
+             SELECT 'other_job', 'other_job', id, person_id, 'reminder_48h', 'sent', ?, 1 FROM v2_offers WHERE id = ?`, clock, liveOffer.offer_id);
+  await run(`INSERT INTO v2_events (visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at, is_synthetic)
+             SELECT first_visitor_id, person_id, first_attempt_id, 'checkout_started', json_object('offer_id', id), ?, 1 FROM v2_offers WHERE id = ?`,
+             clock, liveOffer.offer_id);
+  await run(`INSERT INTO v2_question_exposures (attempt_id, step_index, question_key, state, answer_index, is_synthetic)
+             VALUES (?, 1, 'other_scope', 'answered', 2, 1)`, liveVisit.attempt_id);
+  assert.deepEqual(await snapshot("real"), beforeLive);
+  assert.deepEqual(await refitFacts(), beforeFit);
+  pass("synthetic offers, orders, mail, events and policy history leave live reports, visitors, exports, AI and refits unchanged");
+
+  assert.equal((await remind(liveEmail, "main")).status, "preview");
+  await run("DELETE FROM v2_email_jobs WHERE job_type = 'reminder_48h' AND is_synthetic = 0");
+  await (await mf.getWorker("main")).scheduled();
+  assert.deepEqual(await select("SELECT COUNT(*) AS n, status FROM v2_email_jobs WHERE job_type = 'reminder_48h' AND is_synthetic = 0"),
+    { n: 1, status: "preview" });
+  assert.equal((await select("SELECT status FROM v2_email_jobs WHERE id = 'other_job'")).status, "sent");
+  pass("synthetic orders and reminder jobs cannot suppress either a named or scheduled live reminder");
+
+  // Flip only one joined row at a time, keeping its real foreign keys in place.
+  for (const [table, id] of [["people", beforeLive.person.person_id], ["visitors", liveVisit.visitor_id]]) {
+    await run(`UPDATE v2_${table} SET is_synthetic = 1 WHERE id = ?`, id);
+    const list = await team("POST", "/api/team/visitors", { scope: "real", q: liveEmail });
+    assert.deepEqual([list.total, list.matches, (await download("real", "visitors", "json")).total], [0, [], 0]);
+    await team("POST", "/api/team/visitor", { scope: "real", email: liveEmail }, { status: 404 });
+    await run(`UPDATE v2_${table} SET is_synthetic = 0 WHERE id = ?`, id);
+  }
+  await readResult(liveVisit, "main");
+  assert.ok((await xray(liveEmail)).ai_result);
+  await run("UPDATE v2_ai_results SET is_synthetic = 1 WHERE attempt_id = ?", liveVisit.attempt_id);
+  assert.equal((await xray(liveEmail)).ai_result, null);
+  await run("UPDATE v2_ai_results SET is_synthetic = 0 WHERE attempt_id = ?", liveVisit.attempt_id);
+  await run("UPDATE v2_quiz_attempts SET is_synthetic = 1 WHERE id = ?", liveVisit.attempt_id);
+  const hiddenAttempt = await xray(liveEmail);
+  assert.deepEqual([hiddenAttempt.answers, hiddenAttempt.ai_result, (await refit()).mature_observations], [{}, null, 0]);
+  await run("UPDATE v2_quiz_attempts SET is_synthetic = 0 WHERE id = ?", liveVisit.attempt_id);
+  pass("live visitor joins, saved briefs and refits exclude individually mis-scoped rows");
+
+  // One young buyer, then 0, 19 and 20 mature offers with no eligible purchases.
+  await run("UPDATE v2_offers SET issued_at = ? WHERE is_synthetic = 0", clock - 7 * DAY + 1);
+  await run("DELETE FROM v2_orders");
+  await plantOrder("young_purchase", liveOffer.offer_id, 0);
+  const addMature = async (i) => {
+    const at = clock - 7 * DAY;
+    await scopeDb.batch([
+      scopeDb.prepare("INSERT INTO v2_visitors (id, first_seen_at) VALUES (?, ?)").bind("v" + i, at),
+      scopeDb.prepare("INSERT INTO v2_people (id, email_normalized, first_visitor_id, created_at) VALUES (?, ?, ?, ?)").bind("p" + i, i + "@rate.invalid", "v" + i, at),
+      scopeDb.prepare(`INSERT INTO v2_quiz_attempts (id, visitor_id, person_id, started_at, completed_at, last_active_at, answers_json)
+         SELECT ?, ?, ?, ?, ?, ?, answers_json FROM v2_quiz_attempts WHERE id = ?`).bind("a" + i, "v" + i, "p" + i, at, at, at, liveVisit.attempt_id),
+      scopeDb.prepare(`INSERT INTO v2_offers (id, person_id, email_normalized, first_attempt_id, first_visitor_id, code,
+         discount_cents, arm, policy_version, propensity_score, unsubscribe_token, issued_at)
+         VALUES (?, ?, ?, ?, ?, ?, 300, 'random_holdout', 'v1', 1.0/3, ?, ?)`)
+         .bind("o" + i, "p" + i, i + "@rate.invalid", "a" + i, "v" + i, "code" + i, "u" + i, at),
+    ]);
+  };
+  for (const n of [0, 19, 20]) {
+    if (n === 19) for (let i = 1; i <= 19; i++) await addMature(i);
+    if (n === 20) await addMature(20);
+    const rep = await report();
+    const expected = n === 20 ? 0 : null;
+    assert.deepEqual([rep.kpis.total_orders, rep.kpis.mature_offers, rep.kpis.orders_7d, rep.kpis.conv_rate_7d], [1, n, 0, expected]);
+    assert.equal(rep.kpis.overall_conv_rate, n === 0 ? null : 1 / (n + 1));
+    const paid = rep.funnel_dropoff.stages.find((row) => row.stage_key === "order_completed");
+    assert.equal(paid.step_conversion_pct, null);
+    if (!n) assert.equal(paid.pct_of_visits, null);
+    // Every funnel percentage needs 20 people beneath it; the counts are always there.
+    rep.funnel_dropoff.stages.forEach((row, i, rows) => {
+      assert.equal(typeof row.count, "number");
+      if (rows[0].count < 20) assert.equal(row.pct_of_visits, null, row.stage_key);
+      if (i > 0 && rows[i - 1].count < 20) assert.equal(row.step_conversion_pct, null, row.stage_key);
+    });
+    const pricing = rep.bandit_comparison;
+    assert.equal(pricing.random_holdout.conv_rate_7d, expected);
+    assert.equal(pricing.price_tiers.find((t) => t.discount_cents === 300).deconfounded_conv_rate, expected);
+    for (const segment of pricing.elasticity_segments) {
+      assert.equal(segment.conv_300, segment.random_tier_offers[0] === 20 ? 0 : null);
+      assert.equal(segment.conv_600, null);
+    }
+    const intent = (await download("real", "intent", "json")).intent_leaderboard;
+    const [fields, ...cells] = (await download("real", "intent", "csv")).trim().split("\n").map((line) => line.split(","));
+    assert.equal(intent.length, 40);
+    for (const [i, row] of rep.intent_leaderboard.entries()) {
+      const rate = row.mature_random_n === 20 ? 0 : null;
+      assert.deepEqual([row.naive_rate, row.deconfounded_rate, row.lift_pp], [rate, rate, null]);
+      assert.deepEqual(intent[i], { ...row, is_synthetic: false });
+      for (const key of ["sample_n", "mature_random_n", "naive_rate", "deconfounded_rate", "lift_pp"]) {
+        assert.equal(cells[i][fields.indexOf(key)], String(row[key] ?? ""), key);
+      }
+    }
+    assert.equal(intent.filter((row) => row.mature_random_n === n).length, n ? 7 : 40);
+  }
+  await plantOrder("eligible_purchase", "o1", 0);
+  assert.equal((await report()).kpis.conv_rate_7d, 1 / 20);
+  pass("report and both exports keep counts at 0, 19 and 20 and exclude a buyer one millisecond short of seven days");
+
+  await run("UPDATE v2_offers SET arm = 'bandit' WHERE id = 'o1'");
+  const mixedArms = (await report()).intent_leaderboard.filter((row) => row.sample_n === 20);
+  assert.equal(mixedArms.length, 7);
+  for (const row of mixedArms) {
+    assert.deepEqual([row.naive_rate, row.mature_random_n, row.deconfounded_rate], [1 / 20, 19, null]);
+  }
+  pass("20 mature offers can show the overall answer rate while 19 random offers still hide the adjusted rate");
 
   console.log(`ALL ${passed} FUNNEL RULE CHECKS PASSED`);
 } finally {

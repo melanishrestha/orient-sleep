@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, MouseEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { session } from '../api/session';
+import { hasUnsavedAnswers, isCurrentAttempt, session } from '../api/session';
 import { trackOnboardingEvent } from '../api/track';
+import { useNightProfile } from '../api/quizSchema';
 import type { OfferSummary, QuizResultResponse, SleepBrief } from '../api/types';
 import { OrientMark } from '../components/OrientMark';
 import { PartnerShareBar, PersonalSleepProfileChart } from '../components/PersonalSleepProfileChart';
@@ -109,16 +110,6 @@ function loadStoredAnswers(): Record<number, number> | null {
   }
 }
 
-function loadStoredBranchKey(): string | null {
-  try {
-    const raw = session.getItem(STORAGE_KEYS.branchKey);
-    const trimmed = raw?.trim();
-    return trimmed ? trimmed : null;
-  } catch {
-    return null;
-  }
-}
-
 // 'unsent' keeps the form open: claiming again with the same email retries the send.
 function loadOfferState(): 'none' | 'ready' | 'unsent' {
   try {
@@ -131,7 +122,7 @@ function loadOfferState(): 'none' | 'ready' | 'unsent' {
   }
 }
 
-const CLAIM_FAILED = 'Could not send your code. Try again.';
+const CLAIM_FAILED = 'Could not get your code. Try again.';
 
 /** Our own words for a refused claim. The server's text never reaches the page. */
 function claimProblem(status: number, code: unknown): string {
@@ -187,6 +178,7 @@ function extractOfferFromResponse(
 }
 
 function useTurnstile(hasBrief: boolean) {
+  const [emailPreview, setEmailPreview] = useState(false);
   const [siteKey, setSiteKey] = useState<string | null>();
   const [verificationError, setVerificationError] = useState(false);
   const [token, setToken] = useState('');
@@ -219,6 +211,7 @@ function useTurnstile(hasBrief: boolean) {
         if (!res.ok) throw new Error();
         const config = await res.json();
         if (cancelled) return;
+        setEmailPreview(config?.email_live === false);
         if (config?.turnstile_enabled === false && config.turnstile_site_key == null) {
           setSiteKey(null);
         } else if (
@@ -312,6 +305,7 @@ function useTurnstile(hasBrief: boolean) {
 
   return {
     boxRef,
+    emailPreview,
     siteKey,
     token,
     verificationError,
@@ -326,10 +320,11 @@ export function ResultPage() {
   const attemptId = session.getItem(STORAGE_KEYS.attemptId)?.trim();
   const [answers, setAnswers] = useState(loadStoredAnswers);
   const [brief, setBrief] = useState(() => loadStoredBrief(attemptId, answers));
-  const [branchKey, setBranchKey] = useState<string | null>(loadStoredBranchKey);
+  const night = useNightProfile(answers);
   const [offerState] = useState(loadOfferState);
   const [recovery, setRecovery] = useState<'loading' | 'required' | 'error'>(
-    attemptId ? 'loading' : 'required'
+    // An edit that never saved leaves the server on the older answers, so its result is stale
+    () => (attemptId && !hasUnsavedAnswers() ? 'loading' : 'required')
   );
 
   const quizStarted = Boolean(attemptId) && Number(session.getItem(STORAGE_KEYS.step)) > 0;
@@ -381,6 +376,11 @@ export function ResultPage() {
         }
 
         if (!resolvedBrief?.headline || (!resolvedAnswers && !answers)) throw new Error();
+        // A reply for an attempt the browser has left, or for answers edited since, is not this result
+        if (!cancelled && (!isCurrentAttempt(attemptId) || hasUnsavedAnswers())) {
+          setRecovery('required');
+          return;
+        }
         if (!cancelled) {
           session.setItem(STORAGE_KEYS.brief, JSON.stringify(resolvedBrief));
           setBrief(resolvedBrief);
@@ -388,10 +388,7 @@ export function ResultPage() {
             session.setItem(STORAGE_KEYS.answers, JSON.stringify(resolvedAnswers));
             setAnswers(resolvedAnswers);
           }
-          if (resolvedBranchKey) {
-            session.setItem(STORAGE_KEYS.branchKey, resolvedBranchKey);
-            setBranchKey(resolvedBranchKey);
-          }
+          if (resolvedBranchKey) session.setItem(STORAGE_KEYS.branchKey, resolvedBranchKey);
         }
       })
       .catch(() => {
@@ -475,7 +472,7 @@ export function ResultPage() {
     }
   }
 
-  // The label above the headline already says "non-diagnostic"
+  // The note under the actions already says this is not a diagnosis
   const verdict = (brief?.pattern_summary ?? '')
     .replace(/^non-diagnostic:\s*/i, '')
     .replace(/^./, (first) => first.toUpperCase());
@@ -521,7 +518,7 @@ export function ResultPage() {
         {!brief && recovery === 'required' && (
           <div className="os-surface-card">
             <h1 className="os-serif-md">
-              {quizStarted ? 'Finish the quiz first.' : 'Take the 45-second quiz first.'}
+              {quizStarted ? 'Finish the quiz first.' : 'Take the quiz first.'}
             </h1>
             <Link to="/quiz" className="os-btn-primary">
               {quizStarted ? 'Continue Quiz →' : 'Start Quiz →'}
@@ -534,7 +531,7 @@ export function ResultPage() {
             <article className="rp-sheet">
               <div className="rp-top-bar">
                 <span className="rp-eyebrow">
-                  NON-DIAGNOSTIC
+                  QUIZ ESTIMATE
                 </span>
                 <span
                   className={`rp-ai-pill ${
@@ -542,9 +539,7 @@ export function ResultPage() {
                   }`}
                 >
                   <span className="rp-ai-dot" aria-hidden="true" />
-                  {brief.result_source === 'claude'
-                    ? 'Personalized · 7 answers'
-                    : 'Pattern Match · 7 answers'}
+                  Based on 7 answers
                 </span>
               </div>
 
@@ -557,17 +552,12 @@ export function ResultPage() {
                   </Link>
                 ) : (
                   <a href="#claim-gate" className="os-btn-primary os-result-cta" onClick={jumpToClaim}>
-                    Get $25 kit code ↓
+                    Get discount code ↓
                   </a>
                 )}
               </div>
 
-              <PersonalSleepProfileChart
-                answers={answers}
-                branchKey={branchKey}
-                brief={brief}
-                hideShareBar
-              />
+              {night && answers && <PersonalSleepProfileChart night={night} answers={answers} />}
 
               <div className="rp-actions-grid">
                 <div className="rp-action-card">
@@ -576,10 +566,15 @@ export function ResultPage() {
                 </div>
 
                 <div className="rp-action-card is-accent">
-                  <span className="rp-action-label">ASK ADVISOR</span>
+                  <span className="rp-action-label">WORTH CHECKING</span>
                   <p className="rp-action-text">“{brief.advisor_question}”</p>
                 </div>
               </div>
+
+              <p className="os-offer-note">
+                Estimated from your quiz, not a recording. Warmth near a wake-up is not proof it was
+                the reason. Not a diagnosis of sleep apnea or any sleep disorder, and not medical advice.
+              </p>
 
               <details
                 className="rp-details"
@@ -590,15 +585,15 @@ export function ResultPage() {
                 }
               >
                 <summary className="rp-details-summary">
-                  How the $25 patch works
+                  What a one-night test would show
                 </summary>
                 <div className="rp-details-body">
                   <div className="rp-detail-block">
-                    <h3>Why this happens</h3>
+                    <h3>Background</h3>
                     <p>{brief.physiology_insight}</p>
                   </div>
                   <div className="rp-detail-block">
-                    <h3>What the patch measures</h3>
+                    <h3>What a recording adds</h3>
                     <p>{brief.patch_value}</p>
                   </div>
                 </div>
@@ -611,7 +606,7 @@ export function ResultPage() {
               aria-labelledby="unlock-heading"
             >
               <h2 id="unlock-heading" className="os-serif-md">
-                Get your $25 kit code
+                Get your discount code
               </h2>
 
               <form
@@ -623,6 +618,12 @@ export function ResultPage() {
                   <label htmlFor="os-claim-email" className="os-label">
                     Email
                   </label>
+                  <p id="os-claim-note" className="os-offer-note">
+                    Test-mode demo. No charge, nothing ships.{' '}
+                    {verification.emailPreview
+                      ? 'The email preview includes your code and Sleep Brief. No email will be sent.'
+                      : 'The email includes your code and Sleep Brief.'}
+                  </p>
                   <div className="os-input-wrap">
                     <input
                       ref={emailRef}
@@ -643,7 +644,7 @@ export function ResultPage() {
                       onBlur={() => setEmail((v) => v.trim())}
                       required
                       aria-invalid={Boolean(claimError) && !isEmailValid}
-                      aria-describedby={claimError ? 'os-claim-error' : undefined}
+                      aria-describedby={claimError ? 'os-claim-note os-claim-error' : 'os-claim-note'}
                     />
                     {isEmailValid && !claimError && (
                       <span className="os-input-valid-badge" aria-hidden="true">
@@ -708,7 +709,7 @@ export function ResultPage() {
                   disabled={!verification.ready}
                   aria-disabled={submitting}
                 >
-                  {submitting ? 'Sending your code…' : 'Email My Code →'}
+                  {submitting ? 'Getting your code…' : 'Get My Code →'}
                 </button>
               </form>
             </section>}

@@ -1389,4 +1389,37 @@ mod tests {
         let p_small = cal_small.predict_proba(&[0]);
         assert!(p_small.is_finite() && (0.0..=1.0).contains(&p_small));
     }
+
+    #[test]
+    fn roc_auc_matches_pairwise_wins_with_ties() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(7);
+        for (n, levels) in [(2, 2), (9, 3), (60, 5), (60, 1000)] {
+            for _ in 0..50 {
+                let preds: Vec<_> = (0..n)
+                    .map(|_| {
+                        (
+                            rng.gen_range(0..levels) as f64 / levels as f64,
+                            rng.gen_bool(0.33),
+                        )
+                    })
+                    .collect();
+                let (mut wins, mut pairs) = (0.0, 0.0);
+                for (buyer, _) in preds.iter().filter(|p| p.1) {
+                    for (other, _) in preds.iter().filter(|p| !p.1) {
+                        pairs += 1.0;
+                        wins += if buyer > other {
+                            1.0
+                        } else if buyer == other {
+                            0.5
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                let expected = if pairs > 0.0 { wins / pairs } else { 0.5 };
+                assert!((compute_roc_auc(&preds) - expected).abs() < 1e-12);
+            }
+        }
+    }
 }

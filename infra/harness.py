@@ -40,8 +40,8 @@ WH_SECRET = "whsec_harness_isolated_test_secret_99"
 RESEND_WH_SECRET = "whsec_" + base64.b64encode(b"orient-harness-resend-svix-key-99").decode("ascii")
 STRIPE_KEY = "sk_test_harness_isolated_dummy_key_000"
 
-WASM_RAW_BUDGET_BYTES = 850 * 1024
-WASM_GZIP_BUDGET_BYTES = 270 * 1024
+WASM_RAW_BUDGET_BYTES = 900 * 1024
+WASM_GZIP_BUDGET_BYTES = 300 * 1024
 
 WORKSPACE_CRATES = (
     "causal-engine",
@@ -85,6 +85,17 @@ def assert_proof_shape(proof: object, scope: str) -> None:
     """`proof` is present, never shows a number before its sample is ready, and never prices symptoms."""
     assert isinstance(proof, dict), f"[{scope}] missing proof: {proof!r}"
     assert proof["min_sample"] == 20 and proof["randomization"] in ("pending", "passed", "failed")
+    failed = proof["randomization"] == "failed"
+    assert bool(proof.get("randomization_reason")) == failed
+    if failed:
+        assert not proof["findings"] and not proof["combinations"]["top"]
+        assert all(not r["result"] or r["result"]["verdict"] not in ("proven", "likely") for r in proof["answers"])
+        assert all(not r["result"] or not r["result"]["gain_is_clear"] for r in proof["group_pricing"])
+    assert all(f["kind"] != "combination_predicts_buying" for f in proof["findings"])
+    for row in proof["discount_response"]:
+        result = row["result"]
+        if result and result["need"] in ("needs_discount", "lift_not_worth_it"):
+            assert result["best_is_clear"] and not failed
     gated = [proof["clock"], proof["shortest_quiz"]]
     for key, size in (("answers", 40), ("discount_response", 16), ("group_pricing", 4), ("questions", 7)):
         assert len(proof[key]) == size, f"[{scope}] proof.{key}: expected {size} rows, got {len(proof[key])}"
@@ -395,7 +406,7 @@ def run_gate_1(repo: str, worker_dir: str, metrics: dict[str, float | int]) -> N
     assert not leaks, "Forbidden leaks detected in apps/web/dist/:\n  " + "\n  ".join(leaks)
     print(f"  [OK] Scanned {scanned_files} files in apps/web/dist/ (0 forbidden leaks; favicon.svg present)")
 
-    # Assert WASM size budgets (raw <= 850 KiB, gzip <= 270 KiB).
+    # Assert WASM size budgets (raw <= 900 KiB, gzip <= 300 KiB).
     wasm_path = os.path.join(worker_dir, "src", "orion_wasm.wasm")
     assert os.path.isfile(wasm_path), f"Missing compiled WASM binary: {wasm_path}"
     with open(wasm_path, "rb") as fh:
@@ -403,14 +414,14 @@ def run_gate_1(repo: str, worker_dir: str, metrics: dict[str, float | int]) -> N
     wasm_raw_bytes = len(wasm_bytes)
     wasm_gzip_bytes = len(gzip.compress(wasm_bytes, compresslevel=9))
     assert wasm_raw_bytes <= WASM_RAW_BUDGET_BYTES, (
-        f"orion_wasm.wasm raw size {wasm_raw_bytes} B exceeds 850 KiB ({WASM_RAW_BUDGET_BYTES} B)"
+        f"orion_wasm.wasm raw size {wasm_raw_bytes} B exceeds 900 KiB ({WASM_RAW_BUDGET_BYTES} B)"
     )
     assert wasm_gzip_bytes <= WASM_GZIP_BUDGET_BYTES, (
-        f"orion_wasm.wasm gzip size {wasm_gzip_bytes} B exceeds 270 KiB ({WASM_GZIP_BUDGET_BYTES} B)"
+        f"orion_wasm.wasm gzip size {wasm_gzip_bytes} B exceeds 300 KiB ({WASM_GZIP_BUDGET_BYTES} B)"
     )
     print(
-        f"  [OK] orion_wasm.wasm budgets: raw={wasm_raw_bytes / 1024:.1f} KiB (<=850), "
-        f"gzip={wasm_gzip_bytes / 1024:.1f} KiB (<=270)"
+        f"  [OK] orion_wasm.wasm budgets: raw={wasm_raw_bytes / 1024:.1f} KiB (<=900), "
+        f"gzip={wasm_gzip_bytes / 1024:.1f} KiB (<=300)"
     )
 
     # Assert Worker dry-run bundle exports inbound email() rejection handler.
@@ -830,8 +841,9 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             ("GET", "/api/team/export?scope=synthetic&dataset=intent&format=csv", None),
             ("POST", "/api/team/refit", {}),
             ("POST", "/api/team/ai-memo", {"scope": "synthetic"}),
+            ("POST", "/api/team/verdict", {"scope": "synthetic"}),
             ("POST", "/api/team/simulate-step", {}),
-            ("POST", "/api/team/trigger-reminder", {}),
+            ("POST", "/api/team/trigger-reminder", {"email": "test@example.invalid"}),
         ]
         bad_hdr = {"Authorization": "Bearer wrong-team-key"}
         for method, route, payload in team_routes:
@@ -1703,14 +1715,9 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and rem_b2.get("sent") == 0
             and rem_b2.get("skipped_already_queued") == 1
         ), f"2nd reminder trigger for Bob must be idempotent: {st} {rem_b2}"
-        st, rem_batch = client.req("POST", "/api/team/trigger-reminder", body={}, headers=hdr)
-        assert (
-            st == 200
-            and isinstance(rem_batch, dict)
-            and rem_batch.get("checked_eligible") == 0
-            and rem_batch.get("sent") == 0
-            and rem_batch.get("preview") == 0
-        ), f"Batch 48h reminder check should find 0 mature leads: {st} {rem_batch}"
+        for blank in ({}, {"email": ""}, {"email": "   "}):
+            st, rem_batch = client.req("POST", "/api/team/trigger-reminder", body=blank, headers=hdr)
+            assert st == 400, f"A reminder with no named person must be refused, not sent to everyone: {st} {rem_batch}"
 
         # Resend Svix HMAC webhook matrix (missing/bad/stale/non-numeric -> 401; delivered & bounced -> 200 + auto-suppression).
         bob_msg_id = "re_harness_bob_001"

@@ -1,3 +1,4 @@
+import { MIN_SAMPLE, readableRate } from "./rates";
 import { randomHex } from "./crypto";
 import { callWasm } from "./wasm";
 
@@ -11,6 +12,8 @@ export interface SleepBrief {
   curve_profile: string;
   result_source: "claude" | "rules_fallback";
   model_id: string;
+  /** Set only at read time, when the saved brief failed today's safety check and this one stands in for it. */
+  substituted?: true;
 }
 
 export interface OutboundEmail {
@@ -59,22 +62,24 @@ const FALLBACK_ANTHROPIC_MODEL = "claude-haiku-4-5";
 /** One deadline for the whole exchange: connect, model retry and body. Someone is watching a spinner. */
 const CLAUDE_TIMEOUT_MS = 7000;
 const MAX_FIELD_CHARS = 320;
-const MIN_SAMPLE = 20;
 const TEST_PRICE_CENTS = 2500;
 const DEFAULT_PUBLIC_ORIGIN = "https://orientsleep.com";
 
 const ORIENT_SYSTEM_PROMPT = `Write an ultra-short, blunt, zero-fluff Sleep Brief for Orient Sleep (Cosene voice).
-Ground every field directly in ALL 7 quiz answers: exact wake pattern, timing/trigger, bed/partner setup, weekly frequency, wearable or prior fixes, hesitation, and timeline. Zero generic copy, zero filler.
+Ground every field directly in the sleep answers given: exact wake pattern, timing/trigger, bed/partner setup, weekly frequency, and wearable or prior fixes. Zero generic copy, zero filler.
 
-Facts (never invent stats; $25 one-night patch + 30-min advisor call only; never mention bed coolers, cooling pads, or subscriptions):
-- Sleep onset needs a ~1°C core drop (~40 min pre-sleep) via warm hands/feet heat release.
-- Deep sleep needs an 87–95°F skin microclimate in a cool room.
-- Around 2–4 AM, longer REM pauses sweating/shivering, so trapped bed heat triggers wake-ups.
-- Orient's $25 1-night wire-free underarm patch tracks continuous core-proxy temperature, beating blanket-skewed wrist/ring wearables and bedding guesswork, plus a 30-min 1:1 advisor review.
+Orient has recorded nothing about this person. Everything comes from quiz answers, so write "your answers suggest", never "your temperature did".
+
+Facts (never invent stats; the only product is a $25 one-night sleep test, shown here as a demo; never mention other products, prices or subscriptions):
+- Body temperature usually starts to drop before sleep; warm hands and feet help release heat.
+- It usually reaches its low a few hours before morning, when sleep is often lighter.
+- The test includes a wearable sensor patch that tracks body-temperature patterns for one night, a report that lines temperature changes up with wake-ups, and an advisor call to go through it. Lining up is not proof of cause.
 
 Guardrails:
-- Strictly non-diagnostic. If persistent all-day fatigue or sudden sweats appear, calmly suggest sharing data with a clinician.
+- Strictly non-diagnostic. If persistent all-day fatigue or sudden sweats appear, calmly suggest talking to a clinician.
 - An automated screen rejects the whole brief if any field breaks one of these rules, even in a negation or a question:
+  - No heat-as-cause claims: never say heat, warmth or temperature wakes, woke, causes, triggers, breaks, disrupts or ends anything; never write "wakes you", "wake you", "keeps you awake", "the cause", "due to heat" or "driven by heat".
+  - No promises or invented details: you may name the patch, report and advisor call as what the test includes, but never say any of them will be sent, shipped or booked, and never give where the patch is worn, how long the call lasts, a minute-by-minute graph, credit toward another product, or any other company.
   - No diagnosis claims: never say anyone or anything diagnoses, detects, confirms, screens for or rules out a condition; never write "diagnosed with", "diagnosis:" or "medical advice".
   - Never name a medical condition as the reader's, even hedged ("you may have", "signs of", "consistent with"): apnea, insomnia, narcolepsy, restless legs, any sleep, anxiety, thyroid or circadian disorder, hyperhidrosis, perimenopause, menopause. Describe the pattern they reported instead.
   - No cure or treatment claims: nothing cures, treats, heals, fixes, reverses, eliminates or prevents a condition; never write "proven treatment".
@@ -85,18 +90,19 @@ Guardrails:
 Output ONLY one valid JSON object (no markdown fences, no commentary) with exact string keys and strict caps:
 - "headline": 4–7 words max, blunt and specific to their answers
 - "pattern_summary": <=14 words, 1 sharp sentence tying their 7 answers together
-- "physiology_insight": <=22 words, plain English thermoregulation link
-- "patch_value": <=18 words, why the $25 underarm patch beats what they track/tried
+- "physiology_insight": <=22 words, one general fact about overnight body temperature, not a claim about this person
+- "patch_value": <=18 words, what the one-night patch, report and advisor call would show; never compare them with other wearables
 - "tonight_experiment": <=14 words, 1 concrete zero-cost step tonight
-- "advisor_question": <=13 words, 1 sharp question for their 30-min call
+- "advisor_question": <=13 words, 1 question a one-night recording could help look at
 - "curve_profile": exactly one of "heat_spike", "rem_3am", "delayed_onset", "flat_recovery"`;
 
 const TEAM_MEMO_SYSTEM_PROMPT = `Write a blunt, numbers-first, plain-English executive readout for Orient Sleep (Cosene voice).
-Product: $25 1-night underarm thermal patch + 30-min advisor call, smart pricing ($3/$6/$10 single-use codes) vs 30% fair random split.
+Product: $25 one-night sleep temperature test (test-mode demo), smart pricing ($3/$6/$10 single-use codes) vs 30% fair random split.
 
 Rules:
 - Use ONLY numbers in the JSON snapshot, copied exactly as written. Never convert, round, add, subtract or abbreviate them. An automated screen rejects the readout if any other number appears.
 - A null or missing field means there is not enough data yet. Never guess it, and never name a leak, signal or channel that is not in the snapshot.
+- Quote a buying rate only from seven_day_conversion. If it is null, report counts only. Never divide all orders by all offers.
 - smart_pricing.lift_per_claimant is null until it can be trusted. When it is null, give smart_pricing.status instead and never say or imply that smart pricing wins, loses or earns more.
 - Call a buyer signal proven only when proven is true; otherwise call it directional.
 - Channels appear only as the tokens BEST_AD and WORST_AD. Copy the token exactly; the real name is filled in later. Pause only WORST_AD. Scale only BEST_AD, or say expand when its action is "organic". If one is null, say there is no such call yet.
@@ -146,8 +152,13 @@ export function sanitizePublicOrigin(publicOrigin: string): string {
 export function emailSubject(email: OutboundEmail): string {
   const discount = formatUsd(email.discount_cents);
   return email.is_reminder
-    ? `Your ${discount} Orient Sleep Test code (${email.code}) is still ready`
-    : `Your Orient Sleep Brief + ${discount} off your $25 Sleep Test`;
+    ? `Demo · Your ${discount} Orient Sleep Test code (${email.code}) is still ready`
+    : `Demo · Your Orient Sleep Brief + ${discount} off your $25 Sleep Test`;
+}
+
+/** Reminders skip the stored headline, which may predate the current wording rules. */
+function emailHeadline(email: OutboundEmail): string {
+  return email.is_reminder ? "Your code is still ready" : email.brief_headline;
 }
 
 export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: string): string {
@@ -163,21 +174,19 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
     ? "ORIENT SLEEP &middot; REMINDER"
     : "ORIENT SLEEP &middot; SLEEP BRIEF";
   const leadCopy = email.is_reminder
-    ? `Code ${htmlEscape(email.code)} is still active: 1-night thermal patch + 30-min advisor call (${finalPrice}).`
+    ? `Code ${htmlEscape(email.code)} is still active for the one-night sleep test: sensor patch, report and advisor call (${finalPrice}). Demo: no charge, nothing ships.`
     : email.brief_summary
       ? htmlEscape(email.brief_summary)
-      : "Single-use code for the $25 1-night thermal patch + 30-min advisor call.";
-  const ctaLabel = email.is_reminder
-    ? `Claim Your ${finalPrice} Sleep Test`
-    : `Apply Credit at Checkout (${finalPrice})`;
+      : "Single-use code for the $25 one-night sleep test: sensor patch, report and advisor call. Demo: no charge, nothing ships.";
+  const ctaLabel = `Apply Code at Demo Checkout (${finalPrice})`;
 
   const briefDetailsHtml =
     !email.is_reminder && (email.brief_insight || email.brief_experiment || email.brief_advisor_question)
       ? `<tr>
             <td style="padding:20px 32px;border-bottom:1px solid #e4e4e7;background-color:#fafafa;">
-              ${email.brief_insight ? `<p style="margin:0 0 12px 0;font-size:13.5px;line-height:1.6;color:#2c2c2c;"><strong style="color:#0a0a0a;">Why it happens:</strong> ${htmlEscape(email.brief_insight)}</p>` : ""}
+              ${email.brief_insight ? `<p style="margin:0 0 12px 0;font-size:13.5px;line-height:1.6;color:#2c2c2c;"><strong style="color:#0a0a0a;">Background:</strong> ${htmlEscape(email.brief_insight)}</p>` : ""}
               ${email.brief_experiment ? `<p style="margin:0 0 12px 0;font-size:13.5px;line-height:1.6;color:#2c2c2c;"><strong style="color:#0a0a0a;">Try tonight:</strong> ${htmlEscape(email.brief_experiment)}</p>` : ""}
-              ${email.brief_advisor_question ? `<p style="margin:0;font-size:13.5px;line-height:1.6;color:#2c2c2c;"><strong style="color:#0a0a0a;">Ask your advisor:</strong> &ldquo;${htmlEscape(email.brief_advisor_question)}&rdquo;</p>` : ""}
+              ${email.brief_advisor_question ? `<p style="margin:0;font-size:13.5px;line-height:1.6;color:#2c2c2c;"><strong style="color:#0a0a0a;">Worth checking:</strong> &ldquo;${htmlEscape(email.brief_advisor_question)}&rdquo;</p>` : ""}
             </td>
           </tr>`
       : "";
@@ -190,7 +199,7 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
   <title>${htmlEscape(emailSubject(email))}</title>
 </head>
 <body style="margin:0;padding:0;background-color:#f7f7f7;color:#0a0a0a;font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-  <div style="display:none;max-height:0;overflow:hidden;opacity:0;">${htmlEscape(email.code)}: ${discountStr} off your ${listPrice} Orient Sleep Test (${finalPrice} total).</div>
+  <div style="display:none;max-height:0;overflow:hidden;opacity:0;">Test-mode demo. No charge, nothing ships. ${htmlEscape(email.code)}: ${discountStr} off your ${listPrice} Orient Sleep Test (${finalPrice} total).</div>
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f7f7f7;padding:32px 16px;">
     <tr>
       <td align="center">
@@ -198,7 +207,7 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
           <tr>
             <td style="padding:28px 32px 22px 32px;border-bottom:1px solid #e4e4e7;">
               <div style="font-size:12px;letter-spacing:0.1em;text-transform:uppercase;color:#5f5f5f;font-weight:600;">${eyebrow}</div>
-              <h1 style="margin:10px 0 0 0;font-size:22px;line-height:1.3;font-weight:600;color:#0a0a0a;letter-spacing:-0.02em;">${htmlEscape(email.brief_headline)}</h1>
+              <h1 style="margin:10px 0 0 0;font-size:22px;line-height:1.3;font-weight:600;color:#0a0a0a;letter-spacing:-0.02em;">${htmlEscape(emailHeadline(email))}</h1>
               <p style="margin:12px 0 0 0;font-size:14.5px;line-height:1.6;color:#2c2c2c;">${leadCopy}</p>
             </td>
           </tr>
@@ -220,7 +229,7 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
                 <a href="${htmlEscape(checkoutUrl)}" style="display:inline-block;background-color:#0a0a0a;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:12px 24px;border-radius:8px;">${ctaLabel}</a>
               </div>
               <p style="margin:16px 0 0 0;font-size:12px;line-height:1.5;color:#5f5f5f;text-align:center;">
-                Direct checkout link:<br />
+                Direct demo checkout link:<br />
                 <a href="${htmlEscape(checkoutUrl)}" style="color:#2c2c2c;word-break:break-all;">${htmlEscape(checkoutUrl)}</a>
               </p>
             </td>
@@ -229,11 +238,12 @@ export function renderEmailPreviewHtml(email: OutboundEmail, publicOrigin: strin
             <td style="padding:18px 32px 24px 32px;background-color:#fafafa;border-top:1px solid #e4e4e7;font-size:12px;line-height:1.6;color:#5f5f5f;">
               <p style="margin:0 0 8px 0;color:#2c2c2c;">
                 Know a hot sleeper?
-                <a href="${htmlEscape(partnerShareUrl)}" style="color:#1565b8;text-decoration:underline;font-weight:500;">Share the 45s sleep check</a>
+                <a href="${htmlEscape(partnerShareUrl)}" style="color:#1565b8;text-decoration:underline;font-weight:500;">Share the demo quiz</a>
               </p>
-              <p style="margin:0 0 6px 0;">This is an automated no-reply address; replies are not monitored. Orient Sleep insights are educational and non-diagnostic.</p>
+              <p style="margin:0 0 6px 0;">This is an automated no-reply address; replies are not monitored. Estimated from your quiz answers; not a diagnosis or medical advice.</p>
+              <p style="margin:0 0 6px 0;">Test-mode demo: no card is charged and nothing ships.</p>
               <p style="margin:0;">
-                Orient Sleep · San Francisco, CA &middot;
+                Orient Sleep &middot;
                 <a href="${htmlEscape(unsubUrl)}" style="color:#0a0a0a;text-decoration:underline;">Unsubscribe from reminders</a>
               </p>
             </td>
@@ -253,32 +263,33 @@ export function renderEmailPlainText(email: OutboundEmail, publicOrigin: string)
   const partnerShareUrl = `${origin}/?utm_source=referral&utm_medium=email_forward&utm_campaign=partner_invite&ad_id=email_share`;
   const listPrice = formatUsd(email.list_price_cents ?? TEST_PRICE_CENTS);
   const intro = email.is_reminder
-    ? `Code ${email.code} is still active: 1-night patch + 30-min advisor call (${formatUsd(email.final_price_cents)}).`
-    : email.brief_summary || "Single-use code for the $25 1-night thermal patch + 30-min advisor call.";
+    ? `Code ${email.code} is still active for the one-night sleep test: sensor patch, report and advisor call (${formatUsd(email.final_price_cents)}). Demo: no charge, nothing ships.`
+    : email.brief_summary || "Single-use code for the $25 one-night sleep test: sensor patch, report and advisor call. Demo: no charge, nothing ships.";
   const extras = !email.is_reminder
     ? [
-        email.brief_insight ? `Why it happens: ${email.brief_insight}` : "",
+        email.brief_insight ? `Background: ${email.brief_insight}` : "",
         email.brief_experiment ? `Try tonight: ${email.brief_experiment}` : "",
-        email.brief_advisor_question ? `Ask your advisor: "${email.brief_advisor_question}"` : "",
+        email.brief_advisor_question ? `Worth checking: "${email.brief_advisor_question}"` : "",
       ]
         .filter(Boolean)
         .join("\n\n")
     : "";
-  return `ORIENT SLEEP
-${email.brief_headline}
+  return `ORIENT SLEEP · TEST-MODE DEMO
+${emailHeadline(email)}
 
 ${intro}${extras ? `\n\n${extras}` : ""}
 
 Personal single-use code: ${email.code}
-List price: ${listPrice} | Your credit: -${formatUsd(email.discount_cents)} | Total: ${formatUsd(email.final_price_cents)}
+List price: ${listPrice} | Your discount: -${formatUsd(email.discount_cents)} | Total: ${formatUsd(email.final_price_cents)}
 
-Apply credit at checkout:
+Apply code at demo checkout:
 ${checkoutUrl}
 
-Know a hot sleeper? Share the 45s sleep check:
+Know a hot sleeper? Share the demo quiz:
 ${partnerShareUrl}
 
-Automated no-reply address (replies are not monitored). Non-diagnostic educational insight.
+Automated no-reply address (replies are not monitored). Estimated from your quiz answers; not a diagnosis or medical advice.
+Test-mode demo: no card is charged and nothing ships.
 Unsubscribe from reminders: ${unsubUrl}
 `;
 }
@@ -358,23 +369,22 @@ export async function sendOfferEmail(
         error: null,
       };
     }
-    const errText = (await res.text().catch(() => "")).slice(0, 240);
     return {
       status: "failed",
       provider_message_id: null,
       preview_html: html,
       preview_text: text,
       subject,
-      error: `Resend HTTP ${res.status}: ${errText}`,
+      error: `Resend HTTP ${res.status}`,
     };
-  } catch (err) {
+  } catch {
     return {
       status: "failed",
       provider_message_id: null,
       preview_html: html,
       preview_text: text,
       subject,
-      error: err instanceof Error ? err.message : "Resend request failed",
+      error: "Resend request failed",
     };
   }
 }
@@ -463,13 +473,13 @@ export interface TeamExecutiveMemoResult {
  * Asks Claude for one JSON object. Every failure (HTTP error, refusal, bad JSON, deadline) is logged
  * and returned as null, so callers always have their rule-based result to show instead.
  */
-async function askClaudeForJson(
+export async function askClaudeForJson(
   env: IntegrationSecrets,
   params: { event: string; system: string; userContent: string; maxTokens: number; temperature: number }
 ): Promise<{ model: string; json: Record<string, unknown> } | null> {
   let model = env.ANTHROPIC_MODEL?.trim() || DEFAULT_ANTHROPIC_MODEL;
-  const fail = (reason: string): null => {
-    logFallback(params.event, reason, model);
+  const fail = (reason: string, status?: number): null => {
+    logFallback(params.event, reason, status);
     return null;
   };
   const signal = AbortSignal.timeout(CLAUDE_TIMEOUT_MS);
@@ -495,12 +505,12 @@ async function askClaudeForJson(
     let res = await send();
     if ((res.status === 404 || res.status === 400) && model !== FALLBACK_ANTHROPIC_MODEL) {
       const errText = (await res.text().catch(() => "")).slice(0, 300);
-      if (res.status === 400 && errText && !/\bmodel\b|not_found/i.test(errText)) return fail("http_400");
-      logFallback("anthropic_model_retry", `http_${res.status}`, model);
+      if (res.status === 400 && errText && !/\bmodel\b|not_found/i.test(errText)) return fail("http_error", res.status);
+      logFallback("anthropic_model_retry", "http_error", res.status);
       model = FALLBACK_ANTHROPIC_MODEL;
       res = await send();
     }
-    if (!res.ok) return fail(`http_${res.status}`);
+    if (!res.ok) return fail("http_error", res.status);
 
     const data = (await res.json()) as {
       stop_reason?: string;
@@ -510,13 +520,13 @@ async function askClaudeForJson(
     const text = (data.content ?? []).map((c) => (c.type === "text" ? c.text ?? "" : "")).join("");
     const json = extractJsonObject(text);
     return json ? { model, json } : fail(data.stop_reason === "max_tokens" ? "truncated" : "invalid_json");
-  } catch (err) {
-    return fail(err instanceof Error ? err.message.slice(0, 120) : "unknown");
+  } catch {
+    return fail(signal.aborted ? "timeout" : "request_failed");
   }
 }
 
-function logFallback(event: string, reason: string, model: string): void {
-  console.warn(JSON.stringify({ event, reason, model }));
+export function logFallback(event: string, reason: string, http_status: number | null = null): void {
+  console.warn(JSON.stringify({ event, reason, http_status }));
 }
 
 /** Finds the first complete JSON object, ignoring markdown fences and any prose around it. */
@@ -534,7 +544,7 @@ function extractJsonObject(text: string): Record<string, unknown> | null {
 }
 
 /** Model text as plain copy: no markdown marks, line breaks or em dashes. Oversized text reads as missing. */
-function cleanModelText(value: unknown): string {
+export function cleanModelText(value: unknown): string {
   if (typeof value !== "string") return "";
   const text = value
     .replace(/[*`]+/g, "")
@@ -588,9 +598,10 @@ export async function writeSleepBrief(
   if (q2 && a1 !== undefined) {
     lines.push(`2. ${q2.title}: ${q2.options[a1]?.label ?? a1}`);
   }
+  // Purchase barrier (Q6) and readiness (Q7) say nothing about sleep, so the writer never sees them.
   for (const q of schema.shared_questions) {
     const idx = answers[q.step_index];
-    if (idx !== undefined) {
+    if (idx !== undefined && q.step_index < 5) {
       lines.push(`${q.step_index + 1}. ${q.title}: ${q.options[idx]?.label ?? idx}`);
     }
   }
@@ -631,7 +642,7 @@ export async function writeSleepBrief(
         ? "safety_filter"
         : null;
   if (reason) {
-    logFallback("claude_brief_fallback", reason, model);
+    logFallback("claude_brief_fallback", reason);
     return fallback;
   }
   return { branch_key: fallback.branch_key, brief };
@@ -751,16 +762,10 @@ function buildTeamMemoFallback(input: TeamExecutiveMemoInput): TeamExecutiveMemo
   }
 
   const quizCompleted = count("quiz_completed");
-  const offers = count("total_offers");
   const orders = count("total_orders");
-  const conv7d = readFiniteNumber(input.kpis, "conv_rate_7d");
+  const conv7d = readableRate(count("mature_offers"), input.kpis.conv_rate_7d);
   const finishShare = visits >= MIN_SAMPLE ? ` (${((quizCompleted / visits) * 100).toFixed(0)}%)` : "";
-  const sellRate =
-    count("mature_offers") >= MIN_SAMPLE && conv7d > 0
-      ? ` ${pct(conv7d * 100)} of offers sell within 7 days.`
-      : offers >= MIN_SAMPLE
-        ? ` ${pct((orders / offers) * 100)} of offers have sold so far.`
-        : "";
+  const sellRate = conv7d === null ? "" : ` ${pct(conv7d * 100)} of offers sell within 7 days.`;
 
   const { arm_split: armSplit, random_price_split: priceSplit } = input.srm;
   const failedSplits = [
@@ -894,6 +899,7 @@ function buildMemoSnapshot(input: TeamExecutiveMemoInput) {
   const pct = (share: number): string => `${(share * 100).toFixed(1)}%`;
   const visits = count("total_visits");
   const mature = count("mature_offers");
+  const conv7d = readableRate(mature, input.kpis.conv_rate_7d);
   const { arm_split, random_price_split } = input.srm;
   const failed = arm_split === "failed" || random_price_split === "failed";
   const readable = !failed && arm_split === "passed" && input.lift_readable;
@@ -907,10 +913,11 @@ function buildMemoSnapshot(input: TeamExecutiveMemoInput) {
   return {
     visits,
     quiz_finishes: count("quiz_completed"),
-    quiz_finish_rate: visits > 0 ? pct(count("quiz_completed") / visits) : null,
+    quiz_finish_rate: visits >= MIN_SAMPLE ? pct(count("quiz_completed") / visits) : null,
     offers: count("total_offers"),
     orders: count("total_orders"),
-    seven_day_conversion: mature > 0 ? pct(readFiniteNumber(input.kpis, "conv_rate_7d")) : null,
+    mature_offers: mature,
+    seven_day_conversion: conv7d === null ? null : pct(conv7d),
     net_revenue: formatUsd(count("total_net_revenue_cents")),
     smart_pricing: {
       lift_per_claimant: readable ? formatSignedDollars(input.bandit_lift_cents) : null,
@@ -947,7 +954,7 @@ function buildMemoSnapshot(input: TeamExecutiveMemoInput) {
 const NUMBER = /\d[\d,]*(?:\.\d+)?/g;
 const toNumber = (raw: string): number => Number(raw.replaceAll(",", ""));
 const toNumbers = (text: string): number[] => (text.match(NUMBER) ?? []).map(toNumber);
-/** Product facts from the prompt: prices, the 30% split, the 7-day window and the 30-minute call. */
+/** Product facts from the prompt: prices, the 30% split and the 7-day window. */
 const PRODUCT_NUMBERS = [0, 1, 3, 6, 7, 10, 25, 30, 70];
 const HEDGE = /\b(?:no|not|never|none|yet|until|before|untrusted|pending|collecting|failed|unproven|without)\b/i;
 
@@ -963,6 +970,14 @@ function memoProblem(lines: string[], snapshot: ReturnType<typeof buildMemoSnaps
   if (!(text.match(NUMBER) ?? []).every(backed)) return "unknown_number";
   const claims = (pattern: RegExp): boolean =>
     text.split(/[;\n]|[.,](?=\s|$)/).some((clause) => pattern.test(clause) && !HEDGE.test(clause));
+  // Product numbers and counts can coincide with an invented buying percentage.
+  for (const sentence of text.split(/[;\n]|[.!?](?=\s|$)/)) {
+    if (!/\b(?:buy|buys|buying|bought|sold|sell|sales|offers?|convert\w*|conversion\w*|purchases?|paid|orders?)\b/i.test(sentence)) continue;
+    for (const [, value] of sentence.matchAll(/(\d+(?:\.\d+)?)\s*(?:%|percent(?!age)\b)/gi)) {
+      if (snapshot.seven_day_conversion === null ||
+          Math.abs(Number(value) - parseFloat(snapshot.seven_day_conversion)) > 0.5) return "unbacked_conversion";
+    }
+  }
   if (snapshot.smart_pricing.lift_per_claimant === null) {
     if (/[+-]\s?\$\s?\d/.test(text)) return "unreadable_lift";
     if (claims(/smart pricing.*(?:\$|\b(?:beat|win|won|gain|earn|lift|add|lead|ahead|up|outperform|lose|losing))/i)) {
@@ -1000,7 +1015,7 @@ export async function writeTeamExecutiveMemo(
   const lines = [cleanModelText(json["headline"]), cleanModelText(json["next_action"]), ...bullets.slice(0, 3)];
   const reason = lines.length !== 5 || !lines.every(Boolean) ? "incomplete_json" : memoProblem(lines, snapshot);
   if (reason) {
-    logFallback("claude_team_memo_fallback", reason, model);
+    logFallback("claude_team_memo_fallback", reason);
     return fallback;
   }
 
@@ -1065,24 +1080,6 @@ export function assertStripeTestKey(rawKey: string | undefined): string {
   return key;
 }
 
-type StripeErrorPayload = {
-  error?: {
-    message?: string;
-    type?: string;
-    code?: string;
-  };
-};
-
-async function safeParseJsonWithRaw<T>(res: Response): Promise<{ data: T | null; rawText: string }> {
-  const rawText = await res.text().catch(() => "");
-  if (!rawText) return { data: null, rawText: "" };
-  try {
-    return { data: JSON.parse(rawText) as T, rawText };
-  } catch {
-    return { data: null, rawText };
-  }
-}
-
 const STRIPE_SESSION_FAILED = "Payment could not open. No charge was made.";
 
 export async function createStripeTestCheckoutSession(
@@ -1110,11 +1107,11 @@ export async function createStripeTestCheckoutSession(
   form.set("line_items[0][price_data][unit_amount]", String(Math.max(50, params.netCents)));
   form.set(
     "line_items[0][price_data][product_data][name]",
-    `Orient Sleep Overnight Thermal Test (${params.code} applied)`
+    `Orient Sleep One-Night Sleep Test (${params.code} applied)`
   );
   form.set(
     "line_items[0][price_data][product_data][description]",
-    `One-night underarm thermal patch + 30-min Sleep Advisor call (Test Mode · -$${(params.discountCents / 100).toFixed(2)} credit applied)`
+    `One-night sensor patch, report and advisor call. Test-mode demo: no real charge, nothing ships (-$${(params.discountCents / 100).toFixed(2)} discount applied)`
   );
   form.set("metadata[offer_id]", params.offerId);
   form.set("metadata[attempt_id]", params.attemptId);
@@ -1134,29 +1131,14 @@ export async function createStripeTestCheckoutSession(
       body: form.toString(),
       signal: AbortSignal.timeout(8000),
     });
-  } catch (err) {
-    console.error(
-      JSON.stringify({
-        event: "stripe_session_create_error",
-        offer_id: params.offerId,
-        error: err instanceof Error ? err.message : String(err),
-      })
-    );
+  } catch {
+    console.error(JSON.stringify({ event: "stripe_session_create_error", http_status: null }));
     throw new UpstreamHttpError(502, STRIPE_SESSION_FAILED, "stripe_session_failed");
   }
-  const { data, rawText } = await safeParseJsonWithRaw<Partial<StripeTestSessionResult> & StripeErrorPayload>(res);
+  const data = res.ok ? await res.json<Partial<StripeTestSessionResult>>().catch(() => null) : null;
   if (!res.ok || !data?.id || !data.url) {
     const status = res.status >= 400 && res.status < 500 ? 400 : 502;
-    console.error(
-      JSON.stringify({
-        event: "stripe_session_create_failed",
-        http_status: res.status,
-        offer_id: params.offerId,
-        stripe_error_type: data?.error?.type ?? null,
-        stripe_error_code: data?.error?.code ?? null,
-        stripe_error_message: data?.error?.message ?? (!res.ok && rawText ? rawText.slice(0, 500) : null),
-      })
-    );
+    console.error(JSON.stringify({ event: "stripe_session_create_failed", http_status: res.status }));
     throw new UpstreamHttpError(status, STRIPE_SESSION_FAILED, "stripe_session_failed");
   }
   if (data.livemode !== false || !data.id.startsWith("cs_test_")) {
@@ -1194,33 +1176,18 @@ export async function fetchStripeTestCheckoutSession(
         signal: AbortSignal.timeout(8000),
       }
     );
-  } catch (err) {
-    console.error(
-      JSON.stringify({
-        event: "stripe_session_lookup_error",
-        session_id: sessionId,
-        error: err instanceof Error ? err.message : String(err),
-      })
-    );
+  } catch {
+    console.error(JSON.stringify({ event: "stripe_session_lookup_error", http_status: null }));
     throw new UpstreamHttpError(
       502,
       "Unable to verify Stripe test checkout session right now. Please try again shortly.",
       "stripe_lookup_failed"
     );
   }
-  const { data, rawText } = await safeParseJsonWithRaw<Partial<StripeTestSessionResult> & StripeErrorPayload>(res);
+  const data = res.ok ? await res.json<Partial<StripeTestSessionResult>>().catch(() => null) : null;
   if (!res.ok || !data?.id) {
     const status = res.status === 404 ? 404 : res.status >= 400 && res.status < 500 ? 400 : 502;
-    console.error(
-      JSON.stringify({
-        event: "stripe_session_lookup_failed",
-        http_status: res.status,
-        session_id: sessionId,
-        stripe_error_type: data?.error?.type ?? null,
-        stripe_error_code: data?.error?.code ?? null,
-        stripe_error_message: data?.error?.message ?? (!res.ok && rawText ? rawText.slice(0, 500) : null),
-      })
-    );
+    console.error(JSON.stringify({ event: "stripe_session_lookup_failed", http_status: res.status }));
     const clientMessage =
       status === 404
         ? "Stripe test checkout session not found."

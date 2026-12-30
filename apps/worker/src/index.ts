@@ -17,6 +17,8 @@ import {
   HttpError,
   incrementSyntheticExtraBatches,
   prepareStripeCheckoutOffer,
+  MAX_SYNTHETIC_EXTRA_BATCHES,
+  PRIOR_POLICY_VERSION,
   QUIZ_VERSION,
   realVisitorXRay,
   recordAnswer,
@@ -41,6 +43,8 @@ import {
   UpstreamHttpError,
   writeTeamExecutiveMemo,
 } from "./integrations";
+import { type EngineReport, MIN_SAMPLE, type PublishedReport, publishReport } from "./rates";
+import { writeTeamVerdict } from "./verdict";
 import { callWasm, WasmDispatchError } from "./wasm";
 
 interface SecretBindings {
@@ -83,28 +87,26 @@ const ALLOWED_ONBOARDING_EVENTS = new Set<string>([
 ]);
 
 // Bounded 2-entry isolate cache for deterministic synthetic WASM reports (5-min bucket, zero PII).
-const SYNTHETIC_CACHE = new Map<string, Record<string, unknown>>();
+const SYNTHETIC_CACHE = new Map<string, PublishedReport>();
 const SYNTHETIC_BUCKET_MS = 5 * 60_000;
 
-type SyntheticReport = Record<string, unknown> & {
-  bandit_comparison: { policy_history: Array<{ policy_version: string; timestamp_ms: number }> };
-};
-
-function getCachedSyntheticReport(extraBatches: number): Record<string, unknown> {
+function getCachedSyntheticReport(extraBatches: number): PublishedReport {
   const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
   const key = `${bucketMs}:${extraBatches}`;
   const hit = SYNTHETIC_CACHE.get(key);
   if (hit) return hit;
-  const report = callWasm<SyntheticReport>("synthetic_report", {
+  const report = publishReport(callWasm<EngineReport>("synthetic_report", {
     now_ms: bucketMs,
     extra_batches: extraBatches,
-  });
+  }));
   const policy = report.bandit_comparison.policy_history.at(-1);
   const fresh = {
     ...report,
+    // The next step past the last batch starts the simulation over.
+    simulation: { batches: extraBatches, max_batches: MAX_SYNTHETIC_EXTRA_BATCHES },
     telemetry: {
       email_counts: { sent: 0, preview: 0, failed: 0, queued: 0, suppressed: 0 },
-      policy_version: policy?.policy_version ?? "v1-prior",
+      policy_version: policy?.policy_version ?? PRIOR_POLICY_VERSION,
       policy_updated_at: policy?.timestamp_ms ?? null,
       refit_gate: null,
       stripe_webhooks: [],
@@ -200,6 +202,22 @@ function readOptionalString(body: Record<string, unknown>, key: string): string 
     throw new HttpError(400, `Field '${key}' must be a string.`, "bad_request");
   }
   return val;
+}
+
+/** One rule for every team route: a missing scope means Simulated, and anything unrecognised is refused. */
+function readTeamScope(raw: string | null | undefined): "real" | "synthetic" {
+  const scope = (raw ?? "").trim().toLowerCase();
+  if (scope === "real") return "real";
+  if (scope === "" || scope === "synthetic") return "synthetic";
+  throw new HttpError(400, "Scope must be 'real' or 'synthetic'.", "bad_request");
+}
+
+// Existing action clients omit scope. An explicit simulation must never act on live people.
+function requireLiveAction(url: URL, body: Record<string, unknown>) {
+  if ((url.searchParams.has("scope") && readTeamScope(url.searchParams.get("scope")) !== "real") ||
+      ("scope" in body && readTeamScope(readOptionalString(body, "scope")) !== "real")) {
+    throw new HttpError(400, "This action requires live scope.", "bad_request");
+  }
 }
 
 function readRequiredString(body: Record<string, unknown>, key: string): string {
@@ -310,8 +328,6 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-const MIN_SAMPLE = 20;
-
 function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string, unknown>) {
   const rawKpis = report["kpis"];
   const kpis: Record<string, unknown> = isRecord(rawKpis) ? rawKpis : {};
@@ -337,7 +353,8 @@ function buildTeamMemoSummary(scope: "real" | "synthetic", report: Record<string
     const label = shortTag || answerLabel || questionKey;
     if (!label) continue;
     const rawLift = item["lift_pp"];
-    const lift_pp = typeof rawLift === "number" && Number.isFinite(rawLift) ? rawLift : 0;
+    if (typeof rawLift !== "number" || !Number.isFinite(rawLift)) continue;
+    const lift_pp = rawLift;
     const significant = item["fdr_significant"] === true;
     parsedSignals.push({ label, lift_pp, significant });
   }
@@ -1066,7 +1083,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
 
   if (path === "/api/team/report" && method === "GET") {
     await verifyTeamAccess(request, env, clientIp);
-    const scope = url.searchParams.get("scope") === "real" ? "real" : "synthetic";
+    const scope = readTeamScope(url.searchParams.get("scope"));
     if (scope === "real") return jsonResponse(await buildRealReport(env.DB));
     return jsonResponse(getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB)));
   }
@@ -1074,7 +1091,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
   if (path === "/api/team/visitors" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
     const body = await readJsonObject(request);
-    const scope = readOptionalString(body, "scope") === "real" ? "real" : "synthetic";
+    const scope = readTeamScope(readOptionalString(body, "scope"));
     const q = readOptionalString(body, "q");
     if (scope === "real") return jsonResponse(await searchRealVisitors(env.DB, q));
     const extraBatches = await getSyntheticExtraBatches(env.DB);
@@ -1086,7 +1103,8 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     await verifyTeamAccess(request, env, clientIp);
     const body = await readJsonObject(request);
     const email = readRequiredString(body, "email");
-    const scope = readOptionalString(body, "scope") === "synthetic" ? "synthetic" : "real";
+    // The one team route that needs a scope: a person lookup must never guess which data to search.
+    const scope = readTeamScope(readRequiredString(body, "scope"));
     if (scope === "synthetic") {
       const extraBatches = await getSyntheticExtraBatches(env.DB);
       const bucketMs = Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
@@ -1097,19 +1115,21 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
 
   if (path === "/api/team/simulate-step" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
+    await readJsonObject(request);
     return jsonResponse(getCachedSyntheticReport(await incrementSyntheticExtraBatches(env.DB)));
   }
 
   if (path === "/api/team/refit" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
+    const body = await readJsonObject(request);
+    requireLiveAction(url, body);
     return jsonResponse(await refitAndPersistRealPolicy(env.DB, true));
   }
 
   if (path === "/api/team/ai-memo" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
     const body = await readJsonObject(request);
-    const rawScope = readOptionalString(body, "scope").trim().toLowerCase();
-    const scope: "real" | "synthetic" = rawScope === "real" ? "real" : "synthetic";
+    const scope = readTeamScope(readOptionalString(body, "scope"));
     const report: Record<string, unknown> =
       scope === "real"
         ? await buildRealReport(env.DB)
@@ -1119,16 +1139,29 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
     return jsonResponse({ ok: true, scope, ...memo });
   }
 
+  if (path === "/api/team/verdict" && method === "POST") {
+    await verifyTeamAccess(request, env, clientIp);
+    const body = await readJsonObject(request);
+    const scope = readTeamScope(readOptionalString(body, "scope"));
+    const report =
+      scope === "real"
+        ? await buildRealReport(env.DB)
+        : getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB));
+    return jsonResponse(await writeTeamVerdict(env, scope, report));
+  }
+
   if (path === "/api/team/trigger-reminder" && method === "POST") {
     await verifyTeamAccess(request, env, clientIp);
     const body = await readJsonObject(request);
-    const email = readOptionalString(body, "email").trim();
-    return jsonResponse(await sendDueReminders(env.DB, env, publicOrigin, email || null));
+    requireLiveAction(url, body);
+    // One named person per request. Only the scheduled job reminds everyone who is due.
+    const email = readRequiredString(body, "email").trim();
+    return jsonResponse(await sendDueReminders(env.DB, env, publicOrigin, email));
   }
 
   if (path === "/api/team/export" && method === "GET") {
     await verifyTeamAccess(request, env, clientIp);
-    const scope = url.searchParams.get("scope") === "real" ? "real" : "synthetic";
+    const scope = readTeamScope(url.searchParams.get("scope"));
     const dataset = url.searchParams.get("dataset") === "visitors" ? "visitors" : "intent";
     const format = url.searchParams.get("format") === "json" ? "json" : "csv";
 
@@ -1156,7 +1189,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
         status: 200,
         headers: {
           "Content-Type": "text/csv; charset=utf-8",
-          "Content-Disposition": `attachment; filename="orient-${scope}-visitors.csv"`,
+          "Content-Disposition": `attachment; filename="orient-${scope === "real" ? "live-test-mode" : "simulated"}-visitors.csv"`,
           "X-Total-Count": String(res.total),
           "Cache-Control": "private, no-store",
           "Content-Security-Policy": API_CSP,
@@ -1165,11 +1198,11 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       });
     }
 
-    const rep: Record<string, unknown> =
+    const rep =
       scope === "real"
         ? await buildRealReport(env.DB)
         : getCachedSyntheticReport(await getSyntheticExtraBatches(env.DB));
-    const rows = ((rep["intent_leaderboard"] as Array<Record<string, unknown>> | undefined) ?? []).map((r) => ({
+    const rows = rep.intent_leaderboard.map((r) => ({
       ...r,
       is_synthetic: scope === "synthetic",
     }));
@@ -1186,6 +1219,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       "ci_high_pp",
       "fdr_q_value",
       "fdr_significant",
+      "sample_n",
       "mature_random_n",
       "naive_misleading",
     ]);
@@ -1193,7 +1227,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       status: 200,
       headers: {
         "Content-Type": "text/csv; charset=utf-8",
-        "Content-Disposition": `attachment; filename="orient-${scope}-intent.csv"`,
+        "Content-Disposition": `attachment; filename="orient-${scope === "real" ? "live-test-mode" : "simulated"}-intent.csv"`,
         "Cache-Control": "private, no-store",
         "Content-Security-Policy": API_CSP,
         ...SECURITY_HEADERS,
@@ -1300,7 +1334,15 @@ export default {
       if (url.pathname.startsWith("/api/")) {
         response = await handleApi(request, env, url);
       } else {
-        const assetRes = await env.ASSETS.fetch(request);
+        let assetRes = await env.ASSETS.fetch(request);
+        // Only page routes can fall back to HTML. Missing chunks must stay 404s.
+        if (
+          assetRes.status === 404 &&
+          !url.pathname.startsWith("/assets/") &&
+          (request.method === "GET" || request.method === "HEAD")
+        ) {
+          assetRes = await env.ASSETS.fetch(new Request(new URL("/", url), request));
+        }
         const assetContentType = (assetRes.headers.get("Content-Type") || "").toLowerCase();
         const assetCsp = assetContentType.includes("text/html") || !assetContentType ? SPA_CSP : API_CSP;
         response = withSecurityHeaders(assetRes, assetCsp);
@@ -1311,14 +1353,7 @@ export default {
       } else if (err instanceof WasmDispatchError) {
         response = jsonResponse({ error: err.message, code: "wasm_error" }, err.status);
       } else {
-        console.error(
-          JSON.stringify({
-            event: "unhandled_worker_error",
-            path: url.pathname,
-            method: request.method,
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
+        console.error(JSON.stringify({ event: "unhandled_worker_error", http_status: 500 }));
         response = jsonResponse({ error: "Internal server error.", code: "internal_error" }, 500);
       }
     }
@@ -1348,13 +1383,8 @@ export default {
               snapshot_saved: pol.snapshot_saved,
             })
           );
-        } catch (err) {
-          console.error(
-            JSON.stringify({
-              event: "scheduled_maintenance_failed",
-              error: err instanceof Error ? err.message : String(err),
-            })
-          );
+        } catch {
+          console.error(JSON.stringify({ event: "scheduled_maintenance_failed" }));
         }
       })()
     );

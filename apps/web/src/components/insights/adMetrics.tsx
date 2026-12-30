@@ -15,6 +15,7 @@ import {
   missingPeople,
   needMore,
   onboardingFindings,
+  questionName,
   stepLabel,
   TOO_EARLY,
   topPaidAd,
@@ -46,12 +47,18 @@ const PAUSE_VISITS = 40;
 const actionOf = (rep: TeamReport, ad: AdAttributionRow) =>
   ACTIONS[adIsZeroCac(ad) ? 'unpaid' : adVerdict(rep, ad) ?? 'collecting'];
 
+function actionLabel(rep: TeamReport, action: typeof ACTIONS[keyof typeof ACTIONS]) {
+  return rep.scope === 'synthetic' && action !== ACTIONS.unpaid && action !== ACTIONS.collecting
+    ? { ...action, label: `Simulated · ${action.label}` }
+    : action;
+}
+
 /** Channel action for display. Unreadable channels show how many more people they need instead of a verdict. */
 export function channelAction(rep: TeamReport, ad: AdAttributionRow) {
   const action = actionOf(rep, ad);
   return action === ACTIONS.collecting
     ? { ...action, label: adReadable(rep, ad) ? needMore([ad.visits], PAUSE_VISITS) : needMore([ad.mature_offers]) }
-    : action;
+    : actionLabel(rep, action);
 }
 
 export const channelKey = (ad: AdAttributionRow) => JSON.stringify([ad.source, ad.campaign, ad.ad_id]);
@@ -99,7 +106,7 @@ function channelChart(rep: TeamReport, channels: AdAttributionRow[], spec: {
     unit: spec.unit,
     format: spec.format,
     points,
-    legend: Object.values(ACTIONS).filter((action) => used.has(action.color)),
+    legend: Object.values(ACTIONS).filter((action) => used.has(action.color)).map((action) => actionLabel(rep, action)),
     series: [{ id: 'channel', label: spec.stat, color: KPI_COLORS.slate, values: channels.map((ad) => spec.value(ad) ?? 0) }],
   };
 }
@@ -122,9 +129,6 @@ export function asRows(chart: ChartSpec, channels: AdAttributionRow[]): ChartSpe
   };
 }
 
-const questionName = (step: { step_index: number; branch_key: string; title: string }) =>
-  `Q${step.step_index + 1} · ${stepLabel(step.step_index, step.branch_key) || step.title}`;
-
 function quizTimeChart(rep: TeamReport): ChartSpec | null {
   const timed = rep.funnel_dropoff.steps.filter((s) => s.median_latency_ms > 0);
   const { slow } = onboardingFindings(rep);
@@ -135,7 +139,7 @@ function quizTimeChart(rep: TeamReport): ChartSpec | null {
       label: questionName(s),
       value: s.median_latency_ms,
       text: fmtLatency(s.median_latency_ms),
-      hot: s === slow,
+      hot: s === slow ? 'Slowest' : undefined,
     })),
   } : null;
 }
@@ -152,7 +156,7 @@ export function dropoffRows(rep: TeamReport): RankedRow[] {
       value: ready ? s.dropped : 0,
       text: ready ? undefined : '',
       note: ready ? fmtPct(s.dropoff_rate) : `${missingPeople([resolved])}+ more needed`,
-      hot: ready && s.step_index === worst?.index,
+      hot: ready && s.step_index === worst?.step_index && s.branch_key === worst.branch_key ? 'Biggest drop' : undefined,
     };
   });
 }
@@ -185,9 +189,9 @@ export function quizCurve(rep: TeamReport): ChartSpec | null {
     kind: 'line', title: 'Quiz Retention', unit: '%', max: 100, tickGap: 32,
     format: (value) => fmtPct(value / 100),
     points: [{ label: 'Start', n: starters }, ...questions.map((q) => q.point)],
-    mark: worst ? { index: questions.findIndex((q) => q.index === worst.index) + 1, text: `Biggest drop: ${fmtInt(worst.dropped)} lost` } : undefined,
+    mark: worst ? { index: questions.findIndex((q) => q.index === worst.step_index) + 1, text: `Biggest drop: ${worst.step_index === 1 ? `${stepLabel(1, worst.branch_key)}, ` : ''}${fmtInt(worst.dropped)} lost` } : undefined,
     series: [{
-      id: 'kept', label: 'Still in', color: '#3b82f6',
+      id: 'kept', label: 'Still in', color: KPI_COLORS.blue,
       values: [100, ...questions.map((q) => Math.min(100, (100 * q.answered) / starters))],
     }],
   };
@@ -227,7 +231,7 @@ export function buildAdMetrics(rep: TeamReport): AdMetric[] {
       chart: channelChart(rep, byVisits, { title: 'Visits by Channel', stat: 'Visits', unit: 'count', format: fmtInt, value: (a) => a.visits }),
     },
     {
-      id: 'orders', label: rep.scope === 'real' ? 'Live Orders' : 'Simulated Orders', color: KPI_COLORS.orange,
+      id: 'orders', label: rep.scope === 'real' ? 'Test Orders' : 'Simulated Orders', color: KPI_COLORS.orange,
       icon: <><path d="M3 5.2h10l.8 8.6H2.2Z" /><path d="M5.4 7V4.4a2.6 2.6 0 0 1 5.2 0V7" /></>,
       value: fmtInt(kpis.total_orders),
       note: kpis.total_orders > 0 ? fmtUsd(kpis.total_net_revenue_cents) : undefined,
@@ -267,7 +271,7 @@ export function buildAdMetrics(rep: TeamReport): AdMetric[] {
         : null,
     },
     {
-      id: 'channel_action', label: 'Channels to Pause', color: KPI_COLORS.coral,
+      id: 'channel_action', label: rep.scope === 'synthetic' ? 'Simulated Pauses' : 'Channels to Pause', color: KPI_COLORS.coral,
       icon: <><circle cx="8" cy="8" r="6.2" /><path d="M6.3 5.7v4.6M9.7 5.7v4.6" /></>,
       value: paused.length || judged ? fmtInt(paused.length) : paid.length ? 'Too early' : 'n/a',
       tone: paused.length ? 'bad' : judged ? 'good' : undefined,

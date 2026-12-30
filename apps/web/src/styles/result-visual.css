@@ -196,6 +196,7 @@
   line-height: 1.4;
   color: var(--ink-muted);
   list-style: none;
+  -webkit-user-select: none;
   user-select: none;
   border-radius: 4px;
   transition: color 0.14s ease;
@@ -227,8 +228,10 @@
   margin-top: 2px;
 }
 
-.rp-details-summary:hover {
-  color: #0a0a0a;
+@media (hover: hover) {
+  .rp-details-summary:hover {
+    color: #0a0a0a;
+  }
 }
 
 .rp-details-summary:focus-visible {
@@ -512,9 +515,10 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 0 3px;
+  padding: 0;
   min-width: 0;
   white-space: nowrap;
+  -webkit-user-select: none;
   user-select: none;
 }
 
@@ -566,6 +570,7 @@
   margin: 0;
   position: relative;
   touch-action: pan-y;
+  -webkit-tap-highlight-color: transparent;
   transition: transform 0.1s ease, border-color 0.1s ease, box-shadow 0.1s ease;
 }
 
@@ -590,10 +595,12 @@
   background: #dc4a1f;
 }
 
-.rp-heat-cell:hover {
-  border-color: var(--ink-secondary);
-  transform: translateY(-1px);
-  z-index: 1;
+@media (hover: hover) {
+  .rp-heat-cell:hover {
+    border-color: var(--ink-secondary);
+    transform: translateY(-1px);
+    z-index: 1;
+  }
 }
 
 .rp-heat-cell[data-active='true'] {
@@ -654,11 +661,11 @@
   right: 0;
 }
 
-/* Band 3: 4-Axis Personalized Driver Bars */
+/* Band 3: Driver Bars */
 
 .rp-drivers {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
 
@@ -686,7 +693,6 @@
   min-width: 0;
 }
 
-.rp-driver-head > :last-child:not(:first-child),
 .rp-driver-score {
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -708,15 +714,6 @@
   height: 100%;
   border-radius: 999px;
   transition: width 0.3s var(--ease-serene, ease);
-}
-
-.rp-driver-note {
-  font-family: var(--font-ui);
-  font-size: 11px;
-  font-weight: 400;
-  line-height: 1.35;
-  color: var(--ink-muted);
-  overflow-wrap: break-word;
 }
 
 /* Band 4: Partner / Friend Viral Share Bar (Zero-PII $0 CAC Loop) */
@@ -792,9 +789,11 @@
   flex-shrink: 0;
 }
 
-.rp-share-btn:hover {
-  background: var(--glass-raised);
-  border-color: var(--field-line);
+@media (hover: hover) {
+  .rp-share-btn:hover {
+    background: var(--glass-raised);
+    border-color: var(--field-line);
+  }
 }
 
 .rp-share-btn:focus-visible {
@@ -808,9 +807,11 @@
   border-color: #a7dfc0;
 }
 
-.rp-share-btn.is-copied:hover {
-  background: #d8eee0;
-  border-color: #8fd4ae;
+@media (hover: hover) {
+  .rp-share-btn.is-copied:hover {
+    background: #d8eee0;
+    border-color: #8fd4ae;
+  }
 }
 
 /* ── Responsive Breakpoints (Zero Overflow on 360px–390px) ─────────────────── */
@@ -854,7 +855,7 @@
   }
 
   .rp-drivers {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: 1fr;
     gap: 6px;
   }
 
@@ -868,7 +869,6 @@
     gap: 4px;
   }
 
-  .rp-driver-head > :last-child:not(:first-child),
   .rp-driver-score {
     font-size: 11px;
   }
@@ -899,6 +899,10 @@
     margin: -4px -10px;
     padding: 4px 10px;
     scroll-padding-inline: 10px;
+  }
+
+  .rp-timeline::-webkit-scrollbar {
+    display: none;
   }
 
   .rp-track-label {

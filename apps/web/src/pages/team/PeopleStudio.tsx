@@ -417,7 +417,7 @@ function personDetails(xray: VisitorXRay, summary: string): Array<[string, strin
     ['Pricing version', offer?.policy_version],
     ['Quiz retakes', offer && fmtInt(offer.retake_count)],
     ['Reminder opt-in', xray.reminder_opt_in ? 'Yes' : 'No'],
-    ['Brief written by', brief && `${brief.result_source} · ${brief.model_id}`],
+    ['Brief written by', brief && `${brief.result_source} · ${brief.model_id}${brief.substituted ? ' · replaces an outdated saved brief' : ''}`],
     ['Payment ref', order?.payment_ref],
     ['Order ID', order?.order_id],
     ['Offer ID', offer?.offer_id],
@@ -455,6 +455,16 @@ export function PeopleStudio({
   const [listMode, setListMode] = useState<'leads' | 'all'>(() =>
     searchQ.trim().length > 0 ? 'all' : hotLeads.length > 0 ? 'leads' : 'all'
   );
+
+  const [matchCount, setMatchCount] = useState('');
+  useEffect(() => {
+    setMatchCount('');
+    if (listMode !== 'all' || visitorState !== 'ready') return;
+    const timer = window.setTimeout(() => {
+      setMatchCount(`${fmtInt(visitorsTotal)} ${visitorsTotal === 1 ? 'match' : 'matches'}`);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [listMode, visitorState, searchQ, visitorsTotal]);
 
   const searchInput = useRef<HTMLInputElement>(null);
   const activeRow = useRef<HTMLButtonElement>(null);
@@ -576,11 +586,13 @@ export function PeopleStudio({
 
           {listMode === 'all' ? (
             <div className="ci-people-search">
+              <label htmlFor="ci-people-query">Search email, code, or source</label>
+              <span className="ci-sr-only" role="status">{matchCount}</span>
               <input
                 ref={searchInput}
                 type="search"
                 className="ci-input"
-                aria-label="Search email, code, or source"
+                id="ci-people-query"
                 placeholder="Search email, code, source…"
                 autoComplete="off"
                 value={searchQ}
@@ -684,14 +696,14 @@ export function PeopleStudio({
               })
             )
           ) : visitorState === 'loading' && visitors.length === 0 ? (
-            <div className="ci-empty-state" role="status">Loading…</div>
+            <div className="ci-empty-state">Loading…</div>
           ) : visitorState === 'error' ? (
             <div className="ci-empty-state" role="alert">
               Could not load people
               <button type="button" className="ci-btn-silver" onClick={onRetryVisitors}>Retry</button>
             </div>
           ) : visitors.length === 0 ? (
-            <div className="ci-empty-state" role="status">
+            <div className="ci-empty-state">
               {searchQ.trim() ? 'No match.' : (
                 <>
                   <strong>No one here yet</strong>
@@ -713,7 +725,7 @@ export function PeopleStudio({
                   <strong className="ci-person-email">{v.email}</strong>
                   {(simulated || v.is_synthetic) && <FakeBadge />}
                   <span className={`ci-pill ${v.purchased ? 'ci-pill-green' : v.unsubscribed ? 'ci-pill-red' : 'ci-pill-neutral'}`}>
-                    {v.purchased ? 'Paid' : v.unsubscribed ? 'Unsub' : fmtOff(v.discount_cents)}
+                    {v.purchased ? (simulated ? 'Paid' : 'Paid (test)') : v.unsubscribed ? 'Unsub' : fmtOff(v.discount_cents)}
                   </span>
                 </div>
                 <div className="ci-person-meta mono">
@@ -733,7 +745,7 @@ export function PeopleStudio({
           </button>
         )}
         {xrayLoading && !xray ? (
-          <div className="ci-card ci-empty-state" role="status">Loading…</div>
+          <div className="ci-card ci-empty-state">Loading…</div>
         ) : xrayError ? (
           <div className="ci-card ci-empty-state">
             <span role="alert">Could not load this person. {xrayError}</span>
@@ -785,6 +797,7 @@ export function PeopleStudio({
                 )}
               </div>
 
+              {!simulated && xray.order && <p className="ci-card-sub">Test mode. No real charge, nothing ships.</p>}
               <ol className="ci-journey" aria-label="Journey">
                   {journeySteps.map((step) => (
                     <li key={step.key} data-status={step.status}>
@@ -797,7 +810,7 @@ export function PeopleStudio({
               {diagnosis && (
                 <div className="ci-diagnosis">
                   <span className={DIAGNOSIS_PILLS[diagnosis.tone]}>{diagnosis.tag}</span>
-                  <span>→ {diagnosis.nextMove}</span>
+                  <span>{simulated && 'Simulated '}→ {diagnosis.nextMove}</span>
                 </div>
               )}
 
@@ -829,7 +842,7 @@ export function PeopleStudio({
                   </span>
                 </div>
               </div>
-              <Details rows={personDetails(xray, diagnosis?.summary ?? '')} />
+              <Details context="People & X-Ray" rows={personDetails(xray, diagnosis?.summary ?? '')} />
             </article>
 
             {xray.ai_result && (
@@ -856,11 +869,12 @@ export function PeopleStudio({
               </div>
               <div className="ci-table-wrap">
                 <table className="ci-table ci-quiz-table">
+                  <caption className="ci-sr-only">Quiz answers in question order</caption>
                   <thead>
                     <tr>
-                      <th>Question</th>
-                      <th>Answer</th>
-                      <th className="ci-num">Time</th>
+                      <th scope="col" aria-sort="ascending">Question</th>
+                      <th scope="col">Answer</th>
+                      <th scope="col" className="ci-num">Time</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -873,9 +887,9 @@ export function PeopleStudio({
                         const lat = exp?.latency_ms ?? 0;
                         return (
                           <tr key={step}>
-                            <td>
+                            <th scope="row">
                               <span className="ci-step-tag mono">Q{step + 1}</span> {stepLabel(step, xray.branch_key) || resolved.title}
-                            </td>
+                            </th>
                             <td style={{ fontWeight: 500, color: 'var(--color-ink)' }}>{resolved.answer}</td>
                             <td className="ci-num">
                               <div className="ci-lat-cell">
@@ -908,15 +922,16 @@ export function PeopleStudio({
               {xray.email_jobs.length > 0 && (
                 <div className="ci-table-wrap">
                   <table className="ci-table ci-jobs-table">
+                    <caption className="ci-sr-only">Email delivery in creation order</caption>
                     <thead>
-                      <tr><th>Email</th><th>Status</th><th>Sent</th><th>Engagement</th></tr>
+                      <tr><th scope="col">Email</th><th scope="col">Status</th><th scope="col">Sent</th><th scope="col">Engagement</th></tr>
                     </thead>
                     <tbody>
                       {xray.email_jobs.map((j) => (
                         <tr key={j.id}>
-                          <td style={{ fontWeight: 500, color: 'var(--color-ink)' }}>
+                          <th scope="row" style={{ fontWeight: 500, color: 'var(--color-ink)' }}>
                             {formatJobLabel(j.job_type)}
-                          </td>
+                          </th>
                           <td>
                             <span className={`ci-pill ${j.status === 'sent' ? 'ci-pill-green' : j.status === 'failed' ? 'ci-pill-red' : 'ci-pill-neutral'}`}>
                               {humanizeToken(MAIL_STATUS_LABELS, j.status)}

@@ -1,7 +1,8 @@
 //! How close are we to proving which quiz answers predict buying, and what should happen next?
 //!
-//! Everything here reads only the random holdout: people whose discount was drawn at random and
-//! whose 7-day buying window has closed. Nothing here sets a price.
+//! Buying outcomes use only the matured random holdout. Pace also counts recent assignments,
+//! and drop-off describes all resolved quiz exposures, including people who never got an offer.
+//! Nothing here sets a price.
 
 use crate::analysis::{
     mover_diff_pp, stratified_diff, stratified_mover_wilson, tier_index, two_sided_p,
@@ -23,9 +24,9 @@ pub const PRICING_STEPS: [usize; 4] = [2, 4, 5, 6];
 const LEVEL: f64 = 0.05;
 /// The planned sample is sized to catch a difference this large, four times in five.
 const PLANNED_EFFECT: f64 = 0.10;
-const Z_POWER_80: f64 = 0.8416;
-/// Mixture width of the look-every-day test, fixed in advance.
-const DAILY_TAU: f64 = 0.10;
+const Z_POWER_80: f64 = 0.8416212335729143;
+/// Fixed number of observations setting the scale of each sequential mixture.
+const DAILY_RHO: f64 = 25.0;
 const RATE_WINDOW_DAYS: i64 = 14;
 const SIGNAL_KEPT_PCT: f64 = 80.0;
 const SMALL_SHARE_PCT: f64 = 10.0;
@@ -54,6 +55,9 @@ pub enum ProofStatus {
 pub struct ProofReport {
     /// `failed` means the random split itself looks broken, so `findings` stays empty.
     pub randomization: CheckStatus,
+    /// Explains why a failed draw cannot support a buying conclusion.
+    #[serde(default)]
+    pub randomization_reason: Option<String>,
     pub min_sample: usize,
     pub clock: ProofClock,
     pub answers: Vec<AnswerProof>,
@@ -97,13 +101,13 @@ pub struct ProofClockResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    /// Holds even if the team looks every day.
+    /// Predictive association that holds under daily looks. Answers are not randomized.
     Proven,
     /// Survives the false-discovery control for a single planned look.
     Likely,
     /// Looks like a win alone, but not once all answers are counted.
     CouldBeLuck,
-    /// Planned sample reached without finding a difference.
+    /// Planned sample reached and the fixed-look interval lies inside the planned effect.
     NoLargeDifference,
     NoDifferenceYet,
 }
@@ -201,7 +205,7 @@ pub struct DiscountResponseResult {
     pub q_value: f64,
     pub need: DiscountNeed,
     pub best_discount_cents: i64,
-    /// The best price beats the runner-up by more than chance.
+    /// Profit exceeds both alternatives after adjusting for selection across segments.
     pub best_is_clear: bool,
 }
 
@@ -214,7 +218,7 @@ pub struct GroupPricing {
     pub result: Option<GroupPricingResult>,
 }
 
-/// Prices are picked on one half of the people and scored on the other, so luck is not counted.
+/// Each half scores the policy picked on the other half.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupPricingResult {
     pub one_price_cents_per_100_offers: f64,
@@ -250,7 +254,8 @@ pub struct QuestionValue {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuestionValueResult {
-    /// Share of the quiz's buying signal lost if only this question goes (Q1 takes Q2 with it).
+    /// Relative change in held-out squared error when removed (Q1 takes Q2 with it).
+    /// Can exceed 100% or be negative. Intervals use a paired delta approximation.
     /// Null while the quiz as a whole does not yet beat guessing on people it has not seen.
     pub unique_share_pct: Option<f64>,
     pub unique_low_pct: Option<f64>,
@@ -287,7 +292,7 @@ pub struct Combinations {
     pub status: ProofStatus,
     pub n: usize,
     pub more_needed: usize,
-    /// Every pair large enough to test; the false-discovery control covers all of them. A pair
+    /// A simultaneous bound covers every eligible pair. A pair
     /// must beat everyone else and each of its two answers taken without the other.
     pub tested: usize,
     pub survived: usize,
@@ -312,6 +317,7 @@ pub struct Combination {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Strength {
+    /// Reserved for a predictive association (AnswerPredictsBuying), never causation.
     Proven,
     Likely,
     Suggestive,
@@ -323,6 +329,7 @@ pub enum FindingKind {
     AnswerPredictsBuying,
     NeedsDiscount,
     GroupPricingGain,
+    /// Legacy reports only. Pairs remain in the exploratory table.
     CombinationPredictsBuying,
     QuestionWorthKeeping,
     ShortestQuiz,
@@ -443,6 +450,13 @@ fn missing(counts: &[usize]) -> usize {
     counts.iter().map(|&n| MIN_GROUP.saturating_sub(n)).sum()
 }
 
+/// At least 20 people overall, with support at all three random prices.
+fn missing_contrast_group(cells: &Cells) -> usize {
+    MIN_GROUP
+        .saturating_sub(people_in(cells))
+        .max(cells.iter().filter(|c| c.1 == 0).count())
+}
+
 fn missing_cells(cells: &Cells) -> usize {
     missing(&cells.map(|c| c.1))
 }
@@ -495,13 +509,77 @@ fn iso_utc(ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
-/// Robbins normal-mixture test: `(p-value, 95% half-width)` that hold at every look, not just one.
-fn look_every_day(diff: f64, var: f64) -> (f64, f64) {
-    let tau2 = DAILY_TAU * DAILY_TAU;
-    let growth = ((var + tau2) / var).ln();
-    let log_evidence = tau2 * diff * diff / (2.0 * var * (var + tau2)) - growth / 2.0;
-    let half = (var * (var + tau2) / tau2 * (2.0 * (1.0 / LEVEL).ln() + growth)).sqrt();
-    ((-log_evidence).exp().min(1.0), half)
+/// Keep probabilities at full precision, including at numerical underflow.
+fn probability(x: f64) -> f64 {
+    if x.is_finite() {
+        x.clamp(f64::MIN_POSITIVE, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Equal-tier contrast, variance proxy and log penalty. For a binary outcome with a
+/// constant conditional mean, exp(lambda * (k - n * mean) - n * lambda^2 / 8)
+/// is a nonnegative supermartingale. Mixing each lambda independently with a
+/// centered normal of variance 4/rho gives log evidence
+/// sum(2 * (k - n * mean)^2 / (n + rho) - ln(1 + n/rho) / 2).
+/// Projecting that joint ellipsoid onto the contrast gives the proxy below.
+/// With rho = 0 use the ordinary fixed-look bounded-sum inequality instead.
+fn bounded_contrast(grp: &[Cell], rest: &[Cell], rho: f64) -> Option<(f64, f64, f64)> {
+    let tiers = grp.len() as f64;
+    if grp.is_empty() || grp.len() != rest.len() {
+        return None;
+    }
+    let (mut diff, mut proxy, mut penalty) = (0.0, 0.0, 0.0);
+    for (&g, &c) in grp.iter().zip(rest) {
+        for ((k, n), sign) in [(g, 1.0), (c, -1.0)] {
+            if n == 0 {
+                return None;
+            }
+            let n = n as f64;
+            diff += sign * k as f64 / n;
+            proxy += (n + rho) / n.powi(2);
+            if rho > 0.0 {
+                penalty += (n / rho).ln_1p();
+            }
+        }
+    }
+    Some((diff / tiers, proxy / (4.0 * tiers.powi(2)), penalty))
+}
+
+/// Union over all 40 answers protects even a data-dependent subset of discoveries.
+/// Assumes a growing cohort of independent people and stable within-cell probabilities.
+fn look_every_day(grp: &[Cell], rest: &[Cell]) -> Option<(f64, f64, f64)> {
+    let (diff, proxy, penalty) = bounded_contrast(grp, rest, DAILY_RHO)?;
+    let log_bound = penalty + 2.0 * (ANSWERS as f64).ln();
+    let adjusted = probability(((log_bound - diff.powi(2) / proxy) / 2.0).min(0.0).exp());
+    let half = (proxy * (log_bound - 2.0 * LEVEL.ln())).sqrt();
+    Some((adjusted, diff - half, diff + half))
+}
+
+/// Approximate two-sided score-test power under uniform random allocation to tiers.
+/// The null uses the pooled rate, the alternative uses separate group rates.
+fn people_for_rates(ng: usize, nc: usize, p: f64, baseline: f64, z: f64) -> Option<usize> {
+    if ng == 0 || nc == 0 || p == baseline || !(0.0..=1.0).contains(&p) {
+        return None;
+    }
+    let total = ng as f64 + nc as f64;
+    let share = ng as f64 / total;
+    let other = nc as f64 / total;
+    let variance = |p: f64| p * (1.0 - p);
+    let pooled = share * p + other * baseline;
+    let null = variance(pooled) / (share * other);
+    let alt = variance(p) / share + variance(baseline) / other;
+    let size = ((z * null.sqrt() + Z_POWER_80 * alt.sqrt()) / (p - baseline)).powi(2);
+    Some(size.max(MIN_GROUP as f64 / share.min(other)).ceil() as usize)
+}
+
+/// Plan for the harder feasible direction at the first fixed-family rejection threshold.
+fn planned_people(ng: usize, nc: usize, baseline: f64, effect: f64, z: f64) -> Option<usize> {
+    [baseline + effect, baseline - effect]
+        .into_iter()
+        .filter_map(|p| people_for_rates(ng, nc, p, baseline, z))
+        .max()
 }
 
 // ---------------------------------------------------------------------------
@@ -519,7 +597,7 @@ fn replicate(
     let halves = [first, second];
     let more_needed = halves
         .iter()
-        .map(|(g, c)| missing(&[people_in(g), people_in(c)]))
+        .map(|(g, c)| missing_contrast_group(g) + missing_contrast_group(c))
         .sum();
     if more_needed > 0 {
         return Stability {
@@ -538,12 +616,12 @@ fn replicate(
     let up = a.0 + b.0 > 0.0;
     let (mut checked, mut agreeing, mut contradicted) = (0, 0, false);
     for (g, c) in channels {
-        if people_in(g) < MIN_GROUP || people_in(c) < MIN_GROUP {
+        if missing_contrast_group(g) + missing_contrast_group(c) > 0 {
             continue;
         }
         checked += 1;
         if let Some((d, v)) = stratified_diff(g, c) {
-            if (d > 0.0) == up {
+            if d != 0.0 && (d > 0.0) == up {
                 agreeing += 1;
             } else if two_sided_p(d / v.sqrt()) <= LEVEL {
                 contradicted = true;
@@ -570,6 +648,15 @@ fn replicate(
 // Assembly
 // ---------------------------------------------------------------------------
 
+pub(crate) fn valid_draw(offers: &[RecordOffer], synthetic: bool) -> bool {
+    offers.iter().all(|o| {
+        o.is_synthetic == synthetic
+            && (o.arm != "random_holdout"
+                || (o.propensity_score == 1.0 / TIERS as f64
+                    && tier_index(o.discount_cents).is_some()))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_proof(
     scope: &str,
@@ -584,14 +671,19 @@ pub(crate) fn compute_proof(
 ) -> ProofReport {
     // Simulated and real people are never mixed: a batch holding both is refused outright.
     let synthetic = scope == "synthetic";
-    let clean = offers.iter().all(|o| o.is_synthetic == synthetic);
+    let clean = valid_draw(offers, synthetic);
+    let randomization = if clean {
+        randomization
+    } else {
+        CheckStatus::Failed
+    };
 
     let mut drawn: Vec<Person> = Vec::new();
     for o in offers {
         let Some(tier) = tier_index(o.discount_cents) else {
             continue;
         };
-        if !clean || o.arm != "random_holdout" {
+        if !clean || o.arm != "random_holdout" || o.offered_at > now_ms {
             continue;
         }
         let branch = o.answers.get(&0).map_or("", |&a| branch_key_for_q1(a));
@@ -644,14 +736,50 @@ pub(crate) fn compute_proof(
         keys[col] = &r.question_key;
     }
 
-    let (clock, answers) = answer_proofs(now_ms, visits, &holdout, people, &all, &rows, &labels);
+    let sources: std::collections::BTreeMap<_, _> = visits
+        .iter()
+        .filter(|v| v.is_synthetic == synthetic)
+        .map(|v| {
+            (
+                v.visit_id.as_str(),
+                v.utm_source.as_deref().unwrap_or("direct"),
+            )
+        })
+        .collect();
+    let mut channels = std::collections::BTreeMap::<_, Vec<usize>>::new();
+    for (i, p) in people.iter().enumerate() {
+        if let Some(&source) = sources.get(p.offer.visit_id.as_str()) {
+            channels.entry(source).or_default().push(i);
+        }
+    }
+    let channels: Vec<_> = channels
+        .into_values()
+        .filter(|v| v.len() >= 2 * MIN_GROUP)
+        .collect();
+    let (clock, answers) = answer_proofs(
+        now_ms,
+        &channels,
+        &holdout,
+        people,
+        &all,
+        &rows,
+        &labels,
+        randomization,
+    );
     let discount_response = discount_responses(people, &all, &keys, &labels);
     let group_pricing = group_pricings(people, &keys);
     let (questions, shortest_quiz) = question_values(people, &all, &keys, steps);
-    let combinations = combinations(people, &all, &labels);
+    let combinations = combinations(people, &all, &labels, &channels);
 
     let mut report = ProofReport {
         randomization,
+        randomization_reason: (randomization == CheckStatus::Failed).then(|| {
+            if clean {
+                "The sample ratio check failed for the arm or random discount split. Buying comparisons are unreliable."
+            } else {
+                "The scope, discount tier or random assignment probability is invalid. Buying comparisons are unreliable."
+            }.to_string()
+        }),
         min_sample: MIN_GROUP,
         clock,
         answers,
@@ -662,8 +790,36 @@ pub(crate) fn compute_proof(
         combinations,
         findings: Vec::new(),
     };
-    if randomization != CheckStatus::Failed {
+    if randomization == CheckStatus::Passed {
         report.findings = findings(&report);
+    } else if randomization == CheckStatus::Failed {
+        // Answer verdicts and clock tallies already require a passing split. Preserve
+        // descriptive estimates, but withdraw decisions based on a compromised draw.
+        for d in report
+            .discount_response
+            .iter_mut()
+            .filter_map(|d| d.result.as_mut())
+        {
+            d.need = DiscountNeed::NotClearYet;
+            d.best_is_clear = false;
+        }
+        for g in report
+            .group_pricing
+            .iter_mut()
+            .filter_map(|g| g.result.as_mut())
+        {
+            g.gain_is_clear = false;
+        }
+        for q in report
+            .questions
+            .iter_mut()
+            .filter_map(|q| q.result.as_mut())
+        {
+            q.verdict = QuestionVerdict::NotClearYet;
+        }
+        report.shortest_quiz.result = None;
+        report.combinations.survived = 0;
+        report.combinations.top.clear();
     }
     report
 }
@@ -708,37 +864,31 @@ impl Pace {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn answer_proofs(
     now_ms: i64,
-    visits: &[RecordVisit],
+    channels: &[Vec<usize>],
     holdout: &[Person],
     people: &[Person],
     all: &Table,
     rows: &[(usize, &IntentSignalRow)],
     labels: &[String],
+    randomization: CheckStatus,
 ) -> (ProofClock, Vec<AnswerProof>) {
     let n = people.len();
 
     let halves = [0, 1].map(|half| Table::new(people, &|i| usize::from(i >= n / 2) == half));
 
-    let visit_id = |i: usize| people[i].offer.visit_id.as_str();
-    let by_visit = stable_order(n, &|a, b| visit_id(a).cmp(visit_id(b)));
-    let mut channels: Vec<(&str, Table)> = Vec::new();
-    for v in visits {
-        let at = by_visit.partition_point(|&i| visit_id(i) < v.visit_id.as_str());
-        let Some(&i) = by_visit.get(at).filter(|&&i| visit_id(i) == v.visit_id) else {
-            continue;
-        };
-        let source = v.utm_source.as_deref().unwrap_or("direct");
-        let slot = match channels.iter().position(|(name, _)| *name == source) {
-            Some(slot) => slot,
-            None => {
-                channels.push((source, Table::new(&[], &|_| false)));
-                channels.len() - 1
+    let channels: Vec<_> = channels
+        .iter()
+        .map(|indices| {
+            let mut table = Table([Cells::default(); ANSWERS]);
+            for &i in indices {
+                table.count(&people[i]);
             }
-        };
-        channels[slot].1.count(&people[i]);
-    }
+            table
+        })
+        .collect();
 
     let paces: Vec<Pace> = (0..ANSWERS / 4)
         .map(|block| {
@@ -748,26 +898,19 @@ fn answer_proofs(
         })
         .collect();
 
-    // Daily evidence for a fixed list of 40 answers. Benjamini-Hochberg on these p-values is
-    // e-BH, which stays valid when answers overlap.
-    let mut daily_p = [1.0_f64; ANSWERS];
-    let mut daily_range = [None; ANSWERS];
-    for (col, (p, range)) in daily_p.iter_mut().zip(&mut daily_range).enumerate() {
-        let (grp, rest) = all.split(col);
-        if people_in(&grp) >= MIN_GROUP && people_in(&rest) >= MIN_GROUP {
-            if let Some((diff, var)) = stratified_diff(&grp, &rest) {
-                let (value, half) = look_every_day(diff, var);
-                *p = value;
-                *range = Some((diff - half, diff + half));
-            }
+    // The leaderboard has a lower sample gate. Keep all 40 hypotheses here and
+    // assign p = 1 to any that lack the required support in the proof cohort.
+    let mut p_values = [1.0; ANSWERS];
+    for &(col, row) in rows {
+        let (g, c) = all.split(col);
+        if missing_contrast_group(&g) + missing_contrast_group(&c) == 0 {
+            p_values[col] = probability(row.p_value);
         }
     }
-    let daily_q = benjamini_hochberg(&daily_p);
+    let q_values = benjamini_hochberg(&p_values);
 
-    // Power: enough people that one more true difference would clear the correction.
-    let found = rows.iter().filter(|(_, r)| r.fdr_significant).count();
-    let bar = LEVEL * (found + 1).min(ANSWERS) as f64 / ANSWERS as f64;
-    let reach = z_for(bar) + Z_POWER_80;
+    // This planning threshold stays fixed as discoveries arrive.
+    let z = z_for(LEVEL / ANSWERS as f64);
     let bought = people.iter().filter(|p| p.bought).count();
     let rate = (bought as f64 + 1.0) / (n as f64 + 2.0);
 
@@ -781,20 +924,14 @@ fn answer_proofs(
     for &(col, r) in rows {
         let (grp, rest) = all.split(col);
         let (ng, nc) = (people_in(&grp), people_in(&rest));
-        let more_needed = missing(&[ng, nc]);
+        let more_needed = missing_contrast_group(&grp) + missing_contrast_group(&rest);
         let ready = more_needed == 0;
 
-        // People this question needs for a given effect, keeping today's mix of answers.
-        let needed = |effect: f64| -> Option<usize> {
-            if ng == 0 || nc == 0 {
-                return None;
-            }
-            let var = rate * (1.0 - rate) * (1.0 / ng as f64 + 1.0 / nc as f64);
-            Some(((ng + nc) as f64 * var * (reach / effect).powi(2)).ceil() as usize)
-        };
-        let planned = needed(PLANNED_EFFECT);
-        let daily = daily_q.get(col).copied().unwrap_or(1.0);
-        let survives = ready && r.fdr_significant;
+        let planned =
+            planned_people(ng, nc, rate, PLANNED_EFFECT, z).map(|t| t.max(ng + nc + more_needed));
+        let range = ready.then(|| look_every_day(&grp, &rest)).flatten();
+        let daily = range.map_or(1.0, |x| x.0);
+        let survives = ready && randomization == CheckStatus::Passed && q_values[col] <= LEVEL;
         let proven = survives && daily <= LEVEL;
         let full = planned.is_some_and(|t| ng + nc >= t);
         let settled = proven || (ready && full);
@@ -823,7 +960,10 @@ fn answer_proofs(
                 Verdict::Likely
             } else if r.p_value <= LEVEL {
                 Verdict::CouldBeLuck
-            } else if settled {
+            } else if settled
+                && r.ci_low_pp > -PLANNED_EFFECT * 100.0
+                && r.ci_high_pp < PLANNED_EFFECT * 100.0
+            {
                 Verdict::NoLargeDifference
             } else {
                 Verdict::NoDifferenceYet
@@ -835,22 +975,20 @@ fn answer_proofs(
                 Verdict::NoLargeDifference | Verdict::NoDifferenceYet => {}
             }
             let [a, b] = [halves[0].split(col), halves[1].split(col)];
-            let by_channel: Vec<(Cells, Cells)> =
-                channels.iter().map(|(_, t)| t.split(col)).collect();
-            let early = people_in(&a.0) >= MIN_GROUP
-                && people_in(&a.1) >= MIN_GROUP
+            let by_channel: Vec<(Cells, Cells)> = channels.iter().map(|t| t.split(col)).collect();
+            let early = missing_contrast_group(&a.0) + missing_contrast_group(&a.1) == 0
                 && stratified_diff(&a.0, &a.1)
                     .is_some_and(|(d, v)| two_sided_p(d / v.sqrt()) <= LEVEL);
             AnswerProofResult {
                 lift_pp: tidy(r.lift_pp),
                 ci_low_pp: tidy(r.ci_low_pp),
                 ci_high_pp: tidy(r.ci_high_pp),
-                p_value: tidy(r.p_value),
-                q_value: tidy(r.fdr_q_value),
+                p_value: probability(r.p_value),
+                q_value: probability(q_values[col]),
                 verdict,
-                daily_q_value: tidy(daily),
-                daily_low_pp: daily_range[col].map(|(low, _)| tidy(low.max(-1.0) * 100.0)),
-                daily_high_pp: daily_range[col].map(|(_, high)| tidy(high.min(1.0) * 100.0)),
+                daily_q_value: probability(daily),
+                daily_low_pp: range.map(|(_, low, _)| low.max(-1.0) * 100.0),
+                daily_high_pp: range.map(|(_, _, high)| high.min(1.0) * 100.0),
                 faded: early && !survives,
                 settled,
                 progress_pct: tidy(progress * 100.0),
@@ -860,12 +998,14 @@ fn answer_proofs(
                     planned.map_or(0, |t| t.saturating_sub(ng + nc))
                 },
                 expected_at: expected.filter(|_| !settled).map(iso_utc),
-                more_people_at_current_effect: if proven {
+                more_people_at_current_effect: if r.lift_pp.abs() < 1.0 {
+                    None
+                } else if proven {
                     Some(0)
                 } else {
-                    needed(r.lift_pp / 100.0)
-                        .filter(|_| r.lift_pp.abs() >= 1.0)
-                        .map(|t| t.saturating_sub(ng + nc))
+                    let p = stratified_mover_wilson(&grp).0;
+                    let baseline = stratified_mover_wilson(&rest).0;
+                    people_for_rates(ng, nc, p, baseline, z).map(|t| t.saturating_sub(ng + nc))
                 },
                 stability: replicate(a, b, &by_channel, r.p_value, survives),
             }
@@ -909,7 +1049,8 @@ fn answer_proofs(
     (clock, out)
 }
 
-/// Profit and its sampling variance per person offered this price.
+/// Profit and a bounded-outcome variance proxy per offer. The proxy remains
+/// positive even when every observed offer has the same outcome.
 fn profit(cells: &Cells, tier: usize) -> (f64, f64) {
     let margin = (TEST_PRICE_CENTS - DISCOUNT_TIERS_CENTS[tier] - ESTIMATED_COGS_CENTS) as f64;
     let (k, n) = cells[tier];
@@ -917,7 +1058,7 @@ fn profit(cells: &Cells, tier: usize) -> (f64, f64) {
         return (0.0, 0.0);
     }
     let p = k as f64 / n as f64;
-    (p * margin, p * (1.0 - p) / n as f64 * margin * margin)
+    (p * margin, 0.25 / n as f64 * margin * margin)
 }
 
 /// Most profitable price. Every offered tier already clears the net margin floor.
@@ -943,7 +1084,7 @@ fn discount_responses(
     }
     let usual_rate = everyone[0].0 as f64 / everyone[0].1.max(1) as f64;
     let last = TIERS - 1;
-    let rate = |(k, n): Cell| tidy(k as f64 / n.max(1) as f64);
+    let rate = |(k, n): Cell| k as f64 / n.max(1) as f64;
 
     let cols: Vec<usize> = PRICING_STEPS.into_iter().flat_map(step_cols).collect();
     let ready = |cells: &Cells| missing_cells(cells) == 0;
@@ -956,6 +1097,10 @@ fn discount_responses(
         })
         .collect();
     let mut q_values = benjamini_hochberg(&p_values).into_iter();
+    // Simultaneous across all segments and ordered price comparisons, including
+    // the data-selected winner. The samples for distinct tiers are independent.
+    let comparisons = (cols.len() * TIERS * (TIERS - 1)) as f64;
+    let critical = (2.0 * (comparisons / LEVEL).ln()).sqrt();
 
     cols.iter()
         .map(|&col| {
@@ -971,9 +1116,11 @@ fn discount_responses(
                 let (top, top_var) = profit(cells, best);
                 let best_is_clear = (0..TIERS).filter(|&t| t != best).all(|t| {
                     let (other, var) = profit(cells, t);
-                    top - other > 1.96 * (top_var + var).sqrt()
+                    top - other > critical * (top_var + var).sqrt()
                 });
-                let need = if q_value <= LEVEL && uplift > 0.0 {
+                let need = if !best_is_clear {
+                    DiscountNeed::NotClearYet
+                } else if q_value <= LEVEL && uplift > 0.0 {
                     if best > 0 {
                         DiscountNeed::NeedsDiscount
                     } else {
@@ -993,7 +1140,7 @@ fn discount_responses(
                     uplift_pp: tidy(uplift),
                     ci_low_pp: tidy(low),
                     ci_high_pp: tidy(high),
-                    q_value: tidy(q_value),
+                    q_value: probability(q_value),
                     need,
                     best_discount_cents: DISCOUNT_TIERS_CENTS[best],
                     best_is_clear,
@@ -1025,8 +1172,13 @@ fn group_pricings(people: &[Person], keys: &[&str; ANSWERS]) -> Vec<GroupPricing
                 }
             }
             let result = (more_needed == 0).then(|| {
-                let (mut one, mut gain, mut var) = (0.0, 0.0, 0.0);
+                let (mut one, mut gain, mut half) = (0.0, 0.0, 0.0);
+                // Each scoring fold is independent of its own selection fold.
+                // Cover both directions and both folds for every pricing question.
+                // The two estimates share data, so average their bounds, not variances.
+                let critical = (2.0 * (4.0 * PRICING_STEPS.len() as f64 / LEVEL).ln()).sqrt();
                 for (pick, score) in [(&folds[0], &folds[1]), (&folds[1], &folds[0])] {
+                    let mut var = 0.0;
                     let mut total = Cells::default();
                     for c in cols.clone() {
                         merge(&mut total, &pick.0[c]);
@@ -1041,11 +1193,11 @@ fn group_pricings(people: &[Person], keys: &[&str; ANSWERS]) -> Vec<GroupPricing
                         if own != single {
                             let best = profit(&score.0[c], own);
                             gain += share * (best.0 - base.0) / 2.0;
-                            var += (share / 2.0).powi(2) * (best.1 + base.1);
+                            var += share.powi(2) * (best.1 + base.1);
                         }
                     }
+                    half += critical * var.sqrt() / 2.0;
                 }
-                let half = 1.96 * var.sqrt();
                 GroupPricingResult {
                     one_price_cents_per_100_offers: tidy(one * 100.0),
                     by_group_cents_per_100_offers: tidy((one + gain) * 100.0),
@@ -1179,41 +1331,57 @@ impl CrossValidation {
     fn similarity(&self, a: usize, b: usize) -> f64 {
         let at = |i: usize, j: usize| self.total.xx[(i + 1 + TIERS) * DIM + j + 1 + TIERS];
         let (rows, cols) = (step_cols(a), step_cols(b));
-        let n: f64 = rows.clone().map(|i| at(i, i)).sum();
-        if n < 2.0 {
+        let row = |i| cols.clone().map(|j| at(i, j)).sum::<f64>();
+        let col = |j| rows.clone().map(|i| at(i, j)).sum::<f64>();
+        let n: f64 = rows.clone().map(row).sum();
+        let r = rows.clone().filter(|&i| row(i) > 0.0).count() as f64;
+        let c = cols.clone().filter(|&j| col(j) > 0.0).count() as f64;
+        if n <= r.max(c) || r.min(c) < 2.0 {
             return 0.0;
         }
         let mut chi2 = 0.0;
-        for i in rows {
+        for i in rows.clone() {
             for j in cols.clone() {
-                let expected = at(i, i) * at(j, j) / n;
+                let expected = row(i) * col(j) / n;
                 if expected > 0.0 {
                     chi2 += (at(i, j) - expected).powi(2) / expected;
                 }
             }
         }
-        ((chi2 / n - 9.0 / (n - 1.0)).max(0.0) / 3.0)
+        let adjusted_dim = |d: f64| d - 1.0 - (d - 1.0).powi(2) / (n - 1.0);
+        let phi2 = (chi2 / n - (r - 1.0) * (c - 1.0) / (n - 1.0)).max(0.0);
+        (phi2 / adjusted_dim(r).min(adjusted_dim(c)))
             .sqrt()
             .min(1.0)
     }
 }
 
-/// Extra squared error of `worse` over `better` on held-out people, with its standard error.
-fn extra_error(people: &[Person], worse: &[[f64; DIM]], better: &[[f64; DIM]]) -> (f64, f64) {
-    let (mut sum, mut squares) = (0.0, 0.0);
-    for (i, p) in people.iter().enumerate() {
-        let f = features(p);
-        let y = f64::from(u8::from(p.bought));
-        let miss = |w: &[[f64; DIM]]| {
-            let guess: f64 = f.iter().filter_map(|&c| w[i % FOLDS].get(c)).sum();
-            (y - guess).powi(2)
-        };
-        let d = miss(worse) - miss(better);
-        sum += d;
-        squares += d * d;
+/// Paired excess squared errors on held-out people.
+fn extra_error(people: &[Person], worse: &[[f64; DIM]], better: &[[f64; DIM]]) -> Vec<f64> {
+    people
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let f = features(p);
+            let y = f64::from(u8::from(p.bought));
+            let miss = |w: &[[f64; DIM]]| {
+                let guess: f64 = f.iter().filter_map(|&c| w[i % FOLDS].get(c)).sum();
+                (y - guess).powi(2)
+            };
+            miss(worse) - miss(better)
+        })
+        .collect()
+}
+
+/// Approximate standard error of a total, conditional on the fitted models.
+/// Overlapping training sets make these cross-validation diagnostics exploratory.
+fn total_se(errors: &[f64]) -> f64 {
+    let n = errors.len() as f64;
+    if n < 2.0 {
+        return 0.0;
     }
-    let n = people.len().max(1) as f64;
-    (sum, (squares - sum * sum / n).max(0.0).sqrt())
+    let mean = errors.iter().sum::<f64>() / n;
+    (errors.iter().map(|x| (x - mean).powi(2)).sum::<f64>() * n / (n - 1.0)).sqrt()
 }
 
 fn question_values(
@@ -1229,10 +1397,13 @@ fn question_values(
     // Every share compares against the full quiz, so all questions must be ready for any share.
     let cv = (quiz_more == 0).then(|| CrossValidation::new(people));
     let fits = cv.as_ref().and_then(|cv| Some((cv.fit(0)?, cv.fit(FULL)?)));
-    let signal = fits.as_ref().and_then(|((base, _), (full, _))| {
-        let (sum, se) = extra_error(people, base, full);
-        (sum > 1.96 * se && sum > 0.0).then_some(sum)
-    });
+    let gains = fits
+        .as_ref()
+        .map_or_else(Vec::new, |((base, _), (full, _))| {
+            extra_error(people, base, full)
+        });
+    let total = gains.iter().sum::<f64>();
+    let signal = (total > 1.96 * total_se(&gains)).then_some(total);
 
     // (extra error, standard error, p) when each question is dropped. Q2 depends on Q1.
     let without = |step: usize| FULL & !(1 << step) & if step == 0 { !2 } else { !0 };
@@ -1241,9 +1412,16 @@ fn question_values(
             let fitted = signal.and(cv.as_ref()).and_then(|cv| cv.fit(without(step)));
             match (fitted, &fits) {
                 (Some((less, _)), Some((_, (full, _)))) => {
-                    let (sum, se) = extra_error(people, &less, full);
+                    let mut errors = extra_error(people, &less, full);
+                    let sum = errors.iter().sum::<f64>();
+                    let se = total_se(&errors);
+                    // Delta method for a ratio of paired totals. Its denominator
+                    // is estimated on the very same people as its numerator.
+                    for (e, gain) in errors.iter_mut().zip(&gains) {
+                        *e -= sum / total * gain;
+                    }
                     let p = two_sided_p(sum / se.max(1e-12)) / 2.0;
-                    (sum, se, if sum > 0.0 { p } else { 1.0 - p })
+                    (sum, total_se(&errors), if sum > 0.0 { p } else { 1.0 - p })
                 }
                 _ => (0.0, 0.0, 1.0),
             }
@@ -1280,9 +1458,10 @@ fn question_values(
                     .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)));
                 let others = |v: &[usize]| v.iter().sum::<usize>() - v[step];
                 let loss = wilson_95(lost[step], reached[step]).filter(|w| w.n >= MIN_GROUP);
-                let loses_more_than_others = loss
-                    .as_ref()
-                    .is_some_and(|w| w.low > others(&lost) as f64 / others(&reached).max(1) as f64);
+                let loses_more_than_others = loss.as_ref().is_some_and(|w| {
+                    others(&reached) >= MIN_GROUP
+                        && w.low > others(&lost) as f64 / others(&reached) as f64
+                });
                 let q_value = q_values.get(step).copied().unwrap_or(1.0);
                 let verdict = match (q_value <= LEVEL, unique_high_pct) {
                     (true, _) if loses_more_than_others => QuestionVerdict::Shorten,
@@ -1301,7 +1480,7 @@ fn question_values(
                     unique_low_pct: pct(sum - 1.96 * se),
                     unique_high_pct,
                     alone_share_pct: pct(alone),
-                    q_value: tidy(q_value),
+                    q_value: probability(q_value),
                     most_similar_question: similar.map(|(o, _)| question_key(keys, o)),
                     similarity_pct: similar.map(|(_, v)| tidy(v * 100.0)),
                     lost_pct: loss.map(|w| tidy(w.rate * 100.0)),
@@ -1376,7 +1555,12 @@ fn pair_table(people: &[Person]) -> (Vec<Cells>, Cells) {
     (pairs, total)
 }
 
-fn combinations(people: &[Person], all: &Table, labels: &[String]) -> Combinations {
+fn combinations(
+    people: &[Person],
+    all: &Table,
+    labels: &[String],
+    channels: &[Vec<usize>],
+) -> Combinations {
     let whole = pair_table(people);
     let split = |(pairs, total): &(Vec<Cells>, Cells), at: usize| -> (Cells, Cells) {
         (pairs[at], minus(total, &pairs[at]))
@@ -1385,37 +1569,42 @@ fn combinations(people: &[Person], all: &Table, labels: &[String]) -> Combinatio
     let core = |c: usize| !(Q2_FIRST..Q3_FIRST).contains(&c);
     let mut fewest_missing = 3 * MIN_GROUP;
     let mut tested: Vec<(usize, f64, f64, f64)> = Vec::new(); // (pair, lift, variance, p)
-    for at in (0..whole.0.len()).filter(|&at| core(at / ANSWERS) && core(at % ANSWERS)) {
+    for at in (0..whole.0.len()).filter(|&at| {
+        core(at / ANSWERS) && core(at % ANSWERS) && at / ANSWERS / 4 < at % ANSWERS / 4
+    }) {
         let (grp, rest) = split(&whole, at);
         // The pair must differ from everyone else and from people who gave only one of its answers.
         let only = |col: usize| minus(&all.0[col], &grp);
         let against = [rest, only(at / ANSWERS), only(at % ANSWERS)];
         // Everyone in the last two groups is also in the first.
-        let short = missing(&[
-            people_in(&grp),
-            people_in(&against[1]),
-            people_in(&against[2]),
-        ]);
+        let short = missing_contrast_group(&grp)
+            + missing_contrast_group(&against[1])
+            + missing_contrast_group(&against[2]);
         fewest_missing = fewest_missing.min(short);
         if short > 0 {
             continue;
         }
-        let (lift, var) = stratified_diff(&grp, &rest).unwrap_or((0.0, 0.0));
+        let Some((lift, var, _)) = bounded_contrast(&grp, &rest, 0.0) else {
+            continue;
+        };
         // Weakest of the three comparisons, all pointing the same way.
         let p = against
             .iter()
-            .map(|other| match stratified_diff(&grp, other) {
-                Some((d, v)) if d * lift > 0.0 => two_sided_p(d / v.sqrt()),
+            .map(|other| match bounded_contrast(&grp, other, 0.0) {
+                Some((d, v, _)) if d * lift > 0.0 => {
+                    probability(2.0 * (-d.powi(2) / (2.0 * v)).exp())
+                }
                 _ => 1.0,
             })
             .fold(0.0, f64::max);
         tested.push((at, lift, var, p));
     }
-    let q_values = benjamini_hochberg(&tested.iter().map(|t| t.3).collect::<Vec<_>>());
+    // Simultaneous over all 15 question pairs and 16 answer combinations.
+    // Selection of the top five or overlap between pairs cannot narrow the bounds.
+    let family = ((TOTAL_QUIZ_STEPS - 1) * (TOTAL_QUIZ_STEPS - 2) / 2 * 16) as f64;
+    let q_values: Vec<_> = tested.iter().map(|t| probability(family * t.3)).collect();
     let survived = q_values.iter().filter(|&&q| q <= LEVEL).count();
-    // False-coverage-rate interval: honest for pairs chosen because they stand out.
-    let shown = survived.max(TOP_COMBINATIONS).min(tested.len());
-    let z = z_for(LEVEL * shown.max(1) as f64 / tested.len().max(1) as f64);
+    let z = (2.0 * (2.0 * family / LEVEL).ln()).sqrt();
 
     let mut ranked = stable_order(tested.len(), &|a, b| {
         let (a, b) = (&tested[a], &tested[b]);
@@ -1450,16 +1639,38 @@ fn combinations(people: &[Person], all: &Table, labels: &[String]) -> Combinatio
             let (one, two) = (single(a), single(b));
             let half = z * var.sqrt();
             let survives = q <= LEVEL;
+            let by_channel: Vec<_> = channels
+                .iter()
+                .map(|indices| {
+                    let (mut group, mut rest) = (Cells::default(), Cells::default());
+                    for &i in indices {
+                        let p = &people[i];
+                        let target = if p.answers.contains(&a) && p.answers.contains(&b) {
+                            &mut group
+                        } else {
+                            &mut rest
+                        };
+                        add(&mut target[p.tier], p.bought);
+                    }
+                    (group, rest)
+                })
+                .collect();
             Combination {
                 subject: format!("{} + {}", labels[a], labels[b]),
                 n: people_in(&whole.0[at]),
                 lift_pp: tidy(lift * 100.0),
-                ci_low_pp: tidy((lift - half) * 100.0),
-                ci_high_pp: tidy((lift + half) * 100.0),
+                ci_low_pp: tidy((lift - half).max(-1.0) * 100.0),
+                ci_high_pp: tidy((lift + half).min(1.0) * 100.0),
                 best_single_pp: tidy(if one.abs() >= two.abs() { one } else { two } * 100.0),
-                q_value: tidy(q),
+                q_value: probability(q),
                 survives,
-                stability: replicate(half_split(0, at), half_split(1, at), &[], p, survives),
+                stability: replicate(
+                    half_split(0, at),
+                    half_split(1, at),
+                    &by_channel,
+                    p,
+                    survives,
+                ),
             }
         })
         .collect();
@@ -1513,7 +1724,7 @@ fn findings(r: &ProofReport) -> Vec<Finding> {
     }
     for d in &r.discount_response {
         if let Some(res) = &d.result {
-            if res.need == DiscountNeed::NeedsDiscount {
+            if res.best_is_clear && res.need == DiscountNeed::NeedsDiscount {
                 push(
                     FindingKind::NeedsDiscount,
                     &d.subject,
@@ -1539,17 +1750,8 @@ fn findings(r: &ProofReport) -> Vec<Finding> {
             );
         }
     }
-    for c in r.combinations.top.iter().filter(|c| c.survives) {
-        push(
-            FindingKind::CombinationPredictsBuying,
-            &c.subject,
-            c.lift_pp,
-            "pp",
-            Strength::Likely,
-            c.n,
-            c.stability.label,
-        );
-    }
+    // Pairs are exploratory. Their two half-sample checks compare with everyone
+    // else, so they do not independently confirm both single-answer contrasts.
     for q in &r.questions {
         let Some(res) = &q.result else { continue };
         let Some(share) = res.unique_share_pct else {
@@ -1557,7 +1759,7 @@ fn findings(r: &ProofReport) -> Vec<Finding> {
         };
         let (kind, strength) = match res.verdict {
             QuestionVerdict::Keep | QuestionVerdict::Shorten => {
-                (FindingKind::QuestionWorthKeeping, Strength::Likely)
+                (FindingKind::QuestionWorthKeeping, Strength::Suggestive)
             }
             QuestionVerdict::CandidateToCut => (FindingKind::QuestionToCut, Strength::Suggestive),
             QuestionVerdict::KeptForPricing | QuestionVerdict::NotClearYet => continue,
@@ -1653,6 +1855,7 @@ mod tests {
                 reminder_opt_in: false,
                 unsubscribed: false,
                 reminder_status: "no_opt_in".to_string(),
+                is_exploration: false,
                 is_retake_return: false,
                 is_synthetic: false,
             });
@@ -1682,10 +1885,18 @@ mod tests {
     fn proof_of(world: &(Vec<RecordVisit>, Vec<RecordOffer>, Vec<RecordOrder>)) -> ProofReport {
         let (visits, offers, orders) = world;
         let report = compute_team_report("real", NOW, visits, &[], offers, orders, &[], &[]);
-        let mut proof = report.proof;
-        proof.randomization = CheckStatus::Passed;
-        proof.findings = findings(&proof);
-        proof
+        let bought: BTreeSet<_> = orders.iter().map(|o| o.offer_id.as_str()).collect();
+        compute_proof(
+            "real",
+            NOW,
+            visits,
+            offers,
+            &|o| NOW.saturating_sub(o.offered_at) >= SEVEN_DAYS_MS,
+            &|o| bought.contains(o.offer_id.as_str()),
+            &report.intent_leaderboard,
+            &report.funnel_dropoff.steps,
+            CheckStatus::Passed,
+        )
     }
 
     fn answer<'a>(p: &'a ProofReport, key: &str, index: usize) -> &'a AnswerProof {
@@ -1734,7 +1945,7 @@ mod tests {
             let has = |k: FindingKind| usize::from(p.findings.iter().any(|f| f.kind == k));
             proven += p.clock.result.as_ref().unwrap().proven;
             any_answer += has(FindingKind::AnswerPredictsBuying);
-            any_combo += has(FindingKind::CombinationPredictsBuying);
+            any_combo += usize::from(p.combinations.survived > 0);
             any_discount += has(FindingKind::NeedsDiscount);
             assert_finite(&p);
         }
@@ -1757,7 +1968,8 @@ mod tests {
                 if i % 25 == 0 && cells.iter().all(|c| c.1 >= MIN_GROUP) {
                     if let Some((d, v)) = stratified_diff(&cells[..1], &cells[1..]) {
                         naive_hit |= two_sided_p(d / v.sqrt()) <= LEVEL;
-                        safe_hit |= look_every_day(d, v).0 <= LEVEL;
+                        safe_hit |=
+                            look_every_day(&cells[..1], &cells[1..]).is_some_and(|x| x.0 <= LEVEL);
                     }
                 }
             }
@@ -1771,12 +1983,13 @@ mod tests {
     #[test]
     fn planted_discount_response_separates_who_needs_it() {
         // "Paying $25 up front" only buys at $10 off; "Nothing" buys at any price.
-        let p = proof_of(&world(3600, 21, |a, d| match (a[5], d) {
+        let buys = |a: &[usize; 7], d| match (a[5], d) {
             (0, 1000) => 0.60,
             (0, _) => 0.05,
             (3, _) => 0.35,
             _ => 0.10,
-        }));
+        };
+        let p = proof_of(&world(3600, 21, buys));
         let row = |i: usize| {
             p.discount_response
                 .iter()
@@ -1785,6 +1998,10 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(row(0).need, DiscountNeed::NeedsDiscount);
+        assert!(row(0).q_value > 0.0 && row(0).q_value < 1e-40);
+        let value = p.questions[5].result.as_ref().unwrap();
+        assert_eq!(value.unique_low_pct, Some(110.6584));
+        assert_eq!(value.unique_high_pct, Some(138.062));
         assert_eq!(row(0).best_discount_cents, 1000);
         assert_eq!(row(3).best_discount_cents, 300);
         assert_ne!(row(3).need, DiscountNeed::NeedsDiscount);
@@ -1798,7 +2015,13 @@ mod tests {
             .find(|g| g.question_key == "q6_barrier")
             .and_then(|g| g.result.as_ref())
             .unwrap();
-        assert!(q6.gain_is_clear && q6.gain_cents_per_100_offers > 0.0);
+        // A positive estimate alone cannot certify a policy selected on the other fold.
+        assert!(!q6.gain_is_clear && q6.ci_low_cents < 0.0);
+        assert!((q6.gain_cents_per_100_offers - 3782.4818).abs() < 0.001);
+        assert!((q6.ci_low_cents + 1416.9987).abs() < 0.001);
+        let larger = proof_of(&world(10800, 21, buys));
+        let q6 = larger.group_pricing[2].result.as_ref().unwrap();
+        assert!(q6.gain_is_clear && q6.ci_low_cents > 0.0);
         // Expected gain: a quarter of people move from 5% x $11 to 60% x $4.
         assert!(
             (q6.gain_cents_per_100_offers - 4_625.0).abs() < 1_500.0,
@@ -1811,7 +2034,33 @@ mod tests {
     }
 
     #[test]
-    fn planted_combination_is_found_among_all_pairs() {
+    fn significant_response_with_uncertain_profit_has_no_discount_headline() {
+        // Each tier gets about 300 people. Buying doubles, but the $6 and $10
+        // tiers have the same expected contribution.
+        let mut p = proof_of(&world(3600, 21, |_, d| match d {
+            300 => 0.10,
+            600 => 0.20,
+            _ => 0.40,
+        }));
+        assert!(p
+            .discount_response
+            .iter()
+            .filter_map(|r| r.result.as_ref())
+            .all(|r| r.best_is_clear || r.need == DiscountNeed::NotClearYet));
+        let d = &mut p.discount_response[0];
+        let result = d.result.as_mut().unwrap();
+        assert!(result.q_value < LEVEL && result.uplift_pp > 0.0 && !result.best_is_clear);
+        assert_eq!(result.need, DiscountNeed::NotClearYet);
+        // Even an inconsistent upstream classification cannot bypass the headline gate.
+        result.need = DiscountNeed::NeedsDiscount;
+        let subject = d.subject.clone();
+        assert!(!findings(&p)
+            .iter()
+            .any(|f| f.kind == FindingKind::NeedsDiscount && f.subject == subject));
+    }
+
+    #[test]
+    fn planted_combination_stays_exploratory_even_when_it_holds_up() {
         let p = proof_of(&world(2400, 5, |a, _| {
             if a[2] == 1 && a[6] == 0 {
                 0.60
@@ -1826,6 +2075,11 @@ mod tests {
         assert!(c.top[0].survives && c.top[0].ci_low_pp > 0.0);
         assert!(c.top[0].lift_pp > c.top[0].best_single_pp + 10.0);
         assert_eq!(c.top[0].stability.label, Some(StabilityLabel::HoldsUp));
+        assert_eq!(c.top[0].stability.channels_checked, 3);
+        assert!(!p
+            .findings
+            .iter()
+            .any(|f| f.kind == FindingKind::CombinationPredictsBuying));
     }
 
     #[test]
@@ -1873,7 +2127,7 @@ mod tests {
         let p = proof_of(&world(2400, 1_000, |a, _| [0.05, 0.45, 0.20, 0.10][a[2]]));
         let q = |s: usize| p.questions[s].result.as_ref().unwrap();
         assert_eq!(q(2).most_similar_question.as_deref(), Some("q5_tried"));
-        assert!(q(2).similarity_pct.unwrap() > 99.0);
+        assert_eq!(q(2).similarity_pct, Some(100.0));
         for s in [2, 4] {
             assert!(q(s).alone_share_pct.unwrap() > 70.0);
             assert!(q(s).unique_share_pct.unwrap() < SMALL_SHARE_PCT);
@@ -1947,6 +2201,44 @@ mod tests {
         let report = compute_team_report("real", NOW, &visits, &[], &offers, &orders, &[], &[]);
         assert_eq!(report.proof.randomization, CheckStatus::Failed);
         assert!(report.proof.findings.is_empty());
+        assert!(report
+            .proof
+            .randomization_reason
+            .as_deref()
+            .unwrap()
+            .contains("sample ratio"));
+        assert!(report
+            .intent_leaderboard
+            .iter()
+            .all(|r| !r.fdr_significant && !r.naive_misleading));
+        assert!(report
+            .proof
+            .discount_response
+            .iter()
+            .filter_map(|d| d.result.as_ref())
+            .all(|r| !r.best_is_clear && r.need == DiscountNeed::NotClearYet));
+        assert!(report
+            .proof
+            .group_pricing
+            .iter()
+            .filter_map(|g| g.result.as_ref())
+            .all(|r| !r.gain_is_clear));
+        assert!(report
+            .proof
+            .questions
+            .iter()
+            .filter_map(|q| q.result.as_ref())
+            .all(|r| r.verdict == QuestionVerdict::NotClearYet));
+        assert!(
+            report.proof.shortest_quiz.result.is_none() && report.proof.combinations.top.is_empty()
+        );
+        assert!(report
+            .funnel_dropoff
+            .onboarding_summary
+            .highest_signal_question
+            .is_empty());
+        let clock = report.proof.clock.result.unwrap();
+        assert_eq!((clock.proven, clock.likely), (0, 0));
     }
 
     #[test]
@@ -1985,6 +2277,59 @@ mod tests {
                 .verdict,
             Verdict::Proven
         );
+    }
+
+    #[test]
+    fn maturity_and_uniform_allocation_are_required() {
+        let (visits, mut offers, _) = world(24, 4, |_, _| 0.0);
+        offers[19].offered_at = NOW - SEVEN_DAYS_MS;
+        offers[20].offered_at = NOW - SEVEN_DAYS_MS + 1;
+        offers[21].arm = "bandit".into();
+        offers[22].offered_at = NOW + 1;
+        offers[23].offered_at = NOW;
+        let run = |offers: &[RecordOffer]| {
+            compute_team_report("real", NOW, &visits, &[], offers, &[], &[], &[]).proof
+        };
+        let p = run(&offers);
+        assert_eq!(p.clock.n, 20);
+        assert_eq!(p.clock.result.as_ref().unwrap().waiting_to_mature, 2);
+        assert!(p.answers.iter().all(|a| a.result.is_none()));
+        assert!(p.combinations.top.is_empty());
+        assert_finite(&p);
+        for propensity in [0.5, f64::NAN] {
+            offers[0].propensity_score = propensity;
+            let invalid = run(&offers);
+            assert_eq!(invalid.randomization, CheckStatus::Failed);
+            assert_eq!(invalid.clock.n, 0);
+            assert!(invalid.findings.is_empty());
+        }
+    }
+
+    #[test]
+    fn uniform_bound_uses_cell_counts_and_covers_all_answers() {
+        let g = [(50, 100); TIERS];
+        let c = [(30, 300); TIERS];
+        let (q, lo, hi) = look_every_day(&g, &c).unwrap();
+        assert!((q / 2.7763177747759624e-22 - 1.0).abs() < 1e-10);
+        assert!((lo - 0.2135518177579273).abs() < 1e-12);
+        assert!((hi + lo - 0.8).abs() < 1e-12);
+        assert!(look_every_day(&[(0, 0), g[1], g[2]], &c).is_none());
+        let (_, low, high) = look_every_day(&[(0, 20); TIERS], &[(0, 20); TIERS]).unwrap();
+        assert!(low < 0.0 && high > 0.0);
+        assert_eq!(missing_contrast_group(&[(0, 20), (0, 0), (0, 0)]), 2);
+        assert_eq!(missing_contrast_group(&[(0, 6), (0, 7), (0, 7)]), 0);
+        assert_eq!(missing_contrast_group(&[(0, 6), (0, 6), (0, 7)]), 1);
+        assert!(probability(0.0) > 0.0);
+    }
+
+    #[test]
+    fn planning_uses_alternative_variance_and_respects_minimum_groups() {
+        let z = z_for(LEVEL / ANSWERS as f64);
+        assert_eq!(planned_people(25, 75, 0.2, 0.1, z), Some(1581));
+        assert_eq!(people_for_rates(25, 75, 0.1, 0.2, z), Some(1204));
+        assert_eq!(planned_people(0, 75, 0.2, 0.1, z), None);
+        assert_eq!(planned_people(25, 75, 0.2, 0.0, z), None);
+        assert_eq!(planned_people(1, 99, 0.0, 1.0, z), Some(2000));
     }
 
     #[test]

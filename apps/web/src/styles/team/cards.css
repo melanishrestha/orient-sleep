@@ -1,3 +1,15 @@
+.ci-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
 .ci-seg {
   display: inline-flex;
   padding: 3px;
@@ -72,9 +84,11 @@
   box-shadow: var(--shadow-btn-light);
 }
 
-.ci-btn-icon:hover {
-  color: var(--color-ink);
-  filter: brightness(0.97);
+@media (hover: hover) {
+  .ci-btn-icon:hover {
+    color: var(--color-ink);
+    filter: brightness(0.97);
+  }
 }
 
 .ci-btn-ink {
@@ -84,8 +98,10 @@
   box-shadow: var(--shadow-btn-dark);
 }
 
-.ci-btn-ink:hover:not(:disabled) {
-  filter: brightness(1.22);
+@media (hover: hover) {
+  .ci-btn-ink:hover:not(:disabled) {
+    filter: brightness(1.22);
+  }
 }
 
 .ci-btn-silver {
@@ -95,8 +111,10 @@
   box-shadow: var(--shadow-btn-light);
 }
 
-.ci-btn-silver:hover:not(:disabled) {
-  filter: brightness(0.97);
+@media (hover: hover) {
+  .ci-btn-silver:hover:not(:disabled) {
+    filter: brightness(0.97);
+  }
 }
 
 .ci-btn-silver[data-active='true'] {
@@ -281,9 +299,19 @@
 }
 
 :is(.ci-shell, .ci-auth-shell) :focus-visible {
-  outline: 2px solid var(--report-blue);
+  outline: 3px solid #164599;
   outline-offset: -2px;
   scroll-margin-top: 124px;
+}
+
+/* Dark controls need a light inner ring. Keep selection distinct from focus. */
+.ci-shell :is([aria-pressed="true"], [aria-current="page"]) {
+  box-shadow: inset 0 -3px 0 currentColor;
+}
+
+:is(.ci-shell, .ci-auth-shell) :is(.ci-btn-ink, .ci-btn-silver[data-active="true"]):focus-visible {
+  outline-color: white;
+  box-shadow: 0 0 0 2px #164599;
 }
 
 .ci-table-wrap {
@@ -299,7 +327,7 @@
   color: var(--color-app-text);
 }
 
-.ci-table th {
+.ci-table thead th {
   text-align: left;
   padding: 8px 16px;
   font-size: 11px;
@@ -311,18 +339,25 @@
   white-space: nowrap;
 }
 
-.ci-table td {
+.ci-table tbody th {
+  text-align: left;
+  font-weight: inherit;
+}
+
+.ci-table tbody :is(td, th) {
   padding: 8px 16px;
   border-bottom: 1px solid rgba(15, 23, 42, 0.05);
   vertical-align: middle;
 }
 
-.ci-table tbody tr:last-child td {
+.ci-table tbody tr:last-child > * {
   border-bottom: none;
 }
 
-.ci-table tbody tr:hover {
-  background: rgba(255, 255, 255, 0.35);
+@media (hover: hover) {
+  .ci-table tbody tr:hover {
+    background: rgba(255, 255, 255, 0.35);
+  }
 }
 
 .ci-num,
@@ -396,6 +431,14 @@
   }
 }
 
+/* A landscape phone can be wider than the mobile layout. */
+@media (max-width: 640px), (pointer: coarse) {
+  .ci-input,
+  .ci-select {
+    font-size: 16px;
+  }
+}
+
 @media (max-width: 640px) {
   .ci-card-head,
   .ci-kpi,
@@ -405,11 +448,6 @@
   :is(.ci-shell, .ci-auth-shell) :is(button, a, input, select) {
     min-height: 44px;
     min-width: 44px;
-  }
-  /* Under 16px, iOS zooms the page when a field takes focus */
-  .ci-input,
-  .ci-select {
-    font-size: 16px;
   }
   .ci-seg-full .ci-seg-btn {
     padding-inline: 4px;
@@ -421,5 +459,12 @@
   .ci-controls .ci-select {
     flex: 1 1 180px;
     width: 100%;
+  }
+  .ci-shell :is(.ci-btn-ink, .ci-btn-silver, .ci-nav-btn, .ci-seg-btn, .ci-ai-btn) {
+    height: auto;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.3;
   }
 }

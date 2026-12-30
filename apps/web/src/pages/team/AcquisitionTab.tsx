@@ -39,8 +39,8 @@ function CopyLink({ href }: { href: string }) {
   const [status, setStatus] = useState('');
 
   useEffect(() => {
-    if (!status) return;
-    const timer = window.setTimeout(() => setStatus(''), status === 'Copied' ? 1800 : 4000);
+    if (status !== 'Copied') return;
+    const timer = window.setTimeout(() => setStatus(''), 1800);
     return () => window.clearTimeout(timer);
   }, [status]);
 
@@ -54,9 +54,20 @@ function CopyLink({ href }: { href: string }) {
   }
 
   return (
-    <button type="button" className="ci-btn-silver ci-btn-xs" title={href} onClick={copy}>
-      <span aria-live="polite">{status || 'Copy Link'}</span>
-    </button>
+    <>
+      <button type="button" className="ci-btn-silver ci-btn-xs" title={href} onClick={copy}>
+        <span aria-live="polite">{status || 'Copy Link'}</span>
+      </button>
+      {status === 'Copy failed' && (
+        <input
+          className="ci-input"
+          aria-label="Campaign link"
+          readOnly
+          value={href}
+          onClick={(event) => event.currentTarget.select()}
+        />
+      )}
+    </>
   );
 }
 
@@ -183,7 +194,7 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
               <div id="aq-questions" className="aq-questions" hidden={!allQuestions}>
                 <div className="ix-head"><h2>People Lost by Question</h2></div>
                 <RankedBars rows={dropoffRows(rep)} label="People Lost by Question" />
-                {facts.length > 0 && <Details rows={facts} />}
+                {facts.length > 0 && <Details context="People Lost by Question" rows={facts} />}
               </div>
               <ShowAll open={allQuestions} count={steps.length} controls="aq-questions" onToggle={() => setAllQuestions((v) => !v)} />
             </>
@@ -204,9 +215,9 @@ export function AcquisitionTab({ rep, adSort, setAdSort }: Props) {
             title={<strong>{stage.label}</strong>}
             stats={[
               ['Count', fmtInt(stage.count)],
-              ['Of visits', fmtPct(stage.pct_of_visits / 100)],
+              ['Of visits', stage.pct_of_visits == null ? 'n/a' : fmtPct(stage.pct_of_visits / 100)],
               ...(before ? [
-                [`Of ${before.label}`, before.count > 0 ? fmtPct(stage.count / before.count) : 'n/a'] as const,
+                [`Of ${before.label}`, before.count > 0 && stage.step_conversion_pct != null ? fmtPct(stage.step_conversion_pct / 100) : 'n/a'] as const,
                 ['Did not go on', fmtInt(Math.max(0, before.count - stage.count))] as const,
               ] : []),
             ]}

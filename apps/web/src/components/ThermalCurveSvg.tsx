@@ -1,96 +1,57 @@
 import { useId } from 'react';
 import type { CSSProperties } from 'react';
+import type { NightProfile } from '../api/types';
 import '../styles/consumer.css';
 
 const TABULAR_NUMS_STYLE: CSSProperties = {
   fontVariantNumeric: 'tabular-nums',
 };
 
-export type ThermalCurveProfile =
-  | 'hero'
-  | 'heat_spike'
-  | 'rem_3am'
-  | 'delayed_onset'
-  | 'flat_recovery';
-
 interface ThermalCurveSvgProps {
-  profile?: string;
-  theme?: 'dark' | 'light';
-  animated?: boolean;
-  className?: string;
+  night: NightProfile;
 }
 
-interface ProfileSpec {
-  title: string;
-  path: string;
-  areaPath: string;
-  markerX: number;
-  markerY: number;
-  windowStartX: number;
-  windowWidth: number;
-  callout: string;
+const X0 = 48;
+const X1 = 416;
+const SLOTS = 16;
+const SLOT_W = (X1 - X0) / SLOTS;
+const FLOOR_Y = 164;
+/** Drawing height of one heat level. The curve shows shape only, so it carries no degrees. */
+const LEVEL_Y = 13;
+
+/** A typical cool night: down after bedtime, back up before morning. */
+function idealY(x: number): number {
+  return 64 + 78 * Math.sin((Math.PI * (x - X0)) / (X1 - X0)) ** 0.8;
 }
 
-const IDEAL_PATH =
-  'M 48 64 C 86 68, 110 128, 156 140 C 206 151, 262 149, 314 136 C 358 125, 386 96, 416 74';
+/** Smooth path through evenly spaced points. */
+function smoothPath(points: ReadonlyArray<readonly [number, number]>): string {
+  const at = (i: number) => points[Math.min(points.length - 1, Math.max(0, i))] ?? [0, 0];
+  return points
+    .map(([x, y], i) => {
+      if (i === 0) return `M ${x} ${y.toFixed(1)}`;
+      const [px, py] = at(i - 1);
+      const c1y = py + (y - at(i - 2)[1]) / 6;
+      const c2y = y - (at(i + 1)[1] - py) / 6;
+      const dx = (x - px) / 3;
+      return `C ${(px + dx).toFixed(1)} ${c1y.toFixed(1)}, ${(x - dx).toFixed(1)} ${c2y.toFixed(1)}, ${x} ${y.toFixed(1)}`;
+    })
+    .join(' ');
+}
 
-const PROFILES: Record<ThermalCurveProfile, ProfileSpec> = {
-  hero: {
-    title: 'Night heat',
-    path: 'M 48 64 C 84 68, 108 126, 154 138 C 194 148, 228 142, 254 118 C 270 103, 279 84, 289 84 C 302 84, 314 112, 336 122 C 364 134, 390 100, 416 74',
-    areaPath:
-      'M 48 64 C 84 68, 108 126, 154 138 C 194 148, 228 142, 254 118 C 270 103, 279 84, 289 84 C 302 84, 314 112, 336 122 C 364 134, 390 100, 416 74 L 416 164 L 48 164 Z',
-    markerX: 289,
-    markerY: 84,
-    windowStartX: 258,
-    windowWidth: 62,
-    callout: 'Heat spike',
-  },
-  heat_spike: {
-    title: 'Trapped bed heat',
-    path: 'M 48 62 C 80 68, 106 116, 142 126 C 172 134, 192 104, 210 78 C 216 69, 221 64, 228 65 C 244 68, 258 106, 284 114 C 322 125, 368 108, 416 72',
-    areaPath:
-      'M 48 62 C 80 68, 106 116, 142 126 C 172 134, 192 104, 210 78 C 216 69, 221 64, 228 65 C 244 68, 258 106, 284 114 C 322 125, 368 108, 416 72 L 416 164 L 48 164 Z',
-    markerX: 224,
-    markerY: 65,
-    windowStartX: 194,
-    windowWidth: 64,
-    callout: 'Heat spike',
-  },
-  rem_3am: {
-    title: 'Warm wake-up',
-    path: 'M 48 64 C 86 68, 112 130, 158 140 C 204 150, 238 144, 260 116 C 272 100, 280 78, 289 78 C 301 78, 314 108, 336 122 C 364 138, 388 102, 416 74',
-    areaPath:
-      'M 48 64 C 86 68, 112 130, 158 140 C 204 150, 238 144, 260 116 C 272 100, 280 78, 289 78 C 301 78, 314 108, 336 122 C 364 138, 388 102, 416 74 L 416 164 L 48 164 Z',
-    markerX: 289,
-    markerY: 78,
-    windowStartX: 258,
-    windowWidth: 62,
-    callout: 'Wake-up risk',
-  },
-  delayed_onset: {
-    title: 'Slow cool-down',
-    path: 'M 48 56 C 78 55, 106 58, 129 63 C 162 70, 184 126, 224 136 C 266 146, 304 140, 344 122 C 374 108, 396 90, 416 76',
-    areaPath:
-      'M 48 56 C 78 55, 106 58, 129 63 C 162 70, 184 126, 224 136 C 266 146, 304 140, 344 122 C 374 108, 396 90, 416 76 L 416 164 L 48 164 Z',
-    markerX: 129,
-    markerY: 63,
-    windowStartX: 78,
-    windowWidth: 74,
-    callout: 'Still warm',
-  },
-  flat_recovery: {
-    title: 'Shallow cooling',
-    path: 'M 48 68 C 88 74, 118 108, 160 112 C 192 115, 212 104, 234 110 C 256 116, 270 100, 288 104 C 308 108, 326 114, 356 108 C 382 103, 398 96, 416 90',
-    areaPath:
-      'M 48 68 C 88 74, 118 108, 160 112 C 192 115, 212 104, 234 110 C 256 116, 270 100, 288 104 C 308 108, 326 114, 356 108 C 382 103, 398 96, 416 90 L 416 164 L 48 164 Z',
-    markerX: 288,
-    markerY: 104,
-    windowStartX: 236,
-    windowWidth: 96,
-    callout: 'Stays too warm',
-  },
-};
+const BOUNDARIES = Array.from({ length: SLOTS + 1 }, (_, i) => X0 + i * SLOT_W);
+const IDEAL_PATH = smoothPath(BOUNDARIES.map((x) => [x, idealY(x)] as const));
+
+/** Lift the ideal night by each slot's heat level, so the bump sits exactly on the window. */
+function nightPoints(night: NightProfile): Array<readonly [number, number]> {
+  const level = (i: number) => night.slots[Math.min(SLOTS - 1, Math.max(0, i))]?.level ?? 0;
+  return Array.from({ length: SLOTS * 2 + 1 }, (_, i) => {
+    const x = X0 + (i * SLOT_W) / 2;
+    const slot = Math.floor(i / 2);
+    const lift = i % 2 === 1 ? level(slot) : (level(slot - 1) + level(slot)) / 2;
+    return [x, idealY(x) - lift * LEVEL_Y] as const;
+  });
+}
 
 const TIME_TICKS = [
   { x: 48, label: '10 PM' },
@@ -100,68 +61,46 @@ const TIME_TICKS = [
   { x: 416, label: '6 AM' },
 ];
 
-function normalizeProfile(profile?: string): ThermalCurveProfile {
-  if (
-    profile === 'hero' ||
-    profile === 'heat_spike' ||
-    profile === 'rem_3am' ||
-    profile === 'delayed_onset' ||
-    profile === 'flat_recovery'
-  ) {
-    return profile;
-  }
-  return 'hero';
-}
-
-export function ThermalCurveSvg({
-  profile = 'hero',
-  theme = 'dark',
-  animated = true,
-  className = '',
-}: ThermalCurveSvgProps) {
+export function ThermalCurveSvg({ night }: ThermalCurveSvgProps) {
   const uid = useId().replace(/:/g, '');
-  const activeProfile = normalizeProfile(profile);
-  const spec = PROFILES[activeProfile];
-  const isDark = theme === 'dark';
-
   const strokeGradId = `os-stroke-${uid}`;
   const areaGradId = `os-area-${uid}`;
   const windowGradId = `os-win-${uid}`;
   const glowId = `os-glow-${uid}`;
 
-  const gridStroke = isDark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(10, 10, 10, 0.09)';
-  const axisText = isDark ? 'rgba(247, 247, 247, 0.78)' : '#44444b';
-  const headerMutedText = isDark ? 'rgba(247, 247, 247, 0.72)' : '#44444b';
-  const bandFill = isDark ? 'rgba(74, 139, 199, 0.11)' : 'rgba(74, 139, 199, 0.08)';
-  const bandLabelFill = isDark ? 'rgba(154, 204, 245, 0.84)' : '#284f83';
-  const idealStroke = isDark ? 'rgba(108, 168, 224, 0.56)' : 'rgba(40, 79, 131, 0.52)';
-  const calloutTextColor = isDark ? '#f7f7f7' : '#0a0a0a';
-  const guideStroke = isDark ? 'rgba(224, 134, 89, 0.55)' : 'rgba(168, 74, 28, 0.45)';
-  const markerRingStroke = isDark ? '#0b0d12' : '#ffffff';
+  const gridStroke = 'rgba(10, 10, 10, 0.09)';
+  const axisText = '#44444b';
 
-  // Align the warm ember gradient stop dynamically to the actual disruption hour
-  const peakPct = Math.max(14, Math.min(86, Math.round(((spec.markerX - 48) / 368) * 100)));
-  const prePeakPct = Math.max(4, peakPct - 18);
-  const postPeakPct = Math.min(96, peakPct + 20);
+  const { window: heat, slots } = night;
+  const points = nightPoints(night);
+  const path = smoothPath(points);
+  const marker = heat ? points[heat.peak * 2 + 1] : undefined;
+
+  // Warm the stroke only where the map is warm
+  const warm = heat && (slots[heat.peak]?.level ?? 0) >= 3 ? '#E08659' : '#D9A441';
+  const pctAt = (slot: number) => `${(slot / SLOTS) * 100}%`;
+  const label = heat
+    ? `${night.match_sub}. ${night.window_label}.`
+    : `${night.match_sub}.`;
 
   return (
     <div
-      className={`os-curve-frame ${isDark ? 'os-curve-frame-dark' : 'os-curve-frame-light'} ${className}`.trim()}
+      className="os-curve-frame os-curve-frame-light"
       role="img"
-      aria-label={`Example overnight temperature curve from 10 PM to 6 AM. ${spec.title}: ${spec.callout}.`}
+      aria-label={`Example night from 10 PM to 6 AM, drawn from your answers. ${label}`}
     >
       <div className="os-curve-header">
-        <span className="os-curve-title" style={{ color: headerMutedText, textTransform: 'uppercase' }}>
-          {spec.title}
+        <span className="os-curve-title" style={{ color: axisText, textTransform: 'uppercase' }}>
+          {night.match_sub}
         </span>
-        <span className="os-curve-legend" style={{ color: headerMutedText }}>
+        <span className="os-curve-legend" style={{ color: axisText }}>
           <span className="os-curve-legend-item">
             <span className="os-curve-swatch-actual" aria-hidden="true" />
             Example night
           </span>
           <span className="os-curve-legend-item">
             <span className="os-curve-swatch-ideal" aria-hidden="true" />
-            Ideal
+            Reference
           </span>
         </span>
       </div>
@@ -172,23 +111,27 @@ export function ThermalCurveSvg({
         xmlns="http://www.w3.org/2000/svg"
       >
         <defs>
-          <linearGradient id={strokeGradId} x1="0%" y1="0%" x2="100%" y2="0%">
+          <linearGradient id={strokeGradId} gradientUnits="userSpaceOnUse" x1={X0} y1="0" x2={X1} y2="0">
             <stop offset="0%" stopColor="#4A8BC7" />
-            <stop offset={`${prePeakPct}%`} stopColor="#5CA2DF" />
-            <stop offset={`${peakPct}%`} stopColor="#E08659" />
-            <stop offset={`${postPeakPct}%`} stopColor="#5CA2DF" />
+            {heat && (
+              <>
+                <stop offset={pctAt(Math.max(0, heat.start - 1))} stopColor="#5CA2DF" />
+                <stop offset={pctAt(heat.peak + 0.5)} stopColor={warm} />
+                <stop offset={pctAt(Math.min(SLOTS, heat.end + 1))} stopColor="#5CA2DF" />
+              </>
+            )}
             <stop offset="100%" stopColor="#4A8BC7" />
           </linearGradient>
 
           <linearGradient id={areaGradId} x1="0%" y1="0%" x2="0%" y2="100%">
-            <stop offset="0%" stopColor="#D47E52" stopOpacity={isDark ? '0.2' : '0.14'} />
-            <stop offset="58%" stopColor="#4A8BC7" stopOpacity={isDark ? '0.09' : '0.05'} />
+            <stop offset="0%" stopColor={heat ? warm : '#4A8BC7'} stopOpacity="0.14" />
+            <stop offset="58%" stopColor="#4A8BC7" stopOpacity="0.05" />
             <stop offset="100%" stopColor="#4A8BC7" stopOpacity="0" />
           </linearGradient>
 
           <linearGradient id={windowGradId} x1="0%" y1="0%" x2="0%" y2="100%">
-            <stop offset="0%" stopColor="#D47E52" stopOpacity={isDark ? '0.24' : '0.17'} />
-            <stop offset="100%" stopColor="#D47E52" stopOpacity="0.01" />
+            <stop offset="0%" stopColor={warm} stopOpacity="0.2" />
+            <stop offset="100%" stopColor={warm} stopOpacity="0.01" />
           </linearGradient>
 
           <filter id={glowId} x="-50%" y="-50%" width="200%" height="200%">
@@ -207,13 +150,13 @@ export function ThermalCurveSvg({
           width="368"
           height="40"
           rx="4"
-          fill={bandFill}
+          fill="rgba(74, 139, 199, 0.08)"
         />
         <text
           x="409"
           y="159"
           textAnchor="end"
-          fill={bandLabelFill}
+          fill="#284f83"
           fontSize="8.5"
           fontFamily="var(--font-mono)"
           fontWeight="500"
@@ -221,15 +164,17 @@ export function ThermalCurveSvg({
           Cool zone
         </text>
 
-        {/* Subtle ember disruption window highlight */}
-        <rect
-          x={spec.windowStartX}
-          y="22"
-          width={spec.windowWidth}
-          height="142"
-          rx="6"
-          fill={`url(#${windowGradId})`}
-        />
+        {/* The same window the result page states */}
+        {heat && (
+          <rect
+            x={X0 + heat.start * SLOT_W}
+            y="22"
+            width={(heat.end - heat.start) * SLOT_W}
+            height="142"
+            rx="6"
+            fill={`url(#${windowGradId})`}
+          />
+        )}
 
         {/* Horizontal grid lines */}
         <line x1="48" y1="64" x2="416" y2="64" stroke={gridStroke} strokeWidth="1" />
@@ -237,7 +182,7 @@ export function ThermalCurveSvg({
         <line x1="48" y1="142" x2="416" y2="142" stroke={gridStroke} strokeWidth="1" />
         <line x1="48" y1="164" x2="416" y2="164" stroke={gridStroke} strokeWidth="1" />
 
-        {/* Y-axis temperature reference labels */}
+        {/* Y-axis direction, no figures */}
         <text
           x="40"
           y="67.5"
@@ -248,7 +193,7 @@ export function ThermalCurveSvg({
           fontWeight="500"
           style={TABULAR_NUMS_STYLE}
         >
-          Base
+          Warm
         </text>
         <text
           x="40"
@@ -260,80 +205,80 @@ export function ThermalCurveSvg({
           fontWeight="500"
           style={TABULAR_NUMS_STYLE}
         >
-          -1°C
+          Cool
         </text>
 
         {/* Soft area wash under curve */}
-        <path d={spec.areaPath} fill={`url(#${areaGradId})`} />
+        <path d={`${path} L ${X1} ${FLOOR_Y} L ${X0} ${FLOOR_Y} Z`} fill={`url(#${areaGradId})`} />
 
-        {/* Ideal 1°C circadian cooling baseline */}
+        {/* Ideal cooling baseline */}
         <path
           d={IDEAL_PATH}
           fill="none"
-          stroke={idealStroke}
+          stroke="rgba(40, 79, 131, 0.52)"
           strokeWidth="1.5"
           strokeDasharray="4 4"
           strokeLinecap="round"
         />
 
-        {/* Primary measured thermal trace */}
+        {/* Example night, inferred from the answers */}
         <path
-          key={activeProfile}
-          d={spec.path}
+          d={path}
           pathLength={1}
           fill="none"
           stroke={`url(#${strokeGradId})`}
           strokeWidth="2.9"
           strokeLinecap="round"
           strokeLinejoin="round"
-          className={animated ? 'os-curve-path-animated' : undefined}
+          className="os-curve-path-animated"
         />
 
-        {/* Vertical guide drop from disruption peak */}
-        <line
-          x1={spec.markerX}
-          y1={spec.markerY + 6}
-          x2={spec.markerX}
-          y2="164"
-          stroke={guideStroke}
-          strokeWidth="1"
-          strokeDasharray="2 3"
-        />
-
-        {/* Glowing ember disruption marker */}
-        <circle
-          cx={spec.markerX}
-          cy={spec.markerY}
-          r="9"
-          fill="rgba(212, 126, 82, 0.36)"
-          className={animated ? 'os-curve-pulse-ring' : undefined}
-        />
-        <circle
-          cx={spec.markerX}
-          cy={spec.markerY}
-          r="4.6"
-          fill="#E08659"
-          stroke={markerRingStroke}
-          strokeWidth="1.8"
-          filter={`url(#${glowId})`}
-        />
-
-        {/* Label sits above the peak, with a halo so the grid never cuts through it */}
-        <text
-          x={spec.markerX}
-          y={spec.markerY - 16}
-          textAnchor="middle"
-          fill={calloutTextColor}
-          stroke={isDark ? '#0b0d12' : '#fbf3ef'}
-          strokeWidth="3"
-          strokeLinejoin="round"
-          paintOrder="stroke"
-          fontSize="10"
-          fontFamily="var(--font-sans)"
-          fontWeight="700"
-        >
-          {spec.callout}
-        </text>
+        {marker && (
+          <>
+            <line
+              x1={marker[0]}
+              y1={marker[1] + 6}
+              x2={marker[0]}
+              y2={FLOOR_Y}
+              stroke="rgba(168, 74, 28, 0.45)"
+              strokeWidth="1"
+              strokeDasharray="2 3"
+            />
+            <circle
+              cx={marker[0]}
+              cy={marker[1]}
+              r="9"
+              fill={warm}
+              fillOpacity="0.36"
+              className="os-curve-pulse-ring"
+            />
+            <circle
+              cx={marker[0]}
+              cy={marker[1]}
+              r="4.6"
+              fill={warm}
+              stroke="#ffffff"
+              strokeWidth="1.8"
+              filter={`url(#${glowId})`}
+            />
+            {/* Label sits above the peak, with a halo so the grid never cuts through it */}
+            <text
+              x={marker[0]}
+              y={marker[1] - 16}
+              textAnchor="middle"
+              fill="#0a0a0a"
+              stroke="#fbf3ef"
+              strokeWidth="3"
+              strokeLinejoin="round"
+              paintOrder="stroke"
+              fontSize="10"
+              fontFamily="var(--font-sans)"
+              fontWeight="700"
+            >
+              {night.callout}
+            </text>
+          </>
+        )}
 
         {/* X-axis mono timestamps */}
         {TIME_TICKS.map((tick) => (
