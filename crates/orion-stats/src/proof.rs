@@ -1820,6 +1820,7 @@ mod tests {
                 reminder_opt_in: false,
                 unsubscribed: false,
                 reminder_status: "no_opt_in".to_string(),
+                is_exploration: false,
                 is_retake_return: false,
                 is_synthetic: false,
             });

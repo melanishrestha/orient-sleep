@@ -264,7 +264,9 @@ mod tests {
 
     #[test]
     fn deconfounder_ranks_high_intent_and_flags_confounding() {
-        let ds = generate_synthetic_dataset(TEST_NOW_MS, 3600, 2026);
+        // Give mature-only refits time to allocate discounts by segment.
+        let ds =
+            simulator::generate_synthetic_dataset_with_batches(TEST_NOW_MS, 3600, 2026, &[500; 22]);
         let report = compute_team_report(
             "synthetic",
             TEST_NOW_MS,
@@ -331,7 +333,7 @@ mod tests {
 
     #[test]
     fn simulator_produces_rich_hot_leads_policy_history_branch_dropoff_and_ad_attribution() {
-        let ds = generate_synthetic_dataset(TEST_NOW_MS, 3600, 2026);
+        let ds = generate_synthetic_dataset(TEST_NOW_MS, 3600, 2026_1229);
         let report = compute_team_report(
             "synthetic",
             TEST_NOW_MS,
@@ -741,6 +743,7 @@ mod tests {
             reminder_opt_in: true,
             unsubscribed: false,
             reminder_status: reminder_status.into(),
+            is_exploration: false,
             is_retake_return: false,
             is_synthetic: synth,
         };
@@ -959,6 +962,7 @@ mod tests {
                 reminder_opt_in: true,
                 unsubscribed: false,
                 reminder_status: "opted_in".into(),
+                is_exploration: false,
                 is_retake_return: false,
                 is_synthetic: false,
             };
@@ -1258,6 +1262,7 @@ mod tests {
             reminder_opt_in: true,
             unsubscribed: false,
             reminder_status: "opted_in".into(),
+            is_exploration: false,
             is_retake_return: false,
             is_synthetic: false,
         };
@@ -1354,6 +1359,7 @@ mod tests {
             } else {
                 "none".into()
             },
+            is_exploration: false,
             is_retake_return: false,
             is_synthetic: false,
         };
@@ -1496,6 +1502,7 @@ mod tests {
             reminder_opt_in: true,
             unsubscribed: false,
             reminder_status: "opted_in".into(),
+            is_exploration: false,
             is_retake_return: false,
             is_synthetic: false,
         };
