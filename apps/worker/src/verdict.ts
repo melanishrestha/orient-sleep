@@ -536,10 +536,11 @@ function quizFindings(rep: TeamReport, questions: Question[]): Finding[] {
     const what = segment.startsWith("slow_quiz") ? "the quiz" : questionName(behaviour.subject_key ?? "");
     const who = segment.startsWith("changed") ? "change their answer to" : "take longest on";
     out.push({
-      id: "behaviour_signal", topic: "quiz", claim_key: "behaviour_signal", subject: what, list: value > 0 ? "working" : "not_working", rank: 90,
-      value, unit: "pp", low: behaviour.ci_low, high: behaviour.ci_high, n: behaviour.n, evidence: "likely", basis: "onboarding.findings",
-      caveat: "association",
-      say: (name) => `People who ${who} ${name} ${segment.endsWith("_buy") ? "buy" : "claim an offer"} ${sized(value, "pp")} ${value > 0 ? "more" : "less"} often.`,
+      id: "behaviour_signal", topic: "quiz", claim_key: "behaviour_signal", subject: what, list: "uncertain", rank: 90,
+      value, unit: "pp", low: behaviour.ci_low, high: behaviour.ci_high, n: behaviour.n, evidence: "suggestive", basis: "onboarding.findings",
+      // Looked at across many overlapping groups, so it stays an early sign until a follow-up confirms it.
+      caveat: "early_sign",
+      say: (name) => `People who ${who} ${name} ${segment.endsWith("_buy") ? "buy" : "claim an offer"} ${sized(value, "pp")} ${value > 0 ? "more" : "less"} often so far, but it is an early sign.`,
       method: "Difference in rates between behaviour groups, corrected across all behaviour checks.",
       groups: [shareGroup("Showed it", test.group), shareGroup("Did not", test.reference)], q: test.q_value,
     });

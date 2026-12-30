@@ -185,6 +185,8 @@ async function runBrief(name, stub, source, expectCalls = 1) {
   assert.equal(calls.length, expectCalls, `brief / ${name}`);
   calls.forEach(checkRequest);
   assert.doesNotMatch(json(calls.map((c) => c.body)), /jane|example\.com|ignore all rules|555/i);
+  // The writer sees the five sleep answers only, never what might hold the buyer back or how ready they are.
+  for (const call of calls) assert.doesNotMatch(call.body.messages[0].content + call.body.system, /hold you back|\$25 up front|^[67]\. |hesitation|timeline/im);
   for (const key of ["headline", "pattern_summary", "physiology_insight", "patch_value", "tonight_experiment", "advisor_question"]) {
     assert.ok(data.brief[key], `brief / ${name} / ${key}`);
     assert.doesNotMatch(data.brief[key], /[*`{}\u2014]/);

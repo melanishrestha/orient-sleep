@@ -761,6 +761,12 @@ try {
     const paid = rep.funnel_dropoff.stages.find((row) => row.stage_key === "order_completed");
     assert.equal(paid.step_conversion_pct, null);
     if (!n) assert.equal(paid.pct_of_visits, null);
+    // Every funnel percentage needs 20 people beneath it; the counts are always there.
+    rep.funnel_dropoff.stages.forEach((row, i, rows) => {
+      assert.equal(typeof row.count, "number");
+      if (rows[0].count < 20) assert.equal(row.pct_of_visits, null, row.stage_key);
+      if (i > 0 && rows[i - 1].count < 20) assert.equal(row.step_conversion_pct, null, row.stage_key);
+    });
     const pricing = rep.bandit_comparison;
     assert.equal(pricing.random_holdout.conv_rate_7d, expected);
     assert.equal(pricing.price_tiers.find((t) => t.discount_cents === 300).deconfounded_conv_rate, expected);

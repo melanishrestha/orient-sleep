@@ -69,11 +69,12 @@ export function publishReport(report: EngineReport) {
     })),
     funnel_dropoff: {
       ...funnel,
-      stages: funnel.stages.map((stage) => stage.stage_key !== "order_completed" ? stage : {
+      // A share of fewer than 20 people is not a rate: the counts stay, the percentage goes.
+      stages: funnel.stages.map((stage, i, stages) => ({
         ...stage,
-        pct_of_visits: readableRate(kpis.total_visits, stage.pct_of_visits),
-        step_conversion_pct: readableRate(checkout, stage.step_conversion_pct),
-      }),
+        pct_of_visits: readableRate(stages[0]?.count ?? 0, stage.pct_of_visits),
+        step_conversion_pct: i === 0 ? stage.step_conversion_pct : readableRate(stages[i - 1]?.count ?? 0, stage.step_conversion_pct),
+      })),
       onboarding_summary: hideCheckoutLeak
         ? { ...summary, biggest_macro_leak_label: "", biggest_macro_leak_drop_pct: null, plain_english_headline: "" }
         : summary,

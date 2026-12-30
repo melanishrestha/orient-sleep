@@ -7,7 +7,6 @@ import {
   type AdAttributionRow,
   type QuizSchemaResponse,
   type Scope,
-  type TeamAiMemoResponse,
   type TeamReport,
   type TeamTab as ReportTab,
   type VisitorListMatch,
@@ -121,10 +120,6 @@ export function TeamPage() {
   // Attribution sort
   const [adSort, setAdSort] = useState<keyof AdAttributionRow>('max_cac_cents');
 
-  // Claude 3-bullet analyst readout state
-  const [aiMemo, setAiMemo] = useState<TeamAiMemoResponse | null>(null);
-  const [aiMemoLoading, setAiMemoLoading] = useState(false);
-  const [aiMemoError, setAiMemoError] = useState<string | null>(null);
 
   // People & X-Ray state
   const [sendingEmail, setSendingEmail] = useState<string | null>(null);
@@ -141,13 +136,11 @@ export function TeamPage() {
 
   const popRef = useRef<HTMLDivElement | null>(null);
   const srmButton = useRef<HTMLButtonElement>(null);
-  const readoutButton = useRef<HTMLButtonElement>(null);
   const keyInput = useRef<HTMLInputElement>(null);
   const shownScope = useRef(scope);
   const scopeEpoch = useRef(0);
   const reportReqRef = useRef(0);
   const visitorsReqRef = useRef(0);
-  const aiMemoReqRef = useRef(0);
   const navRef = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const focusHeading = useRef(false);
@@ -175,27 +168,15 @@ export function TeamPage() {
   }, [tab, teamKey]);
 
   useEffect(() => {
-    if (aiMemo || aiMemoError) window.scrollTo({ top: 0, behavior: 'auto' });
-  }, [aiMemo, aiMemoError]);
-
-  useEffect(() => {
     if (toast?.tone !== 'ok') return;
     const t = window.setTimeout(() => setToast(null), 6000);
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  const handleDismissAiMemo = useCallback(() => {
-    aiMemoReqRef.current += 1;
-    setAiMemo(null);
-    setAiMemoError(null);
-    setAiMemoLoading(false);
-  }, []);
-
   const resetScope = useCallback(() => {
     scopeEpoch.current += 1;
     reportReqRef.current += 1;
     visitorsReqRef.current += 1;
-    handleDismissAiMemo();
     setToast(null);
     setSrmOpen(false);
     setBusyAction(false);
@@ -211,7 +192,7 @@ export function TeamPage() {
     setVisitorState('loading');
     setRefreshing(false);
     setAuthChecking(false);
-  }, [handleDismissAiMemo]);
+  }, []);
 
   // The URL owns the scope, so the toggle, deep links and browser back all land here before paint.
   useLayoutEffect(() => {
@@ -251,9 +232,8 @@ export function TeamPage() {
 
   const acceptReport = useCallback((report: TeamReport) => {
     if (report.scope !== scope) throw new Error('Report scope mismatch.');
-    handleDismissAiMemo();
     setState({ kind: 'ready', report: scope === 'real' ? report : { ...report, telemetry: undefined } });
-  }, [scope, handleDismissAiMemo]);
+  }, [scope]);
 
   const loadReport = useCallback(
     async (unlockKey?: string) => {
@@ -582,40 +562,6 @@ export function TeamPage() {
     }
   };
 
-  const handleGenerateAiMemo = useCallback(async () => {
-    const targetScope = scope;
-    const reqId = ++aiMemoReqRef.current;
-    setAiMemoLoading(true);
-    setAiMemoError(null);
-    try {
-      const res = await fetch('/api/team/ai-memo', {
-        method: 'POST',
-        cache: 'no-store',
-        headers: headers({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ scope: targetScope }),
-      });
-      if (reqId !== aiMemoReqRef.current) return;
-      if (res.status === 401 || res.status === 403) {
-        handleUnauthorized(true);
-        return;
-      }
-      if (!res.ok) throw await apiError(res);
-      const data = (await res.json()) as TeamAiMemoResponse;
-      if (reqId !== aiMemoReqRef.current) return;
-      if (data.scope !== targetScope || !data.ok || !Array.isArray(data.bullets)) {
-        throw new Error('Unexpected readout payload from server.');
-      }
-      setAiMemo(data);
-    } catch (err) {
-      if (reqId !== aiMemoReqRef.current) return;
-      setAiMemoError(errorText(err, 'Try again.'));
-    } finally {
-      if (reqId === aiMemoReqRef.current) {
-        setAiMemoLoading(false);
-      }
-    }
-  }, [scope, headers, handleUnauthorized]);
-
   const activeNav = NAV_ITEMS.find((n) => n.id === tab) ?? NAV_ITEMS[0]!;
 
   const srmStatus = report ? srmSummary(report) : null;
@@ -698,67 +644,8 @@ export function TeamPage() {
         if (!srmStatus || rep.scope !== scope) return <div className="ci-card ci-empty-state ci-loading">Loading…</div>;
         switch (tab) {
           case 'overview': {
-            const activeAiMemo = aiMemo && aiMemo.scope === scope ? aiMemo : null;
-
             return (
               <>
-                {aiMemoError && (
-                  <div className="ci-toast ci-ai-memo-error" data-tone="error" role="alert">
-                    <span>No readout. {aiMemoError}</span>
-                    <div className="ci-controls">
-                      <button
-                        type="button"
-                        className="ci-btn-silver ci-btn-xs"
-                        disabled={aiMemoLoading}
-                        onClick={() => void handleGenerateAiMemo()}
-                      >
-                        Retry
-                      </button>
-                      <button
-                        type="button"
-                        className="ci-btn-silver ci-btn-xs"
-                        onClick={() => setAiMemoError(null)}
-                      >
-                        Dismiss
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {activeAiMemo && (
-                  <section className="ci-card ci-ai-memo" aria-label="Claude 3-bullet funnel readout">
-                    <div className="ci-ai-memo-head">
-                      <div className="ci-controls">
-                        <span className="ci-pill ci-ai-memo-pill" title={activeAiMemo.model_id} data-source={activeAiMemo.source}>
-                          {activeAiMemo.source === 'claude' ? 'Claude' : 'Auto summary, no AI'}
-                        </span>
-                        <span className="ci-muted">{activeAiMemo.scope === 'real' ? 'Live' : 'Simulated (FAKE)'}</span>
-                      </div>
-                      <button
-                        type="button"
-                        className="ci-ai-memo-close"
-                        aria-label="Dismiss readout"
-                        onClick={() => {
-                          handleDismissAiMemo();
-                          readoutButton.current?.focus();
-                        }}
-                      >
-                        Dismiss
-                      </button>
-                    </div>
-                    <h2 className="ci-card-title ci-ai-memo-title">{activeAiMemo.headline}</h2>
-                    <ul className="ci-ai-memo-list">
-                      {activeAiMemo.bullets.slice(0, 3).map((bullet, idx) => (
-                        <li key={idx}>{bullet}</li>
-                      ))}
-                    </ul>
-                    <div className="ci-ai-memo-next">
-                      <strong>Next move</strong>
-                      <span>{activeAiMemo.next_action}</span>
-                    </div>
-                  </section>
-                )}
-
                 <OverviewTab
                   rep={rep}
                   scope={scope}
@@ -837,22 +724,6 @@ export function TeamPage() {
     }
   };
 
-  const readout = tab === 'overview' && report && (
-    <button
-      type="button"
-      className="ci-ai-btn"
-      ref={readoutButton}
-      aria-disabled={aiMemoLoading || refreshing || busyAction}
-      aria-label="Claude 3-Bullet Readout"
-      aria-busy={aiMemoLoading}
-      onClick={() => {
-        if (!aiMemoLoading && !refreshing && !busyAction) void handleGenerateAiMemo();
-      }}
-    >
-      <IconSpark width={13} height={13} />
-      <span>{aiMemoLoading ? 'Reading…' : compact ? 'Readout' : 'Claude 3-Bullet Readout'}</span>
-    </button>
-  );
   const lock = (
     <button
       type="button"
@@ -901,7 +772,6 @@ export function TeamPage() {
             <Link to="/" className="ci-rail-back" title="Open consumer storefront">
               Site <IconArrowUpRight width={12} height={12} />
             </Link>
-            {compact && readout}
             {compact && lock}
           </div>
 
@@ -961,7 +831,6 @@ export function TeamPage() {
         <header className="ci-topbar">
           <div className="ci-topbar-left">
             <h1 ref={heading} tabIndex={-1} className="ci-page-title">{activeNav.title}</h1>
-            {!compact && readout}
             <PageSubtitle text={activeNav.subtitle} />
           </div>
 

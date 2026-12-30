@@ -38,7 +38,8 @@ export function FunnelShape({ stages, leakLabel, picked, onPick }: {
     const prev = stages[i - 1];
     return {
       ...stage,
-      rate: !prev ? null : prev.count > 0 ? fmtPct(stage.count / prev.count, 0) : 'n/a',
+      // The report withholds a share of fewer than 20 people, so it is never worked out again here
+      rate: !prev ? null : stage.step_conversion_pct != null ? fmtPct(stage.step_conversion_pct / 100, 0) : 'n/a',
       hot: Boolean(prev && leakLabel === `${prev.label} → ${stage.label}`),
     };
   });

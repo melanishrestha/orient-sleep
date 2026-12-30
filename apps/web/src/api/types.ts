@@ -249,7 +249,7 @@ export interface FunnelStage {
   stage_key: string;
   label: string;
   count: number;
-  pct_of_visits: number;
+  pct_of_visits: number | null;
   /** Null when the step has no valid denominator, or too few people to read. */
   step_conversion_pct: number | null;
 }

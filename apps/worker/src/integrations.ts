@@ -66,7 +66,7 @@ const TEST_PRICE_CENTS = 2500;
 const DEFAULT_PUBLIC_ORIGIN = "https://orientsleep.com";
 
 const ORIENT_SYSTEM_PROMPT = `Write an ultra-short, blunt, zero-fluff Sleep Brief for Orient Sleep (Cosene voice).
-Ground every field directly in ALL 7 quiz answers: exact wake pattern, timing/trigger, bed/partner setup, weekly frequency, wearable or prior fixes, hesitation, and timeline. Zero generic copy, zero filler.
+Ground every field directly in the sleep answers given: exact wake pattern, timing/trigger, bed/partner setup, weekly frequency, and wearable or prior fixes. Zero generic copy, zero filler.
 
 Orient has recorded nothing about this person. Everything comes from quiz answers, so write "your answers suggest", never "your temperature did".
 
@@ -598,9 +598,10 @@ export async function writeSleepBrief(
   if (q2 && a1 !== undefined) {
     lines.push(`2. ${q2.title}: ${q2.options[a1]?.label ?? a1}`);
   }
+  // Purchase barrier (Q6) and readiness (Q7) say nothing about sleep, so the writer never sees them.
   for (const q of schema.shared_questions) {
     const idx = answers[q.step_index];
-    if (idx !== undefined) {
+    if (idx !== undefined && q.step_index < 5) {
       lines.push(`${q.step_index + 1}. ${q.title}: ${q.options[idx]?.label ?? idx}`);
     }
   }

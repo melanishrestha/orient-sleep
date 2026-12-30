@@ -39,7 +39,10 @@ function ProofClock({ rep, strength }: ProofProps) {
     <section className="ix-section proof-clock" aria-label="Proof clock">
       <Heading title="Proof Clock" rep={rep} />
       {randomization === 'failed' ? (
-        <p role="alert" data-tone="bad">Random split failed. Results are hidden until the split passes.</p>
+        <p role="alert" data-tone="bad">
+          Random split failed. Results are hidden until the split passes.
+          {rep.proof.randomization_reason && ` ${rep.proof.randomization_reason}`}
+        </p>
       ) : (
         <>
           <div className="proof-progress">

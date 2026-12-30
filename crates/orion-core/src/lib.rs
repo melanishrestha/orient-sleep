@@ -578,7 +578,7 @@ pub fn question_for_step(step_index: usize, q1_answer: Option<usize>) -> Option<
             options: vec![
                 opt(0, "Paying $25 up front", "Price / ROI"),
                 opt(1, "Unsure what one night will show", "Proof skepticism"),
-                opt(2, "Wearing an adhesive patch overnight", "Patch comfort"),
+                opt(2, "Wearing a sensor patch overnight", "Patch comfort"),
                 opt(3, "Nothing", "No barrier"),
             ],
         }),
