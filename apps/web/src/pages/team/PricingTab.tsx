@@ -47,6 +47,8 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
     rep.bandit_comparison;
   const gate = rep.telemetry?.refit_gate;
   const simulated = scope === 'synthetic';
+  const simulationFull = rep.simulation && rep.simulation.batches >= rep.simulation.max_batches;
+  const bestLabel = simulated ? 'Best so far (simulated)' : 'Best so far';
   const hasSegments = elasticity_segments.some((s) => s.mature_random_offers || s.mature_bandit_offers);
   const { policies, mature_observations } = off_policy_eval;
   const readable = policies.filter((p) => hasSample(p.matched_observations));
@@ -71,7 +73,7 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
       onClick={() => { if (!blocked) void (simulated ? handleSimulateStep() : handleManualRefit()); }}
     >
       {simulated
-        ? busyAction ? 'Simulating…' : '+ Simulate 500'
+        ? busyAction ? 'Simulating…' : simulationFull ? 'Restart Simulation' : '+ Simulate 500'
         : busyAction ? 'Updating…' : 'Update Live Pricing'}
     </button>
   );
@@ -187,7 +189,7 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
                 <th scope="col">Buyer type</th>
                 {PRICES.map((price) => <th scope="col" key={price}>{price}</th>)}
                 <th scope="col">Smart pricing gives</th>
-                <th scope="col">Best so far</th>
+                <th scope="col">{bestLabel}</th>
               </tr>
             </thead>
             <tbody>
@@ -217,7 +219,7 @@ export function PricingTab({ rep, scope, busyAction, refreshing, handleSimulateS
                         <DiscountMix shares={[seg.bandit_share_300, seg.bandit_share_600, seg.bandit_share_1000]} />
                       ) : 'n/a'}
                     </td>
-                    <td className="px-best" data-label="Best so far">
+                    <td className="px-best" data-label={bestLabel}>
                       {ready ? (
                         <span className="ci-pill ci-pill-green">${seg.recommended_discount_cents / 100} off</span>
                       ) : (

@@ -26,3 +26,7 @@ Open http://127.0.0.1:8990/ or `/team` with test key `fixture-team-key` (API hea
 Choose `empty` (default), `landing-100-10-5`, `sparse` (19/20/0 mature random offers), `srm-fail` (60/20/20 random offers and 233 bandit offers), `sim-21` (next steps are 22 and 1), or `two-offers` (prints both offer links). Only the private seed client fixes pricing draws. The two mature seeds backdate visits by eight days.
 
 Wait for `Ready` before testing. `GET /__fixture/state` returns the seed and table counts. `POST /__fixture/reset` clears local data and sessions and reruns the seed with fresh codes. Restart for a new temporary D1. Browser storage survives either reset.
+
+After the web build, run `node infra/verify_browser_acceptance.mjs` with Chrome installed (or set `CHROME_PATH`).
+It starts and stops isolated fixtures on free ports for offer switching, interrupted saves, test checkout, the simulation cap and dashboard labels.
+Each passing group prints `ok`. Any failure, including a known TODO, exits nonzero.
