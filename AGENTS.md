@@ -15,7 +15,7 @@ Build a closed-loop acquisition and causal measurement funnel for the $25 Orient
 5. **Security & mail hygiene:** `/api/team/*` fails closed behind `TEAM_KEY` with per-IP rate limiting. `GET /api/unsubscribe/:token` is prefetch-safe read-only; `POST` mutates. Outbound mail sends from `noreply@orientsleep.com`, and the Worker `email()` handler rejects inbound replies.
 
 ## Repo Layout & Verification Gates
-Root holds only `crates/`, `apps/`, `infra/`, `docs/`, `.gitignore`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and `README.md`.
+Root holds only `crates/`, `apps/`, `infra/`, `.gitignore`, `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md`.
 
 Run every gate (non-zero test counts required) before merging:
 - `cargo fmt --manifest-path crates/Cargo.toml --check`
