@@ -316,11 +316,10 @@ export function PersonalSleepProfileChart({ night, answers }: PersonalSleepProfi
   }
 
   return (
-    <section className="rp-viz" aria-label="Estimated overnight warmth, from your quiz answers">
-      {/* Band 1: 3-Column Personalized Signal KPIs */}
+    <section className="rp-viz" aria-label="Example warmth score and night based on quiz answers">
       <div className="rp-signals">
         <div className="rp-sig">
-          <span className="rp-sig-label">Warmth Score</span>
+          <span className="rp-sig-label">Example Warmth Score</span>
           <div className="rp-sig-val">
             <span>{matchPct}%</span>
             <span className={`rp-sig-pill ${TIER_CLASS[night.heat]}`}>{night.match_label}</span>
@@ -329,7 +328,7 @@ export function PersonalSleepProfileChart({ night, answers }: PersonalSleepProfi
         </div>
 
         <div className="rp-sig">
-          <span className="rp-sig-label">Warm Window</span>
+          <span className="rp-sig-label">Example Warm Window</span>
           <div className="rp-sig-val">{night.window_label}</div>
           <span className="rp-sig-sub">{night.window_sub}</span>
         </div>
@@ -345,7 +344,7 @@ export function PersonalSleepProfileChart({ night, answers }: PersonalSleepProfi
       <div className="rp-heatmap-card">
         <div className="rp-heatmap-head">
           <h2 className="rp-heatmap-title">Example Night, From Your Answers</h2>
-          <div className="rp-heatmap-legend" role="img" aria-label="Estimated warmth scale, from low to peak">
+          <div className="rp-heatmap-legend" role="img" aria-label="Example warmth scale, from low to peak">
             Low
             <span className="rp-heat-ramp">
               {HEAT_LEVELS.map((level) => (
@@ -418,7 +417,7 @@ export function PersonalSleepProfileChart({ night, answers }: PersonalSleepProfi
                   data-active={isActive ? 'true' : 'false'}
                   aria-pressed={isActive}
                   tabIndex={isActive ? 0 : -1}
-                  aria-label={`${slot.time}, ${stageAt(idx)?.label}, ${HEAT_LABELS[slot.level]}. ${slot.note}`}
+                  aria-label={`Example night, ${slot.time}, ${stageAt(idx)?.label}, ${HEAT_LABELS[slot.level]}. ${slot.note}`}
                   onMouseEnter={() => setActiveSlotIdx(idx)}
                   onFocus={() => setActiveSlotIdx(idx)}
                   onClick={() => {
