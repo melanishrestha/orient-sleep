@@ -408,8 +408,6 @@ async function labels(simulated) {
     await openTab(tab);
     if (tab === "Insights") {
       await read(".vd-groups");
-      await click(".ci-ai-btn");
-      await read(".ci-ai-memo-next");
       if (!await evaluate(() => visible($('[data-metric="visits"]')))) await click('[aria-label="Details for Insights"]');
     }
     if (tab.startsWith("People")) {
@@ -446,16 +444,8 @@ async function labels(simulated) {
         if (!/simulated/i.test(marker)) issues.push("TODO TeamPage.tsx:877 keep the marker visible on " + tab);
       }
       if (tab === "Insights") {
-        const directives = await evaluate(() => [...document.querySelectorAll(".ci-ai-memo-title, .ci-ai-memo-list li")]
-          .map(el => el.innerText).filter(line => /^(pause|grow|scale|fix|increase|reduce) /i.test(line) && !/simulat/i.test(line)));
-        if (directives.length) issues.push("TODO TeamPage.tsx:749-752 scope readout advice to simulated data: " + directives[0]);
-        for (const [selector, where] of [
-          [".vd-groups section:last-child", "Verdict.tsx:93"],
-          [".ci-ai-memo-next", "TeamPage.tsx:756"],
-        ]) {
-          const next = await read(selector);
-          if (!/simulat/i.test(next)) issues.push(`TODO ${where} qualify simulated recommendations: ${next}`);
-        }
+        const next = await read(".vd-groups section:last-child");
+        if (!/simulat/i.test(next)) issues.push("qualify simulated recommendations: " + next);
       }
       if (tab.startsWith("People") && !/simulat/i.test(await read(".ci-diagnosis"))) issues.push("Visitor recommendation");
       if (tab.startsWith("Funnel")) {

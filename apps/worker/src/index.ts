@@ -1189,7 +1189,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
         status: 200,
         headers: {
           "Content-Type": "text/csv; charset=utf-8",
-          "Content-Disposition": `attachment; filename="orient-${scope}-visitors.csv"`,
+          "Content-Disposition": `attachment; filename="orient-${scope === "real" ? "live-test-mode" : "simulated"}-visitors.csv"`,
           "X-Total-Count": String(res.total),
           "Cache-Control": "private, no-store",
           "Content-Security-Policy": API_CSP,
@@ -1227,7 +1227,7 @@ async function handleApi(request: Request, env: WorkerEnv, url: URL): Promise<Re
       status: 200,
       headers: {
         "Content-Type": "text/csv; charset=utf-8",
-        "Content-Disposition": `attachment; filename="orient-${scope}-intent.csv"`,
+        "Content-Disposition": `attachment; filename="orient-${scope === "real" ? "live-test-mode" : "simulated"}-intent.csv"`,
         "Cache-Control": "private, no-store",
         "Content-Security-Policy": API_CSP,
         ...SECURITY_HEADERS,

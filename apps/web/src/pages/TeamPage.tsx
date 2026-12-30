@@ -548,7 +548,7 @@ export function TeamPage() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `orient-${scope}-${dataset}.csv`;
+      a.download = `orient-${scope === 'real' ? 'live-test-mode' : 'simulated'}-${dataset}.csv`;
       document.body.append(a);
       try {
         a.click();
@@ -919,6 +919,7 @@ export function TeamPage() {
         </header>
 
         <main className="ci-main">
+          {scope === 'real' && report && <p className="ci-card-sub">Test mode. No real charge, nothing ships.</p>}
           {renderMain()}
         </main>
       </div>

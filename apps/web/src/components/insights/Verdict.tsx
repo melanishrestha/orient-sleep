@@ -81,7 +81,7 @@ function Group({ title, entries, preview = entries }: { title: string; entries: 
   );
 }
 
-function Groups({ lists: { working, notWorking, uncertain, next } }: { lists: VerdictLists }) {
+function Groups({ lists: { working, notWorking, uncertain, next }, simulated }: { lists: VerdictLists; simulated: boolean }) {
   const entries = (lines: VerdictLine[], tone: Tone, said?: string): Entry[] =>
     lines.map((line) => ({ line, mark: <Mark tone={tone} />, said }));
   const [good, bad, open] = [entries(working, 'good'), entries(notWorking, 'bad', 'Not working'), entries(uncertain, 'open', 'Uncertain')];
@@ -90,7 +90,8 @@ function Groups({ lists: { working, notWorking, uncertain, next } }: { lists: Ve
     <div className="vd-groups">
       <Group title="What’s Working" entries={good} preview={good.slice(0, 3)} />
       <Group title="Not Working or Uncertain" entries={[...bad, ...open]} preview={[...bad.slice(0, 2), ...open.slice(0, 2)]} />
-      <Group title="What To Do Next" entries={steps} />
+      {/* Advice drawn from made-up visitors is a rehearsal, never an instruction for the live funnel */}
+      <Group title={simulated ? 'What To Do Next (Simulated)' : 'What To Do Next'} entries={steps} />
     </div>
   );
 }
@@ -147,7 +148,7 @@ export function Verdict({ rep, fallback, verdict }: {
         ) : <p className="vd-pending"><Mark tone="wait" /><span>{view.pending.sentence}</span></p>
       )}
 
-      {(view || error) && <Groups lists={view ?? fallback} />}
+      {(view || error) && <Groups lists={view ?? fallback} simulated={rep.scope === 'synthetic'} />}
     </section>
   );
 }
