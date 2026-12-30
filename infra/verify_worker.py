@@ -19,6 +19,8 @@ import urllib.parse
 import urllib.request
 from datetime import date, datetime, timezone
 
+from verify_report_math import check_worker_fixture
+
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -280,6 +282,7 @@ def main(persist):
         st, real_rep = req("GET", "/api/team/report?scope=real", headers=hdr)
         assert st == 200 and real_rep["kpis"]["total_orders"] == 1 and real_rep["kpis"]["total_net_revenue_cents"] == c1["final_price_cents"]
         check_daily(real_rep)
+        checks = check_worker_fixture(persist, real_rep)
         assert len(real_rep["daily"]) <= 2 and sum(p["orders"] for p in real_rep["daily"]) == 1, f"Unexpected live daily: {real_rep['daily']}"
         assert any(s["branch_key"] == "wake_3am" and s["answered"] == 1 for s in real_rep["funnel_dropoff"]["steps"])
         assert "telemetry" in real_rep
@@ -289,6 +292,8 @@ def main(persist):
         assert onb["basis"] == {"attempts": 2, "people": 2, "extra_attempts_excluded": 0, "in_progress": 1, "finished": 1, "claimed": 1, "mature_offers": 0, "bought_7d": 0}, onb["basis"]
         assert all(f["status"] == "pending" and f["value"] is None for f in onb["findings"]), onb["findings"]
         assert onb["landing"]["recorded"] is True and onb["landing"]["views"] == 4 and onb["landing"]["started"]["rate"] is None
+        assert onb["landing"]["started"]["n"] == 4
+        assert real_rep["funnel_dropoff"]["stages"][1]["step_conversion_pct"] is None
         changed = [q["question"]["question_key"] for q in onb["second_thoughts"]["questions"] if q["changed"]["count"]]
         assert changed == ["q1_disruption"], f"Expected only the Q1 change (0 to 1), got {changed}"
         assert onb["paths"]["nodes"] == [] and "example.invalid" not in json.dumps(onb)
@@ -351,6 +356,8 @@ def main(persist):
         st, seeded = req("GET", "/api/team/report?scope=real", headers=hdr)
         assert st == 200
         check_daily(seeded)
+        checks += check_worker_fixture(persist, seeded)
+        print(f"Independent recount matched {checks} report values across fresh and mature offers")
         assert seeded["daily"][0] == {"day": "1970-01-01", "visits": 2100, "quiz_completed": 0, "offers": 2100, "orders": 0, "net_revenue_cents": 0}, f"Unexpected first live day: {seeded['daily'][0]}"
         assert not any(seeded["daily"][1][f] for f in DAILY_TOTALS), "Quiet days must be zeros"
         st, live = req("POST", "/api/team/visitors", {"scope": "real", "q": ""}, headers=hdr)

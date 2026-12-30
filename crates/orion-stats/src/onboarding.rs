@@ -7,7 +7,7 @@
 use crate::analysis::{
     RecordEvent, RecordExposure, RecordOffer, RecordOrder, RecordVisit, DROP_IDLE_MS, SEVEN_DAYS_MS,
 };
-use crate::{benjamini_hochberg, erfc_approx, wilson_95};
+use crate::{benjamini_hochberg, erfc_approx, wilson_95, CheckStatus};
 use causal_engine::{binary_entropy_bits, stable_order, stable_sort};
 use orion_core::{
     all_branch_keys, branch_key_for_q1, q1_question, q2_for_branch, question_for_step,
@@ -18,7 +18,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 /// Smallest group for any rate, spread or comparison (same 20 as the price-split checks).
-pub const MIN_GROUP: usize = 20;
+pub use crate::proof::MIN_GROUP;
 /// Smallest number of settled starts behind the finish rate of one hour-and-day cell.
 pub const MIN_CELL: usize = MIN_GROUP;
 /// Smallest number of people behind any drawn path, so no path describes a person.
@@ -222,6 +222,8 @@ pub struct Finding {
     pub min_n: usize,
     pub status: Status,
     pub detected: bool,
+    /// Selected from overlapping behaviour cohorts, for follow-up only.
+    pub exploratory: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -908,7 +910,10 @@ fn build_journeys<'a>(
     }
 
     for j in &mut all {
-        j.finished_at = j.steps[LAST_STEP].answered_at;
+        // A changed Q1 can leave Q7 intact while the new branch is unanswered.
+        if j.steps.iter().all(|s| s.answered_at.is_some()) {
+            j.finished_at = j.steps.iter().filter_map(|s| s.answered_at).max();
+        }
         j.idle = input.now_ms.saturating_sub(j.last_activity) > DROP_IDLE_MS;
         if let Some(o) = offer_index
             .get(j.attempt_id)
@@ -1939,6 +1944,7 @@ fn finding(kind: &'static str, unit: &'static str, n: usize, min_n: usize) -> Fi
         min_n,
         status: Status::Pending,
         detected: false,
+        exploratory: kind == "behaviour_signal",
     }
 }
 
@@ -2085,8 +2091,12 @@ fn compute_findings(r: &OnboardingReport) -> Vec<Finding> {
     );
     if tests.iter().any(|t| t.3.status.is_ready()) {
         behaviour.status = Status::Ready;
+        // Bonferroni across all planned claim and purchase comparisons remains
+        // valid when the same people occur in many cohorts. Tables retain BH.
+        let headline_limit = FDR_LIMIT / tests.len() as f64;
         let strongest = tests
             .iter()
+            .filter(|t| t.3.p_value <= headline_limit)
             .filter(|t| matches!(t.3.verdict, Some(Verdict::Higher | Verdict::Lower)))
             .min_by(|a, b| a.3.p_value.total_cmp(&b.3.p_value));
         if let Some((segment, key, label, c)) = strongest {
@@ -2104,6 +2114,13 @@ fn compute_findings(r: &OnboardingReport) -> Vec<Finding> {
 }
 
 pub fn compute_onboarding(input: &OnboardingInput<'_>) -> OnboardingReport {
+    let synthetic = input.offers.first().is_some_and(|o| o.is_synthetic);
+    let failed = crate::analysis::compute_srm(input.offers).randomization() == CheckStatus::Failed
+        || !crate::proof::valid_draw(input.offers, synthetic);
+    onboarding_report(input, failed)
+}
+
+fn onboarding_report(input: &OnboardingInput<'_>, split_failed: bool) -> OnboardingReport {
     let questions = slot_questions();
     let mut channels = Channels::default();
     let (journeys, attempts) = build_journeys(input, &questions, &mut channels);
@@ -2131,7 +2148,13 @@ pub fn compute_onboarding(input: &OnboardingInput<'_>) -> OnboardingReport {
         LandingSource::Visits => None,
         LandingSource::Counter(c) => c.map(|c| c.recorded_since),
     };
-    let question_value = compute_question_value(&journeys, &questions, &hesitation);
+    let mut question_value = compute_question_value(&journeys, &questions, &hesitation);
+    if split_failed {
+        for q in &mut question_value {
+            q.signal_proven = false;
+            q.advice = None;
+        }
+    }
 
     let count = |f: fn(&Journey<'_>) -> bool| journeys.iter().filter(|j| f(j)).count();
     let mut report = OnboardingReport {
@@ -2294,8 +2317,16 @@ mod tests {
             }
         }
 
+        // Controlled cohorts deliberately have only holdout people. Exercise the
+        // real randomization check separately with the same input.
         fn report(&self) -> OnboardingReport {
-            let r = compute_onboarding(&OnboardingInput {
+            let r = onboarding_report(&self.input(), false);
+            check_invariants(&r);
+            r
+        }
+
+        fn input(&self) -> OnboardingInput<'_> {
+            OnboardingInput {
                 now_ms: NOW,
                 visits: &self.visits,
                 exposures: &self.exposures,
@@ -2306,9 +2337,7 @@ mod tests {
                 checkout_starts: &self.checkouts,
                 repeat_attempt_ids: &self.repeats,
                 landing: LandingSource::Counter(self.landing.as_ref()),
-            });
-            check_invariants(&r);
-            r
+            }
         }
     }
 
@@ -2593,10 +2622,10 @@ mod tests {
     #[test]
     fn chance_information_is_removed_exactly_once() {
         // Q7 answer 0 buys 30 of 40, answer 1 buys 10 of 40.
-        let r = cohort(80, &|i| vec![0, 1, 0, 0, 0, 0, i % 2], &|i| {
+        let w = cohort(80, &|i| vec![0, 1, 0, 0, 0, 0, i % 2], &|i| {
             (i / 2) % 4 < if i % 2 == 0 { 3 } else { 1 }
-        })
-        .report();
+        });
+        let r = w.report();
         let q = &r.question_value[9];
         let measured = 1.0 - binary_entropy_bits(0.25);
         let noise = 1.0 / (160.0 * std::f64::consts::LN_2);
@@ -2606,6 +2635,14 @@ mod tests {
         assert_eq!(q.bits_per_minute, Some(tidy((measured - noise) * 15.0)));
         assert!(q.signal_proven && q.rank == Some(1));
         assert_eq!(r.findings[2].subject_key.as_deref(), Some("q7_readiness"));
+
+        let failed = compute_onboarding(&w.input());
+        assert!(!failed.findings[2].detected);
+        assert!(failed
+            .question_value
+            .iter()
+            .all(|q| !q.signal_proven && q.advice.is_none()));
+        assert_eq!(failed.basis.finished, 80);
     }
 
     #[test]
@@ -2843,6 +2880,73 @@ mod tests {
         assert_eq!((r.landing.views, r.landing.started.n), (0, 0));
         assert_eq!(r.landing.started.rate, None);
         assert_eq!(r.channels[0].steps[0].left.rate, None);
+        for (views, rate) in [(29, None), (30, Some(1.0)), (60, Some(0.5))] {
+            w.landing.as_mut().unwrap().by_source = vec![LandingCount {
+                source: "google".into(),
+                views,
+                settled_views: views,
+            }];
+            let r = w.report();
+            assert_eq!(r.landing.views, views);
+            assert_eq!(r.landing.started.rate, rate);
+            assert_eq!(r.channels[0].steps[0].left.rate, rate.map(|x| 1.0 - x));
+        }
+    }
+
+    #[test]
+    fn live_funnel_only_reports_landing_conversion_for_comparable_views() {
+        let mut w = cohort(30, &|_| FULL.to_vec(), &|_| false);
+        for (views, since, expected) in [
+            (29, 0, None),
+            (60, 0, Some(50.0)),
+            (60, NOW - 10 * DAY + MINUTE_MS, None),
+        ] {
+            w.landing = Some(LandingViews {
+                recorded_since: since,
+                settled_before: NOW,
+                by_source: vec![LandingCount {
+                    source: "google".into(),
+                    views,
+                    settled_views: views,
+                }],
+            });
+            let landing = w.report().landing;
+            let funnel = crate::analysis::compute_team_report_with_landing(
+                "real",
+                NOW,
+                &w.visits,
+                &w.exposures,
+                &w.offers,
+                &w.orders,
+                &[],
+                &[],
+                Some(&landing),
+            )
+            .funnel_dropoff;
+            assert_eq!(
+                funnel.stages[0].count,
+                if expected.is_some() { views } else { 30 }
+            );
+            assert_eq!(funnel.stages[1].step_conversion_pct, expected);
+            if expected.is_none() {
+                assert_ne!(
+                    funnel.onboarding_summary.biggest_macro_leak_label,
+                    "Landing -> Quiz Start"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_reopened_branch_needs_a_new_answer_to_finish() {
+        let mut w = World::default();
+        w.attempt("a", "v", "google", NOW - 2 * DAY, 4_000, &FULL);
+        w.exposures[1].answered_at = None;
+        w.exposures[1].answer_index = None;
+        assert_eq!(w.report().basis.finished, 0);
+        w.exposures[1].answered_at = Some(NOW - DAY);
+        w.exposures[1].answer_index = Some(2);
+        assert_eq!(w.report().basis.finished, 1);
     }
 
     #[test]
@@ -2911,10 +3015,21 @@ mod tests {
         }
         let r = w.report();
         let f = &r.findings[4];
-        assert!(f.detected);
+        assert!(f.detected && f.exploratory);
         assert_eq!(f.subject_key.as_deref(), Some("q6_barrier"));
         assert_eq!(f.segment_key.as_deref(), Some("slow_answer_buy"));
         assert!(f.value.is_some_and(|v| v > 0.0));
+    }
+
+    #[test]
+    fn marginal_behaviour_correlations_stay_in_the_table() {
+        let mut r = cohort(200, &|_| FULL.to_vec(), &|_| false).report();
+        let c = &mut r.pace.buy_slow_vs_fast;
+        *c = compare((60, 100), (40, 100));
+        adjust(vec![c]);
+        assert_eq!(c.verdict, Some(Verdict::Higher));
+        let findings = compute_findings(&r);
+        assert!(findings[4].exploratory && !findings[4].detected);
     }
 
     #[test]

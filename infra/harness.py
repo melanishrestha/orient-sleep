@@ -85,6 +85,17 @@ def assert_proof_shape(proof: object, scope: str) -> None:
     """`proof` is present, never shows a number before its sample is ready, and never prices symptoms."""
     assert isinstance(proof, dict), f"[{scope}] missing proof: {proof!r}"
     assert proof["min_sample"] == 20 and proof["randomization"] in ("pending", "passed", "failed")
+    failed = proof["randomization"] == "failed"
+    assert bool(proof.get("randomization_reason")) == failed
+    if failed:
+        assert not proof["findings"] and not proof["combinations"]["top"]
+        assert all(not r["result"] or r["result"]["verdict"] not in ("proven", "likely") for r in proof["answers"])
+        assert all(not r["result"] or not r["result"]["gain_is_clear"] for r in proof["group_pricing"])
+    assert all(f["kind"] != "combination_predicts_buying" for f in proof["findings"])
+    for row in proof["discount_response"]:
+        result = row["result"]
+        if result and result["need"] in ("needs_discount", "lift_not_worth_it"):
+            assert result["best_is_clear"] and not failed
     gated = [proof["clock"], proof["shortest_quiz"]]
     for key, size in (("answers", 40), ("discount_response", 16), ("group_pricing", 4), ("questions", 7)):
         assert len(proof[key]) == size, f"[{scope}] proof.{key}: expected {size} rows, got {len(proof[key])}"
