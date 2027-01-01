@@ -2353,4 +2353,143 @@ mod tests {
             EmailJobState::Unsubscribed
         );
     }
+
+    #[test]
+    fn formal_property_all_16_branches_and_extreme_profiles_pass_budgets_and_bans() {
+        const FORBIDDEN_LEGACY: [&str; 9] = [
+            "50°f",
+            "113°f",
+            "dual-zone",
+            "mattress topper",
+            "subscription",
+            "$2,195",
+            "$2,495",
+            "sleep system",
+            "claude",
+        ];
+
+        let check_brief = |answers: &BTreeMap<usize, usize>, q1: usize, q2: usize, tag: &str| {
+            let brief = deterministic_sleep_brief(answers);
+            assert_safe_brief(&brief, tag);
+
+            let expected_curve = match q1 {
+                0 => "heat_spike",
+                1 => "rem_3am",
+                2 => "delayed_onset",
+                _ => "flat_recovery",
+            };
+            assert_eq!(brief.curve_profile, expected_curve, "{tag}");
+            assert!(
+                brief.patch_value.contains("patch"),
+                "{tag}: missing patch anchor"
+            );
+
+            let budgets = [
+                ("headline", brief.headline.as_str(), 7_usize),
+                ("pattern_summary", brief.pattern_summary.as_str(), 25_usize),
+                (
+                    "physiology_insight",
+                    brief.physiology_insight.as_str(),
+                    22_usize,
+                ),
+                ("patch_value", brief.patch_value.as_str(), 18_usize),
+                (
+                    "tonight_experiment",
+                    brief.tonight_experiment.as_str(),
+                    14_usize,
+                ),
+                (
+                    "advisor_question",
+                    brief.advisor_question.as_str(),
+                    13_usize,
+                ),
+            ];
+            for (field, text, max_words) in budgets {
+                let trimmed = text.trim();
+                assert!(!trimmed.is_empty(), "{tag}: empty {field}");
+                let words = trimmed.split_whitespace().count();
+                assert!(
+                    words > 0 && words <= max_words,
+                    "{tag}: {field} has {words} words (budget <= {max_words}): {trimmed}"
+                );
+            }
+
+            if (q1 == 0 && q2 == 3) || q1 == 3 {
+                assert!(
+                    brief.physiology_insight.contains("clinician"),
+                    "{tag}: missing clinician note"
+                );
+            }
+
+            let combined = format!(
+                "{} {} {} {} {} {}",
+                brief.headline,
+                brief.pattern_summary,
+                brief.physiology_insight,
+                brief.patch_value,
+                brief.tonight_experiment,
+                brief.advisor_question
+            )
+            .to_lowercase();
+            for legacy in FORBIDDEN_LEGACY {
+                assert!(
+                    !combined.contains(legacy),
+                    "{tag}: brief leaked forbidden legacy string '{legacy}': {combined}"
+                );
+            }
+        };
+
+        let mut checked = 0_usize;
+        let tail_triples: [(usize, usize, usize); 2] = [(0, 0, 0), (3, 3, 3)];
+        let extreme_oob: [[usize; 5]; 3] = [
+            [99, 99, 99, 99, 99],
+            [usize::MAX, usize::MAX, usize::MAX, usize::MAX, usize::MAX],
+            [1, usize::MAX, 2, 0, 99],
+        ];
+
+        for q1 in 0..4_usize {
+            for q2 in 0..4_usize {
+                for q3 in 0..4_usize {
+                    for q5 in 0..4_usize {
+                        for &(q4, q6, q7) in &tail_triples {
+                            let mut answers = BTreeMap::new();
+                            answers.insert(0, q1);
+                            answers.insert(1, q2);
+                            answers.insert(2, q3);
+                            answers.insert(3, q4);
+                            answers.insert(4, q5);
+                            answers.insert(5, q6);
+                            answers.insert(6, q7);
+                            let tag = format!("{q1}/{q2}/{q3}/{q4}/{q5}/{q6}/{q7}");
+                            check_brief(&answers, q1, q2, &tag);
+                            checked += 1;
+                        }
+                    }
+                }
+
+                let mut q1_q2_only = BTreeMap::new();
+                q1_q2_only.insert(0, q1);
+                q1_q2_only.insert(1, q2);
+                let tag = format!("{q1}/{q2}/missing");
+                check_brief(&q1_q2_only, q1, q2, &tag);
+                checked += 1;
+
+                for (idx, &[q3, q4, q5, q6, q7]) in extreme_oob.iter().enumerate() {
+                    let mut answers = BTreeMap::new();
+                    answers.insert(0, q1);
+                    answers.insert(1, q2);
+                    answers.insert(2, q3);
+                    answers.insert(3, q4);
+                    answers.insert(4, q5);
+                    answers.insert(5, q6);
+                    answers.insert(6, q7);
+                    let tag = format!("{q1}/{q2}/oob_{idx}");
+                    check_brief(&answers, q1, q2, &tag);
+                    checked += 1;
+                }
+            }
+        }
+
+        assert_eq!(checked, 16 * (16 * 2 + 1 + 3));
+    }
 }

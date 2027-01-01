@@ -31,12 +31,19 @@ pub struct RecordVisit {
     pub visit_id: String,
     pub visitor_id: String,
     pub started_at: i64,
+    #[serde(default)]
     pub utm_source: Option<String>,
+    #[serde(default)]
     pub utm_medium: Option<String>,
+    #[serde(default)]
     pub utm_campaign: Option<String>,
+    #[serde(default)]
     pub utm_content: Option<String>,
+    #[serde(default)]
     pub ad_id: Option<String>,
+    #[serde(default)]
     pub referrer: Option<String>,
+    #[serde(default)]
     pub is_synthetic: bool,
 }
 
@@ -49,9 +56,13 @@ pub struct RecordExposure {
     pub question_key: String,
     pub branch_key: String,
     pub shown_at: i64,
+    #[serde(default)]
     pub answered_at: Option<i64>,
+    #[serde(default)]
     pub answer_index: Option<usize>,
+    #[serde(default)]
     pub latency_ms: Option<i64>,
+    #[serde(default)]
     pub is_synthetic: bool,
 }
 
@@ -70,14 +81,20 @@ pub struct RecordOffer {
     pub propensity_score: f64,
     pub policy_version: String,
     pub segment_key: SegmentKey,
+    #[serde(default)]
     pub answers: BTreeMap<usize, usize>,
     pub offered_at: i64,
+    #[serde(default)]
     pub reminder_opt_in: bool,
+    #[serde(default)]
     pub unsubscribed: bool,
+    #[serde(default)]
     pub reminder_status: String,
     #[serde(default)]
     pub is_exploration: bool,
+    #[serde(default)]
     pub is_retake_return: bool,
+    #[serde(default)]
     pub is_synthetic: bool,
 }
 
@@ -93,20 +110,28 @@ pub struct RecordOrder {
     pub net_paid_cents: i64,
     pub cogs_cents: i64,
     pub ordered_at: i64,
+    #[serde(default)]
     pub advisor_call_booked: bool,
+    #[serde(default)]
     pub system_ordered: bool,
+    #[serde(default)]
     pub system_revenue_cents: i64,
+    #[serde(default)]
     pub is_synthetic: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordEvent {
     pub event_id: String,
+    #[serde(default)]
     pub person_id: Option<String>,
+    #[serde(default)]
     pub visit_id: Option<String>,
+    #[serde(default)]
     pub offer_id: Option<String>,
     pub event_type: String,
     pub occurred_at: i64,
+    #[serde(default)]
     pub is_synthetic: bool,
 }
 
@@ -353,17 +378,27 @@ pub struct ElasticitySegment {
     pub bandit_lift_vs_random_cents: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PolicyPoint {
+    #[serde(default)]
     pub policy_version: String,
+    #[serde(default)]
     pub day_index: usize,
+    #[serde(default)]
     pub timestamp_ms: i64,
+    #[serde(default)]
     pub mature_observations: usize,
+    #[serde(default)]
     pub share_300: f64,
+    #[serde(default)]
     pub share_600: f64,
+    #[serde(default)]
     pub share_1000: f64,
+    #[serde(default)]
     pub bandit_net_contribution_cents: f64,
+    #[serde(default)]
     pub random_net_contribution_cents: f64,
+    #[serde(default)]
     pub segment_winners: BTreeMap<String, i64>,
 }
 
@@ -401,6 +436,7 @@ pub struct StageCount {
     pub count: usize,
     pub pct_of_visits: f64,
     /// Null at quiz start unless a measured landing denominator covers these starts.
+    #[serde(default)]
     pub step_conversion_pct: Option<f64>,
 }
 
@@ -3919,5 +3955,58 @@ mod tests {
             assert!(s.isotonic_rates[0] <= s.isotonic_rates[1] + 1e-12);
             assert!(s.isotonic_rates[1] <= s.isotonic_rates[2] + 1e-12);
         }
+    }
+
+    #[test]
+    fn policy_point_deserializes_without_segment_winners() {
+        let json = r#"{
+            "policy_version": "v1",
+            "day_index": 0,
+            "timestamp_ms": 1700000000000,
+            "mature_observations": 100,
+            "share_300": 0.33,
+            "share_600": 0.33,
+            "share_1000": 0.34,
+            "bandit_net_contribution_cents": 5000.0,
+            "random_net_contribution_cents": 4000.0
+        }"#;
+        let parsed: Result<PolicyPoint, _> = serde_json::from_str(json);
+        assert!(parsed.is_ok(), "legacy PolicyPoint failed: {parsed:?}");
+        if let Ok(point) = parsed {
+            assert_eq!(point.policy_version, "v1");
+            assert!(point.segment_winners.is_empty());
+            let rep =
+                compute_team_report("real", 1_700_000_000_000, &[], &[], &[], &[], &[], &[point]);
+            assert_eq!(rep.bandit_comparison.policy_history.len(), 1);
+        }
+
+        let minimal_policy: Result<PolicyPoint, _> =
+            serde_json::from_str(r#"{"policy_version":"v0","day_index":1}"#);
+        assert!(
+            minimal_policy.is_ok(),
+            "minimal PolicyPoint failed: {minimal_policy:?}"
+        );
+
+        let legacy_visit: Result<RecordVisit, _> =
+            serde_json::from_str(r#"{"visit_id":"v1","visitor_id":"u1","started_at":100}"#);
+        let legacy_exposure: Result<RecordExposure, _> = serde_json::from_str(
+            r#"{"attempt_id":"a1","visit_id":"v1","visitor_id":"u1","step_index":0,"question_key":"q1","branch_key":"core","shown_at":100}"#,
+        );
+        let legacy_offer: Result<RecordOffer, _> = serde_json::from_str(
+            r#"{"offer_id":"o1","attempt_id":"a1","visit_id":"v1","person_id":"p1","email":"a@example.com","offer_code":"ORION-1","arm":"bandit","discount_cents":300,"list_price_cents":2500,"final_price_cents":2200,"propensity_score":0.7,"policy_version":"v1","segment_key":"curious_browser","offered_at":200}"#,
+        );
+        let legacy_order: Result<RecordOrder, _> = serde_json::from_str(
+            r#"{"order_id":"ord1","offer_id":"o1","person_id":"p1","visit_id":"v1","offer_code":"ORION-1","list_price_cents":2500,"discount_cents":300,"net_paid_cents":2200,"cogs_cents":1100,"ordered_at":300}"#,
+        );
+        let legacy_event: Result<RecordEvent, _> = serde_json::from_str(
+            r#"{"event_id":"e1","event_type":"quiz_started","occurred_at":100}"#,
+        );
+        assert!(
+            legacy_visit.is_ok()
+                && legacy_exposure.is_ok()
+                && legacy_offer.is_ok()
+                && legacy_order.is_ok()
+                && legacy_event.is_ok()
+        );
     }
 }

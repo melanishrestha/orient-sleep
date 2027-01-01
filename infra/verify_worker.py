@@ -131,9 +131,10 @@ def main(persist):
 
     # 2. Prepare clean isolated local D1
     schema = os.path.join(persist, "schema.sql")
+    migrations_dir = os.path.join(worker_dir, "migrations")
     with open(schema, "w", encoding="utf-8") as out:
-        for migration in ("0003_orient_v2.sql", "0004_hardening_indexes.sql", "0005_onboarding_and_offer_indexes.sql", "0006_landing_views.sql"):
-            with open(os.path.join(worker_dir, "migrations", migration), encoding="utf-8") as src:
+        for migration in sorted(f for f in os.listdir(migrations_dir) if f.endswith(".sql")):
+            with open(os.path.join(migrations_dir, migration), encoding="utf-8") as src:
                 print(src.read(), file=out)
     subprocess.run(
         [wrangler, "d1", "execute", "DB", "--local", "--persist-to", persist, "--file", schema],

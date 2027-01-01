@@ -2,8 +2,8 @@
 
 use causal_engine::{
     empirical_bayes_beta_prior, evaluate_media_intelligence, evaluate_policy_cadr,
-    evaluate_policy_counterfactual, rank_probes_by_info_gain, rank_probes_by_voi,
-    sequential_srm_evalue, sigmoid, ActionProbs, ActionWeights, BanditArmSpec,
+    evaluate_policy_counterfactual, exact_beta_win_probs, rank_probes_by_info_gain,
+    rank_probes_by_voi, sequential_srm_evalue, sigmoid, ActionProbs, ActionWeights, BanditArmSpec,
     ContextualBanditEngine, EngineObservation, HeavyRankerScorer, LaplaceLogisticModel,
     LoggedBanditEvent, LogisticModel, MediaChannelInput, ProbeCandidate, ProbeOptionDist,
     SparseExample, SrmPromotionGate, VoiProbeCandidate,
@@ -170,7 +170,7 @@ fn main() {
     }
 
     let calibrated = LogisticModel::train_auto_calibrated(8, &ml_examples, 80);
-    let cv = calibrated.calibration;
+    let cv = calibrated.calibration.clone();
     let target_policy = |ctx: &str, arm: i64| -> f64 {
         let best_arm = match ctx {
             "sure_thing" | "browser" => 300,
@@ -267,6 +267,66 @@ fn main() {
     println!("METRIC top_probe_voi_cents_per_min={top_probe_voi_cents_per_min:.2}");
     println!("METRIC media_allocation_hhi={media_allocation_hhi:.4}");
     println!("METRIC media_fatigue_evalue={media_fatigue_evalue:.4}");
+    println!("METRIC calibration_bias={:.4}", calibrated.safe_bias());
+    println!(
+        "METRIC beta_quadrature_max_err={:.2e}",
+        bench_beta_quadrature_max_err()
+    );
+    println!(
+        "METRIC group_rerank_diverse={}",
+        bench_group_rerank_diverse()
+    );
+}
+
+/// Max absolute error of `exact_beta_win_probs` vs analytical closed forms:
+/// `Beta(2,1)` vs `Beta(1,1)` = `2/3 | 1/3`, reward-scaled `2*U` vs `U` = `3/4 | 1/4`.
+fn bench_beta_quadrature_max_err() -> f64 {
+    type QuadCase = ([(f64, f64, f64); 2], [f64; 2]);
+    let cases: [QuadCase; 2] = [
+        ([(2.0, 1.0, 1.0), (1.0, 1.0, 1.0)], [2.0 / 3.0, 1.0 / 3.0]),
+        ([(1.0, 1.0, 2.0), (1.0, 1.0, 1.0)], [0.75, 0.25]),
+    ];
+    let mut max_err = 0.0_f64;
+    for (arms, expected) in &cases {
+        let probs = exact_beta_win_probs(arms);
+        if probs.len() != expected.len() {
+            max_err = max_err.max(1.0);
+            continue;
+        }
+        for (p, e) in probs.iter().zip(expected.iter()) {
+            max_err = max_err.max((p - e).abs());
+        }
+    }
+    max_err
+}
+
+/// `1` when `rerank_by_group` keeps the dominant lead first yet interleaves the second group
+/// ahead of the leader group's close runner-ups; else `0`.
+fn bench_group_rerank_diverse() -> usize {
+    let scorer = HeavyRankerScorer::new(ActionWeights {
+        w_purchase: 1_000.0,
+        w_advisor_book: 1_000.0,
+        w_partner_share: 300.0,
+        w_email_engage: 60.0,
+        w_unsubscribe: 250.0,
+        w_fatigue_drop: 180.0,
+        diversity_floor: 0.45,
+        diversity_decay: 0.78,
+    });
+    let groups = ["meta", "meta", "meta", "referral", "referral"];
+    let scores = [10.0_f64, 9.9, 9.8, 9.5, 9.0];
+    let items: Vec<(usize, f64, &str)> = groups
+        .iter()
+        .zip(scores.iter())
+        .enumerate()
+        .map(|(idx, (&group, &score))| (idx, score, group))
+        .collect();
+    let order = scorer.rerank_by_group(&items);
+
+    let lead_is_dominant = order.first().copied() == Some(0);
+    let second_group = order.get(1).and_then(|&idx| groups.get(idx)).copied();
+    let interleaved = second_group.is_some() && second_group != groups.first().copied();
+    usize::from(order.len() == items.len() && lead_is_dominant && interleaved)
 }
 
 fn jitter_prob(rng: &mut StdRng, val: f64, span: f64) -> f64 {

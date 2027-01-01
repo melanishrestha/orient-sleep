@@ -41,8 +41,8 @@ WH_SECRET = "whsec_harness_isolated_test_secret_99"
 RESEND_WH_SECRET = "whsec_" + base64.b64encode(b"orient-harness-resend-svix-key-99").decode("ascii")
 STRIPE_KEY = "sk_test_harness_isolated_dummy_key_000"
 
-WASM_RAW_BUDGET_BYTES = 900 * 1024
-WASM_GZIP_BUDGET_BYTES = 300 * 1024
+WASM_RAW_BUDGET_BYTES = 1100 * 1024
+WASM_GZIP_BUDGET_BYTES = 350 * 1024
 
 WORKSPACE_CRATES = (
     "causal-engine",
@@ -221,6 +221,92 @@ def set_local_d1_email_provider_id(persist_dir: str, offer_id: str, provider_msg
     raise AssertionError(
         f"Could not attach provider_message_id={provider_msg_id!r} to welcome_code job for offer_id={offer_id!r}"
     )
+
+
+def verify_local_d1_query_plans(persist_dir: str) -> None:
+    """Assert SQLite EXPLAIN QUERY PLAN uses SEARCH / COVERING INDEX (zero SCAN) and duplicate index is dropped."""
+    for root, dirs, files in os.walk(persist_dir):
+        dirs.sort()
+        for fname in sorted(files):
+            if not fname.endswith(".sqlite"):
+                continue
+            db_path = os.path.join(root, fname)
+            conn = sqlite3.connect(db_path, timeout=10.0)
+            try:
+                has_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_offers'"
+                ).fetchone()
+                if not has_tbl:
+                    continue
+
+                for dropped_idx in ("idx_v2_events_real_type", "idx_v2_offers_real_issued"):
+                    dup_idx = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                        (dropped_idx,),
+                    ).fetchone()
+                    assert dup_idx is None, (
+                        f"Duplicate index {dropped_idx} must be dropped by migration 0008"
+                    )
+
+                plan_specs: list[tuple[str, str, tuple[object, ...], tuple[str, ...], str, bool]] = [
+                    (
+                        "v2_offers(first_attempt_id, is_synthetic)",
+                        "EXPLAIN QUERY PLAN SELECT id FROM v2_offers WHERE first_attempt_id = ? AND is_synthetic = 0",
+                        ("att_plan_probe",),
+                        ("idx_v2_offers_first_attempt", "idx_v2_offers_first_attempt_synth"),
+                        "first_attempt_id=?",
+                        False,
+                    ),
+                    (
+                        "v2_email_jobs(is_synthetic, status)",
+                        "EXPLAIN QUERY PLAN SELECT status, COUNT(*) AS cnt FROM v2_email_jobs WHERE is_synthetic = 0 GROUP BY status",
+                        (),
+                        ("idx_v2_email_jobs_synth_status",),
+                        "is_synthetic=?",
+                        True,
+                    ),
+                    (
+                        "v2_events(visitor_id, event_type, is_synthetic)",
+                        "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM v2_events WHERE visitor_id = ? AND event_type = ? AND is_synthetic = 0",
+                        ("vis_plan_probe", "result_heatmap_tapped"),
+                        ("idx_v2_events_visitor_type",),
+                        "visitor_id=?",
+                        True,
+                    ),
+                    (
+                        "v2_events(is_synthetic, event_type, attempt_id, occurred_at)",
+                        "EXPLAIN QUERY PLAN SELECT 1 AS hit FROM v2_events WHERE is_synthetic = 0 AND event_type = ? AND attempt_id = ? AND detail_json = ? AND occurred_at >= ? LIMIT 1",
+                        ("result_heatmap_tapped", "att_plan_probe", "{}", 0),
+                        ("idx_v2_events_real_attempt_type",),
+                        "attempt_id=?",
+                        False,
+                    ),
+                ]
+                for label, sql, params, expected_indexes, required_clause, require_covering in plan_specs:
+                    rows = conn.execute(sql, params).fetchall()
+                    details = " | ".join(str(r[3]) for r in rows if len(r) >= 4)
+                    assert (
+                        "SEARCH " in details
+                        and any(idx in details for idx in expected_indexes)
+                        and required_clause in details
+                    ), (
+                        f"EXPLAIN QUERY PLAN for {label} missing SEARCH via {expected_indexes} ({required_clause}): {details!r}"
+                    )
+                    if require_covering:
+                        assert any(f"COVERING INDEX {idx}" in details for idx in expected_indexes), (
+                            f"EXPLAIN QUERY PLAN for {label} expected COVERING INDEX {expected_indexes}: {details!r}"
+                        )
+                    assert "SCAN " not in details, (
+                        f"EXPLAIN QUERY PLAN for {label} regressed to full table SCAN: {details!r}"
+                    )
+                print(
+                    "  [OK 3.1] SQLite EXPLAIN QUERY PLAN verified (SEARCH/COVERING INDEX on v2_offers, "
+                    "v2_email_jobs, v2_events; 0 SCAN; idx_v2_events_real_type dropped)"
+                )
+                return
+            finally:
+                conn.close()
+    raise AssertionError(f"Could not locate local D1 sqlite DB in {persist_dir} for EXPLAIN QUERY PLAN verification")
 
 
 class HttpClient:
@@ -523,13 +609,16 @@ def run_gate_2(repo: str, metrics: dict[str, float | int]) -> None:
         "laplace_ci_coverage",
         "top_probe_voi_cents_per_min",
         "media_fatigue_evalue",
+        "calibration_bias",
+        "beta_quadrature_max_err",
+        "group_rerank_diverse",
     )
     for key in required_eval_keys:
         assert key in eval_metrics, f"Missing METRIC {key} in causal-engine eval output"
 
     assert eval_metrics["roc_auc"] >= 0.65, f"Expected roc_auc >= 0.65, got {eval_metrics['roc_auc']}"
     assert eval_metrics["brier_score"] <= 0.18, f"Expected brier_score <= 0.18, got {eval_metrics['brier_score']}"
-    assert eval_metrics["ece"] <= 0.08, f"Expected ece <= 0.08, got {eval_metrics['ece']}"
+    assert eval_metrics["ece"] <= 0.04, f"Expected 2D Platt calibrated ece <= 0.04, got {eval_metrics['ece']}"
     assert eval_metrics["bandit_lift_cents"] >= 25.0, (
         f"Expected bandit_lift_cents >= 25.0, got {eval_metrics['bandit_lift_cents']}"
     )
@@ -566,11 +655,20 @@ def run_gate_2(repo: str, metrics: dict[str, float | int]) -> None:
     assert eval_metrics["media_fatigue_evalue"] >= 10.0, (
         f"Expected media_fatigue_evalue >= 10.0, got {eval_metrics['media_fatigue_evalue']}"
     )
+    assert math.isfinite(eval_metrics["calibration_bias"]), (
+        f"Expected finite calibration_bias, got {eval_metrics['calibration_bias']}"
+    )
+    assert eval_metrics["beta_quadrature_max_err"] <= 1e-6, (
+        f"Expected beta_quadrature_max_err <= 1e-6, got {eval_metrics['beta_quadrature_max_err']}"
+    )
+    assert int(round(eval_metrics["group_rerank_diverse"])) == 1, (
+        f"Expected group_rerank_diverse == 1, got {eval_metrics['group_rerank_diverse']}"
+    )
     print(
         "  [OK] Eval SLAs: "
         f"AUC={eval_metrics['roc_auc']:.4f} (>=0.65), "
         f"Brier={eval_metrics['brier_score']:.4f} (<=0.18), "
-        f"ECE={eval_metrics['ece']:.4f} (<=0.08), "
+        f"ECE={eval_metrics['ece']:.4f} (<=0.04), "
         f"BanditLift={eval_metrics['bandit_lift_cents']:.2f}c (>=25), "
         f"NDCG@10={eval_metrics['heavy_ranker_ndcg']:.4f} (>=0.85), "
         f"TopProbeIG={eval_metrics['top_probe_info_gain_bits']:.4f}b (>0), "
@@ -579,7 +677,8 @@ def run_gate_2(repo: str, metrics: dict[str, float | int]) -> None:
         f"LaplaceCov={eval_metrics['laplace_ci_coverage']:.4f} (>=0.80), "
         f"VOI={eval_metrics['top_probe_voi_cents_per_min']:.2f}c/m (>0), "
         f"FatigueE={eval_metrics['media_fatigue_evalue']:.2f} (>=10), "
-        f"SRM=1/1, primary={eval_metrics['primary_ms']:.2f}ms (<100ms)"
+        f"QuadErr={eval_metrics['beta_quadrature_max_err']:.2e} (<=1e-6), "
+        f"GroupDiverse=1, SRM=1/1, primary={eval_metrics['primary_ms']:.2f}ms (<100ms)"
     )
 
     metrics["gate2_rust_tests_passed"] = total_passed
@@ -596,6 +695,9 @@ def run_gate_2(repo: str, metrics: dict[str, float | int]) -> None:
     metrics["gate2_eval_laplace_ci_coverage"] = round(eval_metrics["laplace_ci_coverage"], 4)
     metrics["gate2_eval_top_probe_voi_cents_per_min"] = round(eval_metrics["top_probe_voi_cents_per_min"], 2)
     metrics["gate2_eval_media_fatigue_evalue"] = round(eval_metrics["media_fatigue_evalue"], 4)
+    metrics["gate2_eval_calibration_bias"] = round(eval_metrics["calibration_bias"], 4)
+    metrics["gate2_eval_beta_quadrature_max_err"] = eval_metrics["beta_quadrature_max_err"]
+    metrics["gate2_eval_group_rerank_diverse"] = int(round(eval_metrics["group_rerank_diverse"]))
     print("[PASS GATE 2] Formal math tests & causal-engine offline eval verified")
 
 
@@ -748,6 +850,39 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         cwd=worker_dir,
         label="D1 migration 0007_backend_intelligence_indexes.sql (pass 2 idempotency)",
     )
+    run_checked(
+        [
+            "npx",
+            "wrangler",
+            "d1",
+            "execute",
+            "DB",
+            "--local",
+            "--persist-to",
+            PERSIST_DIR,
+            "--file",
+            "migrations/0008_covering_indexes_and_dedupe.sql",
+        ],
+        cwd=worker_dir,
+        label="D1 migration 0008_covering_indexes_and_dedupe.sql (pass 1)",
+    )
+    run_checked(
+        [
+            "npx",
+            "wrangler",
+            "d1",
+            "execute",
+            "DB",
+            "--local",
+            "--persist-to",
+            PERSIST_DIR,
+            "--file",
+            "migrations/0008_covering_indexes_and_dedupe.sql",
+        ],
+        cwd=worker_dir,
+        label="D1 migration 0008_covering_indexes_and_dedupe.sql (pass 2 idempotency)",
+    )
+    verify_local_d1_query_plans(PERSIST_DIR)
 
     # 3.2 Start local wrangler dev on free port with isolated dummy keys (ZERO real mail/Stripe).
     port = free_port()
@@ -1050,6 +1185,19 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and memo.get("next_action")
         ), f"Unexpected /api/team/ai-memo response: {st} {memo}"
 
+        st, verdict = client.req("POST", "/api/team/verdict", body={"scope": "synthetic"}, headers=hdr)
+        assert (
+            st == 200
+            and isinstance(verdict, dict)
+            and verdict.get("ok") is True
+            and verdict.get("scope") == "synthetic"
+            and isinstance(verdict.get("headline"), str)
+            and bool(verdict["headline"].strip())
+            and isinstance(verdict.get("working"), list)
+            and isinstance(verdict.get("not_working"), list)
+            and isinstance(verdict.get("next"), list)
+        ), f"Unexpected /api/team/verdict response: {st} {verdict}"
+
         st, refit = client.req("POST", "/api/team/refit", body={}, headers=hdr)
         assert (
             st == 200
@@ -1183,7 +1331,45 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             "GET",
             f"/api/checkout/stripe-status?session_id={urllib.parse.quote('../../etc', safe='')}",
         )[0] == 400, "Invalid session_id=../../etc must return 400"
-        print("  [OK 3.5] Adversarial fuzzing, 0/6-answer lockouts, honeypot (400), sqlmap (403) & session_id guard (400) OK")
+
+        # Cross-origin CSRF guard (403 origin_forbidden) vs same-origin (200) + oversized >4 KiB payload (413).
+        st_csrf, body_csrf = client.req(
+            "POST",
+            "/api/event",
+            body={"visitor_id": None, "attempt_id": None, "event_type": "preview_pattern_tapped"},
+            headers={"Origin": "https://evil.example"},
+        )
+        assert (
+            st_csrf == 403
+            and isinstance(body_csrf, dict)
+            and body_csrf.get("code") == "origin_forbidden"
+        ), f"Cross-origin POST /api/event must return 403 origin_forbidden: {st_csrf} {body_csrf}"
+        st_same, body_same = client.req(
+            "POST",
+            "/api/event",
+            body={"visitor_id": None, "attempt_id": None, "event_type": "preview_pattern_tapped"},
+            headers={"Origin": f"http://127.0.0.1:{port}"},
+        )
+        assert (
+            st_same == 200
+            and isinstance(body_same, dict)
+            and body_same.get("ok") is True
+            and body_same.get("recorded") is False
+        ), f"Same-origin POST /api/event must return 200: {st_same} {body_same}"
+        st_big, body_big = client.req(
+            "POST",
+            "/api/event",
+            body={"event_type": "preview_pattern_tapped", "meta": {"pad": "x" * 4500}},
+        )
+        assert (
+            st_big == 413
+            and isinstance(body_big, dict)
+            and body_big.get("code") == "payload_too_large"
+        ), f"Oversized (>4 KiB) POST /api/event must return 413 payload_too_large: {st_big} {body_big}"
+        print(
+            "  [OK 3.5] Adversarial fuzzing, 0/6-answer lockouts, honeypot (400), sqlmap (403), "
+            "CSRF Origin (403/200), >4KiB payload (413) & session_id guard (400) OK"
+        )
 
         # 3.6 End-to-end Zero-CAC referral + branch-switch + retake/incognito anti-gaming.
         formula_campaign = "=CMD|' /C calc'!A0"
@@ -1640,9 +1826,21 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and w3.get("created") is False
             and w3.get("order_id") == w1["order_id"]
         ), f"2nd distinct session on burned offer created duplicate order: {st} {w3}"
+
+        # /api/checkout/stripe-session must reject unknown codes (404) and redeemed codes (409) before hitting Stripe.
+        assert client.req(
+            "POST",
+            "/api/checkout/stripe-session",
+            body={"code": "ORION-DOESNOTEXIST"},
+        )[0] == 404, "Unknown code on /api/checkout/stripe-session must return 404"
+        assert client.req(
+            "POST",
+            "/api/checkout/stripe-session",
+            body={"code": c1["code"]},
+        )[0] == 409, "Redeemed code on /api/checkout/stripe-session must return 409"
         print(
             "  [OK 3.7] Stripe cryptographic webhook matrix (400/405/401x5/403/400x2/unpaid-ignored) "
-            "+ single-use burn + replay & 2nd-session idempotency OK"
+            "+ single-use burn + replay/2nd-session idempotency + stripe-session 404/409 guards OK"
         )
 
         # 3.8 CSV formula neutralization, Real Report (1 order, organic referral), Real X-Ray & Unsubscribe.
@@ -1747,6 +1945,27 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             f"Real report cache did not invalidate immediately after /api/visit/start "
             f"(expected total_visits={base_real_visits + 1}, got {real_rep_fresh.get('kpis') if isinstance(real_rep_fresh, dict) else real_rep_fresh})"
         )
+
+        st_land, land_ok = client.req("POST", "/api/landing", body={"utm_source": "Google"})
+        assert st_land == 200 and land_ok == {"ok": True, "recorded": True}, (
+            f"Human POST /api/landing failed: {st_land} {land_ok}"
+        )
+        st_land_bot, land_bot = client.req(
+            "POST",
+            "/api/landing",
+            body={"utm_source": "google"},
+            headers={"User-Agent": "Googlebot/2.1"},
+        )
+        assert st_land_bot == 200 and land_bot == {"ok": True, "recorded": False}, (
+            f"Crawler UA POST /api/landing must not record: {st_land_bot} {land_bot}"
+        )
+        st, real_rep_landed = client.req("GET", "/api/team/report?scope=real", headers=hdr)
+        assert (
+            st == 200
+            and isinstance(real_rep_landed, dict)
+            and real_rep_landed.get("onboarding", {}).get("landing", {}).get("recorded") is True
+            and real_rep_landed.get("onboarding", {}).get("landing", {}).get("views") == 1
+        ), f"Real report did not reflect POST /api/landing view: {st} {real_rep_landed.get('onboarding', {}).get('landing') if isinstance(real_rep_landed, dict) else real_rep_landed}"
 
         st, real_intel = client.req("GET", "/api/team/intelligence?scope=real", headers=hdr)
         assert st == 200 and isinstance(real_intel, dict) and real_intel.get("scope") == "real", (

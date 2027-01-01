@@ -2300,4 +2300,216 @@ mod tests {
         assert!(shrunk_sparse < prior.pooled_mean);
         assert!((shrunk_sparse - prior.pooled_mean).abs() < 0.03);
     }
+
+    #[test]
+    fn fuzz_exact_beta_win_probs_simplex_and_monotonicity() {
+        let mut rng = StdRng::seed_from_u64(0xB37A_F022_2026_0001);
+        let degenerate_cases = [
+            (5.0, 5.0, 0.0),
+            (5.0, 5.0, -150.0),
+            (0.0, 4.0, 900.0),
+            (f64::NAN, 3.0, 900.0),
+            (4.0, 4.0, f64::INFINITY),
+        ];
+
+        for case_idx in 0..64_usize {
+            let k = rng.gen_range(2..=5_usize);
+            let mut arms: Vec<(f64, f64, f64)> = Vec::with_capacity(k + 1);
+            for _ in 0..k {
+                let alpha = rng.gen_range(-1.05_f64..4.38_f64).exp();
+                let beta = rng.gen_range(-1.05_f64..4.38_f64).exp();
+                let reward = rng.gen_range(50.0_f64..2_500.0_f64);
+                arms.push((alpha, beta, reward));
+            }
+            let has_degen = case_idx % 8 == 7;
+            if has_degen {
+                let d_idx = (case_idx / 8) % degenerate_cases.len();
+                if let Some(&degen) = degenerate_cases.get(d_idx) {
+                    arms.push(degen);
+                }
+            }
+
+            let base = exact_beta_win_probs(&arms);
+            assert_eq!(base.len(), arms.len());
+            let base_sum: f64 = base.iter().sum();
+            assert!((base_sum - 1.0).abs() <= 1e-8);
+            for &p in &base {
+                assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+            }
+            if has_degen {
+                if let Some(&p_degen) = base.last() {
+                    assert!(p_degen <= 1e-12);
+                }
+            }
+
+            let target = case_idx % k;
+            let base_target = base.get(target).copied().unwrap_or(0.0);
+
+            // Increasing alpha must never decrease win probability.
+            let mut arms_alpha = arms.clone();
+            let alpha_bump = rng.gen_range(0.5_f64..10.0_f64);
+            if let Some(slot) = arms_alpha.get_mut(target) {
+                slot.0 += alpha_bump;
+            }
+            let probs_alpha = exact_beta_win_probs(&arms_alpha);
+            let sum_alpha: f64 = probs_alpha.iter().sum();
+            assert!((sum_alpha - 1.0).abs() <= 1e-8);
+            for &p in &probs_alpha {
+                assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+            }
+            let next_alpha = probs_alpha.get(target).copied().unwrap_or(0.0);
+            assert!(next_alpha + 1e-9 >= base_target);
+
+            // Increasing reward_scale must never decrease win probability.
+            let mut arms_reward = arms;
+            let reward_mult = rng.gen_range(1.10_f64..2.25_f64);
+            if let Some(slot) = arms_reward.get_mut(target) {
+                slot.2 *= reward_mult;
+            }
+            let probs_reward = exact_beta_win_probs(&arms_reward);
+            let sum_reward: f64 = probs_reward.iter().sum();
+            assert!((sum_reward - 1.0).abs() <= 1e-8);
+            for &p in &probs_reward {
+                assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+            }
+            let next_reward = probs_reward.get(target).copied().unwrap_or(0.0);
+            assert!(next_reward + 1e-9 >= base_target);
+        }
+    }
+
+    #[test]
+    fn fuzz_contextual_bandit_decide_propensities_floors_and_adversarial_inputs() {
+        let mut rng = StdRng::seed_from_u64(0xBA4D_17F0_2026_0500);
+        let engine_configs = [
+            ("fuzz-healthy", 0.30, 0.10, 400.0, 150_usize, false),
+            ("fuzz-high-floor", 0.15, 0.35, 300.0, 100_usize, false),
+            (
+                "fuzz-nan-inf",
+                f64::NAN,
+                f64::INFINITY,
+                200.0,
+                100_usize,
+                false,
+            ),
+            ("fuzz-clamped", -0.5, 1.8, 100.0, 100_usize, false),
+            ("fuzz-adversarial", 0.25, 0.15, 350.0, 50_usize, true),
+        ];
+
+        let mut total_contexts = 0_usize;
+        for &(ver, holdout_raw, explore_raw, min_reward, n_ctx, adversarial) in &engine_configs {
+            let mut contexts: BTreeMap<String, Vec<BanditArmSpec>> = BTreeMap::new();
+            let mut eligible_by_ctx: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+
+            for c_idx in 0..n_ctx {
+                let key = format!("{ver}-{c_idx}");
+                let mut specs = Vec::new();
+                let mut eligible_ids = Vec::new();
+
+                if adversarial && c_idx % 5 == 0 {
+                    // Zero-eligible context (all below floor or non-finite reward).
+                    specs.push(BanditArmSpec {
+                        arm_id: 901,
+                        unit_reward_cents: min_reward - 50.0,
+                        alpha: 4.0,
+                        beta: 4.0,
+                    });
+                    specs.push(BanditArmSpec {
+                        arm_id: 902,
+                        unit_reward_cents: f64::NAN,
+                        alpha: 4.0,
+                        beta: 4.0,
+                    });
+                    specs.push(BanditArmSpec {
+                        arm_id: 903,
+                        unit_reward_cents: f64::INFINITY,
+                        alpha: 4.0,
+                        beta: 4.0,
+                    });
+                } else {
+                    let k = rng.gen_range(2..=5_usize);
+                    for a_idx in 0..k {
+                        let arm_id = (a_idx as i64 + 1) * 100;
+                        let mut alpha = rng.gen_range(-0.9_f64..3.8_f64).exp();
+                        let mut beta = rng.gen_range(-0.9_f64..3.8_f64).exp();
+                        if adversarial && a_idx == 0 {
+                            match c_idx % 4 {
+                                0 => alpha = f64::NAN,
+                                1 => beta = f64::INFINITY,
+                                2 => alpha = -3.0,
+                                _ => beta = 0.0,
+                            }
+                        }
+                        let reward = min_reward + rng.gen_range(0.0_f64..1_200.0_f64);
+                        specs.push(BanditArmSpec {
+                            arm_id,
+                            unit_reward_cents: reward,
+                            alpha,
+                            beta,
+                        });
+                        eligible_ids.push(arm_id);
+                    }
+                    // Floor-violating and non-finite-reward distractors must never be selected.
+                    specs.push(BanditArmSpec {
+                        arm_id: 9900,
+                        unit_reward_cents: min_reward - 10.0,
+                        alpha: 100.0,
+                        beta: 1.0,
+                    });
+                    specs.push(BanditArmSpec {
+                        arm_id: 9901,
+                        unit_reward_cents: f64::NAN,
+                        alpha: 100.0,
+                        beta: 1.0,
+                    });
+                }
+
+                contexts.insert(key.clone(), specs);
+                eligible_by_ctx.insert(key, eligible_ids);
+                total_contexts += 1;
+            }
+
+            let engine =
+                ContextualBanditEngine::new(ver, holdout_raw, explore_raw, min_reward, contexts);
+            let eff_explore = sanitize_unit_prob(explore_raw);
+
+            for (ctx_key, eligible_ids) in &eligible_by_ctx {
+                let win_probs = engine.win_probabilities(ctx_key);
+                if eligible_ids.is_empty() {
+                    assert!(win_probs.is_empty());
+                    assert!(engine.decide(&mut rng, ctx_key).is_none());
+                    continue;
+                }
+
+                let wp_sum: f64 = win_probs.values().sum();
+                assert!((wp_sum - 1.0).abs() <= 1e-8);
+                for &p in win_probs.values() {
+                    assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+                }
+
+                let unif_p = 1.0 / (eligible_ids.len() as f64);
+                let min_bandit_prop = (eff_explore * unif_p).clamp(0.01, 1.0);
+
+                for _ in 0..3 {
+                    let decision = engine.decide(&mut rng, ctx_key);
+                    assert!(decision.is_some());
+                    if let Some(dec) = decision {
+                        assert!(eligible_ids.contains(&dec.arm_id));
+                        assert!(dec.propensity_score.is_finite());
+                        assert!((0.0..=1.0).contains(&dec.propensity_score));
+                        if dec.channel == "random_holdout" {
+                            assert!(dec.is_exploration);
+                            assert!((dec.propensity_score - unif_p).abs() <= 1e-12);
+                        } else {
+                            assert_eq!(dec.channel, "bandit");
+                            assert!(dec.propensity_score + 1e-12 >= min_bandit_prop);
+                            if eff_explore >= 1.0 {
+                                assert!(dec.is_exploration);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(total_contexts, 500);
+    }
 }

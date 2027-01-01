@@ -9,16 +9,16 @@ use orion_core::{
 use orion_stats::simulator::{generate_synthetic_dataset_with_batches, reminder_sent_at};
 use orion_stats::{
     assign_discount_with_answers, compute_onboarding, compute_team_report,
-    onboarding::LandingCount, policy_allocation_summary, refit_from_observations,
-    sequential_srm_evalue, simulate_answer_changes, stable_sort, visitor_timeline, AnswerChange,
-    AssignmentDecision, BanditPolicy, BetaArm, CheckoutStart, ContextualPricingModel,
-    LandingSource, LandingViews, OfferObservation, OnboardingInput, OnboardingReport, PolicyPoint,
-    RecordEvent, RecordExposure, RecordOffer, RecordOrder, RecordVisit, SegmentKey, SrmCheck,
-    SyntheticDataset, TeamReport,
+    policy_allocation_summary, refit_from_observations, sequential_srm_evalue,
+    simulate_answer_changes, stable_sort, visitor_timeline, AnswerChange, AssignmentDecision,
+    BanditPolicy, CheckoutStart, LandingSource, LandingViews, OfferObservation, OnboardingInput,
+    OnboardingReport, PolicyPoint, RecordEvent, RecordExposure, RecordOffer, RecordOrder,
+    RecordVisit, SegmentKey, SrmCheck, SyntheticDataset, TeamReport,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
-use serde::Serialize;
-use serde_json::{Map, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
@@ -61,503 +61,18 @@ pub unsafe extern "C" fn wasm_dispatch(req_ptr: *const u8, req_len: usize) -> u6
     ((ptr as u64) << 32) | (len as u64)
 }
 
-mod val_de {
-    use super::{
-        AnswerChange, BTreeMap, BanditPolicy, BetaArm, CheckoutStart, ContextualPricingModel,
-        LandingCount, LandingViews, Map, OfferObservation, PolicyPoint, RecordEvent,
-        RecordExposure, RecordOffer, RecordOrder, RecordVisit, SegmentKey, SleepBrief, Value,
-    };
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    #[serde(borrow)]
+    op: Cow<'a, str>,
+    #[serde(default, borrow)]
+    payload: Option<&'a RawValue>,
+}
 
-    pub fn as_obj<'a>(v: &'a Value, label: &str) -> Result<&'a Map<String, Value>, String> {
-        v.as_object()
-            .ok_or_else(|| format!("expected object for {label}"))
-    }
-
-    fn val_str(v: &Value, key: &str) -> Result<String, String> {
-        v.as_str()
-            .map(str::to_string)
-            .ok_or_else(|| format!("expected string for `{key}`"))
-    }
-
-    fn val_i64(v: &Value, key: &str) -> Result<i64, String> {
-        v.as_i64()
-            .ok_or_else(|| format!("expected integer for `{key}`"))
-    }
-
-    fn val_u32(v: &Value, key: &str) -> Result<u32, String> {
-        let n = v
-            .as_u64()
-            .ok_or_else(|| format!("expected integer for `{key}`"))?;
-        u32::try_from(n).map_err(|_| format!("integer out of range for `{key}`"))
-    }
-
-    fn val_usize(v: &Value, key: &str) -> Result<usize, String> {
-        let n = v
-            .as_u64()
-            .ok_or_else(|| format!("expected integer for `{key}`"))?;
-        usize::try_from(n).map_err(|_| format!("integer out of range for `{key}`"))
-    }
-
-    fn val_f64(v: &Value, key: &str) -> Result<f64, String> {
-        v.as_f64()
-            .ok_or_else(|| format!("expected number for `{key}`"))
-    }
-
-    fn val_bool(v: &Value, key: &str) -> Result<bool, String> {
-        v.as_bool()
-            .ok_or_else(|| format!("expected boolean for `{key}`"))
-    }
-
-    fn req_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a Value, String> {
-        obj.get(key).ok_or_else(|| format!("missing field `{key}`"))
-    }
-
-    pub fn req_str(obj: &Map<String, Value>, key: &str) -> Result<String, String> {
-        val_str(req_field(obj, key)?, key)
-    }
-
-    pub fn opt_str(obj: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
-        match obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => val_str(v, key).map(Some),
-        }
-    }
-
-    pub fn def_str(obj: &Map<String, Value>, key: &str) -> Result<String, String> {
-        match obj.get(key) {
-            None => Ok(String::new()),
-            Some(v) => val_str(v, key),
-        }
-    }
-
-    pub fn req_i64(obj: &Map<String, Value>, key: &str) -> Result<i64, String> {
-        val_i64(req_field(obj, key)?, key)
-    }
-
-    pub fn opt_i64(obj: &Map<String, Value>, key: &str) -> Result<Option<i64>, String> {
-        match obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => val_i64(v, key).map(Some),
-        }
-    }
-
-    pub fn req_u32(obj: &Map<String, Value>, key: &str) -> Result<u32, String> {
-        val_u32(req_field(obj, key)?, key)
-    }
-
-    pub fn def_u32(obj: &Map<String, Value>, key: &str) -> Result<u32, String> {
-        match obj.get(key) {
-            None => Ok(0),
-            Some(v) => val_u32(v, key),
-        }
-    }
-
-    pub fn req_usize(obj: &Map<String, Value>, key: &str) -> Result<usize, String> {
-        val_usize(req_field(obj, key)?, key)
-    }
-
-    pub fn opt_usize(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> {
-        match obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => val_usize(v, key).map(Some),
-        }
-    }
-
-    pub fn req_f64(obj: &Map<String, Value>, key: &str) -> Result<f64, String> {
-        val_f64(req_field(obj, key)?, key)
-    }
-
-    pub fn opt_f64(obj: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
-        match obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => val_f64(v, key).map(Some),
-        }
-    }
-
-    pub fn req_bool(obj: &Map<String, Value>, key: &str) -> Result<bool, String> {
-        val_bool(req_field(obj, key)?, key)
-    }
-
-    pub fn def_bool(obj: &Map<String, Value>, key: &str) -> Result<bool, String> {
-        match obj.get(key) {
-            None => Ok(false),
-            Some(v) => val_bool(v, key),
-        }
-    }
-
-    pub fn req_arr<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a Vec<Value>, String> {
-        req_field(obj, key)?
-            .as_array()
-            .ok_or_else(|| format!("expected array for `{key}`"))
-    }
-
-    pub fn req_obj<'a>(
-        obj: &'a Map<String, Value>,
-        key: &str,
-    ) -> Result<&'a Map<String, Value>, String> {
-        as_obj(req_field(obj, key)?, key)
-    }
-
-    pub fn opt_obj_with<T>(
-        obj: &Map<String, Value>,
-        key: &str,
-        f: fn(&Map<String, Value>) -> Result<T, String>,
-    ) -> Result<Option<T>, String> {
-        match obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => f(as_obj(v, key)?).map(Some),
-        }
-    }
-
-    pub fn parse_arr<T>(
-        obj: &Map<String, Value>,
-        key: &str,
-        f: fn(&Value) -> Result<T, String>,
-    ) -> Result<Vec<T>, String> {
-        let arr = req_arr(obj, key)?;
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            out.push(f(item)?);
-        }
-        Ok(out)
-    }
-
-    pub fn parse_string_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
-        let arr = req_arr(obj, key)?;
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            out.push(val_str(item, key)?);
-        }
-        Ok(out)
-    }
-
-    fn parse_f64_slice(arr: &[Value], key: &str) -> Result<Vec<f64>, String> {
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            out.push(val_f64(item, key)?);
-        }
-        Ok(out)
-    }
-
-    pub fn parse_f64_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<f64>, String> {
-        parse_f64_slice(req_arr(obj, key)?, key)
-    }
-
-    pub fn def_f64_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<f64>, String> {
-        match obj.get(key) {
-            None => Ok(Vec::new()),
-            Some(v) => {
-                let arr = v
-                    .as_array()
-                    .ok_or_else(|| format!("expected array for `{key}`"))?;
-                parse_f64_slice(arr, key)
-            }
-        }
-    }
-
-    pub fn opt_usize_arr<const N: usize>(
-        obj: &Map<String, Value>,
-        key: &str,
-    ) -> Result<Option<[usize; N]>, String> {
-        match obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => {
-                let arr = v
-                    .as_array()
-                    .ok_or_else(|| format!("expected array for `{key}`"))?;
-                if arr.len() != N {
-                    return Err(format!("expected {N} elements for `{key}`"));
-                }
-                let mut out = [0_usize; N];
-                for (slot, item) in out.iter_mut().zip(arr.iter()) {
-                    *slot = val_usize(item, key)?;
-                }
-                Ok(Some(out))
-            }
-        }
-    }
-
-    pub fn opt_f64_arr6(obj: &Map<String, Value>, key: &str) -> Result<Option<[f64; 6]>, String> {
-        match obj.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => {
-                let arr = v
-                    .as_array()
-                    .ok_or_else(|| format!("expected array for `{key}`"))?;
-                if arr.len() != 6 {
-                    return Err(format!("expected 6 elements for `{key}`"));
-                }
-                let mut out = [0.0_f64; 6];
-                for (slot, item) in out.iter_mut().zip(arr.iter()) {
-                    *slot = val_f64(item, key)?;
-                }
-                Ok(Some(out))
-            }
-        }
-    }
-
-    pub fn parse_answers_map(
-        obj: &Map<String, Value>,
-        key: &str,
-    ) -> Result<BTreeMap<usize, usize>, String> {
-        let map_obj = req_obj(obj, key)?;
-        let mut out = BTreeMap::new();
-        for (k, v) in map_obj {
-            let step = k
-                .parse::<usize>()
-                .map_err(|_| format!("invalid answer step key `{k}`"))?;
-            let ans = val_usize(v, key)?;
-            out.insert(step, ans);
-        }
-        Ok(out)
-    }
-
-    fn parse_string_i64_map(
-        obj: &Map<String, Value>,
-        key: &str,
-    ) -> Result<BTreeMap<String, i64>, String> {
-        let map_obj = req_obj(obj, key)?;
-        let mut out = BTreeMap::new();
-        for (k, v) in map_obj {
-            out.insert(k.clone(), val_i64(v, key)?);
-        }
-        Ok(out)
-    }
-
-    pub fn parse_sleep_brief(obj: &Map<String, Value>) -> Result<SleepBrief, String> {
-        Ok(SleepBrief {
-            headline: req_str(obj, "headline")?,
-            pattern_summary: req_str(obj, "pattern_summary")?,
-            physiology_insight: req_str(obj, "physiology_insight")?,
-            patch_value: req_str(obj, "patch_value")?,
-            tonight_experiment: req_str(obj, "tonight_experiment")?,
-            advisor_question: req_str(obj, "advisor_question")?,
-            curve_profile: req_str(obj, "curve_profile")?,
-            result_source: req_str(obj, "result_source")?,
-            model_id: req_str(obj, "model_id")?,
-        })
-    }
-
-    fn parse_beta_arm(v: &Value) -> Result<BetaArm, String> {
-        let obj = as_obj(v, "BetaArm")?;
-        Ok(BetaArm {
-            discount_cents: req_i64(obj, "discount_cents")?,
-            alpha: req_f64(obj, "alpha")?,
-            beta: req_f64(obj, "beta")?,
-        })
-    }
-
-    fn parse_contextual_model(obj: &Map<String, Value>) -> Result<ContextualPricingModel, String> {
-        Ok(ContextualPricingModel {
-            intercept: req_f64(obj, "intercept")?,
-            weights: parse_f64_vec(obj, "weights")?,
-            temperature: req_f64(obj, "temperature")?,
-            chol_l: def_f64_vec(obj, "chol_l")?,
-            trained_n: req_usize(obj, "trained_n")?,
-            cv_roc_auc: req_f64(obj, "cv_roc_auc")?,
-            cv_brier: req_f64(obj, "cv_brier")?,
-        })
-    }
-
-    pub fn parse_bandit_policy(obj: &Map<String, Value>) -> Result<BanditPolicy, String> {
-        let arms_obj = req_obj(obj, "arms")?;
-        let mut arms = BTreeMap::new();
-        for (k, v) in arms_obj {
-            let seg =
-                SegmentKey::from_str_key(k).ok_or_else(|| format!("unknown segment key `{k}`"))?;
-            let arr = v
-                .as_array()
-                .ok_or_else(|| format!("expected array for arm `{k}`"))?;
-            let mut tier_arms = Vec::with_capacity(arr.len());
-            for item in arr {
-                tier_arms.push(parse_beta_arm(item)?);
-            }
-            arms.insert(seg, tier_arms);
-        }
-        Ok(BanditPolicy::from_parts(
-            req_str(obj, "policy_version")?,
-            req_f64(obj, "prior_alpha")?,
-            req_f64(obj, "prior_beta")?,
-            arms,
-            opt_obj_with(obj, "contextual_model", parse_contextual_model)?,
-            opt_f64_arr6(obj, "hierarchical_priors")?,
-        ))
-    }
-
-    pub fn parse_raw_observation(v: &Value) -> Result<OfferObservation, String> {
-        let obj = as_obj(v, "observation")?;
-        let answers = parse_answers_map(obj, "answers")?;
-        let discount_cents = req_i64(obj, "discount_cents")?;
-        let converted_7d = req_bool(obj, "converted_7d")?;
-        let age_days = opt_f64(obj, "age_days")?;
-        Ok(OfferObservation::from_answers_with_age(
-            &answers,
-            discount_cents,
-            converted_7d,
-            age_days,
-        ))
-    }
-
-    pub fn parse_real_visit(v: &Value) -> Result<RecordVisit, String> {
-        let obj = as_obj(v, "visit")?;
-        Ok(RecordVisit {
-            visit_id: req_str(obj, "visit_id")?,
-            visitor_id: req_str(obj, "visitor_id")?,
-            started_at: req_i64(obj, "started_at")?,
-            utm_source: opt_str(obj, "utm_source")?,
-            utm_medium: opt_str(obj, "utm_medium")?,
-            utm_campaign: opt_str(obj, "utm_campaign")?,
-            utm_content: opt_str(obj, "utm_content")?,
-            ad_id: opt_str(obj, "ad_id")?,
-            referrer: opt_str(obj, "referrer")?,
-            is_synthetic: req_bool(obj, "is_synthetic")?,
-        })
-    }
-
-    pub fn parse_real_exposure(v: &Value) -> Result<RecordExposure, String> {
-        let obj = as_obj(v, "exposure")?;
-        Ok(RecordExposure {
-            attempt_id: req_str(obj, "attempt_id")?,
-            visit_id: req_str(obj, "visit_id")?,
-            visitor_id: req_str(obj, "visitor_id")?,
-            step_index: req_usize(obj, "step_index")?,
-            question_key: req_str(obj, "question_key")?,
-            branch_key: req_str(obj, "branch_key")?,
-            shown_at: req_i64(obj, "shown_at")?,
-            answered_at: opt_i64(obj, "answered_at")?,
-            answer_index: opt_usize(obj, "answer_index")?,
-            latency_ms: opt_i64(obj, "latency_ms")?,
-            is_synthetic: req_bool(obj, "is_synthetic")?,
-        })
-    }
-
-    pub fn parse_real_offer(v: &Value) -> Result<RecordOffer, String> {
-        let obj = as_obj(v, "offer")?;
-        let answers = parse_answers_map(obj, "answers")?;
-        let segment_key = SegmentKey::from_answers(&answers);
-        Ok(RecordOffer {
-            offer_id: req_str(obj, "offer_id")?,
-            attempt_id: req_str(obj, "attempt_id")?,
-            visit_id: req_str(obj, "visit_id")?,
-            person_id: req_str(obj, "person_id")?,
-            email: req_str(obj, "email")?,
-            offer_code: req_str(obj, "offer_code")?,
-            arm: req_str(obj, "arm")?,
-            discount_cents: req_i64(obj, "discount_cents")?,
-            list_price_cents: req_i64(obj, "list_price_cents")?,
-            final_price_cents: req_i64(obj, "final_price_cents")?,
-            propensity_score: req_f64(obj, "propensity_score")?,
-            policy_version: req_str(obj, "policy_version")?,
-            segment_key,
-            answers,
-            offered_at: req_i64(obj, "offered_at")?,
-            reminder_opt_in: req_bool(obj, "reminder_opt_in")?,
-            unsubscribed: req_bool(obj, "unsubscribed")?,
-            reminder_status: req_str(obj, "reminder_status")?,
-            is_exploration: def_bool(obj, "is_exploration")?,
-            is_retake_return: req_bool(obj, "is_retake_return")?,
-            is_synthetic: def_bool(obj, "is_synthetic")?,
-        })
-    }
-
-    pub fn parse_real_order(v: &Value) -> Result<RecordOrder, String> {
-        let obj = as_obj(v, "order")?;
-        Ok(RecordOrder {
-            order_id: req_str(obj, "order_id")?,
-            offer_id: req_str(obj, "offer_id")?,
-            person_id: req_str(obj, "person_id")?,
-            visit_id: req_str(obj, "visit_id")?,
-            offer_code: req_str(obj, "offer_code")?,
-            list_price_cents: req_i64(obj, "list_price_cents")?,
-            discount_cents: req_i64(obj, "discount_cents")?,
-            net_paid_cents: req_i64(obj, "net_paid_cents")?,
-            cogs_cents: req_i64(obj, "cogs_cents")?,
-            ordered_at: req_i64(obj, "ordered_at")?,
-            advisor_call_booked: req_bool(obj, "advisor_call_booked")?,
-            system_ordered: req_bool(obj, "system_ordered")?,
-            system_revenue_cents: req_i64(obj, "system_revenue_cents")?,
-            is_synthetic: req_bool(obj, "is_synthetic")?,
-        })
-    }
-
-    pub fn parse_real_event(v: &Value) -> Result<RecordEvent, String> {
-        let obj = as_obj(v, "event")?;
-        Ok(RecordEvent {
-            event_id: req_str(obj, "event_id")?,
-            person_id: opt_str(obj, "person_id")?,
-            visit_id: opt_str(obj, "visit_id")?,
-            offer_id: opt_str(obj, "offer_id")?,
-            event_type: req_str(obj, "event_type")?,
-            occurred_at: req_i64(obj, "occurred_at")?,
-            is_synthetic: req_bool(obj, "is_synthetic")?,
-        })
-    }
-
-    pub fn parse_policy_point(v: &Value) -> Result<PolicyPoint, String> {
-        let obj = as_obj(v, "policy_point")?;
-        Ok(PolicyPoint {
-            policy_version: req_str(obj, "policy_version")?,
-            day_index: req_usize(obj, "day_index")?,
-            timestamp_ms: req_i64(obj, "timestamp_ms")?,
-            mature_observations: req_usize(obj, "mature_observations")?,
-            share_300: req_f64(obj, "share_300")?,
-            share_600: req_f64(obj, "share_600")?,
-            share_1000: req_f64(obj, "share_1000")?,
-            bandit_net_contribution_cents: req_f64(obj, "bandit_net_contribution_cents")?,
-            random_net_contribution_cents: req_f64(obj, "random_net_contribution_cents")?,
-            segment_winners: parse_string_i64_map(obj, "segment_winners")?,
-        })
-    }
-
-    fn parse_answer_change(v: &Value) -> Result<AnswerChange, String> {
-        let obj = as_obj(v, "answer_change")?;
-        Ok(AnswerChange {
-            attempt_id: req_str(obj, "attempt_id")?,
-            question_key: req_str(obj, "question_key")?,
-            from_answer: req_usize(obj, "from_answer")?,
-            to_answer: req_usize(obj, "to_answer")?,
-        })
-    }
-
-    fn parse_checkout_start(v: &Value) -> Result<CheckoutStart, String> {
-        let obj = as_obj(v, "checkout_start")?;
-        Ok(CheckoutStart {
-            offer_id: req_str(obj, "offer_id")?,
-            started_at: req_i64(obj, "started_at")?,
-        })
-    }
-
-    fn parse_landing_count(v: &Value) -> Result<LandingCount, String> {
-        let obj = as_obj(v, "landing_count")?;
-        Ok(LandingCount {
-            source: req_str(obj, "source")?,
-            views: req_usize(obj, "views")?,
-            settled_views: opt_usize(obj, "settled_views")?.unwrap_or(0),
-        })
-    }
-
-    fn parse_landing_views(obj: &Map<String, Value>) -> Result<LandingViews, String> {
-        Ok(LandingViews {
-            recorded_since: req_i64(obj, "recorded_since")?,
-            settled_before: opt_i64(obj, "settled_before")?.unwrap_or(0),
-            by_source: parse_arr(obj, "by_source", parse_landing_count)?,
-        })
-    }
-
-    pub struct OnboardingSignals {
-        pub answer_changes: Vec<AnswerChange>,
-        pub checkout_starts: Vec<CheckoutStart>,
-        pub repeat_attempt_ids: Vec<String>,
-        pub landing: Option<LandingViews>,
-    }
-
-    pub fn parse_onboarding_signals(obj: &Map<String, Value>) -> Result<OnboardingSignals, String> {
-        Ok(OnboardingSignals {
-            answer_changes: parse_arr(obj, "answer_changes", parse_answer_change)?,
-            checkout_starts: parse_arr(obj, "checkout_starts", parse_checkout_start)?,
-            repeat_attempt_ids: parse_string_vec(obj, "repeat_attempt_ids")?,
-            landing: opt_obj_with(obj, "landing", parse_landing_views)?,
-        })
+fn payload_str(payload: Option<&RawValue>) -> &str {
+    match payload.map(|p| p.get().trim()) {
+        None | Some("") | Some("null") => "{}",
+        Some(raw) => raw,
     }
 }
 
@@ -606,18 +121,12 @@ fn err_json(status: u16, msg: &str) -> String {
 }
 
 pub fn dispatch_json(raw: &str) -> String {
-    let root: Value = match serde_json::from_str(raw) {
+    let env: Envelope<'_> = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid WASM request JSON: {e}")),
     };
-    let Some(root_obj) = root.as_object() else {
-        return err_json(400, "Invalid WASM request JSON: expected object");
-    };
-    let Some(op) = root_obj.get("op").and_then(Value::as_str) else {
-        return err_json(400, "Invalid WASM request JSON: missing field `op`");
-    };
-    let payload = root_obj.get("payload").unwrap_or(&Value::Null);
-    match op {
+    let payload = payload_str(env.payload);
+    match env.op.as_ref() {
         "constants" => ok_json(&ConstantsOutput {
             quiz_version: QUIZ_VERSION,
             total_steps: TOTAL_QUIZ_STEPS,
@@ -656,6 +165,13 @@ pub fn dispatch_json(raw: &str) -> String {
     }
 }
 
+#[derive(Deserialize)]
+struct ValidateAnswerInput {
+    current_answers: BTreeMap<usize, usize>,
+    step_index: usize,
+    answer_index: usize,
+}
+
 #[derive(Serialize)]
 struct ValidateAnswerOutput {
     answers: BTreeMap<usize, usize>,
@@ -672,19 +188,14 @@ struct ValidateAnswerOutput {
     next_question: Option<QuizQuestion>,
 }
 
-fn op_validate_answer(payload: &Value) -> String {
-    let parsed = (|| -> Result<_, String> {
-        let obj = val_de::as_obj(payload, "validate_answer payload")?;
-        Ok((
-            val_de::parse_answers_map(obj, "current_answers")?,
-            val_de::req_usize(obj, "step_index")?,
-            val_de::req_usize(obj, "answer_index")?,
-        ))
-    })();
-    let (mut answers, step_index, answer_index) = match parsed {
+fn op_validate_answer(payload: &str) -> String {
+    let input: ValidateAnswerInput = match serde_json::from_str(payload) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid validate_answer payload: {e}")),
     };
+    let mut answers = input.current_answers;
+    let step_index = input.step_index;
+    let answer_index = input.answer_index;
     if step_index >= TOTAL_QUIZ_STEPS {
         return err_json(400, "step_index out of range (must be 0..=6).");
     }
@@ -750,25 +261,34 @@ fn op_validate_answer(payload: &Value) -> String {
     })
 }
 
+#[derive(Deserialize)]
+struct AnswersInput {
+    answers: BTreeMap<usize, usize>,
+}
+
 #[derive(Serialize)]
 struct DeterministicBriefOutput<'a> {
     branch_key: &'a str,
     brief: SleepBrief,
 }
 
-fn op_deterministic_brief(payload: &Value) -> String {
-    let answers = match val_de::as_obj(payload, "answers payload")
-        .and_then(|obj| val_de::parse_answers_map(obj, "answers"))
-    {
+fn op_deterministic_brief(payload: &str) -> String {
+    let input: AnswersInput = match serde_json::from_str(payload) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid answers payload: {e}")),
     };
-    let branch_key = answers
+    let branch_key = input
+        .answers
         .get(&0)
         .map(|&q1| branch_key_for_q1(q1))
         .unwrap_or("heat_trap");
-    let brief = deterministic_sleep_brief(&answers);
+    let brief = deterministic_sleep_brief(&input.answers);
     ok_json(&DeterministicBriefOutput { branch_key, brief })
+}
+
+#[derive(Deserialize)]
+struct BriefCheckInput {
+    brief: SleepBrief,
 }
 
 #[derive(Serialize)]
@@ -776,50 +296,75 @@ struct SafeBriefOutput {
     safe: bool,
 }
 
-fn op_check_safe_brief(payload: &Value) -> String {
-    let brief = match val_de::as_obj(payload, "brief payload")
-        .and_then(|obj| val_de::req_obj(obj, "brief"))
-        .and_then(val_de::parse_sleep_brief)
-    {
+fn op_check_safe_brief(payload: &str) -> String {
+    let input: BriefCheckInput = match serde_json::from_str(payload) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid brief payload: {e}")),
     };
-    let safe = is_safe_brief(&brief);
+    let safe = is_safe_brief(&input.brief);
     ok_json(&SafeBriefOutput { safe })
 }
 
-fn op_policy_prior(payload: &Value) -> String {
-    let version = match val_de::as_obj(payload, "policy_prior payload")
-        .and_then(|obj| val_de::req_str(obj, "version"))
-    {
+#[derive(Deserialize)]
+struct PolicyPriorInput {
+    version: String,
+}
+
+fn op_policy_prior(payload: &str) -> String {
+    let input: PolicyPriorInput = match serde_json::from_str(payload) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid policy_prior payload: {e}")),
     };
-    let policy = BanditPolicy::default_prior(&version);
+    let policy = BanditPolicy::default_prior(&input.version);
     ok_json(&policy)
 }
 
-fn op_assign_discount(payload: &Value) -> String {
-    let parsed = (|| -> Result<_, String> {
-        let obj = val_de::as_obj(payload, "assign_discount payload")?;
-        Ok((
-            val_de::parse_bandit_policy(val_de::req_obj(obj, "policy")?)?,
-            val_de::parse_answers_map(obj, "answers")?,
-            val_de::req_u32(obj, "seed_lo")?,
-            val_de::req_u32(obj, "seed_hi")?,
-        ))
-    })();
-    let (policy, answers, seed_lo, seed_hi) = match parsed {
+#[derive(Deserialize)]
+struct AssignDiscountInput {
+    policy: BanditPolicy,
+    answers: BTreeMap<usize, usize>,
+    seed_lo: u32,
+    seed_hi: u32,
+}
+
+fn op_assign_discount(payload: &str) -> String {
+    let input: AssignDiscountInput = match serde_json::from_str(payload) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid assign_discount payload: {e}")),
     };
-    let seed = ((seed_hi as u64) << 32) | (seed_lo as u64);
+    let seed = ((input.seed_hi as u64) << 32) | (input.seed_lo as u64);
     let mut rng = StdRng::seed_from_u64(seed);
-    let decision: AssignmentDecision = assign_discount_with_answers(&mut rng, &policy, &answers);
+    let decision: AssignmentDecision =
+        assign_discount_with_answers(&mut rng, &input.policy, &input.answers);
     if !is_valid_discount_tier(decision.discount_cents) {
         return err_json(500, "Discount policy violated pricing floor invariant.");
     }
     ok_json(&decision)
+}
+
+#[derive(Deserialize)]
+struct RawObservation {
+    answers: BTreeMap<usize, usize>,
+    discount_cents: i64,
+    converted_7d: bool,
+    #[serde(default)]
+    age_days: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct RefitPolicyInput {
+    observations: Vec<RawObservation>,
+    policy_version: String,
+    existing_snapshot_count: usize,
+    now_ms: i64,
+    bandit_net_contribution_cents: f64,
+    random_net_contribution_cents: f64,
+    #[serde(default)]
+    arm_counts: Option<[usize; 2]>,
+    #[serde(default)]
+    holdout_discount_counts: Option<[usize; 3]>,
+    #[serde(default)]
+    current_policy: Option<BanditPolicy>,
 }
 
 #[derive(Serialize)]
@@ -837,37 +382,13 @@ struct RefitPolicyOutput {
     pricing_mode: &'static str,
 }
 
-fn op_refit_policy(payload: &Value) -> String {
-    let parsed = (|| -> Result<_, String> {
-        let obj = val_de::as_obj(payload, "refit_policy payload")?;
-        Ok((
-            val_de::parse_arr(obj, "observations", val_de::parse_raw_observation)?,
-            val_de::req_str(obj, "policy_version")?,
-            val_de::req_usize(obj, "existing_snapshot_count")?,
-            val_de::req_i64(obj, "now_ms")?,
-            val_de::req_f64(obj, "bandit_net_contribution_cents")?,
-            val_de::req_f64(obj, "random_net_contribution_cents")?,
-            val_de::opt_usize_arr::<2>(obj, "arm_counts")?,
-            val_de::opt_usize_arr::<3>(obj, "holdout_discount_counts")?,
-            val_de::opt_obj_with(obj, "current_policy", val_de::parse_bandit_policy)?,
-        ))
-    })();
-    let (
-        obs,
-        policy_version,
-        existing_snapshot_count,
-        now_ms,
-        bandit_net_contribution_cents,
-        random_net_contribution_cents,
-        arm_counts_opt,
-        holdout_counts_opt,
-        current_policy,
-    ) = match parsed {
+fn op_refit_policy(payload: &str) -> String {
+    let input: RefitPolicyInput = match serde_json::from_str(payload) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid refit_policy payload: {e}")),
     };
-    let arm_counts = arm_counts_opt.unwrap_or([0, 0]);
-    let holdout_counts = holdout_counts_opt.unwrap_or([0, 0, 0]);
+    let arm_counts = input.arm_counts.unwrap_or([0, 0]);
+    let holdout_counts = input.holdout_discount_counts.unwrap_or([0, 0, 0]);
     let gate = orion_stats::SrmPromotionGate::evaluate(
         &arm_counts,
         &[RANDOM_HOLDOUT_PROB, 1.0 - RANDOM_HOLDOUT_PROB],
@@ -888,6 +409,18 @@ fn op_refit_policy(payload: &Value) -> String {
         && holdout_seq.alert;
     let seq_blocked = seq_arm_blocked || seq_holdout_blocked;
 
+    let obs: Vec<OfferObservation> = input
+        .observations
+        .into_iter()
+        .map(|o| {
+            OfferObservation::from_answers_with_age(
+                &o.answers,
+                o.discount_cents,
+                o.converted_7d,
+                o.age_days,
+            )
+        })
+        .collect();
     let mature_observations = obs.len();
     let srm_blocked = !gate.allowed || seq_blocked;
     let srm_reason = if !gate.allowed {
@@ -906,11 +439,13 @@ fn op_refit_policy(payload: &Value) -> String {
         gate.reason
     };
     let policy = if srm_blocked {
-        current_policy.unwrap_or_else(|| BanditPolicy::default_prior("v1-srm-frozen"))
+        input
+            .current_policy
+            .unwrap_or_else(|| BanditPolicy::default_prior("v1-srm-frozen"))
     } else if obs.is_empty() {
-        BanditPolicy::default_prior(&policy_version)
+        BanditPolicy::default_prior(&input.policy_version)
     } else {
-        refit_from_observations(&obs, &policy_version)
+        refit_from_observations(&obs, &input.policy_version)
     };
     let pricing_mode = policy.pricing_mode();
     let allocs = policy_allocation_summary(&policy);
@@ -927,14 +462,14 @@ fn op_refit_policy(payload: &Value) -> String {
     }
     let snapshot = PolicyPoint {
         policy_version: policy.policy_version.clone(),
-        day_index: existing_snapshot_count + 1,
-        timestamp_ms: now_ms,
+        day_index: input.existing_snapshot_count + 1,
+        timestamp_ms: input.now_ms,
         mature_observations,
         share_300: s300 / denom,
         share_600: s600 / denom,
         share_1000: s1000 / denom,
-        bandit_net_contribution_cents,
-        random_net_contribution_cents,
+        bandit_net_contribution_cents: input.bandit_net_contribution_cents,
+        random_net_contribution_cents: input.random_net_contribution_cents,
         segment_winners,
     };
     ok_json(&RefitPolicyOutput {
@@ -975,54 +510,117 @@ struct FullReport {
     onboarding: OnboardingReport,
 }
 
-fn op_build_real_report(payload: &Value) -> String {
-    let parsed = (|| -> Result<_, String> {
-        let obj = val_de::as_obj(payload, "build_real_report payload")?;
-        Ok((
-            val_de::req_i64(obj, "now_ms")?,
-            val_de::parse_arr(obj, "visits", val_de::parse_real_visit)?,
-            val_de::parse_arr(obj, "exposures", val_de::parse_real_exposure)?,
-            val_de::parse_arr(obj, "offers", val_de::parse_real_offer)?,
-            val_de::parse_arr(obj, "orders", val_de::parse_real_order)?,
-            val_de::parse_arr(obj, "events", val_de::parse_real_event)?,
-            val_de::parse_arr(obj, "policy_history", val_de::parse_policy_point)?,
-            val_de::parse_onboarding_signals(val_de::req_obj(obj, "onboarding")?)?,
-        ))
-    })();
-    let (now_ms, visits, exposures, offers, orders, events, policy_history, onboarding_signals) =
-        match parsed {
-            Ok(v) => v,
-            Err(e) => return err_json(400, &format!("Invalid build_real_report payload: {e}")),
-        };
-    if visits.iter().any(|v| v.is_synthetic)
-        || exposures.iter().any(|e| e.is_synthetic)
+#[derive(Deserialize)]
+struct OnboardingSignalsInput {
+    answer_changes: Vec<AnswerChange>,
+    checkout_starts: Vec<CheckoutStart>,
+    repeat_attempt_ids: Vec<String>,
+    #[serde(default)]
+    landing: Option<LandingViews>,
+}
+
+#[derive(Deserialize)]
+struct RawRealOffer {
+    offer_id: String,
+    attempt_id: String,
+    visit_id: String,
+    person_id: String,
+    email: String,
+    offer_code: String,
+    arm: String,
+    discount_cents: i64,
+    list_price_cents: i64,
+    final_price_cents: i64,
+    propensity_score: f64,
+    policy_version: String,
+    answers: BTreeMap<usize, usize>,
+    offered_at: i64,
+    reminder_opt_in: bool,
+    unsubscribed: bool,
+    reminder_status: String,
+    #[serde(default)]
+    is_exploration: bool,
+    is_retake_return: bool,
+    #[serde(default)]
+    is_synthetic: bool,
+}
+
+#[derive(Deserialize)]
+struct BuildRealReportInput {
+    now_ms: i64,
+    visits: Vec<RecordVisit>,
+    exposures: Vec<RecordExposure>,
+    offers: Vec<RawRealOffer>,
+    orders: Vec<RecordOrder>,
+    events: Vec<RecordEvent>,
+    policy_history: Vec<PolicyPoint>,
+    onboarding: OnboardingSignalsInput,
+}
+
+fn op_build_real_report(payload: &str) -> String {
+    let input: BuildRealReportInput = match serde_json::from_str(payload) {
+        Ok(v) => v,
+        Err(e) => return err_json(400, &format!("Invalid build_real_report payload: {e}")),
+    };
+    let offers: Vec<RecordOffer> = input
+        .offers
+        .into_iter()
+        .map(|o| {
+            let segment_key = SegmentKey::from_answers(&o.answers);
+            RecordOffer {
+                offer_id: o.offer_id,
+                attempt_id: o.attempt_id,
+                visit_id: o.visit_id,
+                person_id: o.person_id,
+                email: o.email,
+                offer_code: o.offer_code,
+                arm: o.arm,
+                discount_cents: o.discount_cents,
+                list_price_cents: o.list_price_cents,
+                final_price_cents: o.final_price_cents,
+                propensity_score: o.propensity_score,
+                policy_version: o.policy_version,
+                segment_key,
+                answers: o.answers,
+                offered_at: o.offered_at,
+                reminder_opt_in: o.reminder_opt_in,
+                unsubscribed: o.unsubscribed,
+                reminder_status: o.reminder_status,
+                is_exploration: o.is_exploration,
+                is_retake_return: o.is_retake_return,
+                is_synthetic: o.is_synthetic,
+            }
+        })
+        .collect();
+    if input.visits.iter().any(|v| v.is_synthetic)
+        || input.exposures.iter().any(|e| e.is_synthetic)
         || offers.iter().any(|o| o.is_synthetic)
-        || orders.iter().any(|o| o.is_synthetic)
-        || events.iter().any(|e| e.is_synthetic)
+        || input.orders.iter().any(|o| o.is_synthetic)
+        || input.events.iter().any(|e| e.is_synthetic)
     {
         return err_json(400, "Synthetic records in real report input.");
     }
     let onboarding = compute_onboarding(&OnboardingInput {
-        now_ms,
-        visits: &visits,
-        exposures: &exposures,
+        now_ms: input.now_ms,
+        visits: &input.visits,
+        exposures: &input.exposures,
         offers: &offers,
-        orders: &orders,
-        events: &events,
-        answer_changes: &onboarding_signals.answer_changes,
-        checkout_starts: &onboarding_signals.checkout_starts,
-        repeat_attempt_ids: &onboarding_signals.repeat_attempt_ids,
-        landing: LandingSource::Counter(onboarding_signals.landing.as_ref()),
+        orders: &input.orders,
+        events: &input.events,
+        answer_changes: &input.onboarding.answer_changes,
+        checkout_starts: &input.onboarding.checkout_starts,
+        repeat_attempt_ids: &input.onboarding.repeat_attempt_ids,
+        landing: LandingSource::Counter(input.onboarding.landing.as_ref()),
     });
     let mut report: TeamReport = orion_stats::analysis::compute_team_report_with_landing(
         "real",
-        now_ms,
-        &visits,
-        &exposures,
+        input.now_ms,
+        &input.visits,
+        &input.exposures,
         &offers,
-        &orders,
-        &events,
-        &policy_history,
+        &input.orders,
+        &input.events,
+        &input.policy_history,
         Some(&onboarding.landing),
     );
     apply_onboarding_voi(&mut report, &onboarding);
@@ -1171,19 +769,20 @@ fn with_synthetic_dataset<T>(
     with_synthetic_cache(now_ms, extra_batches, |entry| f(&entry.dataset))
 }
 
-fn op_synthetic_report(payload: &Value) -> String {
-    let parsed = (|| -> Result<_, String> {
-        let obj = val_de::as_obj(payload, "synthetic_report payload")?;
-        Ok((
-            val_de::req_i64(obj, "now_ms")?,
-            val_de::def_u32(obj, "extra_batches")?,
-        ))
-    })();
-    let (now_ms, extra_batches) = match parsed {
+#[derive(Deserialize)]
+struct SyntheticInput {
+    now_ms: i64,
+    #[serde(default)]
+    extra_batches: u32,
+}
+
+fn op_synthetic_report(payload: &str) -> String {
+    let input: SyntheticInput = match serde_json::from_str(payload) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid synthetic_report payload: {e}")),
     };
-    with_synthetic_cache(now_ms, extra_batches, |entry| {
+    let now_ms = input.now_ms;
+    with_synthetic_cache(now_ms, input.extra_batches, |entry| {
         if let Some(cached) = entry.report_json.as_ref() {
             return cached.clone();
         }
@@ -1262,27 +861,30 @@ fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-fn op_synthetic_visitors(payload: &Value) -> String {
-    let parsed = (|| -> Result<_, String> {
-        let obj = val_de::as_obj(payload, "synthetic_visitors payload")?;
-        Ok((
-            val_de::req_i64(obj, "now_ms")?,
-            val_de::def_u32(obj, "extra_batches")?,
-            val_de::def_str(obj, "query")?,
-            val_de::def_bool(obj, "all")?,
-        ))
-    })();
-    let (now_ms, extra_batches, query, all) = match parsed {
+#[derive(Deserialize)]
+struct SyntheticVisitorsInput {
+    now_ms: i64,
+    #[serde(default)]
+    extra_batches: u32,
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    all: bool,
+}
+
+fn op_synthetic_visitors(payload: &str) -> String {
+    let input: SyntheticVisitorsInput = match serde_json::from_str(payload) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid synthetic_visitors payload: {e}")),
     };
-    with_synthetic_cache(now_ms, extra_batches, |entry| {
+    let all = input.all;
+    with_synthetic_cache(input.now_ms, input.extra_batches, |entry| {
         entry.ensure_search_index();
         let ds = &entry.dataset;
         let Some(search_idx) = entry.search_index.as_ref() else {
             return err_json(500, "Synthetic search index unavailable.");
         };
-        let q = query.trim().to_ascii_lowercase();
+        let q = input.query.trim().to_ascii_lowercase();
 
         let mut matched: Vec<&RecordOffer> = ds
             .offers
@@ -1435,20 +1037,21 @@ struct SyntheticXRayOutput<'a> {
     events: Vec<XRayEvent<'a>>,
 }
 
-fn op_synthetic_xray(payload: &Value) -> String {
-    let parsed = (|| -> Result<_, String> {
-        let obj = val_de::as_obj(payload, "synthetic_xray payload")?;
-        Ok((
-            val_de::req_i64(obj, "now_ms")?,
-            val_de::def_u32(obj, "extra_batches")?,
-            val_de::req_str(obj, "email")?,
-        ))
-    })();
-    let (now_ms, extra_batches, email) = match parsed {
+#[derive(Deserialize)]
+struct SyntheticXRayInput {
+    now_ms: i64,
+    #[serde(default)]
+    extra_batches: u32,
+    email: String,
+}
+
+fn op_synthetic_xray(payload: &str) -> String {
+    let input: SyntheticXRayInput = match serde_json::from_str(payload) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid synthetic_xray payload: {e}")),
     };
-    with_synthetic_cache(now_ms, extra_batches, |entry| {
+    let now_ms = input.now_ms;
+    with_synthetic_cache(now_ms, input.extra_batches, |entry| {
         entry.ensure_search_index();
         entry.ensure_xray_index();
         let ds = &entry.dataset;
@@ -1458,7 +1061,7 @@ fn op_synthetic_xray(payload: &Value) -> String {
             return err_json(500, "Synthetic X-Ray index unavailable.");
         };
 
-        let target_lower = email.trim().to_ascii_lowercase();
+        let target_lower = input.email.trim().to_ascii_lowercase();
         let Some(&offer_idx) = search_idx.offer_idx_by_email.get(target_lower.as_str()) else {
             return err_json(404, "Synthetic visitor not found.");
         };
@@ -1623,24 +1226,28 @@ fn op_synthetic_xray(payload: &Value) -> String {
     })
 }
 
+#[derive(Deserialize)]
+struct SeedInput {
+    seed_lo: u32,
+    seed_hi: u32,
+}
+
+#[derive(Deserialize)]
+struct EmailInput {
+    email: String,
+}
+
 #[derive(Serialize)]
 struct GeneratedCodeOutput {
     code: String,
 }
 
-fn op_generate_code(payload: &Value) -> String {
-    let parsed = (|| -> Result<_, String> {
-        let obj = val_de::as_obj(payload, "generate_code payload")?;
-        Ok((
-            val_de::req_u32(obj, "seed_lo")?,
-            val_de::req_u32(obj, "seed_hi")?,
-        ))
-    })();
-    let (seed_lo, seed_hi) = match parsed {
+fn op_generate_code(payload: &str) -> String {
+    let input: SeedInput = match serde_json::from_str(payload) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid generate_code payload: {e}")),
     };
-    let seed = ((seed_hi as u64) << 32) | (seed_lo as u64);
+    let seed = ((input.seed_hi as u64) << 32) | (input.seed_lo as u64);
     let mut rng = StdRng::seed_from_u64(seed);
     let mut suffix = String::with_capacity(6);
     for _ in 0..6 {
@@ -1675,14 +1282,12 @@ fn is_mailable_domain(domain: &str) -> bool {
         })
 }
 
-fn op_canonical_email(payload: &Value) -> String {
-    let email = match val_de::as_obj(payload, "email payload")
-        .and_then(|obj| val_de::req_str(obj, "email"))
-    {
+fn op_canonical_email(payload: &str) -> String {
+    let input: EmailInput = match serde_json::from_str(payload) {
         Ok(v) => v,
         Err(e) => return err_json(400, &format!("Invalid email payload: {e}")),
     };
-    let normalized = email.trim().to_lowercase();
+    let normalized = input.email.trim().to_lowercase();
     let valid = normalized.len() >= 5
         && normalized.len() <= 254
         && !normalized
@@ -1711,7 +1316,7 @@ fn op_canonical_email(payload: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn canonical_email(email: &str) -> Value {
         serde_json::from_str(&dispatch_json(
@@ -2512,7 +2117,7 @@ mod tests {
             })).collect::<Vec<_>>()
         });
         let report = |p: &Value| -> Value {
-            serde_json::from_str(&op_build_real_report(p)).unwrap_or(Value::Null)
+            serde_json::from_str(&op_build_real_report(&p.to_string())).unwrap_or(Value::Null)
         };
         let cell = |p: &Value| -> Value {
             let r = report(p);
@@ -2548,7 +2153,7 @@ mod tests {
         let mut unopened = 0;
         for offer in &offers {
             let raw = op_synthetic_xray(
-                &json!({ "now_ms": now, "extra_batches": 0, "email": offer.email }),
+                &json!({ "now_ms": now, "extra_batches": 0, "email": offer.email }).to_string(),
             );
             let response: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
             let x = &response["data"];
@@ -2614,6 +2219,35 @@ mod tests {
                 assert_eq!(ds.visits.len(), 3600 + batch as usize * 500);
                 assert_eq!(ds.policy_history.len(), 5 + batch as usize);
             });
+        }
+    }
+
+    #[test]
+    fn raw_value_envelope_handles_omitted_null_escaped_op_and_invalid_payloads() {
+        for req in [
+            r#"{"op":"constants"}"#,
+            r#"{"op":"constants","payload":null}"#,
+            r#"{"op":"const\u0061nts","payload":{}}"#,
+        ] {
+            let v: Value = serde_json::from_str(&dispatch_json(req)).unwrap();
+            assert_eq!(v["ok"], true, "{req}");
+            assert_eq!(v["data"]["total_steps"], TOTAL_QUIZ_STEPS, "{req}");
+        }
+
+        for bad_req in [
+            "",
+            "[]",
+            r#"{"op":123}"#,
+            r#"{"payload":{}}"#,
+            r#"{"op":"synthetic_report"}"#,
+            r#"{"op":"synthetic_report","payload":null}"#,
+            r#"{"op":"synthetic_report","payload":[1,2,3]}"#,
+            r#"{"op":"validate_answer","payload":"bad"}"#,
+            r#"{"op":"build_real_report","payload":{"now_ms":1}}"#,
+        ] {
+            let v: Value = serde_json::from_str(&dispatch_json(bad_req)).unwrap();
+            assert_eq!(v["ok"], false, "{bad_req}");
+            assert_eq!(v["status"], 400, "{bad_req}");
         }
     }
 }

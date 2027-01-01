@@ -425,6 +425,8 @@ pub struct ContextualPricingModel {
     pub weights: Vec<f64>,
     pub temperature: f64,
     #[serde(default)]
+    pub calibration_bias: f64,
+    #[serde(default)]
     pub chol_l: Vec<f64>,
     pub trained_n: usize,
     pub cv_roc_auc: f64,
@@ -439,6 +441,7 @@ impl ContextualPricingModel {
             intercept: model.intercept,
             weights: model.weights.clone(),
             temperature: laplace.safe_temperature(),
+            calibration_bias: laplace.safe_bias(),
             chol_l: laplace.chol_l.clone(),
             trained_n,
             cv_roc_auc: cal.roc_auc,
@@ -451,6 +454,14 @@ impl ContextualPricingModel {
             self.temperature.clamp(0.5, 2.5)
         } else {
             1.0
+        }
+    }
+
+    fn safe_bias(&self) -> f64 {
+        if self.calibration_bias.is_finite() {
+            self.calibration_bias.clamp(-1.5, 1.5)
+        } else {
+            0.0
         }
     }
 
@@ -515,6 +526,8 @@ impl ContextualPricingModel {
     ) -> ([f64; 3], Option<[[f64; 3]; 3]>, usize) {
         let k = candidates.len().min(3);
         let mut mu = [0.0_f64; 3];
+        let t = self.safe_temperature();
+        let bias = self.safe_bias();
         for (c, (_, feats, _)) in candidates.iter().take(k).enumerate() {
             let mut raw = self.intercept;
             for &f in feats {
@@ -522,7 +535,8 @@ impl ContextualPricingModel {
                     raw += w;
                 }
             }
-            mu[c] = if raw.is_finite() { raw } else { 0.0 };
+            let m = if raw.is_finite() { raw } else { 0.0 };
+            mu[c] = m + bias * t;
         }
         let Some(dim) = self.weights.len().checked_add(1) else {
             return (mu, None, k);
@@ -590,7 +604,8 @@ impl ContextualPricingModel {
         let mu = if raw_mu.is_finite() { raw_mu } else { 0.0 };
         let var = self.forward_var(&feats);
         let t = self.safe_temperature();
-        let logit_mean = mu / t;
+        let bias = self.safe_bias();
+        let logit_mean = mu / t + bias;
         let raw_logit_var = (var / (t * t)).max(0.0);
         let logit_var = if raw_logit_var.is_finite() {
             raw_logit_var
@@ -1861,5 +1876,47 @@ mod tests {
             assert_eq!(rng.gen::<u64>(), reference.gen::<u64>());
         }
         assert_eq!(seen, [true; 3]);
+    }
+
+    #[test]
+    fn contextual_pricing_model_calibration_bias_parity() {
+        use causal_engine::{LaplaceLogisticModel, SparseExample};
+        let examples = vec![
+            SparseExample {
+                label: true,
+                features: vec![0, 4, 8],
+                weight: 1.0,
+            },
+            SparseExample {
+                label: false,
+                features: vec![1, 5, 9],
+                weight: 1.0,
+            },
+            SparseExample {
+                label: true,
+                features: vec![2, 6, 10],
+                weight: 1.0,
+            },
+            SparseExample {
+                label: false,
+                features: vec![3, 7, 11],
+                weight: 1.0,
+            },
+        ];
+        let laplace = LaplaceLogisticModel::train_laplace_auto_calibrated(16, &examples, 10);
+        let mut model_mut = laplace;
+        model_mut.calibrated.temperature = 1.6;
+        model_mut.calibrated.calibration_bias = -0.35;
+
+        let contextual = ContextualPricingModel::from_laplace(&model_mut, 100);
+        assert!((contextual.temperature - 1.6).abs() < 1e-12);
+        assert!((contextual.calibration_bias - (-0.35)).abs() < 1e-12);
+
+        let answers = BTreeMap::from([(2, 1), (4, 1), (5, 0), (6, 0)]);
+        let p_contextual = contextual.predict_tier_prob(&answers, 300);
+
+        let feats = commercial_pricing_features(&answers, 300);
+        let pi = model_mut.predict_with_interval(&feats);
+        assert!((p_contextual - pi.marginal_mean).abs() < 1e-12);
     }
 }

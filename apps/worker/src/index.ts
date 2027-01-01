@@ -603,6 +603,48 @@ async function verifyTeamAccess(request: Request, env: WorkerEnv, clientIp: stri
   }
 }
 
+function verifySameOriginIfPresent(request: Request, url: URL, publicOrigin: string): void {
+  const rawOrigin = request.headers.get("Origin")?.trim() || "";
+  if (!rawOrigin) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawOrigin);
+  } catch {
+    throw new HttpError(403, "Cross-origin POST blocked.", "origin_forbidden");
+  }
+  const normalizedOrigin = parsed.origin.toLowerCase();
+  if (!normalizedOrigin || normalizedOrigin === "null") {
+    throw new HttpError(403, "Cross-origin POST blocked.", "origin_forbidden");
+  }
+  const allowed = new Set<string>([
+    url.origin.toLowerCase(),
+    "https://orientsleep.com",
+    "https://www.orientsleep.com",
+  ]);
+  if (publicOrigin) {
+    try {
+      const pub = new URL(publicOrigin).origin.toLowerCase();
+      if (pub && pub !== "null") allowed.add(pub);
+    } catch {
+      // Ignore malformed PUBLIC_ORIGIN override.
+    }
+  }
+  if (allowed.has(normalizedOrigin)) return;
+
+  const reqHost = url.hostname.toLowerCase();
+  const isLocalReq = reqHost === "localhost" || reqHost === "127.0.0.1";
+  const originHost = parsed.hostname.toLowerCase();
+  if (
+    isLocalReq &&
+    parsed.protocol === "http:" &&
+    (originHost === "localhost" || originHost === "127.0.0.1")
+  ) {
+    return;
+  }
+
+  throw new HttpError(403, "Cross-origin POST blocked.", "origin_forbidden");
+}
+
 function parseCookie(header: string | null, name: string): string | null {
   if (!header) return null;
   for (const part of header.split(";")) {
@@ -982,13 +1024,11 @@ async function handleApi(
     return rawJsonResponse(json, 200, { ETag: etag, "Cache-Control": cacheControl });
   }
 
-  if (
-    method === "POST" &&
-    !path.startsWith("/api/team/") &&
-    path !== "/api/webhooks/resend" &&
-    path !== "/api/stripe/webhook"
-  ) {
-    await checkRateLimit(env.REQUESTS, clientIp, "Too many requests. Please wait a moment and try again.");
+  if (method === "POST" && path !== "/api/webhooks/resend" && path !== "/api/stripe/webhook") {
+    verifySameOriginIfPresent(request, url, publicOrigin);
+    if (!path.startsWith("/api/team/")) {
+      await checkRateLimit(env.REQUESTS, clientIp, "Too many requests. Please wait a moment and try again.");
+    }
   }
 
   if (path === "/api/visit/start" && method === "POST") {
@@ -1234,6 +1274,11 @@ async function handleApi(
   }
 
   if (path === "/api/checkout/stripe-session" && method === "POST") {
+    await checkRateLimit(
+      env.CLAIMS,
+      `stripe_session:${clientIp}`,
+      "Too many checkout session requests. Please wait a minute."
+    );
     assertCheckoutConfigured(checkoutMode);
     if (checkoutMode !== "stripe-test") {
       throw new HttpError(400, "Stripe Test Checkout is not enabled in this environment.", "bad_request");
@@ -1752,31 +1797,53 @@ export default {
     const publicOrigin = (env.PUBLIC_ORIGIN || "https://orientsleep.com").trim();
     ctx.waitUntil(
       (async () => {
+        let remindersChecked: number | null = null;
+        let remindersSent: number | null = null;
+        let policyVersion: string | null = null;
+        let snapshotSaved: boolean | null = null;
         try {
           const rem = await sendDueReminders(env.DB, env, publicOrigin, null);
-          const pol = await refitAndPersistRealPolicy(env.DB, false);
-          if (isAiLive(env)) {
-            try {
-              const syn = await getCachedSyntheticReportEntry(env, ctx, await getSyntheticExtraBatches(env.DB));
-              await getCachedTeamVerdictResponse(env, ctx, "synthetic", syn.report);
-              const real = await buildRealReport(env.DB);
-              await getCachedTeamVerdictResponse(env, ctx, "real", real);
-            } catch {
-              // Warm-up failures are non-fatal; live requests recompute cleanly.
-            }
-          }
-          console.log(
+          remindersChecked = rem.checked_eligible;
+          remindersSent = rem.sent;
+        } catch (err) {
+          console.error(
             JSON.stringify({
-              event: "scheduled_maintenance_complete",
-              reminders_checked: rem.checked_eligible,
-              reminders_sent: rem.sent,
-              policy_version: pol.policy_version,
-              snapshot_saved: pol.snapshot_saved,
+              event: "scheduled_reminders_failed",
+              error_type: err instanceof Error ? err.name : typeof err,
             })
           );
-        } catch {
-          console.error(JSON.stringify({ event: "scheduled_maintenance_failed" }));
         }
+        try {
+          const pol = await refitAndPersistRealPolicy(env.DB, false);
+          policyVersion = pol.policy_version;
+          snapshotSaved = pol.snapshot_saved;
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              event: "scheduled_refit_failed",
+              error_type: err instanceof Error ? err.name : typeof err,
+            })
+          );
+        }
+        if (isAiLive(env)) {
+          try {
+            const syn = await getCachedSyntheticReportEntry(env, ctx, await getSyntheticExtraBatches(env.DB));
+            await getCachedTeamVerdictResponse(env, ctx, "synthetic", syn.report);
+            const real = await buildRealReport(env.DB);
+            await getCachedTeamVerdictResponse(env, ctx, "real", real);
+          } catch {
+            // Warm-up failures are non-fatal; live requests recompute cleanly.
+          }
+        }
+        console.log(
+          JSON.stringify({
+            event: "scheduled_maintenance_complete",
+            reminders_checked: remindersChecked,
+            reminders_sent: remindersSent,
+            policy_version: policyVersion,
+            snapshot_saved: snapshotSaved,
+          })
+        );
       })()
     );
   },

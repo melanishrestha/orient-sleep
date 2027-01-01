@@ -58,6 +58,8 @@ pub const AUTO_CALIBRATED_LAMBDA_GRID: [f64; 4] = [0.5, 1.5, 4.0, 10.0];
 const DEFAULT_AUTO_LAMBDA: f64 = 1.5;
 const TEMP_MIN: f64 = 0.5;
 const TEMP_MAX: f64 = 2.5;
+const BIAS_MIN: f64 = -1.5;
+const BIAS_MAX: f64 = 1.5;
 
 fn safe_temperature_value(temperature: f64) -> f64 {
     if temperature.is_finite() && temperature > 0.0 {
@@ -67,12 +69,22 @@ fn safe_temperature_value(temperature: f64) -> f64 {
     }
 }
 
-/// L2 logistic model with CV-selected regularization and 1D Newton temperature scaling.
+fn safe_bias_value(bias: f64) -> f64 {
+    if bias.is_finite() {
+        bias.clamp(BIAS_MIN, BIAS_MAX)
+    } else {
+        0.0
+    }
+}
+
+/// L2 logistic model with CV-selected regularization and 2D Newton Platt calibration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalibratedLogisticModel {
     pub model: LogisticModel,
     pub selected_lambda: f64,
     pub temperature: f64,
+    #[serde(default)]
+    pub calibration_bias: f64,
     pub calibration: CalibrationMetrics,
 }
 
@@ -81,12 +93,16 @@ impl CalibratedLogisticModel {
         safe_temperature_value(self.temperature)
     }
 
-    /// Temperature-scaled logit `linear_score(features) / T`.
-    pub fn calibrated_logit(&self, features: &[usize]) -> f64 {
-        self.model.linear_score(features) / self.safe_temperature()
+    pub fn safe_bias(&self) -> f64 {
+        safe_bias_value(self.calibration_bias)
     }
 
-    /// Temperature-calibrated probability `sigmoid(linear_score(features) / T)`.
+    /// Platt-calibrated logit `linear_score(features) / T + calibration_bias`.
+    pub fn calibrated_logit(&self, features: &[usize]) -> f64 {
+        self.model.linear_score(features) / self.safe_temperature() + self.safe_bias()
+    }
+
+    /// Platt-calibrated probability `sigmoid(linear_score(features) / T + calibration_bias)`.
     pub fn predict_proba(&self, features: &[usize]) -> f64 {
         sigmoid(self.calibrated_logit(features))
     }
@@ -890,15 +906,7 @@ impl LogisticModel {
         n_features: usize,
         examples: &[SparseExample],
         max_passes: usize,
-    ) -> (
-        f64,
-        f64,
-        CalibrationMetrics,
-        f64,
-        usize,
-        Vec<usize>,
-        Vec<bool>,
-    ) {
+    ) -> AutoCalibratedSelection {
         let n = examples.len();
         let positives = examples.iter().filter(|e| e.label).count();
         let base_rate = if n > 0 {
@@ -907,15 +915,16 @@ impl LogisticModel {
             0.0
         };
         if n < 20 || positives < 3 || (n - positives) < 3 {
-            return (
-                DEFAULT_AUTO_LAMBDA,
-                1.0,
-                CalibrationMetrics::cold_start(n, positives, base_rate),
-                f64::NAN,
-                0,
-                Vec::new(),
-                Vec::new(),
-            );
+            return AutoCalibratedSelection {
+                selected_lambda: DEFAULT_AUTO_LAMBDA,
+                temperature: 1.0,
+                calibration_bias: 0.0,
+                calibration: CalibrationMetrics::cold_start(n, positives, base_rate),
+                best_loss: f64::NAN,
+                k: 0,
+                fold_of: Vec::new(),
+                oof_labels: Vec::new(),
+            };
         }
 
         let k = 5_usize.min(n);
@@ -991,71 +1000,76 @@ impl LogisticModel {
             .into_iter()
             .zip(oof_labels.iter().copied())
             .collect();
-        let temperature = fit_temperature_newton(&best_oof_logits);
-        let calibrated_preds = logits_to_preds(&best_oof_logits, temperature);
+        let (temperature, calibration_bias) = fit_platt_newton(&best_oof_logits);
+        let calibrated_preds = logits_to_preds(&best_oof_logits, temperature, calibration_bias);
         let method = format!("l2_logistic_cv{k}_temp");
         let calibration = evaluate_predictions(&calibrated_preds, &method);
 
-        (
-            best_lambda,
+        AutoCalibratedSelection {
+            selected_lambda: best_lambda,
             temperature,
+            calibration_bias,
             calibration,
             best_loss,
             k,
             fold_of,
             oof_labels,
-        )
-    }
-
-    fn select_auto_calibrated_params(
-        n_features: usize,
-        examples: &[SparseExample],
-        max_passes: usize,
-    ) -> (f64, f64, CalibrationMetrics) {
-        let (best_lambda, temperature, calibration, _, _, _, _) =
-            Self::select_auto_calibrated_params_with_folds(n_features, examples, max_passes);
-        (best_lambda, temperature, calibration)
+        }
     }
 
     /// Evaluates the 4-point L2 grid `[0.5, 1.5, 4.0, 10.0]` via 5-fold stratified CV,
-    /// selects the `lambda` minimizing OOF log-loss, fits 1D damped Newton temperature
-    /// scaling `T` clamped to `[0.5, 2.5]` on the winning OOF logits, and trains the final
-    /// model on all examples.
+    /// selects the `lambda` minimizing OOF log-loss, fits 2D damped Newton Platt calibration
+    /// `sigmoid(z / T + b)` (`T in [0.5, 2.5]`, `b in [-1.5, 1.5]`) on the winning OOF logits,
+    /// and trains the final model on all examples.
     pub fn train_auto_calibrated(
         n_features: usize,
         examples: &[SparseExample],
         max_passes: usize,
     ) -> CalibratedLogisticModel {
-        let (best_lambda, temperature, calibration) =
-            Self::select_auto_calibrated_params(n_features, examples, max_passes);
-        let model = Self::train(n_features, examples, best_lambda, max_passes);
+        let sel = Self::select_auto_calibrated_params_with_folds(n_features, examples, max_passes);
+        let model = Self::train(n_features, examples, sel.selected_lambda, max_passes);
 
         CalibratedLogisticModel {
             model,
-            selected_lambda: best_lambda,
-            temperature,
-            calibration,
+            selected_lambda: sel.selected_lambda,
+            temperature: sel.temperature,
+            calibration_bias: sel.calibration_bias,
+            calibration: sel.calibration,
         }
     }
 }
 
+struct AutoCalibratedSelection {
+    selected_lambda: f64,
+    temperature: f64,
+    calibration_bias: f64,
+    calibration: CalibrationMetrics,
+    best_loss: f64,
+    k: usize,
+    fold_of: Vec<usize>,
+    oof_labels: Vec<bool>,
+}
+
 impl LaplaceLogisticModel {
     /// Trains a Laplace-augmented calibrated L2 logistic model using 5-fold CV `lambda`
-    /// selection and 1D Newton temperature scaling, then refits once to capture `L`.
+    /// selection and 2D Newton Platt calibration, then refits once to capture `L`.
     #[inline(never)]
     pub fn train_laplace_auto_calibrated(
         n_features: usize,
         examples: &[SparseExample],
         max_passes: usize,
     ) -> Self {
-        let (best_lambda, temperature, calibration) =
-            LogisticModel::select_auto_calibrated_params(n_features, examples, max_passes);
-        Self::train_laplace_with_lambda(
+        let sel = LogisticModel::select_auto_calibrated_params_with_folds(
+            n_features, examples, max_passes,
+        );
+        let refs: Vec<&SparseExample> = examples.iter().collect();
+        Self::train_laplace_refs_with_lambda(
             n_features,
-            examples,
-            best_lambda,
-            temperature,
-            calibration,
+            &refs,
+            sel.selected_lambda,
+            sel.temperature,
+            sel.calibration_bias,
+            sel.calibration,
             max_passes,
         )
     }
@@ -1069,29 +1083,28 @@ impl LaplaceLogisticModel {
         aux_examples: &[SparseExample],
         max_passes: usize,
     ) -> (Self, bool) {
-        let (best_lambda, base_temp, base_cal, base_loss, k, fold_of, oof_labels) =
-            LogisticModel::select_auto_calibrated_params_with_folds(
-                n_features,
-                primary_examples,
-                max_passes,
-            );
+        let sel = LogisticModel::select_auto_calibrated_params_with_folds(
+            n_features,
+            primary_examples,
+            max_passes,
+        );
 
         if aux_examples.len() >= 30
             && primary_examples.len() >= 30
-            && k > 0
-            && !fold_of.is_empty()
-            && base_loss.is_finite()
+            && sel.k > 0
+            && !sel.fold_of.is_empty()
+            && sel.best_loss.is_finite()
         {
             let mut train_set: Vec<&SparseExample> =
                 Vec::with_capacity(primary_examples.len() + aux_examples.len());
             let mut test_set: Vec<&SparseExample> =
-                Vec::with_capacity(primary_examples.len() / k + 1);
+                Vec::with_capacity(primary_examples.len() / sel.k + 1);
             let mut ips_logits: Vec<f64> = Vec::with_capacity(primary_examples.len());
 
-            for fold in 0..k {
+            for fold in 0..sel.k {
                 train_set.clear();
                 test_set.clear();
-                for (ex, &assigned_fold) in primary_examples.iter().zip(fold_of.iter()) {
+                for (ex, &assigned_fold) in primary_examples.iter().zip(sel.fold_of.iter()) {
                     if assigned_fold == fold {
                         test_set.push(ex);
                     } else {
@@ -1104,33 +1117,41 @@ impl LaplaceLogisticModel {
                     LogisticModel::train_irls_cholesky_warm(
                         n_features,
                         &train_set,
-                        best_lambda,
+                        sel.selected_lambda,
                         max_passes.clamp(1, 15),
                         None,
                     )
                     .0
                 } else {
-                    LogisticModel::train_refs(n_features, &train_set, best_lambda, max_passes)
+                    LogisticModel::train_refs(
+                        n_features,
+                        &train_set,
+                        sel.selected_lambda,
+                        max_passes,
+                    )
                 };
                 for &ex in &test_set {
                     ips_logits.push(model.linear_score(&ex.features));
                 }
             }
 
-            let ips_loss = mean_log_loss_from_logits(&ips_logits, &oof_labels);
-            if ips_loss.is_finite() && (ips_loss + 1e-4 < base_loss) {
-                let ips_oof_pairs: Vec<_> = ips_logits.into_iter().zip(oof_labels).collect();
-                let ips_temp = fit_temperature_newton(&ips_oof_pairs);
-                let method = format!("l2_logistic_cv{k}_temp");
-                let ips_cal =
-                    evaluate_predictions(&logits_to_preds(&ips_oof_pairs, ips_temp), &method);
+            let ips_loss = mean_log_loss_from_logits(&ips_logits, &sel.oof_labels);
+            if ips_loss.is_finite() && (ips_loss + 1e-4 < sel.best_loss) {
+                let ips_oof_pairs: Vec<_> = ips_logits.into_iter().zip(sel.oof_labels).collect();
+                let (ips_temp, ips_bias) = fit_platt_newton(&ips_oof_pairs);
+                let method = format!("l2_logistic_cv{}_temp", sel.k);
+                let ips_cal = evaluate_predictions(
+                    &logits_to_preds(&ips_oof_pairs, ips_temp, ips_bias),
+                    &method,
+                );
                 let combined_refs: Vec<&SparseExample> =
                     primary_examples.iter().chain(aux_examples.iter()).collect();
                 let ips_laplace = Self::train_laplace_refs_with_lambda(
                     n_features,
                     &combined_refs,
-                    best_lambda,
+                    sel.selected_lambda,
                     ips_temp,
+                    ips_bias,
                     ips_cal,
                     max_passes,
                 );
@@ -1142,9 +1163,10 @@ impl LaplaceLogisticModel {
         let base_laplace = Self::train_laplace_refs_with_lambda(
             n_features,
             &primary_refs,
-            best_lambda,
-            base_temp,
-            base_cal,
+            sel.selected_lambda,
+            sel.temperature,
+            sel.calibration_bias,
+            sel.calibration,
             max_passes,
         );
         (base_laplace, false)
@@ -1166,6 +1188,7 @@ impl LaplaceLogisticModel {
             &refs,
             l2_lambda,
             temperature,
+            0.0,
             calibration,
             max_passes,
         )
@@ -1176,6 +1199,7 @@ impl LaplaceLogisticModel {
         refs: &[&SparseExample],
         l2_lambda: f64,
         temperature: f64,
+        calibration_bias: f64,
         calibration: CalibrationMetrics,
         max_passes: usize,
     ) -> Self {
@@ -1185,6 +1209,7 @@ impl LaplaceLogisticModel {
             1.0
         };
         let temperature = safe_temperature_value(temperature);
+        let calibration_bias = safe_bias_value(calibration_bias);
         let dim = n_features + 1;
 
         let (model, chol_l, is_diagonal) = if refs.is_empty() {
@@ -1244,6 +1269,7 @@ impl LaplaceLogisticModel {
                 model,
                 selected_lambda: lambda,
                 temperature,
+                calibration_bias,
                 calibration,
             },
             chol_l,
@@ -1254,6 +1280,10 @@ impl LaplaceLogisticModel {
 
     pub fn safe_temperature(&self) -> f64 {
         self.calibrated.safe_temperature()
+    }
+
+    pub fn safe_bias(&self) -> f64 {
+        self.calibrated.safe_bias()
     }
 
     pub fn model(&self) -> &LogisticModel {
@@ -1332,14 +1362,14 @@ impl LaplaceLogisticModel {
         (mu, safe_var)
     }
 
-    /// Computes temperature-scaled MAP probability, MacKay probit-Laplace moderated mean,
+    /// Computes Platt-calibrated MAP probability, MacKay probit-Laplace moderated mean,
     /// and 95% credible interval on the probability scale.
     #[inline(never)]
     pub fn predict_with_interval(&self, features: &[usize]) -> PredictiveInterval {
         const Z95: f64 = 1.959_963_984_540_054;
         let (mu, var) = self.predictive_logit_mean_var(features);
         let t = self.safe_temperature();
-        let logit_mean = mu / t;
+        let logit_mean = mu / t + self.safe_bias();
         let raw_logit_var = (var / (t * t)).max(0.0);
         let logit_var = if raw_logit_var.is_finite() {
             raw_logit_var
@@ -1643,32 +1673,32 @@ fn mean_log_loss_from_logits(logits: &[f64], labels: &[bool]) -> f64 {
     sum / n as f64
 }
 
-/// 1D damped Newton solver for temperature scaling `p = sigmoid(z / T)` with `T in [0.5, 2.5]`.
-/// Optimizes the strictly convex inverse temperature `alpha = 1 / T in [0.4, 2.0]` to minimize
-/// out-of-fold negative log-likelihood with monotone backtracking line search.
-fn fit_temperature_newton(oof_logits: &[(f64, bool)]) -> f64 {
-    const ALPHA_MIN: f64 = 1.0 / TEMP_MAX;
-    const ALPHA_MAX: f64 = 1.0 / TEMP_MIN;
+/// 2D damped Newton Platt calibration `p = sigmoid(a * z + b)` with `a = 1 / T in [0.4, 2.0]`
+/// and `b in [-1.5, 1.5]`. Minimizes mean out-of-fold negative log-likelihood (strictly convex)
+/// via projected closed-form 2x2 Newton steps (ridge `1e-6`) with Armijo-style backtracking.
+/// At an interior optimum the KKT condition on `b` gives `mean(p_hat) == mean(y)`.
+/// Returns `(temperature, calibration_bias)`.
+fn fit_platt_newton(oof_logits: &[(f64, bool)]) -> (f64, f64) {
+    const A_MIN: f64 = 1.0 / TEMP_MAX;
+    const A_MAX: f64 = 1.0 / TEMP_MIN;
+    const EDGE: f64 = 1e-12;
+    const RIDGE: f64 = 1e-6;
 
-    if oof_logits.is_empty() {
-        return 1.0;
-    }
-
-    let nll = |alpha: f64| -> (f64, usize) {
+    let nll = |a: f64, b: f64| -> (f64, usize) {
         let mut sum = 0.0_f64;
         let mut count = 0_usize;
         for &(z, y_bool) in oof_logits {
             if !z.is_finite() {
                 continue;
             }
-            let az = alpha * z;
-            let log1p_exp = if az > 0.0 {
-                az + (-az).exp().ln_1p()
+            let t = a * z + b;
+            let log1p_exp = if t > 0.0 {
+                t + (-t).exp().ln_1p()
             } else {
-                az.exp().ln_1p()
+                t.exp().ln_1p()
             };
             let y = if y_bool { 1.0 } else { 0.0 };
-            sum += log1p_exp - y * az;
+            sum += log1p_exp - y * t;
             count += 1;
         }
         if count == 0 {
@@ -1678,55 +1708,91 @@ fn fit_temperature_newton(oof_logits: &[(f64, bool)]) -> f64 {
         }
     };
 
-    let (mut cur_loss, valid_n) = nll(1.0);
+    let (mut cur_loss, valid_n) = nll(1.0, 0.0);
     if valid_n == 0 || !cur_loss.is_finite() {
-        return 1.0;
+        return (1.0, 0.0);
     }
+    let inv_n = 1.0 / valid_n as f64;
 
-    let mut alpha = 1.0_f64;
-    for _ in 0..25 {
-        let mut grad = 0.0_f64;
-        let mut hess = 0.0_f64;
+    let mut a = 1.0_f64;
+    let mut b = 0.0_f64;
+    for _ in 0..50 {
+        let (mut g_a, mut g_b) = (0.0_f64, 0.0_f64);
+        let (mut h_aa, mut h_ab, mut h_bb) = (0.0_f64, 0.0_f64, 0.0_f64);
         for &(z, y_bool) in oof_logits {
             if !z.is_finite() {
                 continue;
             }
-            let p = sigmoid(alpha * z);
+            let p = sigmoid(a * z + b);
             let y = if y_bool { 1.0 } else { 0.0 };
-            grad += (p - y) * z;
-            hess += p * (1.0 - p) * z * z;
+            let r = p - y;
+            let v = p * (1.0 - p);
+            g_a += r * z;
+            g_b += r;
+            h_aa += v * z * z;
+            h_ab += v * z;
+            h_bb += v;
         }
-        grad /= valid_n as f64;
-        hess = hess / valid_n as f64 + 1e-9;
+        g_a *= inv_n;
+        g_b *= inv_n;
+        h_aa = h_aa * inv_n + RIDGE;
+        h_ab *= inv_n;
+        h_bb = h_bb * inv_n + RIDGE;
 
-        if !grad.is_finite() || !hess.is_finite() || hess <= 1e-12 {
+        if !(g_a.is_finite() && g_b.is_finite() && h_aa.is_finite() && h_ab.is_finite())
+            || !h_bb.is_finite()
+        {
             break;
         }
 
-        let at_low = (alpha - ALPHA_MIN).abs() <= 1e-12 && grad >= 0.0;
-        let at_high = (alpha - ALPHA_MAX).abs() <= 1e-12 && grad <= 0.0;
-        if grad.abs() < 1e-10 || at_low || at_high {
+        // Projected active set: freeze a coordinate sitting on a bound whose descent leaves the box.
+        let a_fixed = (a <= A_MIN + EDGE && g_a > 0.0) || (a >= A_MAX - EDGE && g_a < 0.0);
+        let b_fixed = (b <= BIAS_MIN + EDGE && g_b > 0.0) || (b >= BIAS_MAX - EDGE && g_b < 0.0);
+        let (d_a, d_b) = match (a_fixed, b_fixed) {
+            (true, true) => break,
+            (true, false) => (0.0, g_b / h_bb),
+            (false, true) => (g_a / h_aa, 0.0),
+            (false, false) => {
+                let det = h_aa * h_bb - h_ab * h_ab;
+                if det.is_finite() && det > 1e-14 {
+                    (
+                        (h_bb * g_a - h_ab * g_b) / det,
+                        (h_aa * g_b - h_ab * g_a) / det,
+                    )
+                } else {
+                    (g_a / h_aa, g_b / h_bb)
+                }
+            }
+        };
+        if !d_a.is_finite() || !d_b.is_finite() {
             break;
         }
-
-        let delta = (grad / hess).clamp(-1.0, 1.0);
-        if !delta.is_finite() || delta.abs() < 1e-12 {
+        let free_grad_sq =
+            (if a_fixed { 0.0 } else { g_a * g_a }) + (if b_fixed { 0.0 } else { g_b * g_b });
+        if free_grad_sq.sqrt() < 1e-10 {
             break;
         }
 
         let mut step = 1.0_f64;
         let mut accepted = false;
-        for _ in 0..12 {
-            let cand = (alpha - step * delta).clamp(ALPHA_MIN, ALPHA_MAX);
-            if (cand - alpha).abs() <= 1e-12 {
+        for _ in 0..16 {
+            let cand_a = (a - step * d_a).clamp(A_MIN, A_MAX);
+            let cand_b = (b - step * d_b).clamp(BIAS_MIN, BIAS_MAX);
+            if (cand_a - a).abs() <= EDGE && (cand_b - b).abs() <= EDGE {
                 step *= 0.5;
                 continue;
             }
-            let (next_loss, _) = nll(cand);
-            if next_loss.is_finite() && next_loss < cur_loss {
-                alpha = cand;
+            let (next_loss, _) = nll(cand_a, cand_b);
+            let predicted = g_a * (a - cand_a) + g_b * (b - cand_b);
+            if next_loss.is_finite() && next_loss <= cur_loss - 1e-4 * predicted.max(0.0) {
+                let improved = cur_loss - next_loss;
+                a = cand_a;
+                b = cand_b;
                 cur_loss = next_loss;
                 accepted = true;
+                if improved < 1e-16 {
+                    accepted = false;
+                }
                 break;
             }
             step *= 0.5;
@@ -1736,18 +1802,24 @@ fn fit_temperature_newton(oof_logits: &[(f64, bool)]) -> f64 {
         }
     }
 
-    let t = 1.0 / alpha;
-    if t.is_finite() {
+    let t = 1.0 / a;
+    let temperature = if t.is_finite() {
         t.clamp(TEMP_MIN, TEMP_MAX)
     } else {
         1.0
-    }
+    };
+    let bias = if b.is_finite() {
+        b.clamp(BIAS_MIN, BIAS_MAX)
+    } else {
+        0.0
+    };
+    (temperature, bias)
 }
 
-fn logits_to_preds(logits: &[(f64, bool)], temperature: f64) -> Vec<(f64, bool)> {
+fn logits_to_preds(logits: &[(f64, bool)], temperature: f64, bias: f64) -> Vec<(f64, bool)> {
     logits
         .iter()
-        .map(|&(z, y)| (sigmoid(z / temperature), y))
+        .map(|&(z, y)| (sigmoid(z / temperature + bias), y))
         .collect()
 }
 
@@ -1770,7 +1842,7 @@ pub fn cross_validate_logistic(
     }
 
     let (k, oof_logits) = collect_oof_logits(n_features, examples, l2_lambda, folds, 80);
-    let oof = logits_to_preds(&oof_logits, 1.0);
+    let oof = logits_to_preds(&oof_logits, 1.0, 0.0);
     let method = format!("l2_logistic_cv{k}");
     evaluate_predictions(&oof, &method)
 }
@@ -2093,11 +2165,13 @@ mod tests {
         assert_eq!(contribs.len(), 2);
         assert!(contribs.iter().all(|&(_, w)| w.is_finite()));
         let contrib_sum: f64 = contribs.iter().map(|&(_, w)| w).sum();
-        let expected_logit = cal.model.intercept / cal.temperature + contrib_sum;
+        let expected_logit =
+            cal.model.intercept / cal.temperature + cal.calibration_bias + contrib_sum;
         assert!((cal.calibrated_logit(&[0, 2]) - expected_logit).abs() < 1e-12);
+        assert!((BIAS_MIN..=BIAS_MAX).contains(&cal.calibration_bias));
 
-        let eval_ll = |logits: &[(f64, bool)], temp: f64| -> f64 {
-            let preds = logits_to_preds(logits, temp);
+        let eval_ll = |logits: &[(f64, bool)], temp: f64, bias: f64| -> f64 {
+            let preds = logits_to_preds(logits, temp, bias);
             evaluate_predictions(&preds, "test").log_loss
         };
 
@@ -2107,14 +2181,15 @@ mod tests {
             interior_logits.push((2.0, i < 40));
             interior_logits.push((-2.0, i < 10));
         }
-        let t_int = fit_temperature_newton(&interior_logits);
+        let (t_int, b_int) = fit_platt_newton(&interior_logits);
         let expected_t = 2.0 / 4.0_f64.ln();
         assert!((t_int - expected_t).abs() < 1e-5);
-        assert!(eval_ll(&interior_logits, t_int) < eval_ll(&interior_logits, 1.0));
+        assert!(b_int.abs() < 1e-6);
+        assert!(eval_ll(&interior_logits, t_int, b_int) < eval_ll(&interior_logits, 1.0, 0.0));
         let zs: Vec<f64> = interior_logits.iter().map(|&(z, _)| z).collect();
         let ys: Vec<bool> = interior_logits.iter().map(|&(_, y)| y).collect();
         let fast_ll = mean_log_loss_from_logits(&zs, &ys);
-        assert!((fast_ll - eval_ll(&interior_logits, 1.0)).abs() < 1e-12);
+        assert!((fast_ll - eval_ll(&interior_logits, 1.0, 0.0)).abs() < 1e-12);
         assert!(mean_log_loss_from_logits(&[], &[]).is_infinite());
         assert!(mean_log_loss_from_logits(&[f64::NAN], &[true]).is_finite());
 
@@ -2124,9 +2199,10 @@ mod tests {
             over_logits.push((6.0, i < 40));
             over_logits.push((-6.0, i < 10));
         }
-        let t_over = fit_temperature_newton(&over_logits);
+        let (t_over, b_over) = fit_platt_newton(&over_logits);
         assert!((t_over - TEMP_MAX).abs() < 1e-6);
-        assert!(eval_ll(&over_logits, t_over) < eval_ll(&over_logits, 1.0));
+        assert!(b_over.abs() < 1e-6);
+        assert!(eval_ll(&over_logits, t_over, b_over) < eval_ll(&over_logits, 1.0, 0.0));
 
         // Underconfident logits clamp cleanly at TEMP_MIN = 0.5 and improve log-loss.
         let mut under_logits = Vec::with_capacity(100);
@@ -2134,17 +2210,78 @@ mod tests {
             under_logits.push((0.4, i < 45));
             under_logits.push((-0.4, i < 5));
         }
-        let t_under = fit_temperature_newton(&under_logits);
+        let (t_under, b_under) = fit_platt_newton(&under_logits);
         assert!((t_under - TEMP_MIN).abs() < 1e-6);
-        assert!(eval_ll(&under_logits, t_under) < eval_ll(&under_logits, 1.0));
+        assert!(b_under.abs() < 1e-6);
+        assert!(eval_ll(&under_logits, t_under, b_under) < eval_ll(&under_logits, 1.0, 0.0));
 
-        // Cold-start fallback stays finite with neutral temperature 1.0.
+        // Cold-start fallback stays finite with neutral temperature 1.0 and bias 0.0.
         let small: Vec<SparseExample> = examples.iter().take(8).cloned().collect();
         let cal_small = LogisticModel::train_auto_calibrated(4, &small, 20);
         assert!((cal_small.temperature - 1.0).abs() < 1e-12);
+        assert!(cal_small.calibration_bias.abs() < 1e-12);
         assert_eq!(cal_small.calibration.method, "prior_fallback");
         let p_small = cal_small.predict_proba(&[0]);
         assert!(p_small.is_finite() && (0.0..=1.0).contains(&p_small));
+    }
+
+    #[test]
+    fn platt_calibration_matches_base_rate_on_imbalanced_cohort() {
+        // 20% base rate: group A (z = 0.5) 36/60 positive, group B (z = -1.5) 4/140 positive.
+        let mut logits: Vec<(f64, bool)> = Vec::with_capacity(200);
+        for i in 0..60 {
+            logits.push((0.5, i < 36));
+        }
+        for i in 0..140 {
+            logits.push((-1.5, i < 4));
+        }
+        let base_rate = logits.iter().filter(|&&(_, y)| y).count() as f64 / logits.len() as f64;
+        assert!((base_rate - 0.20).abs() < 1e-12);
+
+        let (t, b) = fit_platt_newton(&logits);
+        assert!((TEMP_MIN..=TEMP_MAX).contains(&t));
+        assert!((BIAS_MIN..=BIAS_MAX).contains(&b));
+        assert!(
+            b.abs() < BIAS_MAX - 1e-3,
+            "bias must stay interior, got {b}"
+        );
+
+        let preds = logits_to_preds(&logits, t, b);
+        let mean_p = preds.iter().map(|&(p, _)| p).sum::<f64>() / preds.len() as f64;
+        assert!(
+            (mean_p - base_rate).abs() < 1e-3,
+            "KKT mean calibration violated: mean_p={mean_p}, base_rate={base_rate}"
+        );
+
+        // Platt fit never worsens log-loss relative to the raw logits.
+        let raw = evaluate_predictions(&logits_to_preds(&logits, 1.0, 0.0), "raw");
+        let cal = evaluate_predictions(&preds, "platt");
+        assert!(cal.log_loss <= raw.log_loss + 1e-12);
+        assert!(cal.ece.is_finite() && cal.ece < 0.05);
+
+        // Laplace predict_with_interval MAP mean stays consistent with calibrated.predict_proba.
+        let imbalanced_examples: Vec<SparseExample> = (0..150)
+            .map(|i| {
+                let bucket = i % 3;
+                let k = i / 3;
+                let (features, label) = match bucket {
+                    0 => (vec![0, 3], k % 5 < 2),
+                    1 => (vec![1, 3], k % 6 == 0 && k < 48),
+                    _ => (vec![2, 4], k == 10 || k == 35),
+                };
+                SparseExample {
+                    features,
+                    label,
+                    weight: 1.0,
+                }
+            })
+            .collect();
+        let lap = LaplaceLogisticModel::train_laplace_auto_calibrated(5, &imbalanced_examples, 30);
+        assert!((lap.calibration().base_rate - 0.20).abs() < 1e-12);
+        for q in [&[0_usize, 3][..], &[1, 3], &[2, 4]] {
+            let pi = lap.predict_with_interval(q);
+            assert!((pi.mean - lap.calibrated.predict_proba(q)).abs() < 1e-12);
+        }
     }
 
     #[test]

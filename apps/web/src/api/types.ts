@@ -220,11 +220,13 @@ export interface PolicyPoint {
 
 export interface PolicySegmentAllocation {
   segment: string;
-  label: string;
-  archetype: string;
+  segment_label: string;
+  winning_discount_cents: number;
+  expected_profit_cents: number;
+  expected_conversion_rate: number | null;
   arm_win_probabilities: Record<string, number>;
   arm_expected_profits_cents: Record<string, number>;
-  recommended_discount_cents: number;
+  total_observations: number;
 }
 
 export interface OffPolicyEstimate {
@@ -285,7 +287,7 @@ export interface OnboardingSummary {
   heatmap_interactions_count: number;
   plain_english_headline: string;
   biggest_macro_leak_label?: string;
-  biggest_macro_leak_drop_pct?: number;
+  biggest_macro_leak_drop_pct?: number | null;
   preview_taps_count?: number;
   heatmap_claim_lift_pp?: number;
 }

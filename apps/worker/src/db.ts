@@ -2085,18 +2085,6 @@ async function loadLandingViews(db: D1Database, now: number) {
   }
 }
 
-async function getRefitGate(db: D1Database): Promise<Record<string, unknown> | null> {
-  const row = await db
-    .prepare("SELECT value_json FROM v2_runtime_state WHERE key = 'refit_gate'")
-    .first<{ value_json: string }>();
-  if (!row?.value_json) return null;
-  try {
-    const parsed: unknown = JSON.parse(row.value_json);
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
 
 async function loadStripeWebhookHealth(
   db: D1Database
@@ -2546,7 +2534,7 @@ export async function buildRealReportEntry(db: D1Database): Promise<RealReportCa
     });
     const { basis } = report.onboarding;
     basis.attempts = (attemptRes?.results?.[0] as { n: number } | undefined)?.n ?? basis.attempts;
-    basis.extra_attempts_excluded = basis.attempts - basis.people;
+    basis.extra_attempts_excluded = Math.max(0, basis.attempts - basis.people);
     const result: RealReportPayload = { ...publishReport(report), telemetry };
     const entry: RealReportCacheEntry = {
       watermark,
@@ -2584,19 +2572,16 @@ export async function buildTeamIntelligence(
     telemetry = real.telemetry;
     refitGate = (real.telemetry.refit_gate as Record<string, unknown> | null) ?? null;
   } else {
-    const [synReport, gate] = await Promise.all([
-      prebuiltSyntheticReport
-        ? Promise.resolve(prebuiltSyntheticReport)
-        : getSyntheticExtraBatches(db).then((extraBatches) =>
-            wrapWasm<Record<string, unknown>>("synthetic_report", {
-              now_ms: bucketMs,
-              extra_batches: extraBatches,
-            })
-          ),
-      getRefitGate(db),
-    ]);
-    report = synReport;
-    refitGate = gate;
+    const synReport = prebuiltSyntheticReport
+      ? prebuiltSyntheticReport
+      : publishReport(
+          wrapWasm<EngineReport>("synthetic_report", {
+            now_ms: bucketMs,
+            extra_batches: await getSyntheticExtraBatches(db),
+          })
+        );
+    report = synReport as unknown as Record<string, unknown>;
+    refitGate = null;
   }
 
   const banditComparison = isRecord(report["bandit_comparison"]) ? report["bandit_comparison"] : null;

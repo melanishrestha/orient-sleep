@@ -484,9 +484,11 @@ fn percentile(sorted: &[i64], percent: usize) -> Option<i64> {
 }
 
 fn spread(mut values: Vec<i64>) -> Spread {
-    stable_sort(&mut values, &|a, b| a.cmp(b));
     let n = values.len();
     let status = Status::from_n(n, MIN_GROUP);
+    if status.is_ready() {
+        stable_sort(&mut values, &|a, b| a.cmp(b));
+    }
     let pick = |p| percentile(&values, p).filter(|_| status.is_ready());
     Spread {
         n,
@@ -611,14 +613,19 @@ fn pacific_day_hour(ts_ms: i64) -> (usize, usize) {
         first + 6 - weekday(first)
     };
     // 2 AM standard = 10:00 UTC in March, 2 AM daylight = 09:00 UTC in November.
-    let dst_start = (first_sunday(3) + 7) * 24 * HOUR_MS + 10 * HOUR_MS;
-    let dst_end = first_sunday(11) * 24 * HOUR_MS + 9 * HOUR_MS;
+    let dst_start = first_sunday(3)
+        .saturating_add(7)
+        .saturating_mul(24 * HOUR_MS)
+        .saturating_add(10 * HOUR_MS);
+    let dst_end = first_sunday(11)
+        .saturating_mul(24 * HOUR_MS)
+        .saturating_add(9 * HOUR_MS);
     let offset_hours = if (dst_start..dst_end).contains(&ts_ms) {
         7
     } else {
         8
     };
-    let local_hours = ts_ms.div_euclid(HOUR_MS) - offset_hours;
+    let local_hours = ts_ms.div_euclid(HOUR_MS).saturating_sub(offset_hours);
     (
         weekday(local_hours.div_euclid(24)) as usize,
         local_hours.rem_euclid(24) as usize,
@@ -791,18 +798,32 @@ fn build_journeys<'a>(
     questions: &[QuizQuestion],
     channels: &mut Channels,
 ) -> (Vec<Journey<'a>>, usize) {
-    let visit_index: HashMap<&str, usize> = input
-        .visits
-        .iter()
-        .enumerate()
-        .map(|(i, v)| (v.visit_id.as_str(), i))
-        .collect();
-    let offer_index: HashMap<&str, usize> = input
-        .offers
-        .iter()
-        .enumerate()
-        .map(|(i, o)| (o.attempt_id.as_str(), i))
-        .collect();
+    let mut visit_index: HashMap<&str, usize> = HashMap::with_capacity(input.visits.len());
+    for (i, v) in input.visits.iter().enumerate() {
+        visit_index
+            .entry(v.visit_id.as_str())
+            .and_modify(|prev_i| {
+                let prev = &input.visits[*prev_i];
+                if (v.started_at, v.visitor_id.as_str())
+                    < (prev.started_at, prev.visitor_id.as_str())
+                {
+                    *prev_i = i;
+                }
+            })
+            .or_insert(i);
+    }
+    let mut offer_index: HashMap<&str, usize> = HashMap::with_capacity(input.offers.len());
+    for (i, o) in input.offers.iter().enumerate() {
+        offer_index
+            .entry(o.attempt_id.as_str())
+            .and_modify(|prev_i| {
+                let prev = &input.offers[*prev_i];
+                if (o.offered_at, o.offer_id.as_str()) < (prev.offered_at, prev.offer_id.as_str()) {
+                    *prev_i = i;
+                }
+            })
+            .or_insert(i);
+    }
     let ordered = earliest(
         input
             .orders
@@ -882,17 +903,45 @@ fn build_journeys<'a>(
             {
                 continue;
             }
+            if pass == 0 {
+                j.started_at = j.started_at.min(e.shown_at);
+            }
             let last = e.answered_at.unwrap_or(e.shown_at);
-            j.steps[e.step_index] = StepSeen {
-                shown_at: Some(e.shown_at),
-                answered_at: e.answered_at,
-                answer: e.answer_index.filter(|_| e.answered_at.is_some()),
-                latency_ms: e
-                    .latency_ms
-                    .unwrap_or_else(|| last.saturating_sub(e.shown_at))
-                    .max(0),
-                changed: None,
+            let answer = e.answer_index.filter(|_| e.answered_at.is_some());
+            let latency_ms = e
+                .latency_ms
+                .unwrap_or_else(|| last.saturating_sub(e.shown_at))
+                .max(0);
+            let prefer_new = match j.steps[e.step_index].shown_at {
+                None => true,
+                Some(prev_shown) => {
+                    let prev = &j.steps[e.step_index];
+                    let new_key = (
+                        e.answered_at.is_some(),
+                        e.answered_at.unwrap_or(i64::MIN),
+                        e.shown_at,
+                        answer.unwrap_or(0),
+                        latency_ms,
+                    );
+                    let prev_key = (
+                        prev.answered_at.is_some(),
+                        prev.answered_at.unwrap_or(i64::MIN),
+                        prev_shown,
+                        prev.answer.unwrap_or(0),
+                        prev.latency_ms,
+                    );
+                    new_key > prev_key
+                }
             };
+            if prefer_new {
+                j.steps[e.step_index] = StepSeen {
+                    shown_at: Some(e.shown_at),
+                    answered_at: e.answered_at,
+                    answer,
+                    latency_ms,
+                    changed: None,
+                };
+            }
             j.reached = j.reached.max(e.step_index);
             j.last_activity = j.last_activity.max(e.shown_at).max(last);
         }
@@ -982,170 +1031,263 @@ fn build_journeys<'a>(
 // Analyses
 // ---------------------------------------------------------------------------
 
-fn survival_curve(branch_key: &str, people: &[&Journey<'_>], from_step: usize) -> SurvivalCurve {
-    let mut points = Vec::with_capacity(TOTAL_QUIZ_STEPS + 2 - from_step);
-    let n = people.len();
-    let since_start = |j: &Journey<'_>, ts: i64| ts.saturating_sub(j.started_at).max(0);
-    for step in from_step..TOTAL_QUIZ_STEPS {
-        let times = people
-            .iter()
-            .filter_map(|j| j.steps[step].shown_at.map(|ts| since_start(j, ts)))
-            .collect();
-        let count = people
-            .iter()
-            .filter(|j| j.finished() || j.reached >= step)
-            .count();
-        points.push(SurvivalPoint {
-            key: step_key(step),
-            still_in: share((count, n)),
-            time_to_reach: spread(times),
-        });
+struct SurvivalAccum {
+    starts: usize,
+    step_counts: [usize; TOTAL_QUIZ_STEPS],
+    step_times: [Vec<i64>; TOTAL_QUIZ_STEPS],
+    finished_times: Vec<i64>,
+    claimed_times: Vec<i64>,
+}
+
+impl SurvivalAccum {
+    fn new() -> Self {
+        Self {
+            starts: 0,
+            step_counts: [0; TOTAL_QUIZ_STEPS],
+            step_times: std::array::from_fn(|_| Vec::new()),
+            finished_times: Vec::new(),
+            claimed_times: Vec::new(),
+        }
     }
-    type EndTime = fn(&Journey<'_>) -> Option<i64>;
-    let ends: [(&str, EndTime); 2] = [
-        ("finished", |j| j.finished_at),
-        ("claimed", |j| j.offer.map(|o| o.offered_at)),
-    ];
-    for (key, reached_at) in ends {
-        let times: Vec<i64> = people
-            .iter()
-            .filter_map(|j| reached_at(j).map(|ts| since_start(j, ts)))
-            .collect();
-        points.push(SurvivalPoint {
-            key: key.to_string(),
-            still_in: share((times.len(), n)),
-            time_to_reach: spread(times),
-        });
+
+    fn record(&mut self, j: &Journey<'_>, from_step: usize) {
+        self.starts += 1;
+        let since_start = |ts: i64| ts.saturating_sub(j.started_at).max(0);
+        let finished = j.finished();
+        for step in from_step..TOTAL_QUIZ_STEPS {
+            if let Some(ts) = j.steps[step].shown_at {
+                self.step_times[step].push(since_start(ts));
+            }
+            if finished || j.reached >= step {
+                self.step_counts[step] += 1;
+            }
+        }
+        if let Some(ts) = j.finished_at {
+            self.finished_times.push(since_start(ts));
+        }
+        if let Some(o) = j.offer {
+            self.claimed_times.push(since_start(o.offered_at));
+        }
     }
-    SurvivalCurve {
-        branch_key: branch_key.to_string(),
-        starts: n,
-        points,
+
+    fn into_curve(self, branch_key: &str, from_step: usize) -> SurvivalCurve {
+        let n = self.starts;
+        let mut points = Vec::with_capacity(TOTAL_QUIZ_STEPS + 2 - from_step);
+        for (step, (times, count)) in self
+            .step_times
+            .into_iter()
+            .zip(self.step_counts)
+            .enumerate()
+            .skip(from_step)
+        {
+            points.push(SurvivalPoint {
+                key: step_key(step),
+                still_in: share((count, n)),
+                time_to_reach: spread(times),
+            });
+        }
+        for (key, times) in [
+            ("finished", self.finished_times),
+            ("claimed", self.claimed_times),
+        ] {
+            points.push(SurvivalPoint {
+                key: key.to_string(),
+                still_in: share((times.len(), n)),
+                time_to_reach: spread(times),
+            });
+        }
+        SurvivalCurve {
+            branch_key: branch_key.to_string(),
+            starts: n,
+            points,
+        }
     }
 }
 
 /// Everyone's curve, then one per Q2 branch starting at the branch's own question.
 fn compute_survival(journeys: &[Journey<'_>]) -> Vec<SurvivalCurve> {
-    let settled: Vec<&Journey<'_>> = journeys.iter().filter(|j| j.claim_settled()).collect();
-    let mut curves = vec![survival_curve("all", &settled, 0)];
-    for (b, key) in all_branch_keys().into_iter().enumerate() {
-        let on_branch: Vec<&Journey<'_>> = settled
-            .iter()
-            .copied()
-            .filter(|j| j.branch() == Some(b))
-            .collect();
-        curves.push(survival_curve(key, &on_branch, 1));
+    let mut all = SurvivalAccum::new();
+    let mut branches = [
+        SurvivalAccum::new(),
+        SurvivalAccum::new(),
+        SurvivalAccum::new(),
+        SurvivalAccum::new(),
+    ];
+    for j in journeys {
+        if !j.claim_settled() {
+            continue;
+        }
+        all.record(j, 0);
+        if let Some(b) = j.branch() {
+            if let Some(acc) = branches.get_mut(b) {
+                acc.record(j, 1);
+            }
+        }
+    }
+    let mut curves = Vec::with_capacity(1 + branches.len());
+    curves.push(all.into_curve("all", 0));
+    for (key, acc) in all_branch_keys().into_iter().zip(branches) {
+        curves.push(acc.into_curve(key, 1));
     }
     curves
 }
 
-/// Claim and 7-day purchase rates of people for whom `in_group` is true against the rest.
-/// `None` leaves a person out.
-fn outcome_split(
-    journeys: &[Journey<'_>],
-    in_group: &dyn Fn(&Journey<'_>) -> Option<bool>,
-) -> (Comparison, Comparison) {
-    let mut claim = [(0, 0); 2];
-    let mut buy = [(0, 0); 2];
-    for j in journeys {
-        let Some(g) = in_group(j) else { continue };
-        if j.claim_settled() {
-            add(&mut claim[usize::from(g)], j.offer.is_some());
-        }
-        if j.mature {
-            add(&mut buy[usize::from(g)], j.bought_7d());
-        }
+const FLAG_CLAIM_SETTLED: u8 = 1 << 0;
+const FLAG_CLAIMED: u8 = 1 << 1;
+const FLAG_MATURE: u8 = 1 << 2;
+const FLAG_BOUGHT: u8 = 1 << 3;
+
+fn journey_outcome_flags(j: &Journey<'_>) -> u8 {
+    let mut f = 0_u8;
+    if j.claim_settled() {
+        f |= FLAG_CLAIM_SETTLED;
     }
-    (compare(claim[1], claim[0]), compare(buy[1], buy[0]))
+    if j.offer.is_some() {
+        f |= FLAG_CLAIMED;
+    }
+    if j.mature {
+        f |= FLAG_MATURE;
+    }
+    if j.bought_7d() {
+        f |= FLAG_BOUGHT;
+    }
+    f
 }
 
-fn answered_latency(j: &Journey<'_>, slot: usize) -> Option<i64> {
-    j.at_slot(slot)
-        .filter(|s| s.answer.is_some())
-        .map(|s| s.latency_ms)
+fn tally_outcome(claim: &mut [Tally; 2], buy: &mut [Tally; 2], flags: u8, in_group: bool) {
+    let idx = usize::from(in_group);
+    if flags & FLAG_CLAIM_SETTLED != 0 {
+        add(&mut claim[idx], flags & FLAG_CLAIMED != 0);
+    }
+    if flags & FLAG_MATURE != 0 {
+        add(&mut buy[idx], flags & FLAG_BOUGHT != 0);
+    }
 }
 
 fn compute_hesitation(journeys: &[Journey<'_>], questions: &[QuizQuestion]) -> Vec<HesitationRow> {
-    questions
-        .iter()
-        .enumerate()
-        .map(|(slot, q)| {
-            let mut all = Vec::new();
-            let mut buyers = Vec::new();
-            let mut non_buyers = Vec::new();
-            for j in journeys {
-                let Some(ms) = answered_latency(j, slot) else {
-                    continue;
-                };
-                all.push(ms);
-                if j.mature {
-                    if j.bought_7d() {
-                        buyers.push(ms);
-                    } else {
-                        non_buyers.push(ms);
-                    }
+    let num_slots = questions.len();
+    let mut all_ms: Vec<Vec<i64>> = vec![Vec::new(); num_slots];
+    let mut buyer_ms: Vec<Vec<i64>> = vec![Vec::new(); num_slots];
+    let mut non_buyer_ms: Vec<Vec<i64>> = vec![Vec::new(); num_slots];
+    let mut samples: Vec<Vec<(i64, u8)>> = vec![Vec::new(); num_slots];
+
+    for j in journeys {
+        let flags = journey_outcome_flags(j);
+        let mature = flags & FLAG_MATURE != 0;
+        let bought = flags & FLAG_BOUGHT != 0;
+        for step in 0..TOTAL_QUIZ_STEPS {
+            let Some(slot) = j.slot(step) else {
+                continue;
+            };
+            if slot >= num_slots || j.steps[step].answer.is_none() {
+                continue;
+            }
+            let ms = j.steps[step].latency_ms;
+            all_ms[slot].push(ms);
+            samples[slot].push((ms, flags));
+            if mature {
+                if bought {
+                    buyer_ms[slot].push(ms);
+                } else {
+                    non_buyer_ms[slot].push(ms);
                 }
             }
+        }
+    }
+
+    questions
+        .iter()
+        .zip(all_ms)
+        .zip(buyer_ms)
+        .zip(non_buyer_ms)
+        .zip(samples)
+        .map(|((((q, all), buyers), non_buyers), slot_samples)| {
             let everyone = spread(all);
             let cutoff = everyone.median_ms;
-            let (claim, buy) =
-                outcome_split(journeys, &|j| Some(answered_latency(j, slot)? > cutoff?));
+            let mut claim = [(0, 0); 2];
+            let mut buy = [(0, 0); 2];
+            if let Some(c) = cutoff {
+                for (ms, flags) in slot_samples {
+                    tally_outcome(&mut claim, &mut buy, flags, ms > c);
+                }
+            }
             HesitationRow {
                 question: question_ref(q),
                 everyone,
                 buyers: spread(buyers),
                 non_buyers: spread(non_buyers),
                 slow_above_ms: cutoff,
-                claim_slow_vs_fast: claim,
-                buy_slow_vs_fast: buy,
+                claim_slow_vs_fast: compare(claim[1], claim[0]),
+                buy_slow_vs_fast: compare(buy[1], buy[0]),
             }
         })
         .collect()
 }
 
 fn compute_second_thoughts(journeys: &[Journey<'_>], questions: &[QuizQuestion]) -> SecondThoughts {
-    let answered = |j: &Journey<'_>, slot: usize| -> Option<StepSeen> {
-        j.at_slot(slot).copied().filter(|s| s.answer.is_some())
-    };
+    let num_slots = questions.len();
+    let opt_lens: Vec<usize> = questions.iter().map(|q| q.options.len()).collect();
     let mut people: Tally = (0, 0);
-    for j in journeys.iter().filter(|j| answered(j, 0).is_some()) {
-        let any =
-            (0..questions.len()).any(|slot| answered(j, slot).is_some_and(|s| s.changed.is_some()));
-        add(&mut people, any);
+    let mut changed: Vec<Tally> = vec![(0, 0); num_slots];
+    let mut switches: Vec<Vec<usize>> = opt_lens.iter().map(|&n| vec![0_usize; n * n]).collect();
+    let mut claims: Vec<[Tally; 2]> = vec![[(0, 0); 2]; num_slots];
+    let mut buys: Vec<[Tally; 2]> = vec![[(0, 0); 2]; num_slots];
+
+    for j in journeys {
+        let flags = journey_outcome_flags(j);
+        let has_q1 = j.steps[0].answer.is_some();
+        let mut any_changed = false;
+        for step in 0..TOTAL_QUIZ_STEPS {
+            let Some(slot) = j.slot(step) else {
+                continue;
+            };
+            if slot >= num_slots {
+                continue;
+            }
+            let seen = &j.steps[step];
+            if seen.answer.is_none() {
+                continue;
+            }
+            let is_changed = seen.changed.is_some();
+            if is_changed {
+                any_changed = true;
+            }
+            add(&mut changed[slot], is_changed);
+            if let Some((from, to)) = seen.changed {
+                let n_opts = opt_lens[slot];
+                if from != to && from < n_opts && to < n_opts {
+                    switches[slot][from * n_opts + to] += 1;
+                }
+            }
+            tally_outcome(&mut claims[slot], &mut buys[slot], flags, is_changed);
+        }
+        if has_q1 {
+            add(&mut people, any_changed);
+        }
     }
+
     let rows = questions
         .iter()
         .enumerate()
         .map(|(slot, q)| {
-            let options = q.options.len();
-            let mut changed: Tally = (0, 0);
-            // One vote per person: where they started and where they ended up.
-            let mut switches = vec![0_usize; options * options];
-            for seen in journeys.iter().filter_map(|j| answered(j, slot)) {
-                add(&mut changed, seen.changed.is_some());
-                if let Some((from, to)) = seen.changed {
-                    if from != to && from < options && to < options {
-                        switches[from * options + to] += 1;
-                    }
-                }
-            }
-            let top = order(switches.len(), &|a, b| switches[b].cmp(&switches[a]))
-                .first()
-                .copied()
-                .filter(|&i| switches[i] >= MIN_PATH);
-            let (claim, buy) = outcome_split(journeys, &|j| {
-                answered(j, slot).map(|s| s.changed.is_some())
-            });
+            let options = opt_lens[slot];
+            let slot_switches = &switches[slot];
+            let top = slot_switches
+                .iter()
+                .enumerate()
+                .filter(|&(_, &cnt)| cnt >= MIN_PATH)
+                .max_by(|(ia, ca), (ib, cb)| ca.cmp(cb).then_with(|| ib.cmp(ia)))
+                .map(|(i, _)| i);
             SecondThoughtRow {
                 question: question_ref(q),
-                changed: share(changed),
+                changed: share(changed[slot]),
                 top_switch: top.map(|i| AnswerSwitch {
                     from_label: option_label(q, i / options),
                     to_label: option_label(q, i % options),
-                    count: switches[i],
+                    count: slot_switches[i],
                 }),
-                claim_changed_vs_kept: claim,
-                buy_changed_vs_kept: buy,
+                claim_changed_vs_kept: compare(claims[slot][1], claims[slot][0]),
+                buy_changed_vs_kept: compare(buys[slot][1], buys[slot][0]),
             }
         })
         .collect();
@@ -1155,16 +1297,27 @@ fn compute_second_thoughts(journeys: &[Journey<'_>], questions: &[QuizQuestion])
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct PaceGroupAccum {
+    from_ms: Option<i64>,
+    to_ms: Option<i64>,
+    people: usize,
+    claimed: Tally,
+    bought: Tally,
+}
+
 fn compute_pace(journeys: &[Journey<'_>]) -> Pace {
-    let timed: Vec<(i64, &Journey<'_>)> = journeys
+    let timed: Vec<(i64, u8)> = journeys
         .iter()
-        .filter_map(|j| Some((j.quiz_ms()?, j)))
+        .filter_map(|j| Some((j.quiz_ms()?, journey_outcome_flags(j))))
         .collect();
     let mut sorted: Vec<i64> = timed.iter().map(|t| t.0).collect();
-    stable_sort(&mut sorted, &|a, b| a.cmp(b));
     let n = sorted.len();
     let min_n = 3 * MIN_GROUP;
     let status = Status::from_n(n, min_n);
+    if status.is_ready() {
+        stable_sort(&mut sorted, &|a, b| a.cmp(b));
+    }
     // Use the observations below each cut. Rounding an interpolated cut up to
     // the next millisecond can move a distinct observation into the wrong third.
     let cuts = status
@@ -1173,44 +1326,45 @@ fn compute_pace(journeys: &[Journey<'_>]) -> Pace {
     // Equal times always share a group.
     let group_of = |ms: i64| cuts.map(|(a, b)| usize::from(ms > a) + usize::from(ms > b));
 
+    let mut accums = [PaceGroupAccum::default(); 3];
+    let mut split_claim = [(0, 0); 2];
+    let mut split_buy = [(0, 0); 2];
+    for (ms, flags) in timed {
+        let Some(g) = group_of(ms) else { continue };
+        let acc = &mut accums[g];
+        acc.people += 1;
+        acc.from_ms = Some(acc.from_ms.map_or(ms, |prev| prev.min(ms)));
+        acc.to_ms = Some(acc.to_ms.map_or(ms, |prev| prev.max(ms)));
+        if flags & FLAG_CLAIM_SETTLED != 0 {
+            add(&mut acc.claimed, flags & FLAG_CLAIMED != 0);
+        }
+        if flags & FLAG_MATURE != 0 {
+            add(&mut acc.bought, flags & FLAG_BOUGHT != 0);
+        }
+        if g == 0 || g == 2 {
+            tally_outcome(&mut split_claim, &mut split_buy, flags, g == 2);
+        }
+    }
+
     let groups = ["fast", "steady", "slow"]
         .into_iter()
-        .enumerate()
-        .map(|(g, key)| {
-            let mut claimed: Tally = (0, 0);
-            let mut bought: Tally = (0, 0);
-            let mut times: Vec<i64> = Vec::new();
-            for &(ms, j) in timed.iter().filter(|t| group_of(t.0) == Some(g)) {
-                times.push(ms);
-                if j.claim_settled() {
-                    add(&mut claimed, j.offer.is_some());
-                }
-                if j.mature {
-                    add(&mut bought, j.bought_7d());
-                }
-            }
-            PaceGroup {
-                key,
-                from_ms: times.iter().copied().min(),
-                to_ms: times.iter().copied().max(),
-                people: times.len(),
-                claimed: share(claimed),
-                bought: share(bought),
-            }
+        .zip(accums)
+        .map(|(key, acc)| PaceGroup {
+            key,
+            from_ms: acc.from_ms,
+            to_ms: acc.to_ms,
+            people: acc.people,
+            claimed: share(acc.claimed),
+            bought: share(acc.bought),
         })
         .collect();
-    let (claim, buy) = outcome_split(journeys, &|j| match group_of(j.quiz_ms()?)? {
-        0 => Some(false),
-        2 => Some(true),
-        _ => None,
-    });
     Pace {
         n,
         min_n,
         status,
         groups,
-        claim_slow_vs_fast: claim,
-        buy_slow_vs_fast: buy,
+        claim_slow_vs_fast: compare(split_claim[1], split_claim[0]),
+        buy_slow_vs_fast: compare(split_buy[1], split_buy[0]),
     }
 }
 
@@ -1224,27 +1378,48 @@ fn compute_question_value(
     questions: &[QuizQuestion],
     hesitation: &[HesitationRow],
 ) -> Vec<QuestionValueRow> {
+    let num_slots = questions.len();
+    let mut left_by_slot: Vec<Tally> = vec![(0, 0); num_slots];
+    let mut options_by_slot: Vec<Vec<Tally>> = questions
+        .iter()
+        .map(|q| vec![(0, 0); q.options.len()])
+        .collect();
+
+    for j in journeys {
+        let settled = j.quiz_settled();
+        let finished = j.finished();
+        let is_rand_mature = j.mature && j.offer.is_some_and(|o| o.arm == "random_holdout");
+        let bought = is_rand_mature && j.bought_7d();
+        for step in 0..TOTAL_QUIZ_STEPS {
+            let Some(slot) = j.slot(step) else {
+                continue;
+            };
+            if slot >= num_slots {
+                continue;
+            }
+            let seen = &j.steps[step];
+            if seen.shown_at.is_none() {
+                continue;
+            }
+            if settled || j.reached > step {
+                add(&mut left_by_slot[slot], !finished && j.reached == step);
+            }
+            if is_rand_mature {
+                if let Some(ans_tally) = seen.answer.and_then(|a| options_by_slot[slot].get_mut(a))
+                {
+                    add(ans_tally, bought);
+                }
+            }
+        }
+    }
+
     let mut voi_candidates: Vec<VoiProbeCandidate> = Vec::new();
     let mut rows: Vec<QuestionValueRow> = questions
         .iter()
         .enumerate()
-        .map(|(slot, q)| {
-            let mut left: Tally = (0, 0);
-            let mut options: Vec<Tally> = vec![(0, 0); q.options.len()];
-            for j in journeys {
-                let Some(seen) = j.at_slot(slot).filter(|s| s.shown_at.is_some()) else {
-                    continue;
-                };
-                if j.quiz_settled() || j.reached > q.step_index {
-                    add(&mut left, !j.finished() && j.reached == q.step_index);
-                }
-                let answer = seen.answer.and_then(|a| options.get_mut(a));
-                if let (Some(answer), Some(o)) = (answer, j.offer) {
-                    if j.mature && o.arm == "random_holdout" {
-                        add(answer, j.bought_7d());
-                    }
-                }
-            }
+        .zip(left_by_slot)
+        .zip(options_by_slot)
+        .map(|(((slot, q), left), options)| {
             // Largest answer group first.
             let by_size = order(options.len(), &|a, b| options[b].1.cmp(&options[a].1));
             let usable: Vec<Tally> = by_size
@@ -1295,7 +1470,7 @@ fn compute_question_value(
             let total = n as f64;
             let bought: usize = usable.iter().map(|t| t.0).sum();
             let rate = bought as f64 / total;
-            let df = usable.len() - 1;
+            let df = usable.len().saturating_sub(1);
             let after_answer: f64 = usable
                 .iter()
                 .map(|&(k, m)| m as f64 / total * binary_entropy_bits(k as f64 / m as f64))
@@ -1378,14 +1553,20 @@ fn compute_question_value(
             .median_ms
             .is_some_and(|ms| ms as f64 > typical_ms * SLOW_FACTOR);
         let leaky = r.left_here.rate.is_some_and(|l| l > typical_leave);
-        // Q1 picks the Q2 branch, so those two cannot move.
-        r.advice = Some(if !r.signal_proven && leaky && r.question.step_index > 1 {
-            QuestionAdvice::MoveLater
-        } else if slow {
-            QuestionAdvice::Shorten
-        } else {
-            QuestionAdvice::Keep
-        });
+        // Q1 picks the Q2 branch, and Q7 is already the final question, so neither can move later.
+        r.advice = Some(
+            if !r.signal_proven
+                && leaky
+                && r.question.step_index > 1
+                && r.question.step_index < LAST_STEP
+            {
+                QuestionAdvice::MoveLater
+            } else if slow {
+                QuestionAdvice::Shorten
+            } else {
+                QuestionAdvice::Keep
+            },
+        );
         let key = format!("{}:{}", r.question.question_key, r.question.branch_key);
         if let Some(voi_rank) = voi_rankings.iter().find(|rank| rank.key == key) {
             r.voi_cents_per_min = Some(tidy(voi_rank.voi_cents_per_min));
@@ -1621,11 +1802,22 @@ fn landing_tallies(
     let total = match input.landing {
         LandingSource::Visits => {
             let started: HashSet<&str> = journeys.iter().map(|j| j.visitor_id).collect();
-            let mut seen = HashSet::new();
+            let mut earliest_visit: HashMap<&str, &RecordVisit> =
+                HashMap::with_capacity(input.visits.len());
             for v in input.visits {
-                if !seen.insert(v.visitor_id.as_str()) {
-                    continue;
-                }
+                earliest_visit
+                    .entry(v.visitor_id.as_str())
+                    .and_modify(|prev| {
+                        if (v.started_at, v.visit_id.as_str())
+                            < (prev.started_at, prev.visit_id.as_str())
+                        {
+                            *prev = v;
+                        }
+                    })
+                    .or_insert(v);
+            }
+            let total_views = earliest_visit.len();
+            for v in earliest_visit.into_values() {
                 let channel = channels.id(v.utm_source.as_deref());
                 settled.resize(channels.names.len(), (0, 0));
                 let hit = started.contains(v.visitor_id.as_str());
@@ -1633,7 +1825,7 @@ fn landing_tallies(
                     add(&mut settled[channel], hit);
                 }
             }
-            (started.len(), seen.len())
+            (started.len(), total_views)
         }
         LandingSource::Counter(counter) => {
             let counter = counter?;
@@ -1700,7 +1892,7 @@ fn compute_channels(
     let mut left = vec![[(0_usize, 0_usize); STEPS]; other + 1];
     let mut starts = vec![0_usize; other + 1];
     for (&row, &(started, views)) in row_of.iter().zip(landing.unwrap_or_default()) {
-        left[row][0].0 += views - started;
+        left[row][0].0 += views.saturating_sub(started);
         left[row][0].1 += views;
     }
     for j in journeys {
@@ -1734,7 +1926,7 @@ fn compute_channels(
             cells
                 .iter()
                 .zip(&totals)
-                .map(|(&c, t)| compare(c, (t.0 - c.0, t.1 - c.1)))
+                .map(|(&c, t)| compare(c, (t.0.saturating_sub(c.0), t.1.saturating_sub(c.1))))
                 .collect()
         })
         .collect();
@@ -1794,85 +1986,82 @@ const GAP_EDGES_MS: [i64; 7] = [
     168 * HOUR_MS,
 ];
 
-/// `(settled, moved on after, still open)` per person at one hand-off.
-fn gap_row(
-    key: &'static str,
-    from: &'static str,
-    to: &'static str,
-    people: impl Iterator<Item = (bool, bool, Option<i64>)>,
-) -> GapRow {
-    let mut moved: Tally = (0, 0);
-    let mut still_open = 0;
-    let mut times = Vec::new();
-    let mut counts = [0_usize; GAP_EDGES_MS.len() + 1];
-    for (settled, moved_on, ms) in people {
+#[derive(Default)]
+struct GapAccum {
+    moved: Tally,
+    still_open: usize,
+    times: Vec<i64>,
+    counts: [usize; GAP_EDGES_MS.len() + 1],
+}
+
+impl GapAccum {
+    fn record(&mut self, settled: bool, moved_on: bool, ms: Option<i64>) {
         if !settled {
-            still_open += usize::from(!moved_on);
-            continue;
+            self.still_open += usize::from(!moved_on);
+            return;
         }
-        add(&mut moved, moved_on);
+        add(&mut self.moved, moved_on);
         if let Some(ms) = ms.filter(|_| moved_on).map(|ms| ms.max(0)) {
-            times.push(ms);
-            counts[GAP_EDGES_MS.partition_point(|&edge| edge < ms)] += 1;
+            self.times.push(ms);
+            self.counts[GAP_EDGES_MS.partition_point(|&edge| edge < ms)] += 1;
         }
     }
-    GapRow {
-        key,
-        from,
-        to,
-        stalled: moved.1 - moved.0,
-        moved_on: share(moved),
-        still_open,
-        time: spread(times),
-        buckets: counts
-            .into_iter()
-            .enumerate()
-            .map(|(i, count)| GapBucket {
-                up_to_ms: GAP_EDGES_MS.get(i).copied(),
-                count,
-            })
-            .collect(),
+
+    fn into_row(self, key: &'static str, from: &'static str, to: &'static str) -> GapRow {
+        GapRow {
+            key,
+            from,
+            to,
+            stalled: self.moved.1.saturating_sub(self.moved.0),
+            moved_on: share(self.moved),
+            still_open: self.still_open,
+            time: spread(self.times),
+            buckets: self
+                .counts
+                .into_iter()
+                .enumerate()
+                .map(|(i, count)| GapBucket {
+                    up_to_ms: GAP_EDGES_MS.get(i).copied(),
+                    count,
+                })
+                .collect(),
+        }
     }
 }
 
 fn compute_gaps(journeys: &[Journey<'_>]) -> Vec<GapRow> {
     let since = |from: Option<i64>, to: Option<i64>| Some(to?.saturating_sub(from?));
-    // Paying proves checkout was opened, even if the opening itself was not logged.
-    let checked_out = |j: &Journey<'_>| j.checkout_at.is_some() || j.bought_7d();
+    let mut quiz_to_claim = GapAccum::default();
+    let mut claim_to_checkout = GapAccum::default();
+    let mut checkout_to_paid = GapAccum::default();
+
+    for j in journeys {
+        if j.finished() {
+            quiz_to_claim.record(
+                j.claim_settled(),
+                j.offer.is_some(),
+                since(j.finished_at, j.offer.map(|o| o.offered_at)),
+            );
+        }
+        // Paying proves checkout was opened, even if the opening itself was not logged.
+        let bought = j.bought_7d();
+        let checked_out = j.checkout_at.is_some() || bought;
+        if let Some(o) = j.offer {
+            claim_to_checkout.record(
+                j.mature,
+                checked_out,
+                since(Some(o.offered_at), j.checkout_at),
+            );
+        }
+        if checked_out {
+            checkout_to_paid.record(j.mature, bought, since(j.checkout_at, j.ordered_at));
+        }
+    }
+
     vec![
-        gap_row(
-            "quiz_to_claim",
-            "finished",
-            "claimed",
-            journeys.iter().filter(|j| j.finished()).map(|j| {
-                (
-                    j.claim_settled(),
-                    j.offer.is_some(),
-                    since(j.finished_at, j.offer.map(|o| o.offered_at)),
-                )
-            }),
-        ),
-        gap_row(
-            "claim_to_checkout",
-            "claimed",
-            "checkout",
-            journeys.iter().filter(|j| j.offer.is_some()).map(|j| {
-                (
-                    j.mature,
-                    checked_out(j),
-                    since(j.offer.map(|o| o.offered_at), j.checkout_at),
-                )
-            }),
-        ),
-        gap_row(
-            "checkout_to_paid",
-            "checkout",
-            "bought",
-            journeys
-                .iter()
-                .filter(|j| checked_out(j))
-                .map(|j| (j.mature, j.bought_7d(), since(j.checkout_at, j.ordered_at))),
-        ),
+        quiz_to_claim.into_row("quiz_to_claim", "finished", "claimed"),
+        claim_to_checkout.into_row("claim_to_checkout", "claimed", "checkout"),
+        checkout_to_paid.into_row("checkout_to_paid", "checkout", "bought"),
     ]
 }
 
@@ -2002,10 +2191,6 @@ fn behaviour_tests<'a>(
 
 fn compute_findings(r: &OnboardingReport) -> Vec<Finding> {
     let mut leak = finding("quiz_leak", "share", 0, MIN_GROUP);
-    let by_rate = |a: &Share, b: &Share| {
-        let v = |s: &Share| s.rate.unwrap_or(-1.0);
-        v(a).total_cmp(&v(b)).then(a.n.cmp(&b.n))
-    };
     // Most people lost, not the highest rate: a small branch tops a rate ranking by luck.
     let worst = r.question_value.iter().rev().max_by_key(|q| {
         let left = &q.left_here;
@@ -2030,7 +2215,10 @@ fn compute_findings(r: &OnboardingReport) -> Vec<Finding> {
         .iter()
         .filter(|g| g.moved_on.status.is_ready())
         .max_by(|a, b| {
-            by_rate(&b.moved_on, &a.moved_on).then_with(|| a.moved_on.n.cmp(&b.moved_on.n))
+            let rate_of = |g: &GapRow| g.moved_on.rate.unwrap_or(-1.0);
+            rate_of(b)
+                .total_cmp(&rate_of(a))
+                .then_with(|| a.moved_on.n.cmp(&b.moved_on.n))
         })
     {
         let s = share((g.stalled, g.moved_on.n));
@@ -2079,7 +2267,7 @@ fn compute_findings(r: &OnboardingReport) -> Vec<Finding> {
     let progress = (0..TOTAL_QUIZ_STEPS + 2)
         .flat_map(|s| {
             let total: usize = people_at(s).sum();
-            people_at(s).map(move |n| n.min(total - n))
+            people_at(s).map(move |n| n.min(total.saturating_sub(n)))
         })
         .max()
         .unwrap_or(0);
@@ -2128,7 +2316,17 @@ fn compute_findings(r: &OnboardingReport) -> Vec<Finding> {
             .iter()
             .filter(|t| t.3.p_value <= headline_limit)
             .filter(|t| matches!(t.3.verdict, Some(Verdict::Higher | Verdict::Lower)))
-            .min_by(|a, b| a.3.p_value.total_cmp(&b.3.p_value));
+            .min_by(|a, b| {
+                a.3.p_value
+                    .total_cmp(&b.3.p_value)
+                    .then_with(|| {
+                        b.3.diff_pp
+                            .map_or(0.0, f64::abs)
+                            .total_cmp(&a.3.diff_pp.map_or(0.0, f64::abs))
+                    })
+                    .then_with(|| a.0.cmp(b.0))
+                    .then_with(|| a.1.cmp(b.1))
+            });
         if let Some((segment, key, label, c)) = strongest {
             behaviour.detected = true;
             behaviour.n = c.group.n + c.reference.n;
@@ -2144,7 +2342,7 @@ fn compute_findings(r: &OnboardingReport) -> Vec<Finding> {
 }
 
 pub fn compute_onboarding(input: &OnboardingInput<'_>) -> OnboardingReport {
-    let synthetic = input.offers.first().is_some_and(|o| o.is_synthetic);
+    let synthetic = input.offers.iter().any(|o| o.is_synthetic);
     let failed = crate::analysis::compute_srm(input.offers).randomization() == CheckStatus::Failed
         || !crate::proof::valid_draw(input.offers, synthetic);
     onboarding_report(input, failed)
@@ -2186,7 +2384,29 @@ fn onboarding_report(input: &OnboardingInput<'_>, split_failed: bool) -> Onboard
         }
     }
 
-    let count = |f: fn(&Journey<'_>) -> bool| journeys.iter().filter(|j| f(j)).count();
+    let mut in_progress = 0_usize;
+    let mut finished = 0_usize;
+    let mut claimed = 0_usize;
+    let mut mature_offers = 0_usize;
+    let mut bought_7d = 0_usize;
+    for j in &journeys {
+        if !j.claim_settled() {
+            in_progress += 1;
+        }
+        if j.finished() {
+            finished += 1;
+        }
+        if j.offer.is_some() {
+            claimed += 1;
+        }
+        if j.mature {
+            mature_offers += 1;
+            if j.bought_7d() {
+                bought_7d += 1;
+            }
+        }
+    }
+
     let mut report = OnboardingReport {
         minimums: Minimums {
             group: MIN_GROUP,
@@ -2197,12 +2417,12 @@ fn onboarding_report(input: &OnboardingInput<'_>, split_failed: bool) -> Onboard
         basis: Basis {
             attempts,
             people: journeys.len(),
-            extra_attempts_excluded: attempts - journeys.len(),
-            in_progress: count(|j| !j.claim_settled()),
-            finished: count(|j| j.finished()),
-            claimed: count(|j| j.offer.is_some()),
-            mature_offers: count(|j| j.mature),
-            bought_7d: count(|j| j.mature && j.bought_7d()),
+            extra_attempts_excluded: attempts.saturating_sub(journeys.len()),
+            in_progress,
+            finished,
+            claimed,
+            mature_offers,
+            bought_7d,
         },
         findings: Vec::new(),
         landing: Landing {
@@ -3174,5 +3394,148 @@ mod tests {
         assert!(q7.status.is_ready());
         assert!(q7.voi_cents_per_min.is_some_and(|v| v > 0.0));
         assert!(q7.drop_adjusted_signal.is_some_and(|s| s > 0.0));
+    }
+
+    #[test]
+    fn duplicate_visits_and_exposures_remain_order_independent() {
+        let mut w = World::default();
+        // Visitor v0 has two visit rows under different channels; earliest must win.
+        // Attempt a0 has duplicate step 0 and step 1 rows (one unanswered, one answered); answered must win.
+        for i in 0..24_usize {
+            let aid = format!("a{i:02}");
+            let vid = format!("v{i:02}");
+            let start = NOW - 10 * DAY + (i as i64) * MINUTE_MS;
+            w.attempt(&aid, &vid, "google", start, 2_000, &FULL);
+            w.offer(&aid, "random_holdout", start + 30_000, Some(HOUR_MS));
+        }
+        // Second later visit for v00 from tiktok
+        w.visits.push(RecordVisit {
+            visit_id: "v00-later".to_string(),
+            visitor_id: "v00".to_string(),
+            started_at: NOW - 5 * DAY,
+            utm_source: Some("tiktok".to_string()),
+            utm_medium: None,
+            utm_campaign: None,
+            utm_content: None,
+            ad_id: None,
+            referrer: None,
+            is_synthetic: false,
+        });
+        // Unanswered duplicate Q1 exposure for a00 with earlier shown_at (should keep answered Q1, min started_at)
+        w.exposures.push(RecordExposure {
+            attempt_id: "a00".to_string(),
+            visit_id: "a00".to_string(),
+            visitor_id: "v00".to_string(),
+            step_index: 0,
+            question_key: "q1_disruption".to_string(),
+            branch_key: "core".to_string(),
+            shown_at: NOW - 10 * DAY - 500,
+            answered_at: None,
+            answer_index: None,
+            latency_ms: None,
+            is_synthetic: false,
+        });
+
+        let run = |rev: bool| {
+            let mut visits = w.visits.clone();
+            let mut exposures = w.exposures.clone();
+            let mut offers = w.offers.clone();
+            let mut orders = w.orders.clone();
+            if rev {
+                visits.reverse();
+                exposures.reverse();
+                offers.reverse();
+                orders.reverse();
+            }
+            let r = onboarding_report(
+                &OnboardingInput {
+                    now_ms: NOW,
+                    visits: &visits,
+                    exposures: &exposures,
+                    offers: &offers,
+                    orders: &orders,
+                    events: &[],
+                    answer_changes: &[],
+                    checkout_starts: &[],
+                    repeat_attempt_ids: &[],
+                    landing: LandingSource::Visits,
+                },
+                false,
+            );
+            check_invariants(&r);
+            r
+        };
+
+        let fwd = run(false);
+        let rev = run(true);
+        assert_eq!(format!("{fwd:?}"), format!("{rev:?}"));
+        assert_eq!(fwd.channels[0].channel, "google");
+    }
+
+    #[test]
+    fn stall_finding_prefers_larger_n_on_equal_rate_and_q7_never_advises_move_later() {
+        // Build 100 people who finish Q1..Q7:
+        // - 50 claim (50% stall at quiz_to_claim, n=100)
+        // - Of the 50 who claim, 25 reach checkout (50% stall at claim_to_checkout, n=50)
+        // - Of the 25 who reach checkout, 20 buy (20% stall at checkout_to_paid, n=25)
+        // Equal 50% stall rate: quiz_to_claim (n=100) must beat claim_to_checkout (n=50).
+        let mut w = World::default();
+        for i in 0..100_usize {
+            let id = format!("a{i:03}");
+            let start = NOW - 10 * DAY + (i as i64) * MINUTE_MS;
+            let q7_ans = i % 2;
+            w.attempt(
+                &id,
+                &format!("v{i:03}"),
+                "google",
+                start,
+                2_000,
+                &[0, 0, 0, 0, 0, 0, q7_ans],
+            );
+            if i < 50 {
+                let bought = (i < 20).then_some(HOUR_MS);
+                w.offer(&id, "random_holdout", start + 30_000, bought);
+                if i < 25 {
+                    w.checkouts.push(CheckoutStart {
+                        offer_id: format!("offer-{id}"),
+                        started_at: start + 40_000,
+                    });
+                }
+            }
+        }
+        let r = w.report();
+        let stall = &r.findings[1];
+        assert!(stall.detected);
+        assert_eq!(stall.subject_key.as_deref(), Some("quiz_to_claim"));
+        assert_eq!(stall.n, 100);
+
+        // Also ensure Q7 (final step) is never given MoveLater even when unproven and leaky.
+        let mut leaky_q7 = World::default();
+        for i in 0..100_usize {
+            let id = format!("b{i:03}");
+            let start = NOW - 10 * DAY + (i as i64) * MINUTE_MS;
+            let answers = if i < 40 {
+                vec![0, 0, 0, 0, 0, 0] // shown Q7, left at Q7
+            } else {
+                vec![0, 0, 0, 0, 0, 0, i % 2]
+            };
+            leaky_q7.attempt(&id, &format!("u{i:03}"), "google", start, 2_000, &answers);
+            if i >= 40 {
+                leaky_q7.offer(&id, "random_holdout", start + 30_000, None);
+            }
+        }
+        let r_leaky = leaky_q7.report();
+        let q7 = &r_leaky.question_value[9];
+        assert_eq!(q7.question.step_index, LAST_STEP);
+        assert_ne!(q7.advice, Some(QuestionAdvice::MoveLater));
+    }
+
+    #[test]
+    fn extreme_timestamps_in_pacific_day_hour_do_not_overflow() {
+        for ts in [i64::MIN, i64::MIN + 1, -1, 0, i64::MAX - 1, i64::MAX] {
+            let (day, hour) = pacific_day_hour(ts);
+            assert!(day < 7, "day out of range for {ts}: {day}");
+            assert!(hour < 24, "hour out of range for {ts}: {hour}");
+        }
     }
 }

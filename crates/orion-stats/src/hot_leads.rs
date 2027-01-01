@@ -710,7 +710,7 @@ pub fn train_hot_lead_model_with_events(
     let temperature = final_laplace.safe_temperature();
     let trained = &final_laplace.calibrated.model;
     let calibration = final_laplace.calibrated.calibration.clone();
-    let calibrated_intercept = trained.intercept / temperature;
+    let calibrated_intercept = trained.intercept / temperature + final_laplace.safe_bias();
 
     let mut quiz_weights = BTreeMap::new();
     for ((step, branch, opt_idx), (idx, label)) in quiz_feat_labels {

@@ -413,6 +413,88 @@ fn sample_latency_ms<R: Rng>(rng: &mut R, median_ms: f64) -> i64 {
     (median_ms * mult).round() as i64
 }
 
+#[inline]
+fn push_u64_digits(buf: &mut String, mut n: u64) {
+    if n == 0 {
+        buf.push('0');
+        return;
+    }
+    let mut digits = [0_u8; 20];
+    let mut idx = digits.len();
+    while n > 0 {
+        idx -= 1;
+        if let Some(slot) = digits.get_mut(idx) {
+            *slot = b'0' + (n % 10) as u8;
+        }
+        n /= 10;
+    }
+    if let Some(slice) = digits.get(idx..) {
+        for &b in slice {
+            buf.push(b as char);
+        }
+    }
+}
+
+#[inline]
+fn push_prefixed_u64(prefix: &str, n: u64) -> String {
+    let mut out = String::with_capacity(prefix.len() + 20);
+    out.push_str(prefix);
+    push_u64_digits(&mut out, n);
+    out
+}
+
+#[inline]
+fn push_padded5_u64(prefix: &str, n: u64) -> String {
+    let mut out = String::with_capacity(prefix.len() + 10);
+    out.push_str(prefix);
+    if n < 100_000 {
+        let mut rem = n;
+        let mut buf = [b'0'; 5];
+        for slot in buf.iter_mut().rev() {
+            *slot = b'0' + (rem % 10) as u8;
+            rem /= 10;
+        }
+        for b in buf {
+            out.push(b as char);
+        }
+    } else {
+        push_u64_digits(&mut out, n);
+    }
+    out
+}
+
+#[inline]
+fn push_event_seq_id(seq: u64, counter: u64) -> String {
+    let mut out = String::with_capacity(24);
+    out.push_str("syn-ev-");
+    push_u64_digits(&mut out, seq);
+    out.push('-');
+    push_u64_digits(&mut out, counter);
+    out
+}
+
+#[inline]
+fn build_referrer(source: &str, campaign: &str) -> String {
+    let mut out = String::with_capacity(13 + source.len() + campaign.len());
+    out.push_str("https://");
+    out.push_str(source);
+    out.push_str(".com/");
+    out.push_str(campaign);
+    out
+}
+
+#[inline]
+fn build_syn_email(first: &str, last: &str, num: usize, domain: &str) -> String {
+    let mut out = String::with_capacity(first.len() + last.len() + domain.len() + 12);
+    out.push_str(first);
+    out.push('.');
+    out.push_str(last);
+    push_u64_digits(&mut out, num as u64);
+    out.push('@');
+    out.push_str(domain);
+    out
+}
+
 fn make_offer_code(visitor_seq: usize, discount_cents: i64) -> String {
     let tier = discount_cents / 100;
     // Deterministic readable code like ORION6-4K92
@@ -420,13 +502,19 @@ fn make_offer_code(visitor_seq: usize, discount_cents: i64) -> String {
         .wrapping_mul(2_654_435_761)
         .wrapping_add(0x9E37_79B9);
     let alphabet = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut suffix = String::with_capacity(4);
+    let mut out = String::with_capacity(14);
+    out.push_str("ORION");
+    if tier < 0 {
+        out.push('-');
+    }
+    push_u64_digits(&mut out, tier.unsigned_abs());
+    out.push('-');
     let mut x = hash;
     for _ in 0..4 {
-        suffix.push(alphabet[(x as usize) % alphabet.len()] as char);
+        out.push(alphabet[(x as usize) % alphabet.len()] as char);
         x >>= 5;
     }
-    format!("ORION{}-{}", tier, suffix)
+    out
 }
 
 struct ResultEngagementCtx<'a> {
@@ -505,7 +593,7 @@ fn emit_result_engagement_events(ctx: &ResultEngagementCtx<'_>, events: &mut Vec
             .min(tap_cap)
             .min(ctx.now_ms);
         events.push(RecordEvent {
-            event_id: format!("syn-ev-hm-{}", ctx.seq),
+            event_id: push_prefixed_u64("syn-ev-hm-", ctx.seq as u64),
             person_id: ctx.person_id.map(str::to_string),
             visit_id: Some(ctx.visit_id.to_string()),
             offer_id: ctx.offer_id.map(str::to_string),
@@ -539,7 +627,7 @@ fn emit_result_engagement_events(ctx: &ResultEngagementCtx<'_>, events: &mut Vec
             .saturating_add(share_delay)
             .min(ctx.now_ms);
         events.push(RecordEvent {
-            event_id: format!("syn-ev-share-{}", ctx.seq),
+            event_id: push_prefixed_u64("syn-ev-share-", ctx.seq as u64),
             person_id: ctx.person_id.map(str::to_string),
             visit_id: Some(ctx.visit_id.to_string()),
             offer_id: ctx.offer_id.map(str::to_string),
@@ -564,10 +652,8 @@ fn simulate_visitor<R: Rng>(
     events: &mut Vec<RecordEvent>,
 ) {
     let ad = pick_ad_profile(rng);
-    let visit_id = format!("syn-v-{:05}", seq);
-    let visitor_id = format!("syn-u-{:05}", seq);
-    let attempt_id = format!("syn-a-{:05}", seq);
-    let person_id = format!("syn-p-{:05}", seq);
+    let visit_id = push_padded5_u64("syn-v-", seq as u64);
+    let visitor_id = push_padded5_u64("syn-u-", seq as u64);
 
     visits.push(RecordVisit {
         visit_id: visit_id.clone(),
@@ -578,7 +664,7 @@ fn simulate_visitor<R: Rng>(
         utm_campaign: Some(ad.campaign.to_string()),
         utm_content: Some(ad.content.to_string()),
         ad_id: Some(ad.ad_id.to_string()),
-        referrer: Some(format!("https://{}.com/{}", ad.source, ad.campaign)),
+        referrer: Some(build_referrer(ad.source, ad.campaign)),
         is_synthetic: true,
     });
 
@@ -586,6 +672,7 @@ fn simulate_visitor<R: Rng>(
         return;
     }
 
+    let attempt_id = push_padded5_u64("syn-a-", seq as u64);
     // Walk through the 7-step adaptive Night Audit
     let mut answers: BTreeMap<usize, usize> = BTreeMap::new();
     let mut cursor_ts = visit_ts + rng.gen_range(1_500..6_000);
@@ -691,12 +778,13 @@ fn simulate_visitor<R: Rng>(
     };
     let offered_at = cursor_ts + claim_delay;
     let decision = assign_discount_for_context(rng, policy, &answers);
-    let offer_id = format!("syn-off-{:05}", seq);
+    let person_id = push_padded5_u64("syn-p-", seq as u64);
+    let offer_id = push_padded5_u64("syn-off-", seq as u64);
     let offer_code = make_offer_code(seq, decision.discount_cents);
 
     let first = FIRST_NAMES[seq % FIRST_NAMES.len()];
     let last = LAST_NAMES[(seq / FIRST_NAMES.len() + seq * 3) % LAST_NAMES.len()];
-    let email = format!("{}.{}{}@{}", first, last, seq, EMAIL_DOMAIN);
+    let email = build_syn_email(first, last, seq, EMAIL_DOMAIN);
 
     let reminder_opt_in = rng.gen::<f64>() < 0.84;
     let will_unsubscribe = !reminder_opt_in && rng.gen::<f64>() < 0.25 || rng.gen::<f64>() < 0.035;
@@ -733,30 +821,7 @@ fn simulate_visitor<R: Rng>(
         "opted_in"
     };
 
-    offers.push(RecordOffer {
-        offer_id: offer_id.clone(),
-        attempt_id,
-        visit_id: visit_id.clone(),
-        person_id: person_id.clone(),
-        email,
-        offer_code: offer_code.clone(),
-        arm: decision.arm.clone(),
-        discount_cents: decision.discount_cents,
-        list_price_cents: TEST_PRICE_CENTS,
-        final_price_cents: TEST_PRICE_CENTS - decision.discount_cents,
-        propensity_score: decision.propensity_score,
-        policy_version: decision.policy_version,
-        segment_key: decision.segment,
-        answers: answers.clone(),
-        offered_at,
-        reminder_opt_in,
-        unsubscribed,
-        reminder_status: reminder_status.into(),
-        is_exploration: decision.is_exploration,
-        is_retake_return,
-        is_synthetic: true,
-    });
-
+    // Consume &answers before moving it directly into RecordOffer (zero BTreeMap clone).
     emit_result_engagement_events(
         &ResultEngagementCtx {
             seq,
@@ -772,6 +837,30 @@ fn simulate_visitor<R: Rng>(
         events,
     );
 
+    offers.push(RecordOffer {
+        offer_id: offer_id.clone(),
+        attempt_id,
+        visit_id: visit_id.clone(),
+        person_id: person_id.clone(),
+        email,
+        offer_code: offer_code.clone(),
+        arm: decision.arm,
+        discount_cents: decision.discount_cents,
+        list_price_cents: TEST_PRICE_CENTS,
+        final_price_cents: TEST_PRICE_CENTS - decision.discount_cents,
+        propensity_score: decision.propensity_score,
+        policy_version: decision.policy_version,
+        segment_key: decision.segment,
+        answers,
+        offered_at,
+        reminder_opt_in,
+        unsubscribed,
+        reminder_status: reminder_status.into(),
+        is_exploration: decision.is_exploration,
+        is_retake_return,
+        is_synthetic: true,
+    });
+
     // Emit realistic engagement events (email_opened, email_clicked, code_applied, checkout_started, retake_detected)
     let mut ev_counter = 0_usize;
     let mut push_ev = |ev_type: &str, ts: i64| {
@@ -780,7 +869,7 @@ fn simulate_visitor<R: Rng>(
         }
         ev_counter += 1;
         events.push(RecordEvent {
-            event_id: format!("syn-ev-{}-{}", seq, ev_counter),
+            event_id: push_event_seq_id(seq as u64, ev_counter as u64),
             person_id: Some(person_id.clone()),
             visit_id: Some(visit_id.clone()),
             offer_id: Some(offer_id.clone()),
@@ -845,7 +934,7 @@ fn simulate_visitor<R: Rng>(
         };
 
         orders.push(RecordOrder {
-            order_id: format!("syn-ord-{:05}", seq),
+            order_id: push_padded5_u64("syn-ord-", seq as u64),
             offer_id,
             person_id,
             visit_id,
@@ -1535,5 +1624,22 @@ mod tests {
             share_hi_rate > share_lo_rate + 0.05,
             "Expected couple/referral share ({share_hi_rate:.3}) > solo ({share_lo_rate:.3})"
         );
+    }
+
+    #[test]
+    fn zero_fmt_id_helpers_match_format_bit_for_bit() {
+        for n in [0_u64, 1, 9, 42, 3_600, 99_999, 100_000, u64::MAX] {
+            assert_eq!(push_prefixed_u64("syn-ev-hm-", n), format!("syn-ev-hm-{n}"));
+            assert_eq!(push_padded5_u64("syn-v-", n), format!("syn-v-{n:05}"));
+        }
+        assert_eq!(push_event_seq_id(42, 3), "syn-ev-42-3");
+        let referrer = build_referrer("referral", "partner_share");
+        assert_eq!(referrer, "https://referral.com/partner_share");
+        let email = build_syn_email("maya", "chen", 19, "example.invalid");
+        assert_eq!(email, "maya.chen19@example.invalid");
+        let code3 = make_offer_code(7, 300);
+        let code10 = make_offer_code(7, 1000);
+        assert!(code3.starts_with("ORION3-") && code3.len() == 11);
+        assert!(code10.starts_with("ORION10-") && code10.len() == 12);
     }
 }
