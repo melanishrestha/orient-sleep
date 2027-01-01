@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub const SEVEN_DAYS_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 pub const ONE_DAY_MS: i64 = 24 * 60 * 60 * 1000;
 pub const DROP_IDLE_MS: i64 = 30 * 60 * 1000;
+pub const MARGIN_SPREAD_CENTS: f64 =
+    (TEST_PRICE_CENTS - ESTIMATED_COGS_CENTS - DISCOUNT_TIERS_CENTS[0]) as f64;
 
 // ---------------------------------------------------------------------------
 // Input Record Structs
@@ -565,6 +567,35 @@ pub fn compute_team_report_with_landing(
     policy_history: &[PolicyPoint],
     landing: Option<&crate::onboarding::Landing>,
 ) -> TeamReport {
+    compute_team_report_with_policy(
+        scope,
+        now_ms,
+        visits,
+        exposures,
+        offers,
+        orders,
+        events,
+        policy_history,
+        landing,
+        None,
+    )
+}
+
+/// Computes the full team report, optionally reusing a pre-fitted `BanditPolicy`
+/// to avoid redundant 20-fold cross-validated IRLS + Laplace refitting.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_team_report_with_policy(
+    scope: &str,
+    now_ms: i64,
+    visits: &[RecordVisit],
+    exposures: &[RecordExposure],
+    offers: &[RecordOffer],
+    orders: &[RecordOrder],
+    events: &[RecordEvent],
+    policy_history: &[PolicyPoint],
+    landing: Option<&crate::onboarding::Landing>,
+    precomputed_policy: Option<&BanditPolicy>,
+) -> TeamReport {
     // Index orders by offer_id (earliest order per offer, deterministic tie-break on order_id)
     let mut order_by_offer: HashMap<&str, &RecordOrder> = HashMap::with_capacity(orders.len());
     for ord in orders {
@@ -601,6 +632,7 @@ pub fn compute_team_report_with_landing(
         || !crate::proof::valid_draw(offers, scope == "synthetic");
 
     // Pre-filter mature offers + single-pass KPI offer counters
+    let need_obs = precomputed_policy.is_none();
     let mut mature_offers: Vec<(&RecordOffer, Option<&RecordOrder>)> = Vec::new();
     let mut mature_obs: Vec<OfferObservation> = Vec::new();
     let mut mature_random_offers: Vec<(&RecordOffer, bool)> = Vec::new();
@@ -619,25 +651,27 @@ pub fn compute_team_report_with_landing(
             if !split_failed && o.arm == "random_holdout" {
                 mature_random_offers.push((o, conv));
             }
-            let age_days =
-                (now_ms.saturating_sub(o.offered_at).max(0) as f64) / (ONE_DAY_MS as f64);
-            if o.answers.is_empty() {
-                mature_obs.push(OfferObservation {
-                    segment: o.segment_key,
-                    discount_cents: o.discount_cents,
-                    converted_7d: conv,
-                    age_days: Some(age_days),
-                    commercial_answers: None,
-                });
-            } else {
-                let mut obs = OfferObservation::from_answers_with_age(
-                    &o.answers,
-                    o.discount_cents,
-                    conv,
-                    Some(age_days),
-                );
-                obs.segment = o.segment_key;
-                mature_obs.push(obs);
+            if need_obs {
+                let age_days =
+                    (now_ms.saturating_sub(o.offered_at).max(0) as f64) / (ONE_DAY_MS as f64);
+                if o.answers.is_empty() {
+                    mature_obs.push(OfferObservation {
+                        segment: o.segment_key,
+                        discount_cents: o.discount_cents,
+                        converted_7d: conv,
+                        age_days: Some(age_days),
+                        commercial_answers: None,
+                    });
+                } else {
+                    let mut obs = OfferObservation::from_answers_with_age(
+                        &o.answers,
+                        o.discount_cents,
+                        conv,
+                        Some(age_days),
+                    );
+                    obs.segment = o.segment_key;
+                    mature_obs.push(obs);
+                }
             }
         }
     }
@@ -645,13 +679,20 @@ pub fn compute_team_report_with_landing(
     // 2. Bandit vs Random Holdout comparison, Price Tiers, and Elasticity Segments
     let bandit_comparison = compute_bandit_comparison(offers, &mature_offers, policy_history);
 
-    // 2b. Live Thompson Sampling segment allocation summary from mature observations
-    let latest_version = policy_history
-        .last()
-        .map(|p| p.policy_version.as_str())
-        .unwrap_or("v1-prior");
-    let fitted_policy = refit_from_observations(&mature_obs, latest_version);
-    let policy_summary = policy_allocation_summary(&fitted_policy);
+    // 2b. Live Thompson Sampling segment allocation summary from mature observations (or precomputed policy)
+    let owned_policy;
+    let fitted_policy: &BanditPolicy = match precomputed_policy {
+        Some(policy) => policy,
+        None => {
+            let latest_version = policy_history
+                .last()
+                .map(|p| p.policy_version.as_str())
+                .unwrap_or("v1-prior");
+            owned_policy = refit_from_observations(&mature_obs, latest_version);
+            &owned_policy
+        }
+    };
+    let policy_summary = policy_allocation_summary(fitted_policy);
 
     // 3. De-confounded Intent Leaderboard across all 7 questions & all 4 Q2 adaptive branches
     let mut intent_leaderboard = compute_intent_leaderboard(&mature_offers);
@@ -868,7 +909,7 @@ pub fn compute_team_report_with_landing(
             }
             let surv = (1.0 - step.dropoff_rate).clamp(0.0, 1.0);
             let minutes = ((step.median_latency_ms.max(0) as f64 / 1000.0) / 60.0).max(0.05);
-            let voi = (step.info_gain_bits * surv * 1100.0) / minutes;
+            let voi = (step.info_gain_bits * surv * MARGIN_SPREAD_CENTS) / minutes;
             if !voi.is_finite() {
                 continue;
             }
@@ -1636,7 +1677,7 @@ fn compute_off_policy_eval(
             &logged_events,
             &DISCOUNT_TIERS_CENTS,
             cadr_target_prob,
-            1100.0,
+            MARGIN_SPREAD_CENTS,
         );
 
         OffPolicyEstimate {
@@ -4556,5 +4597,45 @@ mod tests {
         assert_eq!(report.ad_attribution[0].ad_id, "none");
         assert!(report.ad_attribution[0].is_zero_cac);
         assert_eq!(report.media_intelligence.channels[0].channel_id, "direct");
+    }
+
+    #[test]
+    fn compute_team_report_with_policy_reuses_precomputed_policy() {
+        let now = 1_767_000_000_000_i64;
+        let ds = crate::simulator::generate_synthetic_dataset(now, 120, 2026);
+        let precomputed = compute_team_report_with_policy(
+            "synthetic",
+            now,
+            &ds.visits,
+            &ds.exposures,
+            &ds.offers,
+            &ds.orders,
+            &ds.events,
+            &ds.policy_history,
+            None,
+            Some(&ds.current_policy),
+        );
+        let recomputed = compute_team_report(
+            "synthetic",
+            now,
+            &ds.visits,
+            &ds.exposures,
+            &ds.offers,
+            &ds.orders,
+            &ds.events,
+            &ds.policy_history,
+        );
+        assert_eq!(
+            format!("{:?}", precomputed.kpis),
+            format!("{:?}", recomputed.kpis)
+        );
+        assert_eq!(
+            format!("{:?}", precomputed.policy_summary),
+            format!("{:?}", policy_allocation_summary(&ds.current_policy))
+        );
+        assert_eq!(
+            precomputed.intelligence.pricing_mode,
+            ds.current_policy.pricing_mode()
+        );
     }
 }

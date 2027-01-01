@@ -597,7 +597,7 @@ export async function recordAnswer(
     try {
       await db.batch(stmts);
     } catch (err) {
-      if (!String(err).includes("malformed JSON")) throw err;
+      if (!/malformed JSON/i.test(String(err))) throw err;
       continue; // The next read reports a claimed attempt as locked.
     }
     invalidateRealReportCache();
@@ -780,7 +780,7 @@ export async function claimOffer(
       invalidateRealReportCache();
       return res;
     } catch (err) {
-      if (!String(err).includes("malformed JSON")) throw err;
+      if (!/malformed JSON/i.test(String(err))) throw err;
       if (await db.prepare(OTHER_CLAIM).bind(attempt.id, emailNorm).first()) throw alreadyClaimed();
       throw new HttpError(409, "Quiz answers changed concurrently; please retry.", "conflict");
     }
@@ -788,30 +788,45 @@ export async function claimOffer(
 
   const recordWelcome = async (jobId: string, personId: string, attempts: number, result: EmailSendResult) => {
     const eventType = result.status === "sent" ? "email_sent" : result.status === "failed" ? "email_failed" : "email_preview";
-    const sentAt = nowMs();
-    await db.batch([
-      db
-        .prepare(
-          `UPDATE v2_email_jobs
-           SET status = ?1, provider_message_id = ?2, last_error = ?3, sent_at = ?4
-           WHERE id = ?5 AND is_synthetic = 0 AND status = 'queued' AND attempts = ?6`
-        )
-        .bind(result.status, result.provider_message_id, result.error, result.status === "sent" ? sentAt : null, jobId, attempts),
-      db
-        .prepare(
-          `INSERT INTO v2_events (visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at, is_synthetic)
-           SELECT ?1, ?2, ?3, ?4, ?5, ?6, 0 WHERE changes() = 1`
-        )
-        .bind(
-          attempt.visitor_id,
-          personId,
-          attempt.id,
-          eventType,
-          JSON.stringify({ job_type: "welcome_code", status: result.status, provider_message_id: result.provider_message_id, error: result.error }),
-          sentAt
-        ),
-    ]);
-    invalidateRealReportCache();
+    for (let writeTry = 0; writeTry < 2; writeTry++) {
+      const sentAt = nowMs();
+      try {
+        await db.batch([
+          db
+            .prepare(
+              `UPDATE v2_email_jobs
+               SET status = ?1, provider_message_id = ?2, last_error = ?3, sent_at = ?4
+               WHERE id = ?5 AND is_synthetic = 0 AND status = 'queued' AND attempts = ?6`
+            )
+            .bind(result.status, result.provider_message_id, result.error, result.status === "sent" ? sentAt : null, jobId, attempts),
+          db
+            .prepare(
+              `INSERT INTO v2_events (visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at, is_synthetic)
+               SELECT ?1, ?2, ?3, ?4, ?5, ?6, 0 WHERE changes() = 1`
+            )
+            .bind(
+              attempt.visitor_id,
+              personId,
+              attempt.id,
+              eventType,
+              JSON.stringify({ job_type: "welcome_code", status: result.status, provider_message_id: result.provider_message_id, error: result.error }),
+              sentAt
+            ),
+        ]);
+        invalidateRealReportCache();
+        return;
+      } catch (err) {
+        if (writeTry === 1) {
+          console.error(
+            JSON.stringify({
+              event: "record_welcome_failed",
+              job_id: jobId,
+              error_type: err instanceof Error ? err.name : "Error",
+            })
+          );
+        }
+      }
+    }
   };
 
   const buildExistingReturn = async (existing: ExistingOfferRow) => {
@@ -965,95 +980,106 @@ export async function claimOffer(
     policy_version: string;
     is_exploration: boolean;
   }>("assign_discount", { policy, answers, ...randomSeedPair() });
-  const { code } = wrapWasm<{ code: string }>("generate_code", randomSeedPair());
+  let code = "";
+  let offerId = "";
+  let unsubToken = "";
+  let jobId = "";
+  let idemKey = "";
+  let personId = "";
 
-  const personId = `per_${randomHex(16)}`;
-  const offerId = `off_${randomHex(16)}`;
-  const unsubToken = `unsub_${randomHex(16)}`;
-  const jobId = `emj_${randomHex(16)}`;
-  const idemKey = `welcome:${offerId}`;
+  for (let attemptIdx = 0; attemptIdx < 3; attemptIdx++) {
+    code = wrapWasm<{ code: string }>("generate_code", randomSeedPair()).code;
+    personId = `per_${randomHex(16)}`;
+    offerId = `off_${randomHex(16)}`;
+    unsubToken = `unsub_${randomHex(16)}`;
+    jobId = `emj_${randomHex(16)}`;
+    idemKey = `welcome:${offerId}`;
 
-  // Atomic single-batch write: v2_people + v2_offers + stitching + events + email job.
-  try {
-    await saveClaim([
-      db
-        .prepare(
-          `INSERT INTO v2_people
-           (id, email_normalized, first_visitor_id, created_at, reminder_opt_in, unsubscribed_at, is_synthetic)
-           VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0)`
-        )
-        .bind(personId, emailNorm, attempt.visitor_id, ts, reminderOptIn ? 1 : 0),
-      db
-        .prepare(
-          `INSERT INTO v2_offers
-           (id, person_id, email_normalized, first_attempt_id, first_visitor_id, code,
-            discount_cents, list_price_cents, arm, policy_version, propensity_score,
-            is_exploration, unsubscribe_token, issued_at, retake_count, is_synthetic)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, 0)`
-        )
-        .bind(
-          offerId,
-          personId,
-          emailNorm,
-          attempt.id,
+    try {
+      await saveClaim([
+        db
+          .prepare(
+            `INSERT INTO v2_people
+             (id, email_normalized, first_visitor_id, created_at, reminder_opt_in, unsubscribed_at, is_synthetic)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0)`
+          )
+          .bind(personId, emailNorm, attempt.visitor_id, ts, reminderOptIn ? 1 : 0),
+        db
+          .prepare(
+            `INSERT INTO v2_offers
+             (id, person_id, email_normalized, first_attempt_id, first_visitor_id, code,
+              discount_cents, list_price_cents, arm, policy_version, propensity_score,
+              is_exploration, unsubscribe_token, issued_at, retake_count, is_synthetic)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, 0)`
+          )
+          .bind(
+            offerId,
+            personId,
+            emailNorm,
+            attempt.id,
+            attempt.visitor_id,
+            code,
+            decision.discount_cents,
+            TEST_PRICE_CENTS,
+            decision.arm,
+            decision.policy_version,
+            decision.propensity_score,
+            decision.is_exploration ? 1 : 0,
+            unsubToken,
+            ts
+          ),
+        db
+          .prepare("UPDATE v2_quiz_attempts SET person_id = ?1 WHERE visitor_id = ?2 AND person_id IS NULL AND is_synthetic = 0")
+          .bind(personId, attempt.visitor_id),
+        db
+          .prepare("UPDATE v2_events SET person_id = ?1 WHERE visitor_id = ?2 AND person_id IS NULL AND is_synthetic = 0")
+          .bind(personId, attempt.visitor_id),
+        eventStmt(db, attempt.visitor_id, personId, attempt.id, "email_submitted", { reminder_opt_in: reminderOptIn }, ts),
+        eventStmt(
+          db,
           attempt.visitor_id,
-          code,
-          decision.discount_cents,
-          TEST_PRICE_CENTS,
-          decision.arm,
-          decision.policy_version,
-          decision.propensity_score,
-          decision.is_exploration ? 1 : 0,
-          unsubToken,
+          personId,
+          attempt.id,
+          "discount_assigned",
+          {
+            offer_id: offerId,
+            code,
+            list_price_cents: TEST_PRICE_CENTS,
+            discount_cents: decision.discount_cents,
+            arm: decision.arm,
+            policy_version: decision.policy_version,
+            propensity_score: decision.propensity_score,
+          },
           ts
         ),
-      db
-        .prepare("UPDATE v2_quiz_attempts SET person_id = ?1 WHERE visitor_id = ?2 AND person_id IS NULL AND is_synthetic = 0")
-        .bind(personId, attempt.visitor_id),
-      db
-        .prepare("UPDATE v2_events SET person_id = ?1 WHERE visitor_id = ?2 AND person_id IS NULL AND is_synthetic = 0")
-        .bind(personId, attempt.visitor_id),
-      eventStmt(db, attempt.visitor_id, personId, attempt.id, "email_submitted", { reminder_opt_in: reminderOptIn }, ts),
-      eventStmt(
-        db,
-        attempt.visitor_id,
-        personId,
-        attempt.id,
-        "discount_assigned",
-        {
-          offer_id: offerId,
-          code,
-          list_price_cents: TEST_PRICE_CENTS,
-          discount_cents: decision.discount_cents,
-          arm: decision.arm,
-          policy_version: decision.policy_version,
-          propensity_score: decision.propensity_score,
-        },
-        ts
-      ),
-      db
-        .prepare(
-          `INSERT OR IGNORE INTO v2_email_jobs
-           (id, idempotency_key, offer_id, person_id, job_type, status, attempts, created_at, is_synthetic)
-           VALUES (?1, ?2, ?3, ?4, 'welcome_code', 'queued', 1, ?5, 0)`
-        )
-        .bind(jobId, idemKey, offerId, personId, ts),
-    ]);
-  } catch (err) {
-    if (isUniqueConstraintError(err)) {
-      const raced = await db
-        .prepare(
-          `SELECT id, person_id, code, discount_cents, list_price_cents, arm, policy_version,
-                  propensity_score, unsubscribe_token, first_attempt_id
-           FROM v2_offers WHERE email_normalized = ?1 AND is_synthetic = 0`
-        )
-        .bind(emailNorm)
-        .first<ExistingOfferRow>();
-      if (raced) return buildExistingReturn(raced);
+        db
+          .prepare(
+            `INSERT OR IGNORE INTO v2_email_jobs
+             (id, idempotency_key, offer_id, person_id, job_type, status, attempts, created_at, is_synthetic)
+             VALUES (?1, ?2, ?3, ?4, 'welcome_code', 'queued', 1, ?5, 0)`
+          )
+          .bind(jobId, idemKey, offerId, personId, ts),
+      ]);
+      break;
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        const raced = await db
+          .prepare(
+            `SELECT id, person_id, code, discount_cents, list_price_cents, arm, policy_version,
+                    propensity_score, unsubscribe_token, first_attempt_id
+             FROM v2_offers WHERE email_normalized = ?1 AND is_synthetic = 0`
+          )
+          .bind(emailNorm)
+          .first<ExistingOfferRow>();
+        if (raced) return buildExistingReturn(raced);
 
-      if (await db.prepare(OTHER_CLAIM).bind(attempt.id, emailNorm).first()) throw alreadyClaimed();
+        if (await db.prepare(OTHER_CLAIM).bind(attempt.id, emailNorm).first()) throw alreadyClaimed();
+
+        if (attemptIdx === 2) throw err;
+        continue;
+      }
+      throw err;
     }
-    throw err;
   }
 
   const finalPrice = Math.max(0, TEST_PRICE_CENTS - decision.discount_cents);
@@ -1830,134 +1856,173 @@ export async function sendDueReminders(
     results.push({ offer_id: row.offer_id, email: row.email_normalized, code: row.code, status: "skipped", reason });
   };
 
-  for (const row of eligible) {
-    const existing = await db
-      .prepare(
-        "SELECT id, status, attempts, created_at, idempotency_key FROM v2_email_jobs WHERE is_synthetic = 0 AND offer_id = ?1 AND job_type = 'reminder_48h' ORDER BY created_at DESC LIMIT 1"
-      )
-      .bind(row.offer_id)
-      .first<{ id: string; status: string; attempts: number; created_at: number; idempotency_key: string }>();
+  try {
+    for (const row of eligible) {
+      try {
+        const existing = await db
+          .prepare(
+            "SELECT id, status, attempts, created_at, idempotency_key FROM v2_email_jobs WHERE is_synthetic = 0 AND offer_id = ?1 AND job_type = 'reminder_48h' ORDER BY created_at DESC LIMIT 1"
+          )
+          .bind(row.offer_id)
+          .first<{ id: string; status: string; attempts: number; created_at: number; idempotency_key: string }>();
 
-    const isReclaimable =
-      existing !== null &&
-      existing.attempts < 3 &&
-      (existing.status === "failed" ||
-        (existing.status === "queued" && existing.created_at <= staleCutoff));
-    if (existing && !isReclaimable) {
-      skip(row, SKIP_REASONS[existing.status] ?? "in_progress");
-      continue;
-    }
+        const isReclaimable =
+          existing !== null &&
+          existing.attempts < 3 &&
+          (existing.status === "failed" ||
+            (existing.status === "queued" && existing.created_at <= staleCutoff));
+        if (existing && !isReclaimable) {
+          skip(row, SKIP_REASONS[existing.status] ?? "in_progress");
+          continue;
+        }
 
-    const jobId = existing?.id ?? `emj_${randomHex(16)}`;
-    const idemKey = existing?.idempotency_key ?? `rem:${row.offer_id}`;
-    if (!existing) {
-      const insertRes = await db
-        .prepare(
-          `INSERT OR IGNORE INTO v2_email_jobs
-           (id, idempotency_key, offer_id, person_id, job_type, status, attempts, created_at, is_synthetic)
-           VALUES (?1, ?2, ?3, ?4, 'reminder_48h', 'queued', 0, ?5, 0)`
-        )
-        .bind(jobId, idemKey, row.offer_id, row.person_id, ts)
-        .run();
-      if (insertRes.meta.changes !== 1) {
-        skip(row, "in_progress");
-        continue;
+        const jobId = existing?.id ?? `emj_${randomHex(16)}`;
+        const idemKey = existing?.idempotency_key ?? `rem:${row.offer_id}`;
+        let claimedAttempts = 1;
+        if (!existing) {
+          const insertRes = await db
+            .prepare(
+              `INSERT OR IGNORE INTO v2_email_jobs
+               (id, idempotency_key, offer_id, person_id, job_type, status, attempts, created_at, is_synthetic)
+               VALUES (?1, ?2, ?3, ?4, 'reminder_48h', 'queued', 1, ?5, 0)`
+            )
+            .bind(jobId, idemKey, row.offer_id, row.person_id, ts)
+            .run();
+          if (insertRes.meta.changes !== 1) {
+            skip(row, "in_progress");
+            continue;
+          }
+        } else {
+          const claimed = await db
+            .prepare(
+              `UPDATE v2_email_jobs
+               SET status = 'queued', attempts = attempts + 1, created_at = ?3
+               WHERE id = ?1 AND is_synthetic = 0
+                 AND attempts < 3
+                 AND (status = 'failed' OR (status = 'queued' AND created_at <= ?2))
+               RETURNING attempts`
+            )
+            .bind(existing.id, staleCutoff, ts)
+            .first<{ attempts: number }>();
+          if (!claimed) {
+            skip(row, "in_progress");
+            continue;
+          }
+          claimedAttempts = claimed.attempts;
+        }
+
+        const stillEligible = await db
+          .prepare(
+            `SELECT 1 AS ok FROM v2_people p
+             WHERE p.id = ?1 AND p.is_synthetic = 0 AND p.reminder_opt_in = 1 AND p.unsubscribed_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM v2_orders ord WHERE ord.offer_id = ?2 AND ord.is_synthetic = 0)`
+          )
+          .bind(row.person_id, row.offer_id)
+          .first<{ ok: number }>();
+        if (!stillEligible) {
+          await db
+            .prepare(
+              "UPDATE v2_email_jobs SET status = 'suppressed' WHERE id = ?1 AND is_synthetic = 0 AND status = 'queued' AND attempts = ?2"
+            )
+            .bind(jobId, claimedAttempts)
+            .run();
+          skip(row, "not_eligible");
+          continue;
+        }
+
+        const finalPrice = Math.max(0, row.list_price_cents - row.discount_cents);
+        const sendRes = await sendOfferEmail(
+          env,
+          origin,
+          {
+            to: row.email_normalized,
+            code: row.code,
+            list_price_cents: row.list_price_cents,
+            discount_cents: row.discount_cents,
+            final_price_cents: finalPrice,
+            unsubscribe_token: row.unsubscribe_token,
+            brief_headline: "Your Orient Sleep Test Code Is Ready",
+            is_reminder: true,
+          },
+          idemKey
+        );
+
+        const completedAt = nowMs();
+        const remEvent =
+          sendRes.status === "sent" ? "reminder_sent" : sendRes.status === "failed" ? "reminder_failed" : "reminder_preview";
+        const [updateRes] = await db.batch([
+          db
+            .prepare(
+              `UPDATE v2_email_jobs
+               SET status = CASE WHEN status = 'suppressed' THEN 'suppressed' ELSE ?1 END,
+                   provider_message_id = COALESCE(?2, provider_message_id),
+                   last_error = CASE WHEN status = 'suppressed' THEN last_error ELSE ?3 END,
+                   sent_at = COALESCE(sent_at, ?4)
+               WHERE id = ?5 AND is_synthetic = 0 AND attempts = ?6
+                 AND status IN ('queued', 'suppressed')`
+            )
+            .bind(
+              sendRes.status,
+              sendRes.provider_message_id,
+              sendRes.error,
+              sendRes.status === "sent" ? completedAt : null,
+              jobId,
+              claimedAttempts
+            ),
+          db
+            .prepare(
+              `INSERT INTO v2_events (visitor_id, person_id, attempt_id, event_type, detail_json, occurred_at, is_synthetic)
+               SELECT ?1, ?2, ?3, ?4, ?5, ?6, 0 WHERE changes() = 1`
+            )
+            .bind(
+              row.first_visitor_id,
+              row.person_id,
+              row.first_attempt_id,
+              remEvent,
+              JSON.stringify({ job_id: jobId, offer_id: row.offer_id, status: sendRes.status, error: sendRes.error }),
+              completedAt
+            ),
+        ]);
+
+        if ((updateRes?.meta?.changes ?? 0) !== 1) {
+          skip(row, "in_progress");
+          continue;
+        }
+
+        if (sendRes.status === "sent") sent++;
+        else if (sendRes.status === "preview") preview++;
+        else failed++;
+
+        results.push({
+          offer_id: row.offer_id,
+          email: row.email_normalized,
+          code: row.code,
+          status: sendRes.status,
+          provider_message_id: sendRes.provider_message_id,
+          error: sendRes.error,
+        });
+      } catch (rowErr) {
+        console.error(
+          JSON.stringify({
+            event: "reminder_row_failed",
+            offer_id: row.offer_id,
+            error_type: rowErr instanceof Error ? rowErr.name : "Error",
+          })
+        );
+        failed++;
+        results.push({
+          offer_id: row.offer_id,
+          email: row.email_normalized,
+          code: row.code,
+          status: "failed",
+          provider_message_id: null,
+          error: "Internal reminder error",
+        });
       }
-    } else {
-      const claimRes = await db
-        .prepare(
-          `UPDATE v2_email_jobs
-           SET status = 'queued', created_at = ?3
-           WHERE id = ?1 AND is_synthetic = 0
-             AND attempts < 3
-             AND (status = 'failed' OR (status = 'queued' AND created_at <= ?2))`
-        )
-        .bind(existing.id, staleCutoff, ts)
-        .run();
-      if (claimRes.meta.changes !== 1) {
-        skip(row, "in_progress");
-        continue;
-      }
     }
-
-    const stillEligible = await db
-      .prepare(
-        `SELECT 1 AS ok FROM v2_people p
-         WHERE p.id = ?1 AND p.is_synthetic = 0 AND p.reminder_opt_in = 1 AND p.unsubscribed_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM v2_orders ord WHERE ord.offer_id = ?2 AND ord.is_synthetic = 0)`
-      )
-      .bind(row.person_id, row.offer_id)
-      .first<{ ok: number }>();
-    if (!stillEligible) {
-      await db.prepare("UPDATE v2_email_jobs SET status = 'suppressed' WHERE id = ?1 AND is_synthetic = 0 AND status = 'queued'").bind(jobId).run();
-      skip(row, "not_eligible");
-      continue;
-    }
-
-    const finalPrice = Math.max(0, row.list_price_cents - row.discount_cents);
-    const sendRes = await sendOfferEmail(
-      env,
-      origin,
-      {
-        to: row.email_normalized,
-        code: row.code,
-        list_price_cents: row.list_price_cents,
-        discount_cents: row.discount_cents,
-        final_price_cents: finalPrice,
-        unsubscribe_token: row.unsubscribe_token,
-        brief_headline: "Your Orient Sleep Test Code Is Ready",
-        is_reminder: true,
-      },
-      idemKey
-    );
-
-    const remEvent =
-      sendRes.status === "sent" ? "reminder_sent" : sendRes.status === "failed" ? "reminder_failed" : "reminder_preview";
-    const updateRes = await db
-      .prepare(
-        `UPDATE v2_email_jobs
-         SET status = ?1, provider_message_id = ?2, attempts = attempts + 1, last_error = ?3, sent_at = ?4
-         WHERE id = ?5 AND is_synthetic = 0 AND status = 'queued'`
-      )
-      .bind(
-        sendRes.status,
-        sendRes.provider_message_id,
-        sendRes.error,
-        sendRes.status === "sent" ? nowMs() : null,
-        jobId
-      )
-      .run();
-
-    if ((updateRes.meta?.changes ?? 0) !== 1) {
-      skip(row, "in_progress");
-      continue;
-    }
-
-    await eventStmt(
-      db,
-      row.first_visitor_id,
-      row.person_id,
-      row.first_attempt_id,
-      remEvent,
-      { job_id: jobId, offer_id: row.offer_id, status: sendRes.status, error: sendRes.error },
-      nowMs()
-    ).run();
-
-    if (sendRes.status === "sent") sent++;
-    else if (sendRes.status === "preview") preview++;
-    else failed++;
-
-    results.push({
-      offer_id: row.offer_id,
-      email: row.email_normalized,
-      code: row.code,
-      status: sendRes.status,
-      provider_message_id: sendRes.provider_message_id,
-      error: sendRes.error,
-    });
+  } finally {
+    if (sent + preview + failed > 0) invalidateRealReportCache();
   }
-
-  if (sent + preview + failed > 0) invalidateRealReportCache();
   const counts = { checked_eligible: eligible.length, sent, preview, failed, skipped_already_queued: skipped, results };
   if (!targetEmail) return counts;
   const { status, reason = null } = results[0] ?? { status: "skipped", reason: "not_eligible" };
@@ -2907,12 +2972,9 @@ export async function incrementSyntheticExtraBatches(db: D1Database): Promise<nu
   return value;
 }
 
-/** Every finished update stamps refit_gate, so a later stamp means a newer update already won. */
-const NO_NEWER_REFIT = "NOT EXISTS (SELECT 1 FROM v2_runtime_state WHERE key = 'refit_gate' AND updated_at > ";
-
 export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
   const ts = nowMs();
-  const [obsRes, snapMetaRes, allOffersRes, curPolRes] = await db.batch([
+  const [obsRes, snapMetaRes, allOffersRes, curPolRes, curGateRes] = await db.batch([
     db
       .prepare(
         `SELECT o.arm, o.discount_cents, o.list_price_cents, o.issued_at, a.answers_json,
@@ -2931,6 +2993,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     db.prepare("SELECT MIN(created_at) AS first_at FROM v2_policy_snapshots WHERE is_synthetic = 0"),
     db.prepare("SELECT arm, discount_cents FROM v2_offers WHERE is_synthetic = 0"),
     db.prepare("SELECT value_json FROM v2_runtime_state WHERE key = 'real_policy'"),
+    db.prepare("SELECT json_extract(value_json, '$.policy_version') AS gate_version FROM v2_runtime_state WHERE key = 'refit_gate'"),
   ]);
 
   const obsRows = (obsRes?.results ?? []) as Array<{
@@ -2967,6 +3030,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
       currentPolicy = null;
     }
   }
+  const prevGateVer = (curGateRes?.results?.[0] as { gate_version?: string | null } | undefined)?.gate_version ?? null;
 
   const noResultsYet = {
     ok: true,
@@ -3039,6 +3103,7 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
     srm_blocked: refit.srm_blocked,
     srm_reason: refit.srm_reason,
     evaluated_at: ts,
+    policy_version: version,
     ...telemetryExtras,
   });
 
@@ -3048,9 +3113,11 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
         `INSERT INTO v2_runtime_state (key, value_json, updated_at)
          VALUES ('refit_gate', ?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
-           WHERE excluded.updated_at >= v2_runtime_state.updated_at`
+           WHERE excluded.updated_at > v2_runtime_state.updated_at
+             OR (excluded.updated_at = v2_runtime_state.updated_at
+                 AND json_extract(v2_runtime_state.value_json, '$.policy_version') IS ?3)`
       )
-      .bind(gatePayload, ts)
+      .bind(gatePayload, ts, prevGateVer)
       .run();
     invalidateRealReportCache();
     return {
@@ -3068,26 +3135,39 @@ export async function refitAndPersistRealPolicy(db: D1Database, force = false) {
   if (obsRows.length === 0) return noResultsYet;
 
   // Every promoted version leaves a snapshot, so an offer's policy_version always traces back to one row.
+  // Statement 0 wins the CAS for refit_gate only if no newer or same-ms concurrent refit already committed.
   const [, , saved, live] = await db.batch([
-    db
-      .prepare(
-        `INSERT INTO v2_runtime_state (key, value_json, updated_at)
-         SELECT 'real_policy', ?1, ?2 WHERE ${NO_NEWER_REFIT}?2)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-      )
-      .bind(JSON.stringify(refit.policy), ts),
     db
       .prepare(
         `INSERT INTO v2_runtime_state (key, value_json, updated_at)
          VALUES ('refit_gate', ?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
-           WHERE excluded.updated_at >= v2_runtime_state.updated_at`
+           WHERE excluded.updated_at > v2_runtime_state.updated_at
+             OR (excluded.updated_at = v2_runtime_state.updated_at
+                 AND json_extract(v2_runtime_state.value_json, '$.policy_version') IS ?3)`
       )
-      .bind(gatePayload, ts),
+      .bind(gatePayload, ts, prevGateVer),
+    db
+      .prepare(
+        `INSERT INTO v2_runtime_state (key, value_json, updated_at)
+         SELECT 'real_policy', ?1, ?2
+         WHERE EXISTS (
+           SELECT 1 FROM v2_runtime_state
+           WHERE key = 'refit_gate' AND updated_at = ?2
+             AND json_extract(value_json, '$.policy_version') = ?3
+         )
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+      )
+      .bind(JSON.stringify(refit.policy), ts, version),
     db
       .prepare(
         `INSERT INTO v2_policy_snapshots (policy_version, weights_json, mature_observations, created_at, is_synthetic)
-         SELECT ?1, ?2, ?3, ?4, 0 WHERE ${NO_NEWER_REFIT}?4)`
+         SELECT ?1, ?2, ?3, ?4, 0
+         WHERE EXISTS (
+           SELECT 1 FROM v2_runtime_state
+           WHERE key = 'refit_gate' AND updated_at = ?4
+             AND json_extract(value_json, '$.policy_version') = ?1
+         )`
       )
       .bind(version, JSON.stringify(refit.snapshot), refit.snapshot.mature_observations, ts),
     db.prepare("SELECT json_extract(value_json, '$.policy_version') AS version FROM v2_runtime_state WHERE key = 'real_policy'"),

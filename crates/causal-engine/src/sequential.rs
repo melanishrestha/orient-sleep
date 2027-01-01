@@ -212,74 +212,106 @@ pub fn anytime_confidence_sequence(
         };
     }
 
-    let range = upper_bound - lower_bound;
-    let alpha_safe = if alpha.is_finite() {
-        alpha.clamp(1e-12, 0.999_999)
-    } else {
-        CS_DEFAULT_ALPHA
-    };
-    let log_inv_alpha = (2.0 / alpha_safe).ln();
-
-    let mut sum_y = 0.0;
-    let mut sum_var = 0.0;
-    let mut sum_lam = 0.0;
-    let mut sum_lam_y = 0.0;
-    let mut sum_v_psi = 0.0;
-    let mut t = 0_usize;
-
+    let mut tracker = OnlineConfidenceSequence::new(lower_bound, upper_bound, alpha);
     for &v in values {
-        if !v.is_finite() {
-            continue;
+        tracker.push(v);
+    }
+    tracker.finish()
+}
+
+struct OnlineConfidenceSequence {
+    lower_bound: f64,
+    upper_bound: f64,
+    range: f64,
+    log_inv_alpha: f64,
+    sum_y: f64,
+    sum_var: f64,
+    sum_lam: f64,
+    sum_lam_y: f64,
+    sum_v_psi: f64,
+    t: usize,
+}
+
+impl OnlineConfidenceSequence {
+    fn new(lower_bound: f64, upper_bound: f64, alpha: f64) -> Self {
+        let range = upper_bound - lower_bound;
+        let alpha_safe = if alpha.is_finite() {
+            alpha.clamp(1e-12, 0.999_999)
+        } else {
+            CS_DEFAULT_ALPHA
+        };
+        let log_inv_alpha = (2.0 / alpha_safe).ln();
+        Self {
+            lower_bound,
+            upper_bound,
+            range,
+            log_inv_alpha,
+            sum_y: 0.0,
+            sum_var: 0.0,
+            sum_lam: 0.0,
+            sum_lam_y: 0.0,
+            sum_v_psi: 0.0,
+            t: 0,
         }
-        t += 1;
-        let y = ((v - lower_bound) / range).clamp(0.0, 1.0);
-        let t_f = t as f64;
+    }
+
+    #[inline]
+    fn push(&mut self, v: f64) {
+        if !v.is_finite() {
+            return;
+        }
+        self.t += 1;
+        let y = ((v - self.lower_bound) / self.range).clamp(0.0, 1.0);
+        let t_f = self.t as f64;
 
         // Strictly predictable plug-in mean and variance from observations 1..(t - 1).
-        let mu_prev = (0.5 + sum_y) / t_f;
-        let v_prev = (0.25 + sum_var) / t_f;
+        let mu_prev = (0.5 + self.sum_y) / t_f;
+        let v_prev = (0.25 + self.sum_var) / t_f;
         let t_scale = t_f * (t_f + 1.0).ln();
-        let lam = (2.0 * log_inv_alpha / (t_scale * v_prev.max(CS_MIN_VAR)))
+        let lam = (2.0 * self.log_inv_alpha / (t_scale * v_prev.max(CS_MIN_VAR)))
             .sqrt()
             .min(CS_MAX_LAMBDA);
         let psi_e = -(1.0 - lam).ln() - lam;
 
-        sum_lam += lam;
-        sum_lam_y += lam * y;
+        self.sum_lam += lam;
+        self.sum_lam_y += lam * y;
         let diff_prev = y - mu_prev;
-        sum_v_psi += diff_prev * diff_prev * psi_e;
+        self.sum_v_psi += diff_prev * diff_prev * psi_e;
 
-        sum_y += y;
-        let mu_curr = (0.5 + sum_y) / (t_f + 1.0);
+        self.sum_y += y;
+        let mu_curr = (0.5 + self.sum_y) / (t_f + 1.0);
         let diff_curr = y - mu_curr;
-        sum_var += diff_curr * diff_curr;
+        self.sum_var += diff_curr * diff_curr;
     }
 
-    if t == 0 || sum_lam <= 0.0 || !sum_lam.is_finite() {
-        let midpoint = 0.5 * (lower_bound + upper_bound);
-        return ConfidenceSequence {
-            mean: midpoint,
-            ci_low: lower_bound,
-            ci_high: upper_bound,
-            n: 0,
-        };
-    }
+    fn finish(&self) -> ConfidenceSequence {
+        if self.t == 0 || self.sum_lam <= 0.0 || !self.sum_lam.is_finite() {
+            let midpoint = 0.5 * (self.lower_bound + self.upper_bound);
+            return ConfidenceSequence {
+                mean: midpoint,
+                ci_low: self.lower_bound,
+                ci_high: self.upper_bound,
+                n: 0,
+            };
+        }
 
-    let center = sum_lam_y / sum_lam;
-    let width = ((log_inv_alpha + sum_v_psi) / sum_lam).max(0.0);
-    let mean = (lower_bound + range * center).clamp(lower_bound, upper_bound);
-    let ci_low = (lower_bound + range * (center - width))
-        .clamp(lower_bound, upper_bound)
-        .min(mean);
-    let ci_high = (lower_bound + range * (center + width))
-        .clamp(lower_bound, upper_bound)
-        .max(mean);
+        let center = self.sum_lam_y / self.sum_lam;
+        let width = ((self.log_inv_alpha + self.sum_v_psi) / self.sum_lam).max(0.0);
+        let mean =
+            (self.lower_bound + self.range * center).clamp(self.lower_bound, self.upper_bound);
+        let ci_low = (self.lower_bound + self.range * (center - width))
+            .clamp(self.lower_bound, self.upper_bound)
+            .min(mean);
+        let ci_high = (self.lower_bound + self.range * (center + width))
+            .clamp(self.lower_bound, self.upper_bound)
+            .max(mean);
 
-    ConfidenceSequence {
-        mean,
-        ci_low,
-        ci_high,
-        n: t,
+        ConfidenceSequence {
+            mean,
+            ci_low,
+            ci_high,
+            n: self.t,
+        }
     }
 }
 
@@ -315,30 +347,9 @@ fn zero_cadr_summary() -> CadrSummary {
     }
 }
 
-fn predict_mean<'a>(
-    global_sum: f64,
-    global_n: usize,
-    arm_stats: &[(i64, f64, usize)],
-    cell_stats: &BTreeMap<(&'a str, i64), (f64, usize)>,
-    context_id: &'a str,
-    arm_id: i64,
-    cap_safe: f64,
-) -> f64 {
-    let global_mean = if global_n > 0 {
-        global_sum / (global_n as f64)
-    } else {
-        CADR_INITIAL_GLOBAL_FRAC * cap_safe
-    };
-    let (sum_a, n_a) = arm_stats
-        .iter()
-        .find(|&&(id, _, _)| id == arm_id)
-        .map(|&(_, s, n)| (s, n))
-        .unwrap_or((0.0, 0));
+#[inline]
+fn shrink_mean(global_mean: f64, sum_a: f64, n_a: usize, sum_sa: f64, n_sa: usize) -> f64 {
     let mu_arm = (CADR_GLOBAL_PRIOR_W * global_mean + sum_a) / (CADR_GLOBAL_PRIOR_W + (n_a as f64));
-    let (sum_sa, n_sa) = cell_stats
-        .get(&(context_id, arm_id))
-        .copied()
-        .unwrap_or((0.0, 0));
     (CADR_CELL_SHRINK_W * mu_arm + sum_sa) / (CADR_CELL_SHRINK_W + (n_sa as f64))
 }
 
@@ -387,10 +398,15 @@ fn evaluate_policy_cadr_dyn(
     let cs_low_bound = CADR_CLIP_LOW_MULT * cap_safe;
     let cs_high_bound = CADR_CLIP_HIGH_MULT * cap_safe;
 
+    let n_arms = arm_ids.len();
     let mut global_sum = 0.0;
     let mut global_n = 0_usize;
-    let mut arm_stats: Vec<(i64, f64, usize)> = Vec::with_capacity(arm_ids.len());
-    let mut cell_stats: BTreeMap<(&str, i64), (f64, usize)> = BTreeMap::new();
+    let mut arm_stats: Vec<(f64, usize)> = vec![(0.0, 0); n_arms];
+    let mut extra_arm_stats: Vec<(i64, f64, usize)> = Vec::new();
+    let mut ctx_map: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut cell_stats: Vec<(f64, usize)> = Vec::new();
+    let mut extra_cell_stats: BTreeMap<(usize, i64), (f64, usize)> = BTreeMap::new();
+    let mut last_ctx: Option<(&str, usize)> = None;
 
     // Welford tracker for strictly past-only conditional variance of psi_t.
     let mut psi_count = 0_usize;
@@ -398,7 +414,8 @@ fn evaluate_policy_cadr_dyn(
     let mut psi_m2 = 0.0;
 
     let mut weighted_scores: Vec<(f64, f64)> = Vec::with_capacity(events.len());
-    let mut clipped_psi: Vec<f64> = Vec::with_capacity(events.len());
+    let mut cs_tracker =
+        OnlineConfidenceSequence::new(cs_low_bound, cs_high_bound, CS_DEFAULT_ALPHA);
 
     let mut sum_gamma = 0.0;
     let mut sum_gamma_psi = 0.0;
@@ -412,6 +429,31 @@ fn evaluate_policy_cadr_dyn(
             continue;
         }
         let ctx = ev.context_id.as_str();
+        let ctx_idx = if let Some((prev_ctx, prev_idx)) = last_ctx {
+            if prev_ctx == ctx {
+                prev_idx
+            } else if let Some(&existing) = ctx_map.get(ctx) {
+                last_ctx = Some((ctx, existing));
+                existing
+            } else {
+                let next_idx = ctx_map.len();
+                ctx_map.insert(ctx, next_idx);
+                cell_stats.resize((next_idx + 1).saturating_mul(n_arms), (0.0, 0));
+                last_ctx = Some((ctx, next_idx));
+                next_idx
+            }
+        } else if let Some(&existing) = ctx_map.get(ctx) {
+            last_ctx = Some((ctx, existing));
+            existing
+        } else {
+            let next_idx = ctx_map.len();
+            ctx_map.insert(ctx, next_idx);
+            cell_stats.resize((next_idx + 1).saturating_mul(n_arms), (0.0, 0));
+            last_ctx = Some((ctx, next_idx));
+            next_idx
+        };
+        let ctx_offset = ctx_idx.saturating_mul(n_arms);
+
         let propensity = ev.propensity_score.clamp(CADR_MIN_PROPENSITY, 1.0);
         let p_obs_raw = target_prob(ctx, ev.arm_id);
         let p_obs = if p_obs_raw.is_finite() {
@@ -421,8 +463,14 @@ fn evaluate_policy_cadr_dyn(
         };
         let w_t = (p_obs / propensity).min(CADR_MAX_WEIGHT);
 
+        let global_mean = if global_n > 0 {
+            global_sum / (global_n as f64)
+        } else {
+            CADR_INITIAL_GLOBAL_FRAC * cap_safe
+        };
+
         let mut dm_t = 0.0;
-        for &arm_id in arm_ids {
+        for (arm_idx, &arm_id) in arm_ids.iter().enumerate() {
             let p_a_raw = target_prob(ctx, arm_id);
             let p_a = if p_a_raw.is_finite() {
                 p_a_raw.clamp(0.0, 1.0)
@@ -430,28 +478,35 @@ fn evaluate_policy_cadr_dyn(
                 0.0
             };
             if p_a > 0.0 {
-                let mu_a = predict_mean(
-                    global_sum,
-                    global_n,
-                    &arm_stats,
-                    &cell_stats,
-                    ctx,
-                    arm_id,
-                    cap_safe,
-                );
-                dm_t += p_a * mu_a;
+                let (sum_a, n_a) = arm_stats.get(arm_idx).copied().unwrap_or((0.0, 0));
+                let (sum_sa, n_sa) = cell_stats
+                    .get(ctx_offset + arm_idx)
+                    .copied()
+                    .unwrap_or((0.0, 0));
+                dm_t += p_a * shrink_mean(global_mean, sum_a, n_a, sum_sa, n_sa);
             }
         }
 
-        let mu_obs = predict_mean(
-            global_sum,
-            global_n,
-            &arm_stats,
-            &cell_stats,
-            ctx,
-            ev.arm_id,
-            cap_safe,
-        );
+        let obs_arm_idx = arm_ids.iter().position(|&id| id == ev.arm_id);
+        let mu_obs = if let Some(arm_idx) = obs_arm_idx {
+            let (sum_a, n_a) = arm_stats.get(arm_idx).copied().unwrap_or((0.0, 0));
+            let (sum_sa, n_sa) = cell_stats
+                .get(ctx_offset + arm_idx)
+                .copied()
+                .unwrap_or((0.0, 0));
+            shrink_mean(global_mean, sum_a, n_a, sum_sa, n_sa)
+        } else {
+            let (sum_a, n_a) = extra_arm_stats
+                .iter()
+                .find(|&&(id, _, _)| id == ev.arm_id)
+                .map(|&(_, s, n)| (s, n))
+                .unwrap_or((0.0, 0));
+            let (sum_sa, n_sa) = extra_cell_stats
+                .get(&(ctx_idx, ev.arm_id))
+                .copied()
+                .unwrap_or((0.0, 0));
+            shrink_mean(global_mean, sum_a, n_a, sum_sa, n_sa)
+        };
         let psi_t = dm_t + w_t * (ev.reward_cents - mu_obs);
         let switch_t = if w_t <= CADR_SWITCH_TAU { psi_t } else { dm_t };
 
@@ -461,7 +516,7 @@ fn evaluate_policy_cadr_dyn(
         let gamma_t = 1.0 / past_std.max(sigma_floor);
 
         weighted_scores.push((gamma_t, psi_t));
-        clipped_psi.push(psi_t.clamp(cs_low_bound, cs_high_bound));
+        cs_tracker.push(psi_t.clamp(cs_low_bound, cs_high_bound));
 
         sum_gamma += gamma_t;
         sum_gamma_psi += gamma_t * psi_t;
@@ -473,15 +528,31 @@ fn evaluate_policy_cadr_dyn(
         // Update strictly past-only Empirical-Bayes model and score variance tracker.
         global_sum += ev.reward_cents;
         global_n += 1;
-        if let Some((_, sum_a, n_a)) = arm_stats.iter_mut().find(|(id, _, _)| *id == ev.arm_id) {
-            *sum_a += ev.reward_cents;
-            *n_a += 1;
+        if let Some(arm_idx) = obs_arm_idx {
+            if let Some(slot) = arm_stats.get_mut(arm_idx) {
+                slot.0 += ev.reward_cents;
+                slot.1 += 1;
+            }
+            if let Some(cell) = cell_stats.get_mut(ctx_offset + arm_idx) {
+                cell.0 += ev.reward_cents;
+                cell.1 += 1;
+            }
         } else {
-            arm_stats.push((ev.arm_id, ev.reward_cents, 1));
+            if let Some((_, sum_a, n_a)) = extra_arm_stats
+                .iter_mut()
+                .find(|(id, _, _)| *id == ev.arm_id)
+            {
+                *sum_a += ev.reward_cents;
+                *n_a += 1;
+            } else {
+                extra_arm_stats.push((ev.arm_id, ev.reward_cents, 1));
+            }
+            let cell_entry = extra_cell_stats
+                .entry((ctx_idx, ev.arm_id))
+                .or_insert((0.0, 0));
+            cell_entry.0 += ev.reward_cents;
+            cell_entry.1 += 1;
         }
-        let cell_entry = cell_stats.entry((ctx, ev.arm_id)).or_insert((0.0, 0));
-        cell_entry.0 += ev.reward_cents;
-        cell_entry.1 += 1;
 
         psi_count += 1;
         let delta = psi_t - psi_mean;
@@ -507,8 +578,7 @@ fn evaluate_policy_cadr_dyn(
     let cadr_ci_low_cents = cadr_ev_cents - Z_95 * cadr_se_cents;
     let cadr_ci_high_cents = cadr_ev_cents + Z_95 * cadr_se_cents;
 
-    let cs =
-        anytime_confidence_sequence(&clipped_psi, cs_low_bound, cs_high_bound, CS_DEFAULT_ALPHA);
+    let cs = cs_tracker.finish();
     let switch_dr_ev_cents = sum_switch / (n as f64);
     let kish_ess = if sum_w2 > 0.0 {
         (sum_w * sum_w) / sum_w2
@@ -828,5 +898,166 @@ mod tests {
             coverage_rate >= 0.93,
             "Anytime coverage rate {coverage_rate} below 0.93 across {total_checks} checks"
         );
+    }
+
+    #[test]
+    fn test_cadr_flat_index_matches_naive_reference_and_extra_arms() {
+        let arms = [300_i64, 600, 1000];
+        let ctxs = [
+            "sure_thing",
+            "price_sensitive",
+            "invested_mid",
+            "cautious",
+            "browser",
+        ];
+        let cap = 1100.0;
+        let target_prob = |ctx: &str, arm: i64| -> f64 {
+            match (ctx, arm) {
+                ("sure_thing" | "browser", 300) => 0.8,
+                ("price_sensitive", 1000) => 0.8,
+                (_, 600) => 0.6,
+                _ => 0.1,
+            }
+        };
+
+        let mut rng = XorShift64::new(0xFA57_CAD2_2026_0014);
+        let mut events = Vec::with_capacity(420);
+        for i in 0..400_usize {
+            let ctx = ctxs[i % ctxs.len()];
+            // Include an unexpected arm_id = 1500 every 25th event to exercise the fallback path.
+            let arm_id = if i % 25 == 7 {
+                1500
+            } else {
+                arms[(i + (rng.next_u64() as usize)) % arms.len()]
+            };
+            let propensity_score = 0.15 + 0.70 * rng.next_f64();
+            let reward_cents = if rng.next_f64() < 0.28 {
+                (2500 - 1100 - arm_id.min(1000)) as f64
+            } else {
+                0.0
+            };
+            events.push(LoggedBanditEvent {
+                context_id: ctx.to_string(),
+                arm_id,
+                propensity_score,
+                reward_cents,
+            });
+            if i == 50 {
+                events.push(LoggedBanditEvent {
+                    context_id: ctx.to_string(),
+                    arm_id: 300,
+                    propensity_score: f64::NAN,
+                    reward_cents: 400.0,
+                });
+                events.push(LoggedBanditEvent {
+                    context_id: ctx.to_string(),
+                    arm_id: 600,
+                    propensity_score: 0.5,
+                    reward_cents: f64::INFINITY,
+                });
+            }
+        }
+
+        // Naive BTreeMap + materialized clipped_psi reference implementation.
+        let sigma_floor = CADR_SIGMA_FLOOR_FRAC * cap;
+        let prior_var = (CADR_PRIOR_STD_FRAC * cap).powi(2);
+        let cs_lo = CADR_CLIP_LOW_MULT * cap;
+        let cs_hi = CADR_CLIP_HIGH_MULT * cap;
+        let mut ref_global_sum = 0.0;
+        let mut ref_global_n = 0_usize;
+        let mut ref_arm: BTreeMap<i64, (f64, usize)> = BTreeMap::new();
+        let mut ref_cell: BTreeMap<(&str, i64), (f64, usize)> = BTreeMap::new();
+        let mut ref_psi_n = 0_usize;
+        let mut ref_psi_mean = 0.0;
+        let mut ref_psi_m2 = 0.0;
+        let mut ref_scores: Vec<(f64, f64)> = Vec::new();
+        let mut ref_clipped: Vec<f64> = Vec::new();
+        let mut ref_sum_g = 0.0;
+        let mut ref_sum_gp = 0.0;
+        let mut ref_sum_sw = 0.0;
+        let mut ref_sum_w = 0.0;
+        let mut ref_sum_w2 = 0.0;
+        let mut ref_max_w = 0.0_f64;
+
+        for ev in &events {
+            if !ev.reward_cents.is_finite() || !ev.propensity_score.is_finite() {
+                continue;
+            }
+            let ctx = ev.context_id.as_str();
+            let prop = ev.propensity_score.clamp(CADR_MIN_PROPENSITY, 1.0);
+            let p_obs = target_prob(ctx, ev.arm_id).clamp(0.0, 1.0);
+            let w_t = (p_obs / prop).min(CADR_MAX_WEIGHT);
+            let g_mean = if ref_global_n > 0 {
+                ref_global_sum / (ref_global_n as f64)
+            } else {
+                CADR_INITIAL_GLOBAL_FRAC * cap
+            };
+            let ref_pred = |arm_id: i64,
+                            arm_map: &BTreeMap<i64, (f64, usize)>,
+                            cell_map: &BTreeMap<(&str, i64), (f64, usize)>|
+             -> f64 {
+                let (sa, na) = arm_map.get(&arm_id).copied().unwrap_or((0.0, 0));
+                let mu_a =
+                    (CADR_GLOBAL_PRIOR_W * g_mean + sa) / (CADR_GLOBAL_PRIOR_W + (na as f64));
+                let (ssa, nsa) = cell_map.get(&(ctx, arm_id)).copied().unwrap_or((0.0, 0));
+                (CADR_CELL_SHRINK_W * mu_a + ssa) / (CADR_CELL_SHRINK_W + (nsa as f64))
+            };
+            let mut dm_t = 0.0;
+            for &a in &arms {
+                let pa = target_prob(ctx, a).clamp(0.0, 1.0);
+                if pa > 0.0 {
+                    dm_t += pa * ref_pred(a, &ref_arm, &ref_cell);
+                }
+            }
+            let mu_obs = ref_pred(ev.arm_id, &ref_arm, &ref_cell);
+            let psi_t = dm_t + w_t * (ev.reward_cents - mu_obs);
+            let switch_t = if w_t <= CADR_SWITCH_TAU { psi_t } else { dm_t };
+            let past_var =
+                (CADR_VAR_PRIOR_N * prior_var + ref_psi_m2) / (CADR_VAR_PRIOR_N + ref_psi_n as f64);
+            let gamma_t = 1.0 / past_var.max(0.0).sqrt().max(sigma_floor);
+            ref_scores.push((gamma_t, psi_t));
+            ref_clipped.push(psi_t.clamp(cs_lo, cs_hi));
+            ref_sum_g += gamma_t;
+            ref_sum_gp += gamma_t * psi_t;
+            ref_sum_sw += switch_t;
+            ref_sum_w += w_t;
+            ref_sum_w2 += w_t * w_t;
+            ref_max_w = ref_max_w.max(w_t);
+
+            ref_global_sum += ev.reward_cents;
+            ref_global_n += 1;
+            let ae = ref_arm.entry(ev.arm_id).or_insert((0.0, 0));
+            ae.0 += ev.reward_cents;
+            ae.1 += 1;
+            let ce = ref_cell.entry((ctx, ev.arm_id)).or_insert((0.0, 0));
+            ce.0 += ev.reward_cents;
+            ce.1 += 1;
+            ref_psi_n += 1;
+            let d1 = psi_t - ref_psi_mean;
+            ref_psi_mean += d1 / ref_psi_n as f64;
+            ref_psi_m2 += d1 * (psi_t - ref_psi_mean);
+        }
+
+        let ref_ev = ref_sum_gp / ref_sum_g;
+        let ref_var: f64 = ref_scores
+            .iter()
+            .map(|&(g, p)| g * g * (p - ref_ev).powi(2))
+            .sum();
+        let ref_se = ref_var.max(0.0).sqrt() / ref_sum_g;
+        let ref_cs = anytime_confidence_sequence(&ref_clipped, cs_lo, cs_hi, CS_DEFAULT_ALPHA);
+        let ref_sw = ref_sum_sw / ref_scores.len() as f64;
+        let ref_ess = (ref_sum_w * ref_sum_w) / ref_sum_w2;
+
+        let got = evaluate_policy_cadr(&events, &arms, target_prob, cap);
+        assert_eq!(got.n, ref_scores.len());
+        assert!((got.cadr_ev_cents - ref_ev).abs() < 1e-12);
+        assert!((got.cadr_se_cents - ref_se).abs() < 1e-12);
+        assert!((got.cadr_ci_low_cents - (ref_ev - Z_95 * ref_se)).abs() < 1e-12);
+        assert!((got.cadr_ci_high_cents - (ref_ev + Z_95 * ref_se)).abs() < 1e-12);
+        assert!((got.anytime_ci_low_cents - ref_cs.ci_low).abs() < 1e-12);
+        assert!((got.anytime_ci_high_cents - ref_cs.ci_high).abs() < 1e-12);
+        assert!((got.switch_dr_ev_cents - ref_sw).abs() < 1e-12);
+        assert!((got.kish_ess - ref_ess).abs() < 1e-12);
+        assert!((got.max_weight - ref_max_w).abs() < 1e-12);
     }
 }

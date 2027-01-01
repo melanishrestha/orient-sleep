@@ -8,19 +8,18 @@ use orion_core::{
 };
 use orion_stats::simulator::{generate_synthetic_dataset_with_batches, reminder_sent_at};
 use orion_stats::{
-    assign_discount_with_answers, compute_onboarding, compute_team_report,
-    onboarding::LandingCount, policy_allocation_summary, refit_from_observations,
-    sequential_srm_evalue, simulate_answer_changes, stable_sort, visitor_timeline, AnswerChange,
-    AssignmentDecision, BanditPolicy, BetaArm, CheckoutStart, ContextualPricingModel,
-    LandingSource, LandingViews, OfferObservation, OnboardingInput, OnboardingReport, PolicyPoint,
-    RecordEvent, RecordExposure, RecordOffer, RecordOrder, RecordVisit, SegmentKey, SrmCheck,
-    SyntheticDataset, TeamReport,
+    assign_discount_with_answers, compute_onboarding, onboarding::LandingCount,
+    policy_allocation_summary, refit_from_observations, sequential_srm_evalue,
+    simulate_answer_changes, stable_sort, visitor_timeline, AnswerChange, AssignmentDecision,
+    BanditPolicy, BetaArm, CheckoutStart, ContextualPricingModel, LandingSource, LandingViews,
+    OfferObservation, OnboardingInput, OnboardingReport, PolicyPoint, RecordEvent, RecordExposure,
+    RecordOffer, RecordOrder, RecordVisit, SegmentKey, SrmCheck, SyntheticDataset, TeamReport,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 const SYNTHETIC_INITIAL_VISITORS: usize = 3600;
 const SYNTHETIC_SEED: u64 = 2026_1229;
@@ -1596,6 +1595,7 @@ mod de_input {
 
 enum DispatchOut {
     Owned(String),
+    Static(&'static str),
     Boxed(Box<[u8]>),
 }
 
@@ -1611,28 +1611,56 @@ struct OkEnvelope<'a, T: Serialize> {
     data: &'a T,
 }
 
-#[derive(Serialize)]
-struct ConstantsOutput {
-    quiz_version: &'static str,
-    total_steps: usize,
-    list_price_cents: i64,
-    cogs_cents: i64,
-    discount_tiers_cents: [i64; 3],
+const DIAGNOSTICS_JSON: &str = "{\"ok\":true,\"data\":{\"engine_version\":\"orient-causal-v2\",\"capabilities\":[\"laplace_ts\",\"hierarchical_eb\",\"cadr_ope\",\"msprt_srm\",\"multi_axis_heavy_ranker\",\"voi_onboarding\",\"media_intelligence\"],\"excluded_pricing_steps\":[0,1,3],\"commercial_pricing_steps\":[2,4,5,6]}}";
+
+#[inline(never)]
+fn push_u64_dec(out: &mut String, mut v: u64) {
+    let mut buf = [0_u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
 }
 
-#[derive(Serialize)]
-struct DiagnosticsOutput {
-    engine_version: &'static str,
-    capabilities: [&'static str; 7],
-    excluded_pricing_steps: [usize; 3],
-    commercial_pricing_steps: [usize; 4],
+#[inline(never)]
+fn push_i64_dec(out: &mut String, v: i64) {
+    if v < 0 {
+        out.push('-');
+    }
+    push_u64_dec(out, v.unsigned_abs());
 }
 
-#[derive(Serialize)]
-struct DispatchError {
-    ok: bool,
-    status: u16,
-    error: String,
+#[inline(never)]
+fn push_json_str(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => {
+                let b = c as u8;
+                out.push_str("\\u00");
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0xf) as usize] as char);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 #[inline(never)]
@@ -1643,12 +1671,35 @@ fn ok_json<T: Serialize>(data: &T) -> String {
 
 #[inline(never)]
 fn err_json(status: u16, msg: &str) -> String {
-    serde_json::to_string(&DispatchError {
-        ok: false,
-        status,
-        error: msg.to_string(),
-    })
-    .unwrap_or_else(|_| "{\"ok\":false,\"status\":500,\"error\":\"Internal error\"}".to_string())
+    let mut out = String::with_capacity(32 + msg.len());
+    out.push_str("{\"ok\":false,\"status\":");
+    push_u64_dec(&mut out, u64::from(status));
+    out.push_str(",\"error\":");
+    push_json_str(&mut out, msg);
+    out.push('}');
+    out
+}
+
+#[inline(never)]
+fn op_constants() -> String {
+    let mut out = String::with_capacity(160);
+    out.push_str("{\"ok\":true,\"data\":{\"quiz_version\":");
+    push_json_str(&mut out, QUIZ_VERSION);
+    out.push_str(",\"total_steps\":");
+    push_u64_dec(&mut out, TOTAL_QUIZ_STEPS as u64);
+    out.push_str(",\"list_price_cents\":");
+    push_i64_dec(&mut out, TEST_PRICE_CENTS);
+    out.push_str(",\"cogs_cents\":");
+    push_i64_dec(&mut out, ESTIMATED_COGS_CENTS);
+    out.push_str(",\"discount_tiers_cents\":[");
+    for (i, &t) in DISCOUNT_TIERS_CENTS.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_i64_dec(&mut out, t);
+    }
+    out.push_str("]}}");
+    out
 }
 
 thread_local! {
@@ -1697,33 +1748,12 @@ fn dispatch_inner(raw: &str) -> DispatchOut {
         Err(e) => return err_json(400, e).into(),
     };
     match op.as_ref() {
-        "constants" => ok_json(&ConstantsOutput {
-            quiz_version: QUIZ_VERSION,
-            total_steps: TOTAL_QUIZ_STEPS,
-            list_price_cents: TEST_PRICE_CENTS,
-            cogs_cents: ESTIMATED_COGS_CENTS,
-            discount_tiers_cents: DISCOUNT_TIERS_CENTS,
-        })
-        .into(),
-        "diagnostics" => ok_json(&DiagnosticsOutput {
-            engine_version: "orient-causal-v2",
-            capabilities: [
-                "laplace_ts",
-                "hierarchical_eb",
-                "cadr_ope",
-                "msprt_srm",
-                "multi_axis_heavy_ranker",
-                "voi_onboarding",
-                "media_intelligence",
-            ],
-            excluded_pricing_steps: [0, 1, 3],
-            commercial_pricing_steps: [2, 4, 5, 6],
-        })
-        .into(),
+        "constants" => op_constants().into(),
+        "diagnostics" => DispatchOut::Static(DIAGNOSTICS_JSON),
         "quiz_schema" => op_quiz_schema_boxed(),
         "validate_answer" => op_validate_answer(payload).into(),
         "deterministic_brief" => op_deterministic_brief(payload).into(),
-        "check_safe_brief" => op_check_safe_brief(payload).into(),
+        "check_safe_brief" => op_check_safe_brief(payload),
         "policy_prior" => op_policy_prior(payload).into(),
         "assign_discount" => op_assign_discount(payload).into(),
         "refit_policy" => op_refit_policy(payload).into(),
@@ -1740,6 +1770,7 @@ fn dispatch_inner(raw: &str) -> DispatchOut {
 fn dispatch_boxed(raw: &str) -> Box<[u8]> {
     match dispatch_inner(raw) {
         DispatchOut::Owned(s) => s.into_bytes().into_boxed_slice(),
+        DispatchOut::Static(s) => s.as_bytes().to_vec().into_boxed_slice(),
         DispatchOut::Boxed(b) => b,
     }
 }
@@ -1747,6 +1778,7 @@ fn dispatch_boxed(raw: &str) -> Box<[u8]> {
 pub fn dispatch_json(raw: &str) -> String {
     match dispatch_inner(raw) {
         DispatchOut::Owned(s) => s,
+        DispatchOut::Static(s) => s.to_string(),
         DispatchOut::Boxed(b) => String::from_utf8(b.into_vec()).unwrap_or_default(),
     }
 }
@@ -1861,19 +1893,17 @@ fn op_deterministic_brief(payload: &str) -> String {
     ok_json(&DeterministicBriefOutput { branch_key, brief })
 }
 
-#[derive(Serialize)]
-struct SafeBriefOutput {
-    safe: bool,
-}
-
 #[inline(never)]
-fn op_check_safe_brief(payload: &str) -> String {
+fn op_check_safe_brief(payload: &str) -> DispatchOut {
     let brief = match de_input::parse_brief_payload(payload) {
         Ok(v) => v,
-        Err(e) => return err_json(400, e),
+        Err(e) => return err_json(400, e).into(),
     };
-    let safe = is_safe_brief(&brief);
-    ok_json(&SafeBriefOutput { safe })
+    if is_safe_brief(&brief) {
+        DispatchOut::Static("{\"ok\":true,\"data\":{\"safe\":true}}")
+    } else {
+        DispatchOut::Static("{\"ok\":true,\"data\":{\"safe\":false}}")
+    }
 }
 
 #[inline(never)]
@@ -2075,17 +2105,140 @@ fn op_build_real_report(payload: &str) -> String {
     ok_json(&FullReport { report, onboarding })
 }
 
+fn cmp_ascii_lower(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
 struct SyntheticSearchIndex {
-    visit_idx_by_id: HashMap<String, usize>,
-    order_idx_by_offer: HashMap<String, usize>,
-    offer_idx_by_email: HashMap<String, usize>,
+    visit_order_by_id: Vec<u32>,
+    order_order_by_offer: Vec<u32>,
+    offer_order_by_email: Vec<u32>,
     offer_idxs_by_offered_at_desc: Vec<u32>,
 }
 
+impl SyntheticSearchIndex {
+    fn find_visit<'a>(&self, ds: &'a SyntheticDataset, visit_id: &str) -> Option<&'a RecordVisit> {
+        let pos = self.visit_order_by_id.partition_point(|&idx| {
+            ds.visits
+                .get(idx as usize)
+                .is_some_and(|v| v.visit_id.as_str() < visit_id)
+        });
+        self.visit_order_by_id
+            .get(pos)
+            .and_then(|&idx| ds.visits.get(idx as usize))
+            .filter(|v| v.visit_id == visit_id)
+    }
+
+    fn find_order<'a>(&self, ds: &'a SyntheticDataset, offer_id: &str) -> Option<&'a RecordOrder> {
+        let pos = self.order_order_by_offer.partition_point(|&idx| {
+            ds.orders
+                .get(idx as usize)
+                .is_some_and(|o| o.offer_id.as_str() < offer_id)
+        });
+        self.order_order_by_offer
+            .get(pos)
+            .and_then(|&idx| ds.orders.get(idx as usize))
+            .filter(|o| o.offer_id == offer_id)
+    }
+
+    fn find_offer_by_email<'a>(
+        &self,
+        ds: &'a SyntheticDataset,
+        target_lower: &str,
+    ) -> Option<&'a RecordOffer> {
+        let pos = self.offer_order_by_email.partition_point(|&idx| {
+            ds.offers
+                .get(idx as usize)
+                .is_some_and(|o| cmp_ascii_lower(&o.email, target_lower).is_lt())
+        });
+        self.offer_order_by_email
+            .get(pos)
+            .and_then(|&idx| ds.offers.get(idx as usize))
+            .filter(|o| o.email.eq_ignore_ascii_case(target_lower))
+    }
+}
+
 struct SyntheticXRayIndex {
-    exposure_idxs_by_attempt: HashMap<String, Vec<u32>>,
-    event_idxs_by_person: HashMap<String, Vec<u32>>,
-    event_idxs_by_visit: HashMap<String, Vec<u32>>,
+    exposure_order_by_attempt_step: Vec<u32>,
+    event_order_by_person: Vec<u32>,
+    event_order_by_visit: Vec<u32>,
+}
+
+impl SyntheticXRayIndex {
+    fn attempt_exposures<'a>(
+        &self,
+        ds: &'a SyntheticDataset,
+        attempt_id: &str,
+    ) -> Vec<&'a RecordExposure> {
+        let start = self.exposure_order_by_attempt_step.partition_point(|&idx| {
+            ds.exposures
+                .get(idx as usize)
+                .is_some_and(|e| e.attempt_id.as_str() < attempt_id)
+        });
+        let mut out = Vec::with_capacity(TOTAL_QUIZ_STEPS);
+        for &idx in self
+            .exposure_order_by_attempt_step
+            .get(start..)
+            .unwrap_or(&[])
+        {
+            let Some(e) = ds.exposures.get(idx as usize) else {
+                break;
+            };
+            if e.attempt_id != attempt_id {
+                break;
+            }
+            out.push(e);
+        }
+        out
+    }
+
+    fn push_events_for_person(&self, ds: &SyntheticDataset, person_id: &str, out: &mut Vec<u32>) {
+        let start = self.event_order_by_person.partition_point(|&idx| {
+            ds.events
+                .get(idx as usize)
+                .and_then(|e| e.person_id.as_deref())
+                .unwrap_or("")
+                < person_id
+        });
+        for &idx in self.event_order_by_person.get(start..).unwrap_or(&[]) {
+            let Some(pid) = ds
+                .events
+                .get(idx as usize)
+                .and_then(|e| e.person_id.as_deref())
+            else {
+                break;
+            };
+            if pid != person_id {
+                break;
+            }
+            out.push(idx);
+        }
+    }
+
+    fn push_events_for_visit(&self, ds: &SyntheticDataset, visit_id: &str, out: &mut Vec<u32>) {
+        let start = self.event_order_by_visit.partition_point(|&idx| {
+            ds.events
+                .get(idx as usize)
+                .and_then(|e| e.visit_id.as_deref())
+                .unwrap_or("")
+                < visit_id
+        });
+        for &idx in self.event_order_by_visit.get(start..).unwrap_or(&[]) {
+            let Some(vid) = ds
+                .events
+                .get(idx as usize)
+                .and_then(|e| e.visit_id.as_deref())
+            else {
+                break;
+            };
+            if vid != visit_id {
+                break;
+            }
+            out.push(idx);
+        }
+    }
 }
 
 struct SyntheticCacheEntry {
@@ -2103,35 +2256,54 @@ impl SyntheticCacheEntry {
             return;
         }
         let ds = &self.dataset;
-        let mut visit_idx_by_id = HashMap::with_capacity(ds.visits.len());
-        for (idx, visit) in ds.visits.iter().enumerate() {
-            visit_idx_by_id.entry(visit.visit_id.clone()).or_insert(idx);
-        }
-        let mut order_idx_by_offer = HashMap::with_capacity(ds.orders.len());
-        for (idx, order) in ds.orders.iter().enumerate() {
-            order_idx_by_offer
-                .entry(order.offer_id.clone())
-                .or_insert(idx);
-        }
-        let mut offer_idx_by_email = HashMap::with_capacity(ds.offers.len());
-        let mut offer_idxs_by_offered_at_desc: Vec<u32> = Vec::with_capacity(ds.offers.len());
-        for (idx, offer) in ds.offers.iter().enumerate() {
-            offer_idx_by_email
-                .entry(offer.email.to_ascii_lowercase())
-                .or_insert(idx);
-            if let Ok(idx_u32) = u32::try_from(idx) {
-                offer_idxs_by_offered_at_desc.push(idx_u32);
-            }
-        }
+        let mut visit_order_by_id: Vec<u32> = (0..ds.visits.len())
+            .filter_map(|i| u32::try_from(i).ok())
+            .collect();
+        visit_order_by_id.sort_by(|&a, &b| {
+            let va = ds
+                .visits
+                .get(a as usize)
+                .map_or("", |v| v.visit_id.as_str());
+            let vb = ds
+                .visits
+                .get(b as usize)
+                .map_or("", |v| v.visit_id.as_str());
+            va.cmp(vb).then_with(|| a.cmp(&b))
+        });
+
+        let mut order_order_by_offer: Vec<u32> = (0..ds.orders.len())
+            .filter_map(|i| u32::try_from(i).ok())
+            .collect();
+        order_order_by_offer.sort_by(|&a, &b| {
+            let oa = ds
+                .orders
+                .get(a as usize)
+                .map_or("", |o| o.offer_id.as_str());
+            let ob = ds
+                .orders
+                .get(b as usize)
+                .map_or("", |o| o.offer_id.as_str());
+            oa.cmp(ob).then_with(|| a.cmp(&b))
+        });
+
+        let mut offer_order_by_email: Vec<u32> = (0..ds.offers.len())
+            .filter_map(|i| u32::try_from(i).ok())
+            .collect();
+        let mut offer_idxs_by_offered_at_desc = offer_order_by_email.clone();
+        offer_order_by_email.sort_by(|&a, &b| {
+            let ea = ds.offers.get(a as usize).map_or("", |o| o.email.as_str());
+            let eb = ds.offers.get(b as usize).map_or("", |o| o.email.as_str());
+            cmp_ascii_lower(ea, eb).then_with(|| a.cmp(&b))
+        });
         stable_sort(&mut offer_idxs_by_offered_at_desc, &|&a, &b| {
             let oa = ds.offers.get(a as usize).map_or(i64::MIN, |o| o.offered_at);
             let ob = ds.offers.get(b as usize).map_or(i64::MIN, |o| o.offered_at);
             ob.cmp(&oa)
         });
         self.search_index = Some(SyntheticSearchIndex {
-            visit_idx_by_id,
-            order_idx_by_offer,
-            offer_idx_by_email,
+            visit_order_by_id,
+            order_order_by_offer,
+            offer_order_by_email,
             offer_idxs_by_offered_at_desc,
         });
     }
@@ -2141,47 +2313,64 @@ impl SyntheticCacheEntry {
             return;
         }
         let ds = &self.dataset;
-        let mut exposure_idxs_by_attempt: HashMap<String, Vec<u32>> =
-            HashMap::with_capacity(ds.visits.len());
-        for (idx, exposure) in ds.exposures.iter().enumerate() {
-            let Ok(idx_u32) = u32::try_from(idx) else {
-                continue;
-            };
-            if let Some(bucket) = exposure_idxs_by_attempt.get_mut(exposure.attempt_id.as_str()) {
-                bucket.push(idx_u32);
-            } else {
-                let mut bucket = Vec::with_capacity(TOTAL_QUIZ_STEPS);
-                bucket.push(idx_u32);
-                exposure_idxs_by_attempt.insert(exposure.attempt_id.clone(), bucket);
+        let mut exposure_order_by_attempt_step: Vec<u32> = (0..ds.exposures.len())
+            .filter_map(|i| u32::try_from(i).ok())
+            .collect();
+        exposure_order_by_attempt_step.sort_by(|&a, &b| {
+            match (ds.exposures.get(a as usize), ds.exposures.get(b as usize)) {
+                (Some(ea), Some(eb)) => ea
+                    .attempt_id
+                    .cmp(&eb.attempt_id)
+                    .then_with(|| ea.step_index.cmp(&eb.step_index))
+                    .then_with(|| a.cmp(&b)),
+                _ => a.cmp(&b),
             }
-        }
-        let mut event_idxs_by_person: HashMap<String, Vec<u32>> =
-            HashMap::with_capacity(ds.offers.len());
-        let mut event_idxs_by_visit: HashMap<String, Vec<u32>> =
-            HashMap::with_capacity(ds.visits.len());
+        });
+
+        let mut event_order_by_person: Vec<u32> = Vec::with_capacity(ds.events.len());
+        let mut event_order_by_visit: Vec<u32> = Vec::with_capacity(ds.events.len());
         for (idx, event) in ds.events.iter().enumerate() {
             let Ok(idx_u32) = u32::try_from(idx) else {
                 continue;
             };
-            if let Some(pid) = event.person_id.as_deref() {
-                if let Some(bucket) = event_idxs_by_person.get_mut(pid) {
-                    bucket.push(idx_u32);
-                } else {
-                    event_idxs_by_person.insert(pid.to_string(), vec![idx_u32]);
-                }
+            if event.person_id.is_some() {
+                event_order_by_person.push(idx_u32);
             }
-            if let Some(vid) = event.visit_id.as_deref() {
-                if let Some(bucket) = event_idxs_by_visit.get_mut(vid) {
-                    bucket.push(idx_u32);
-                } else {
-                    event_idxs_by_visit.insert(vid.to_string(), vec![idx_u32]);
-                }
+            if event.visit_id.is_some() {
+                event_order_by_visit.push(idx_u32);
             }
         }
+        event_order_by_person.sort_by(|&a, &b| {
+            let pa = ds
+                .events
+                .get(a as usize)
+                .and_then(|e| e.person_id.as_deref())
+                .unwrap_or("");
+            let pb = ds
+                .events
+                .get(b as usize)
+                .and_then(|e| e.person_id.as_deref())
+                .unwrap_or("");
+            pa.cmp(pb).then_with(|| a.cmp(&b))
+        });
+        event_order_by_visit.sort_by(|&a, &b| {
+            let va = ds
+                .events
+                .get(a as usize)
+                .and_then(|e| e.visit_id.as_deref())
+                .unwrap_or("");
+            let vb = ds
+                .events
+                .get(b as usize)
+                .and_then(|e| e.visit_id.as_deref())
+                .unwrap_or("");
+            va.cmp(vb).then_with(|| a.cmp(&b))
+        });
+
         self.xray_index = Some(SyntheticXRayIndex {
-            exposure_idxs_by_attempt,
-            event_idxs_by_person,
-            event_idxs_by_visit,
+            exposure_order_by_attempt_step,
+            event_order_by_person,
+            event_order_by_visit,
         });
     }
 }
@@ -2244,28 +2433,19 @@ fn op_synthetic_report_boxed(payload: &str) -> DispatchOut {
         if let Some(cached) = entry.report_json.as_ref() {
             return DispatchOut::Boxed(cached.as_bytes().to_vec().into_boxed_slice());
         }
-        let mut report = compute_team_report(
+        let ds = &entry.dataset;
+        let mut report = orion_stats::analysis::compute_team_report_with_policy(
             "synthetic",
             now_ms,
-            &entry.dataset.visits,
-            &entry.dataset.exposures,
-            &entry.dataset.offers,
-            &entry.dataset.orders,
-            &entry.dataset.events,
-            &entry.dataset.policy_history,
+            &ds.visits,
+            &ds.exposures,
+            &ds.offers,
+            &ds.orders,
+            &ds.events,
+            &ds.policy_history,
+            None,
+            None,
         );
-        let ds = &entry.dataset;
-        let checkout_starts: Vec<CheckoutStart> = ds
-            .events
-            .iter()
-            .filter(|e| e.event_type == "checkout_started")
-            .filter_map(|e| {
-                Some(CheckoutStart {
-                    offer_id: e.offer_id.clone()?,
-                    started_at: e.occurred_at,
-                })
-            })
-            .collect();
         let onboarding = compute_onboarding(&OnboardingInput {
             now_ms,
             visits: &ds.visits,
@@ -2274,7 +2454,7 @@ fn op_synthetic_report_boxed(payload: &str) -> DispatchOut {
             orders: &ds.orders,
             events: &ds.events,
             answer_changes: &simulate_answer_changes(&ds.exposures),
-            checkout_starts: &checkout_starts,
+            checkout_starts: &[],
             repeat_attempt_ids: &[],
             landing: LandingSource::Visits,
         });
@@ -2325,19 +2505,14 @@ fn build_visitor_match<'a>(
     search_idx: &SyntheticSearchIndex,
     o: &'a RecordOffer,
 ) -> VisitorSearchMatch<'a> {
-    let v = search_idx
-        .visit_idx_by_id
-        .get(o.visit_id.as_str())
-        .and_then(|&idx| ds.visits.get(idx));
+    let v = search_idx.find_visit(ds, o.visit_id.as_str());
     VisitorSearchMatch {
         email: o.email.as_str(),
         person_id: o.person_id.as_str(),
         offer_code: o.offer_code.as_str(),
         discount_cents: o.discount_cents,
         arm: o.arm.as_str(),
-        purchased: search_idx
-            .order_idx_by_offer
-            .contains_key(o.offer_id.as_str()),
+        purchased: search_idx.find_order(ds, o.offer_id.as_str()).is_some(),
         unsubscribed: o.unsubscribed,
         offered_at: o.offered_at,
         source: v.and_then(|x| x.utm_source.as_deref()).unwrap_or("direct"),
@@ -2386,9 +2561,7 @@ fn op_synthetic_visitors(payload: &str) -> String {
                 };
                 if !q.is_empty() {
                     let src = search_idx
-                        .visit_idx_by_id
-                        .get(o.visit_id.as_str())
-                        .and_then(|&v_idx| ds.visits.get(v_idx))
+                        .find_visit(ds, o.visit_id.as_str())
                         .and_then(|v| v.utm_source.as_deref())
                         .unwrap_or("direct");
                     if !contains_ascii_case_insensitive(&o.email, &q)
@@ -2523,28 +2696,15 @@ fn op_synthetic_xray(payload: &str) -> String {
         };
 
         let target_lower = email.trim().to_ascii_lowercase();
-        let Some(&offer_idx) = search_idx.offer_idx_by_email.get(target_lower.as_str()) else {
+        let Some(offer) = search_idx.find_offer_by_email(ds, target_lower.as_str()) else {
             return err_json(404, "Synthetic visitor not found.");
         };
-        let Some(offer) = ds.offers.get(offer_idx) else {
-            return err_json(404, "Synthetic visitor not found.");
-        };
-        let visit = search_idx
-            .visit_idx_by_id
-            .get(offer.visit_id.as_str())
-            .and_then(|&idx| ds.visits.get(idx));
-        let order = search_idx
-            .order_idx_by_offer
-            .get(offer.offer_id.as_str())
-            .and_then(|&idx| ds.orders.get(idx));
+        let visit = search_idx.find_visit(ds, offer.visit_id.as_str());
+        let order = search_idx.find_order(ds, offer.offer_id.as_str());
 
         let mut event_idxs: Vec<u32> = Vec::new();
-        if let Some(list) = xray_idx.event_idxs_by_person.get(offer.person_id.as_str()) {
-            event_idxs.extend_from_slice(list);
-        }
-        if let Some(list) = xray_idx.event_idxs_by_visit.get(offer.visit_id.as_str()) {
-            event_idxs.extend_from_slice(list);
-        }
+        xray_idx.push_events_for_person(ds, offer.person_id.as_str(), &mut event_idxs);
+        xray_idx.push_events_for_visit(ds, offer.visit_id.as_str(), &mut event_idxs);
         stable_sort(&mut event_idxs, &u32::cmp);
         event_idxs.dedup();
 
@@ -2560,18 +2720,7 @@ fn op_synthetic_xray(payload: &str) -> String {
                 .min()
         };
 
-        let mut attempt_exposures: Vec<&RecordExposure> = xray_idx
-            .exposure_idxs_by_attempt
-            .get(offer.attempt_id.as_str())
-            .map(|idxs| {
-                idxs.iter()
-                    .filter_map(|&idx| ds.exposures.get(idx as usize))
-                    .collect()
-            })
-            .unwrap_or_default();
-        stable_sort(&mut attempt_exposures, &|a, b| {
-            a.step_index.cmp(&b.step_index)
-        });
+        let attempt_exposures = xray_idx.attempt_exposures(ds, offer.attempt_id.as_str());
         let exposures: Vec<XRayExposure<'_>> = attempt_exposures
             .iter()
             .map(|e| XRayExposure {
@@ -2689,11 +2838,6 @@ fn op_synthetic_xray(payload: &str) -> String {
     })
 }
 
-#[derive(Serialize)]
-struct GeneratedCodeOutput {
-    code: String,
-}
-
 #[inline(never)]
 fn op_generate_code(payload: &str) -> String {
     let (seed_lo, seed_hi) = match de_input::parse_seed_payload(payload) {
@@ -2702,18 +2846,14 @@ fn op_generate_code(payload: &str) -> String {
     };
     let seed = ((seed_hi as u64) << 32) | (seed_lo as u64);
     let mut rng = StdRng::seed_from_u64(seed);
-    let mut suffix = String::with_capacity(6);
+    let mut out = String::with_capacity(44);
+    out.push_str("{\"ok\":true,\"data\":{\"code\":\"ORIENT-");
     for _ in 0..6 {
         let idx = rng.gen_range(0..CODE_ALPHABET.len());
-        suffix.push(CODE_ALPHABET[idx] as char);
+        out.push(CODE_ALPHABET[idx] as char);
     }
-    let code = format!("ORIENT-{suffix}");
-    ok_json(&GeneratedCodeOutput { code })
-}
-
-#[derive(Serialize)]
-struct CanonicalEmailOutput {
-    email_normalized: String,
+    out.push_str("\"}}");
+    out
 }
 
 fn is_mailable_domain(domain: &str) -> bool {
@@ -2762,9 +2902,11 @@ fn op_canonical_email(payload: &str) -> String {
     if !valid {
         return err_json(400, "Please enter a valid email address.");
     }
-    ok_json(&CanonicalEmailOutput {
-        email_normalized: normalized,
-    })
+    let mut out = String::with_capacity(42 + normalized.len());
+    out.push_str("{\"ok\":true,\"data\":{\"email_normalized\":");
+    push_json_str(&mut out, &normalized);
+    out.push_str("}}");
+    out
 }
 
 #[cfg(test)]
@@ -3772,5 +3914,54 @@ mod tests {
             assert_eq!(v["ok"], false, "{bad_req}");
             assert_eq!(v["status"], 400, "{bad_req}");
         }
+
+        let const_v: Value = serde_json::from_str(&dispatch_json(r#"{"op":"constants"}"#)).unwrap();
+        assert_eq!(const_v["ok"], true);
+        assert_eq!(const_v["data"]["quiz_version"], QUIZ_VERSION);
+        assert_eq!(const_v["data"]["list_price_cents"], TEST_PRICE_CENTS);
+        assert_eq!(const_v["data"]["cogs_cents"], ESTIMATED_COGS_CENTS);
+        assert_eq!(
+            const_v["data"]["discount_tiers_cents"],
+            json!(DISCOUNT_TIERS_CENTS)
+        );
+
+        let diag_v: Value =
+            serde_json::from_str(&dispatch_json(r#"{"op":"diagnostics"}"#)).unwrap();
+        assert_eq!(diag_v["ok"], true);
+        assert_eq!(diag_v["data"]["engine_version"], "orient-causal-v2");
+        assert_eq!(diag_v["data"]["capabilities"].as_array().unwrap().len(), 7);
+        assert_eq!(diag_v["data"]["excluded_pricing_steps"], json!([0, 1, 3]));
+        assert_eq!(
+            diag_v["data"]["commercial_pricing_steps"],
+            json!([2, 4, 5, 6])
+        );
+
+        let code_v: Value = serde_json::from_str(&dispatch_json(
+            r#"{"op":"generate_code","payload":{"seed_lo":123,"seed_hi":456}}"#,
+        ))
+        .unwrap();
+        assert_eq!(code_v["ok"], true);
+        let code_s = code_v["data"]["code"].as_str().unwrap();
+        assert!(code_s.starts_with("ORIENT-") && code_s.len() == 13);
+
+        let mut safe_brief = deterministic_sleep_brief(&BTreeMap::new());
+        let ok_brief_v: Value = serde_json::from_str(&dispatch_json(
+            &json!({ "op": "check_safe_brief", "payload": { "brief": safe_brief } }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(ok_brief_v["data"]["safe"], true);
+        safe_brief.headline = "Cures insomnia overnight".to_string();
+        let bad_brief_v: Value = serde_json::from_str(&dispatch_json(
+            &json!({ "op": "check_safe_brief", "payload": { "brief": safe_brief } }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(bad_brief_v["data"]["safe"], false);
+
+        let missing_xray: Value = serde_json::from_str(&dispatch_json(
+            r#"{"op":"synthetic_xray","payload":{"now_ms":1798500000000,"extra_batches":0,"email":"nobody@missing.invalid"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(missing_xray["ok"], false);
+        assert_eq!(missing_xray["status"], 404);
     }
 }

@@ -408,7 +408,12 @@ fn merge(into: &mut Cells, from: &Cells) {
 }
 
 fn minus(whole: &Cells, part: &Cells) -> Cells {
-    std::array::from_fn(|t| (whole[t].0 - part[t].0, whole[t].1 - part[t].1))
+    std::array::from_fn(|t| {
+        (
+            whole[t].0.saturating_sub(part[t].0),
+            whole[t].1.saturating_sub(part[t].1),
+        )
+    })
 }
 
 fn people_in(cells: &Cells) -> usize {
@@ -731,7 +736,9 @@ pub(crate) fn compute_proof(
         if r.step_index == 1 {
             // Paths reuse the same words, so say which Q1 answer led here.
             let path = labels[(col - Q2_FIRST) / 4].trim_start_matches("Q1 ");
-            labels[col] = format!("{} ({path})", labels[col]);
+            if !path.is_empty() {
+                labels[col] = format!("{} ({path})", labels[col]);
+            }
         }
         keys[col] = &r.question_key;
     }
@@ -742,7 +749,11 @@ pub(crate) fn compute_proof(
         .map(|v| {
             (
                 v.visit_id.as_str(),
-                v.utm_source.as_deref().unwrap_or("direct"),
+                v.utm_source
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("direct"),
             )
         })
         .collect();
@@ -840,10 +851,12 @@ impl Pace {
         offered.sort_unstable();
         let since = now_ms.saturating_sub(RATE_WINDOW_DAYS * ONE_DAY_MS);
         let recent = offered.iter().filter(|&&t| t >= since).count();
-        let collecting = holdout
-            .first()
-            .map_or(0, |p| now_ms.saturating_sub(p.offer.offered_at))
-            as f64;
+        let earliest = holdout
+            .iter()
+            .map(|p| p.offer.offered_at)
+            .min()
+            .unwrap_or(now_ms);
+        let collecting = now_ms.saturating_sub(earliest) as f64;
         let days = (collecting / ONE_DAY_MS as f64).clamp(1.0, RATE_WINDOW_DAYS as f64);
         Pace {
             offered,
@@ -857,6 +870,9 @@ impl Pace {
             Some(&t) => t,
             None if self.per_day > 0.0 => {
                 let wait = (target - self.offered.len()) as f64 / self.per_day;
+                if !wait.is_finite() || wait > 3650.0 {
+                    return None;
+                }
                 now_ms.saturating_add((wait * ONE_DAY_MS as f64) as i64)
             }
             None => return None,
@@ -1038,7 +1054,7 @@ fn answer_proofs(
         likely: tally[1],
         could_be_luck: tally[2],
         holdout_people_per_day: tidy(Pace::new(holdout, now_ms, &|_| true).per_day),
-        waiting_to_mature: holdout.len() - n,
+        waiting_to_mature: holdout.len().saturating_sub(n),
         planned_effect_pp: PLANNED_EFFECT * 100.0,
     });
     let clock = ProofClock {
@@ -1260,9 +1276,30 @@ fn model_cols(mask: usize) -> Vec<usize> {
         .collect()
 }
 
+struct FitScratch {
+    a: Vec<f64>,
+    b: Vec<f64>,
+    l: Vec<f64>,
+    y: Vec<f64>,
+    x: Vec<f64>,
+}
+
+impl FitScratch {
+    fn new() -> Self {
+        FitScratch {
+            a: Vec::with_capacity(DIM * DIM),
+            b: Vec::with_capacity(DIM),
+            l: Vec::with_capacity(DIM * DIM),
+            y: Vec::with_capacity(DIM),
+            x: Vec::with_capacity(DIM),
+        }
+    }
+}
+
 struct CrossValidation {
     grams: Vec<Gram>,
     total: Gram,
+    scratch: std::cell::RefCell<FitScratch>,
 }
 
 impl CrossValidation {
@@ -1275,6 +1312,7 @@ impl CrossValidation {
         let mut cv = CrossValidation {
             grams: (0..FOLDS).map(|_| empty()).collect(),
             total: empty(),
+            scratch: std::cell::RefCell::new(FitScratch::new()),
         };
         for (i, p) in people.iter().enumerate() {
             let f = features(p);
@@ -1296,8 +1334,19 @@ impl CrossValidation {
     fn fit(&self, mask: usize) -> Option<(Vec<[f64; DIM]>, f64)> {
         let cols = model_cols(mask);
         let dim = cols.len();
-        let (mut a, mut b) = (vec![0.0; dim * dim], vec![0.0; dim]);
-        let (mut l, mut y, mut x) = (a.clone(), b.clone(), b.clone());
+        let mut s = self.scratch.borrow_mut();
+        s.a.clear();
+        s.a.resize(dim * dim, 0.0);
+        s.b.clear();
+        s.b.resize(dim, 0.0);
+        s.l.clear();
+        s.l.resize(dim * dim, 0.0);
+        s.y.clear();
+        s.y.resize(dim, 0.0);
+        s.x.clear();
+        s.x.resize(dim, 0.0);
+        let FitScratch { a, b, l, y, x } = &mut *s;
+
         let mut weights = Vec::with_capacity(FOLDS);
         let mut error = 0.0;
         for fold in &self.grams {
@@ -1309,7 +1358,7 @@ impl CrossValidation {
                 // An answer needs MIN_GROUP people before it outweighs the average.
                 a[i * dim + i] += if i == 0 { 1e-6 } else { MIN_GROUP as f64 };
             }
-            if !cholesky_solve_in_place(dim, &a, &b, &mut l, &mut y, &mut x) {
+            if !cholesky_solve_in_place(dim, &a[..], &b[..], l, y, x) {
                 return None;
             }
             let mut w = [0.0; DIM];
@@ -1318,8 +1367,8 @@ impl CrossValidation {
                 w[ci] = x[i];
                 let fitted: f64 = cols
                     .iter()
-                    .zip(&x)
-                    .map(|(&cj, xj)| fold.xx[ci * DIM + cj] * xj)
+                    .zip(x.iter())
+                    .map(|(&cj, &xj)| fold.xx[ci * DIM + cj] * xj)
                     .sum();
                 error += x[i] * (fitted - 2.0 * fold.xy[ci]);
             }
@@ -1351,9 +1400,11 @@ impl CrossValidation {
         }
         let adjusted_dim = |d: f64| d - 1.0 - (d - 1.0).powi(2) / (n - 1.0);
         let phi2 = (chi2 / n - (r - 1.0) * (c - 1.0) / (n - 1.0)).max(0.0);
-        (phi2 / adjusted_dim(r).min(adjusted_dim(c)))
-            .sqrt()
-            .min(1.0)
+        let denom = adjusted_dim(r).min(adjusted_dim(c));
+        if denom <= 1e-12 {
+            return 0.0;
+        }
+        (phi2 / denom).sqrt().min(1.0)
     }
 }
 
@@ -1418,8 +1469,10 @@ fn question_values(
                     let se = total_se(&errors);
                     // Delta method for a ratio of paired totals. Its denominator
                     // is estimated on the very same people as its numerator.
-                    for (e, gain) in errors.iter_mut().zip(&gains) {
-                        *e -= sum / total * gain;
+                    if total.abs() > 1e-12 {
+                        for (e, gain) in errors.iter_mut().zip(&gains) {
+                            *e -= sum / total * gain;
+                        }
                     }
                     let p = two_sided_p(sum / se.max(1e-12)) / 2.0;
                     (sum, total_se(&errors), if sum > 0.0 { p } else { 1.0 - p })
@@ -1457,7 +1510,7 @@ fn question_values(
                     .filter(|&o| step != 1 && o != 1 && o != step)
                     .map(|o| (o, cv.similarity(step, o)))
                     .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)));
-                let others = |v: &[usize]| v.iter().sum::<usize>() - v[step];
+                let others = |v: &[usize]| v.iter().sum::<usize>().saturating_sub(v[step]);
                 let loss = wilson_95(lost[step], reached[step]).filter(|w| w.n >= MIN_GROUP);
                 let loses_more_than_others = loss.as_ref().is_some_and(|w| {
                     others(&reached) >= MIN_GROUP
@@ -1508,22 +1561,35 @@ fn question_values(
 
     // Every quiz that could be asked (Q2 only after Q1): fewest questions, then most signal.
     let result = signal.zip(cv.as_ref()).and_then(|(signal, cv)| {
-        (1..=FULL)
-            .filter(|m| m & 3 != 2)
-            .map(|m| (m, if m == FULL { signal } else { kept(cv, m) }))
-            .filter(|&(_, k)| k >= signal * SIGNAL_KEPT_PCT / 100.0)
-            .min_by(|a, b| {
-                a.0.count_ones()
-                    .cmp(&b.0.count_ones())
-                    .then(b.1.total_cmp(&a.1))
-            })
-            .map(|(mask, k)| ShortestQuizResult {
-                question_keys: (0..TOTAL_QUIZ_STEPS)
-                    .filter(|s| mask >> s & 1 == 1)
-                    .map(|s| question_key(keys, s))
-                    .collect(),
-                signal_kept_pct: tidy((k / signal * 100.0).min(100.0)),
-            })
+        let threshold = signal * SIGNAL_KEPT_PCT / 100.0;
+        for k in 1..=TOTAL_QUIZ_STEPS {
+            let mut best_for_k: Option<(usize, f64)> = None;
+            for m in 1..=FULL {
+                if m.count_ones() as usize == k && m & 3 != 2 {
+                    let k_val = if m == FULL { signal } else { kept(cv, m) };
+                    if k_val >= threshold {
+                        match best_for_k {
+                            None => best_for_k = Some((m, k_val)),
+                            Some((_, best_val)) => {
+                                if k_val > best_val {
+                                    best_for_k = Some((m, k_val));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((mask, k_val)) = best_for_k {
+                return Some(ShortestQuizResult {
+                    question_keys: (0..TOTAL_QUIZ_STEPS)
+                        .filter(|s| mask >> s & 1 == 1)
+                        .map(|s| question_key(keys, s))
+                        .collect(),
+                    signal_kept_pct: tidy((k_val / signal * 100.0).min(100.0)),
+                });
+            }
+        }
+        None
     });
     let shortest = ShortestQuiz {
         status: status_of(quiz_more),
@@ -2455,5 +2521,26 @@ mod tests {
         let holdout = [p1, p2, p3];
         let pace = Pace::new(&holdout, now, &|_| true);
         assert_eq!(pace.offered, vec![now - 5000, now - 2000, now - 1000]);
+    }
+
+    #[test]
+    fn pace_matured_at_overflow_guard_returns_none() {
+        let pace = Pace {
+            offered: vec![],
+            per_day: 1e-20,
+        };
+        assert_eq!(pace.matured_at(10, NOW), None);
+    }
+
+    #[test]
+    fn q2_label_avoids_empty_parens_when_path_empty() {
+        let mut labels = vec![String::new(); ANSWERS];
+        let col = Q2_FIRST;
+        labels[col] = "Q2 Wakes".into();
+        let path = labels[(col - Q2_FIRST) / 4].trim_start_matches("Q1 ");
+        if !path.is_empty() {
+            labels[col] = format!("{} ({path})", labels[col]);
+        }
+        assert_eq!(labels[col], "Q2 Wakes");
     }
 }

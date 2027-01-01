@@ -1088,7 +1088,7 @@ pub struct ContextualBanditEngine {
     pub min_reward_cents: f64,
     pub contexts: BTreeMap<String, Vec<BanditArmSpec>>,
     #[serde(skip)]
-    win_probs_cache: BTreeMap<String, BTreeMap<i64, f64>>,
+    win_probs_cache: BTreeMap<String, Vec<(i64, f64)>>,
 }
 
 impl ContextualBanditEngine {
@@ -1115,8 +1115,7 @@ impl ContextualBanditEngine {
         arm.unit_reward_cents >= self.min_reward_cents && arm.unit_reward_cents.is_finite()
     }
 
-    fn compute_win_probs_for_arms(&self, arms: &[BanditArmSpec]) -> BTreeMap<i64, f64> {
-        let mut out = BTreeMap::new();
+    fn compute_win_probs_for_arms(&self, arms: &[BanditArmSpec]) -> Vec<(i64, f64)> {
         let mut eligible_ids = Vec::with_capacity(arms.len());
         let mut eligible_specs = Vec::with_capacity(arms.len());
         for arm in arms {
@@ -1126,11 +1125,16 @@ impl ContextualBanditEngine {
             }
         }
         if eligible_specs.is_empty() {
-            return out;
+            return Vec::new();
         }
         let probs = exact_beta_win_probs(&eligible_specs);
+        let mut out: Vec<(i64, f64)> = Vec::with_capacity(eligible_ids.len());
         for (arm_id, prob) in eligible_ids.into_iter().zip(probs) {
-            *out.entry(arm_id).or_insert(0.0) += prob;
+            if let Some(existing) = out.iter_mut().find(|x| x.0 == arm_id) {
+                existing.1 += prob;
+            } else {
+                out.push((arm_id, prob));
+            }
         }
         out
     }
@@ -1144,18 +1148,34 @@ impl ContextualBanditEngine {
     }
 
     pub fn win_probabilities(&self, context_id: &str) -> BTreeMap<i64, f64> {
-        if let Some(cached) = self.win_probs_cache.get(context_id) {
-            return cached.clone();
-        }
-        let Some(arms) = self.contexts.get(context_id) else {
-            return BTreeMap::new();
+        let vec = if let Some(cached) = self.win_probs_cache.get(context_id) {
+            cached.clone()
+        } else {
+            let Some(arms) = self.contexts.get(context_id) else {
+                return BTreeMap::new();
+            };
+            self.compute_win_probs_for_arms(arms)
         };
-        self.compute_win_probs_for_arms(arms)
+        let mut map = BTreeMap::new();
+        for (id, prob) in vec {
+            *map.entry(id).or_insert(0.0) += prob;
+        }
+        map
     }
 
-    pub fn decide<R: Rng>(&self, rng: &mut R, context_id: &str) -> Option<EngineDecision> {
+    pub fn decide_arm<R: Rng>(
+        &self,
+        rng: &mut R,
+        context_id: &str,
+    ) -> Option<(i64, f64, bool, &'static str)> {
         let arms = self.contexts.get(context_id)?;
-        let k = arms.iter().filter(|a| self.is_arm_eligible(a)).count();
+        let mut eligible = Vec::with_capacity(arms.len());
+        for arm in arms {
+            if self.is_arm_eligible(arm) {
+                eligible.push(arm);
+            }
+        }
+        let k = eligible.len();
         if k == 0 {
             return None;
         }
@@ -1165,25 +1185,17 @@ impl ContextualBanditEngine {
 
         if rng.gen_range(0.0_f64..1.0_f64) < holdout_prob {
             let idx = rng.gen_range(0..k);
-            let chosen = arms.iter().filter(|a| self.is_arm_eligible(a)).nth(idx)?;
-            return Some(EngineDecision {
-                channel: "random_holdout".to_string(),
-                context_id: context_id.to_string(),
-                arm_id: chosen.arm_id,
-                propensity_score: unif_p,
-                is_exploration: true,
-                policy_version: self.policy_version.clone(),
-            });
+            let chosen = eligible[idx];
+            return Some((chosen.arm_id, unif_p, true, "random_holdout"));
         }
 
         let (chosen, is_explore) = if rng.gen_range(0.0_f64..1.0_f64) < explore_floor {
             let idx = rng.gen_range(0..k);
-            let arm = arms.iter().filter(|a| self.is_arm_eligible(a)).nth(idx)?;
-            (arm, true)
+            (eligible[idx], true)
         } else {
             let mut best: Option<&BanditArmSpec> = None;
             let mut best_ev = f64::NEG_INFINITY;
-            for arm in arms.iter().filter(|a| self.is_arm_eligible(a)) {
+            for arm in eligible {
                 let ev = sample_beta(rng, arm.alpha, arm.beta) * arm.unit_reward_cents;
                 if best.is_none() || ev > best_ev {
                     best_ev = ev;
@@ -1192,12 +1204,18 @@ impl ContextualBanditEngine {
             }
             (best?, false)
         };
+
         let p_ts = if let Some(cached) = self.win_probs_cache.get(context_id) {
-            cached.get(&chosen.arm_id).copied().unwrap_or(unif_p)
+            cached
+                .iter()
+                .find(|&&(id, _)| id == chosen.arm_id)
+                .map(|&(_, p)| p)
+                .unwrap_or(unif_p)
         } else {
             self.compute_win_probs_for_arms(arms)
-                .get(&chosen.arm_id)
-                .copied()
+                .iter()
+                .find(|&&(id, _)| id == chosen.arm_id)
+                .map(|&(_, p)| p)
                 .unwrap_or(unif_p)
         };
         let raw_propensity = explore_floor * unif_p + (1.0 - explore_floor) * p_ts;
@@ -1206,12 +1224,18 @@ impl ContextualBanditEngine {
         } else {
             unif_p.clamp(0.01, 1.0)
         };
+        Some((chosen.arm_id, propensity, is_explore, "bandit"))
+    }
+
+    pub fn decide<R: Rng>(&self, rng: &mut R, context_id: &str) -> Option<EngineDecision> {
+        let (arm_id, propensity_score, is_exploration, channel) =
+            self.decide_arm(rng, context_id)?;
         Some(EngineDecision {
-            channel: "bandit".to_string(),
+            channel: channel.to_string(),
             context_id: context_id.to_string(),
-            arm_id: chosen.arm_id,
-            propensity_score: propensity,
-            is_exploration: is_explore,
+            arm_id,
+            propensity_score,
+            is_exploration,
             policy_version: self.policy_version.clone(),
         })
     }
@@ -1548,23 +1572,26 @@ pub fn empirical_bayes_beta_prior(
 
     let pooled_mu =
         ((anchor_n * anchor_mu + sum_succ) / (anchor_n + total_n)).clamp(1e-4, 1.0 - 1e-4);
-    let v_bin = pooled_mu * (1.0 - pooled_mu);
+    let emp_mu = (sum_succ / total_n).clamp(1e-4, 1.0 - 1e-4);
+    let v_emp = emp_mu * (1.0 - emp_mu);
     let k = valid.len() as f64;
     let mut q = 0.0_f64;
     let mut sum_n2 = 0.0_f64;
     for &(succ, n_g) in &valid {
         let p_g = (succ / n_g).clamp(0.0, 1.0);
-        let diff = p_g - pooled_mu;
+        let diff = p_g - emp_mu;
         q += n_g * diff * diff;
         sum_n2 += n_g * n_g;
     }
 
     let denom = total_n - (sum_n2 / total_n);
-    let sigma_b_sq = if denom.is_finite() && denom > 1e-9 && q.is_finite() {
-        ((q - (k - 1.0) * v_bin) / denom).max(0.0)
+    let eff_denom = denom - (k - 1.0);
+    let sigma_b_sq = if eff_denom.is_finite() && eff_denom > 1e-9 && q.is_finite() {
+        ((q - (k - 1.0) * v_emp) / eff_denom).max(0.0)
     } else {
         0.0
     };
+    let v_bin = pooled_mu * (1.0 - pooled_mu);
     let kappa_raw = if !sigma_b_sq.is_finite() || sigma_b_sq <= 1e-6 {
         hi_k
     } else {
@@ -2610,5 +2637,13 @@ mod tests {
         assert_eq!(res.chi_square, 0.0);
         assert_eq!(res.p_value, 1.0);
         assert!(res.passed);
+    }
+
+    #[test]
+    fn empirical_bayes_kleinman_unbiased_small_cohort() {
+        let counts = [(5.0, 5.0), (6.0, 4.0), (5.0, 5.0), (5.0, 5.0)];
+        let prior = empirical_bayes_beta_prior(&counts, 2.0, 2.0, 0.1, 1000.0);
+        assert!(prior.alpha.is_finite() && prior.alpha > 0.0);
+        assert!(prior.beta.is_finite() && prior.beta > 0.0);
     }
 }

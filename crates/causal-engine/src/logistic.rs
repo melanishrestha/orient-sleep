@@ -89,7 +89,7 @@ pub struct CalibratedLogisticModel {
 }
 
 impl CalibratedLogisticModel {
-    fn safe_temperature(&self) -> f64 {
+    pub fn safe_temperature(&self) -> f64 {
         safe_temperature_value(self.temperature)
     }
 
@@ -394,29 +394,97 @@ fn assemble_irls_system(
         if let Some(h00) = hess.first_mut() {
             *h00 += v;
         }
-        valid_idx.sort_unstable_by(|a, b| b.cmp(a));
-        for (a_pos, &ia) in valid_idx.iter().enumerate() {
-            if let Some(ga) = grad.get_mut(ia) {
-                *ga += r;
+        match valid_idx.as_slice() {
+            [] => {}
+            &[ia] => {
+                if let Some(ga) = grad.get_mut(ia) {
+                    *ga += r;
+                }
+                if let Some(row_offset) = ia.checked_mul(dim) {
+                    if let Some(row_h) = hess.get_mut(row_offset..row_offset + dim) {
+                        if let Some(ha0) = row_h.first_mut() {
+                            *ha0 += v;
+                        }
+                        if let Some(haa) = row_h.get_mut(ia) {
+                            *haa += v;
+                        }
+                    }
+                }
             }
-            let Some(row_offset) = ia.checked_mul(dim) else {
-                continue;
-            };
-            let Some(row_h) = hess.get_mut(row_offset..row_offset + dim) else {
-                continue;
-            };
-            if let Some(ha0) = row_h.first_mut() {
-                *ha0 += v;
+            &[a, b] => {
+                if a == b {
+                    if let Some(ga) = grad.get_mut(a) {
+                        *ga += 2.0 * r;
+                    }
+                    if let Some(row_offset) = a.checked_mul(dim) {
+                        if let Some(row_h) = hess.get_mut(row_offset..row_offset + dim) {
+                            if let Some(ha0) = row_h.first_mut() {
+                                *ha0 += 2.0 * v;
+                            }
+                            if let Some(haa) = row_h.get_mut(a) {
+                                *haa += 4.0 * v;
+                            }
+                        }
+                    }
+                } else {
+                    let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+                    if let Some(g_hi) = grad.get_mut(hi) {
+                        *g_hi += r;
+                    }
+                    if let Some(g_lo) = grad.get_mut(lo) {
+                        *g_lo += r;
+                    }
+                    if let Some(row_offset) = hi.checked_mul(dim) {
+                        if let Some(row_h) = hess.get_mut(row_offset..row_offset + dim) {
+                            if let Some(h0) = row_h.first_mut() {
+                                *h0 += v;
+                            }
+                            if let Some(h_hi) = row_h.get_mut(hi) {
+                                *h_hi += v;
+                            }
+                            if let Some(h_lo) = row_h.get_mut(lo) {
+                                *h_lo += v;
+                            }
+                        }
+                    }
+                    if let Some(row_offset) = lo.checked_mul(dim) {
+                        if let Some(row_h) = hess.get_mut(row_offset..row_offset + dim) {
+                            if let Some(h0) = row_h.first_mut() {
+                                *h0 += v;
+                            }
+                            if let Some(h_lo) = row_h.get_mut(lo) {
+                                *h_lo += v;
+                            }
+                        }
+                    }
+                }
             }
-            if let Some(haa) = row_h.get_mut(ia) {
-                *haa += v;
-            }
-            // valid_idx is descending so every ib <= ia writes into the lower triangle of row ia.
-            if let Some(tail) = valid_idx.get(a_pos + 1..) {
-                for &ib in tail {
-                    let contrib = if ia == ib { 2.0 * v } else { v };
-                    if let Some(hab) = row_h.get_mut(ib) {
-                        *hab += contrib;
+            _ => {
+                valid_idx.sort_unstable_by(|a, b| b.cmp(a));
+                for (a_pos, &ia) in valid_idx.iter().enumerate() {
+                    if let Some(ga) = grad.get_mut(ia) {
+                        *ga += r;
+                    }
+                    let Some(row_offset) = ia.checked_mul(dim) else {
+                        continue;
+                    };
+                    let Some(row_h) = hess.get_mut(row_offset..row_offset + dim) else {
+                        continue;
+                    };
+                    if let Some(ha0) = row_h.first_mut() {
+                        *ha0 += v;
+                    }
+                    if let Some(haa) = row_h.get_mut(ia) {
+                        *haa += v;
+                    }
+                    // valid_idx is descending so every ib <= ia writes into the lower triangle of row ia.
+                    if let Some(tail) = valid_idx.get(a_pos + 1..) {
+                        for &ib in tail {
+                            let contrib = if ia == ib { 2.0 * v } else { v };
+                            if let Some(hab) = row_h.get_mut(ib) {
+                                *hab += contrib;
+                            }
+                        }
                     }
                 }
             }
@@ -1068,8 +1136,37 @@ impl LogisticModel {
     fn select_auto_calibrated_params_with_folds(
         n_features: usize,
         examples: &[SparseExample],
+        lambda_grid: &[f64],
         max_passes: usize,
     ) -> AutoCalibratedSelection {
+        let mut grid: Vec<f64> = lambda_grid
+            .iter()
+            .copied()
+            .filter(|&l| l.is_finite() && l > 0.0)
+            .collect();
+        if grid.is_empty() {
+            grid.extend_from_slice(&AUTO_CALIBRATED_LAMBDA_GRID);
+        } else {
+            crate::stable_sort(&mut grid, &f64::total_cmp);
+            let mut deduped: Vec<f64> = Vec::with_capacity(grid.len());
+            for l in grid {
+                if deduped.last().is_none_or(|&prev| (l - prev).abs() > 1e-12) {
+                    deduped.push(l);
+                }
+            }
+            grid = deduped;
+        }
+        let fallback_lambda = if grid
+            .iter()
+            .any(|&l| (l - DEFAULT_AUTO_LAMBDA).abs() < 1e-12)
+        {
+            DEFAULT_AUTO_LAMBDA
+        } else {
+            grid.get(grid.len() / 2)
+                .copied()
+                .unwrap_or(DEFAULT_AUTO_LAMBDA)
+        };
+
         let n = examples.len();
         let positives = examples.iter().filter(|e| e.label).count();
         let base_rate = if n > 0 {
@@ -1079,7 +1176,7 @@ impl LogisticModel {
         };
         if n < 20 || positives < 3 || (n - positives) < 3 {
             return AutoCalibratedSelection {
-                selected_lambda: DEFAULT_AUTO_LAMBDA,
+                selected_lambda: fallback_lambda,
                 temperature: 1.0,
                 calibration_bias: 0.0,
                 calibration: CalibrationMetrics::cold_start(n, positives, base_rate),
@@ -1090,33 +1187,106 @@ impl LogisticModel {
             };
         }
 
-        let k = 5_usize.min(n);
-        let fold_of = stratified_fold_assignments(examples, k);
-        let mut oof_labels: Vec<bool> = Vec::with_capacity(n);
-        let mut train_set: Vec<&SparseExample> = Vec::with_capacity(n);
-        let mut test_set: Vec<&SparseExample> = Vec::with_capacity(n / k + 1);
-        for fold in 0..k {
-            for (ex, &assigned_fold) in examples.iter().zip(fold_of.iter()) {
-                if assigned_fold == fold {
-                    oof_labels.push(ex.label);
-                }
-            }
-        }
-
-        let n_lambdas = AUTO_CALIBRATED_LAMBDA_GRID.len();
-        let mut logits_by_lambda: Vec<Vec<f64>> =
-            (0..n_lambdas).map(|_| Vec::with_capacity(n)).collect();
         let mut scratch = if n_features <= 128 {
             Some(IrlsScratch::new(n_features + 1))
         } else {
             None
         };
         let cv_iters = max_passes.clamp(1, 15);
-        let mut warm_theta: Vec<f64> = if n_features <= 128 {
-            Vec::with_capacity(n_features + 1)
+        let mut train_set: Vec<&SparseExample> = Vec::with_capacity(n);
+        let mut test_set: Vec<&SparseExample> = Vec::with_capacity(n / 3 + 1);
+
+        // Stage 1: 3-fold warm-started inner CV for fast lambda selection (skipped for 1-point grid).
+        let best_lambda = if grid.len() == 1 {
+            grid.first().copied().unwrap_or(fallback_lambda)
         } else {
-            Vec::new()
+            let inner_k = 3_usize.min(n);
+            let inner_folds = stratified_fold_assignments(examples, inner_k);
+            let mut inner_labels: Vec<bool> = Vec::with_capacity(n);
+            for fold in 0..inner_k {
+                for (ex, &assigned_fold) in examples.iter().zip(inner_folds.iter()) {
+                    if assigned_fold == fold {
+                        inner_labels.push(ex.label);
+                    }
+                }
+            }
+
+            let n_lambdas = grid.len();
+            let mut logits_by_lambda: Vec<Vec<f64>> =
+                (0..n_lambdas).map(|_| Vec::with_capacity(n)).collect();
+            let mut warm_theta: Vec<f64> = if n_features <= 128 {
+                Vec::with_capacity(n_features + 1)
+            } else {
+                Vec::new()
+            };
+
+            for fold in 0..inner_k {
+                train_set.clear();
+                test_set.clear();
+                for (ex, &assigned_fold) in examples.iter().zip(inner_folds.iter()) {
+                    if assigned_fold == fold {
+                        test_set.push(ex);
+                    } else {
+                        train_set.push(ex);
+                    }
+                }
+                warm_theta.clear();
+                // Walk descending lambda (heaviest regularization first) to warm-start Newton iterations.
+                for idx in (0..n_lambdas).rev() {
+                    let Some(&lambda) = grid.get(idx) else {
+                        continue;
+                    };
+                    if let Some(sc) = scratch.as_mut() {
+                        if !train_set.is_empty() {
+                            let init = if warm_theta.is_empty() {
+                                None
+                            } else {
+                                Some(warm_theta.as_slice())
+                            };
+                            Self::train_irls_into_scratch(
+                                n_features, &train_set, lambda, cv_iters, false, init, 1e-4, sc,
+                            );
+                            warm_theta.clear();
+                            warm_theta.extend_from_slice(&sc.theta);
+                        } else {
+                            sc.theta.fill(0.0);
+                        }
+                        if let Some(bucket) = logits_by_lambda.get_mut(idx) {
+                            for &ex in &test_set {
+                                bucket.push(theta_linear_score(&sc.theta, &ex.features));
+                            }
+                        }
+                    } else {
+                        let model = Self::train_refs(n_features, &train_set, lambda, max_passes);
+                        if let Some(bucket) = logits_by_lambda.get_mut(idx) {
+                            for &ex in &test_set {
+                                bucket.push(model.linear_score(&ex.features));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut selected = fallback_lambda;
+            let mut best_loss = f64::INFINITY;
+            // Preserve ascending tie-break order matching sorted grid.
+            for (idx, &lambda) in grid.iter().enumerate() {
+                if let Some(cur_logits) = logits_by_lambda.get(idx) {
+                    let log_loss = mean_log_loss_from_logits(cur_logits, &inner_labels);
+                    if log_loss.is_finite() && log_loss < best_loss {
+                        best_loss = log_loss;
+                        selected = lambda;
+                    }
+                }
+            }
+            selected
         };
+
+        // Stage 2: 5-fold stratified OOF on winning lambda for 2D Platt calibration & aux-transfer reuse.
+        let k = 5_usize.min(n);
+        let fold_of = stratified_fold_assignments(examples, k);
+        let mut oof_labels: Vec<bool> = Vec::with_capacity(n);
+        let mut best_oof_logits: Vec<(f64, bool)> = Vec::with_capacity(n);
 
         for fold in 0..k {
             train_set.clear();
@@ -1124,66 +1294,37 @@ impl LogisticModel {
             for (ex, &assigned_fold) in examples.iter().zip(fold_of.iter()) {
                 if assigned_fold == fold {
                     test_set.push(ex);
+                    oof_labels.push(ex.label);
                 } else {
                     train_set.push(ex);
                 }
             }
-            warm_theta.clear();
-            // Walk descending lambda (heaviest regularization first) to warm-start Newton iterations.
-            for idx in (0..n_lambdas).rev() {
-                let Some(&lambda) = AUTO_CALIBRATED_LAMBDA_GRID.get(idx) else {
-                    continue;
-                };
-                if let Some(sc) = scratch.as_mut() {
-                    if !train_set.is_empty() {
-                        let init = if warm_theta.is_empty() {
-                            None
-                        } else {
-                            Some(warm_theta.as_slice())
-                        };
-                        Self::train_irls_into_scratch(
-                            n_features, &train_set, lambda, cv_iters, false, init, 1e-4, sc,
-                        );
-                        warm_theta.clear();
-                        warm_theta.extend_from_slice(&sc.theta);
-                    } else {
-                        sc.theta.fill(0.0);
-                    }
-                    if let Some(bucket) = logits_by_lambda.get_mut(idx) {
-                        for &ex in &test_set {
-                            bucket.push(theta_linear_score(&sc.theta, &ex.features));
-                        }
-                    }
+            if let Some(sc) = scratch.as_mut() {
+                if !train_set.is_empty() {
+                    Self::train_irls_into_scratch(
+                        n_features,
+                        &train_set,
+                        best_lambda,
+                        cv_iters,
+                        false,
+                        None,
+                        1e-4,
+                        sc,
+                    );
                 } else {
-                    let model = Self::train_refs(n_features, &train_set, lambda, max_passes);
-                    if let Some(bucket) = logits_by_lambda.get_mut(idx) {
-                        for &ex in &test_set {
-                            bucket.push(model.linear_score(&ex.features));
-                        }
-                    }
+                    sc.theta.fill(0.0);
+                }
+                for &ex in &test_set {
+                    best_oof_logits.push((theta_linear_score(&sc.theta, &ex.features), ex.label));
+                }
+            } else {
+                let model = Self::train_refs(n_features, &train_set, best_lambda, max_passes);
+                for &ex in &test_set {
+                    best_oof_logits.push((model.linear_score(&ex.features), ex.label));
                 }
             }
         }
 
-        let mut best_lambda = DEFAULT_AUTO_LAMBDA;
-        let mut best_loss = f64::INFINITY;
-        let mut best_logits: Vec<f64> = Vec::new();
-        // Preserve exact ascending tie-break order matching AUTO_CALIBRATED_LAMBDA_GRID.
-        for (idx, lambda) in AUTO_CALIBRATED_LAMBDA_GRID.into_iter().enumerate() {
-            if let Some(cur_logits) = logits_by_lambda.get_mut(idx) {
-                let log_loss = mean_log_loss_from_logits(cur_logits, &oof_labels);
-                if log_loss.is_finite() && log_loss < best_loss {
-                    best_loss = log_loss;
-                    best_lambda = lambda;
-                    std::mem::swap(&mut best_logits, cur_logits);
-                }
-            }
-        }
-
-        let best_oof_logits: Vec<_> = best_logits
-            .into_iter()
-            .zip(oof_labels.iter().copied())
-            .collect();
         let (temperature, calibration_bias) = fit_platt_newton(&best_oof_logits);
         let calibrated_preds = logits_to_preds(&best_oof_logits, temperature, calibration_bias);
         let method = format!("l2_logistic_cv{k}_temp");
@@ -1201,17 +1342,22 @@ impl LogisticModel {
         }
     }
 
-    /// Evaluates the 4-point L2 grid `[0.5, 1.5, 4.0, 10.0]` via 5-fold stratified CV,
-    /// selects the `lambda` minimizing OOF log-loss, fits 2D damped Newton Platt calibration
-    /// `sigmoid(z / T + b)` (`T in [0.5, 2.5]`, `b in [-1.5, 1.5]`) on the winning OOF logits,
-    /// and trains the final model on all examples.
-    pub fn train_auto_calibrated(
+    /// Evaluates a caller-provided L2 penalty grid via 3-fold warm-started stratified CV
+    /// (falling back to `AUTO_CALIBRATED_LAMBDA_GRID` if empty or non-positive), fits 2D
+    /// damped Newton Platt calibration `sigmoid(z / T + b)` on 5-fold stratified OOF logits
+    /// at the selected `lambda`, and trains the final model on all examples.
+    pub fn train_auto_calibrated_with_grid(
         n_features: usize,
         examples: &[SparseExample],
+        lambda_grid: &[f64],
         max_passes: usize,
     ) -> CalibratedLogisticModel {
-        let mut sel =
-            Self::select_auto_calibrated_params_with_folds(n_features, examples, max_passes);
+        let mut sel = Self::select_auto_calibrated_params_with_folds(
+            n_features,
+            examples,
+            lambda_grid,
+            max_passes,
+        );
         let model = if let Some(mut sc) = sel.scratch.take() {
             if examples.is_empty() {
                 Self {
@@ -1255,6 +1401,23 @@ impl LogisticModel {
             calibration: sel.calibration,
         }
     }
+
+    /// Evaluates the 4-point L2 grid `[0.5, 1.5, 4.0, 10.0]` via 3-fold warm-started
+    /// stratified CV, selects the `lambda` minimizing OOF log-loss, fits 2D damped Newton
+    /// Platt calibration `sigmoid(z / T + b)` (`T in [0.5, 2.5]`, `b in [-1.5, 1.5]`) on
+    /// 5-fold stratified OOF logits at the winning `lambda`, and trains the final model.
+    pub fn train_auto_calibrated(
+        n_features: usize,
+        examples: &[SparseExample],
+        max_passes: usize,
+    ) -> CalibratedLogisticModel {
+        Self::train_auto_calibrated_with_grid(
+            n_features,
+            examples,
+            &AUTO_CALIBRATED_LAMBDA_GRID,
+            max_passes,
+        )
+    }
 }
 
 struct AutoCalibratedSelection {
@@ -1269,8 +1432,8 @@ struct AutoCalibratedSelection {
 }
 
 impl LaplaceLogisticModel {
-    /// Trains a Laplace-augmented calibrated L2 logistic model using 5-fold CV `lambda`
-    /// selection and 2D Newton Platt calibration, then refits once to capture `L`.
+    /// Trains a Laplace-augmented calibrated L2 logistic model using 3-fold CV `lambda`
+    /// selection and 5-fold OOF 2D Newton Platt calibration, then refits once to capture `L`.
     #[inline(never)]
     pub fn train_laplace_auto_calibrated(
         n_features: usize,
@@ -1278,7 +1441,10 @@ impl LaplaceLogisticModel {
         max_passes: usize,
     ) -> Self {
         let mut sel = LogisticModel::select_auto_calibrated_params_with_folds(
-            n_features, examples, max_passes,
+            n_features,
+            examples,
+            &AUTO_CALIBRATED_LAMBDA_GRID,
+            max_passes,
         );
         let refs: Vec<&SparseExample> = examples.iter().collect();
         Self::train_laplace_refs_with_lambda_scratch(
@@ -1305,6 +1471,7 @@ impl LaplaceLogisticModel {
         let mut sel = LogisticModel::select_auto_calibrated_params_with_folds(
             n_features,
             primary_examples,
+            &AUTO_CALIBRATED_LAMBDA_GRID,
             max_passes,
         );
 
@@ -3268,5 +3435,74 @@ mod tests {
             "expected anti-correlated aux transfer to be rejected"
         );
         assert!((rejected.calibration().log_loss - base_only.calibration().log_loss).abs() < 1e-12);
+    }
+
+    #[test]
+    fn train_auto_calibrated_with_grid_supports_custom_single_and_invalid_grids() {
+        let examples: Vec<SparseExample> = (0..120)
+            .map(|i| {
+                let bucket = i % 4;
+                let k = i / 4;
+                let (features, label) = match bucket {
+                    0 => (vec![0, 2], k != 15),
+                    1 => (vec![0, 3], k % 4 != 0),
+                    2 => (vec![1, 2], k % 4 == 0),
+                    _ => (vec![1, 3], k == 15),
+                };
+                SparseExample {
+                    features,
+                    label,
+                    weight: 1.0,
+                }
+            })
+            .collect();
+
+        // Unsorted custom grid with duplicate & non-positive entries filters/sorts/dedups cleanly.
+        let custom_grid = [20.0, 2.0, -5.0, 0.25, 2.0, f64::NAN];
+        let custom = LogisticModel::train_auto_calibrated_with_grid(4, &examples, &custom_grid, 30);
+        assert!([0.25_f64, 2.0, 20.0].contains(&custom.selected_lambda));
+        assert!((custom.model.l2_lambda - custom.selected_lambda).abs() < 1e-12);
+        assert_eq!(custom.calibration.method, "l2_logistic_cv5_temp");
+        assert!(custom.calibration.roc_auc > 0.82);
+        assert!((TEMP_MIN..=TEMP_MAX).contains(&custom.safe_temperature()));
+        assert!((BIAS_MIN..=BIAS_MAX).contains(&custom.safe_bias()));
+
+        // Single-point custom grid skips inner CV and runs 5-fold OOF directly at that lambda.
+        let single = LogisticModel::train_auto_calibrated_with_grid(4, &examples, &[3.25], 30);
+        assert!((single.selected_lambda - 3.25).abs() < 1e-12);
+        assert!((single.model.l2_lambda - 3.25).abs() < 1e-12);
+        assert_eq!(single.calibration.method, "l2_logistic_cv5_temp");
+        assert!(single.calibration.roc_auc > 0.82);
+
+        // Empty or all-invalid grids fall back identically to train_auto_calibrated.
+        let default_cal = LogisticModel::train_auto_calibrated(4, &examples, 30);
+        let invalid_cal = LogisticModel::train_auto_calibrated_with_grid(
+            4,
+            &examples,
+            &[f64::NAN, -1.0, 0.0, f64::INFINITY],
+            30,
+        );
+        assert!((invalid_cal.selected_lambda - default_cal.selected_lambda).abs() < 1e-12);
+        assert!((invalid_cal.safe_temperature() - default_cal.safe_temperature()).abs() < 1e-12);
+        assert!((invalid_cal.safe_bias() - default_cal.safe_bias()).abs() < 1e-12);
+        assert!(
+            (invalid_cal.calibration.log_loss - default_cal.calibration.log_loss).abs() < 1e-12
+        );
+
+        // Cold-start with custom grid selects from the provided custom grid.
+        let small: Vec<SparseExample> = examples.iter().take(8).cloned().collect();
+        let cold_custom =
+            LogisticModel::train_auto_calibrated_with_grid(4, &small, &[3.0, 7.0], 20);
+        assert!([3.0_f64, 7.0].contains(&cold_custom.selected_lambda));
+        assert_eq!(cold_custom.calibration.method, "prior_fallback");
+
+        // Public safe_temperature clamps extreme and non-finite temperatures safely.
+        let mut clamped = single;
+        clamped.temperature = 99.0;
+        assert!((clamped.safe_temperature() - TEMP_MAX).abs() < 1e-12);
+        clamped.temperature = 0.01;
+        assert!((clamped.safe_temperature() - TEMP_MIN).abs() < 1e-12);
+        clamped.temperature = f64::NAN;
+        assert!((clamped.safe_temperature() - 1.0).abs() < 1e-12);
     }
 }

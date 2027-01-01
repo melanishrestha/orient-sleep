@@ -258,6 +258,29 @@ async function switchOffers(log) {
     dollars(offer.discount_cents) + " off"].join(", ")).join(" / ");
 }
 
+async function checkMobile(label, route) {
+  if (route) {
+    await go(route);
+    await wait(() => text("main") || text(".ci-main"));
+  }
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  try {
+    const dims = await evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      };
+    });
+    assert.ok(
+      dims.scrollWidth <= dims.innerWidth + 1,
+      `${label} overflowed 390px viewport: scrollWidth=${dims.scrollWidth} > innerWidth=${dims.innerWidth}`
+    );
+  } finally {
+    await cdp("Emulation.clearDeviceMetricsOverride");
+  }
+}
+
 const failedAnswers = [], claims = [];
 async function answer(step, option) {
   await wait(n => visible($(`[aria-label="Question ${n} of 7"]`)) && visible($('[role="radio"]')), step);
@@ -265,6 +288,8 @@ async function answer(step, option) {
 }
 async function editAnswers() {
   await go("/quiz");
+  await wait(() => visible($('[aria-label="Question 1 of 7"]')) && visible($('[role="radio"]')));
+  await checkMobile("quiz-active");
   for (let step = 1; step <= 7; step++) await answer(step, 0);
   const before = await read(".rp-title");
   const { attempt_id } = await stored();
@@ -327,9 +352,18 @@ async function checkout() {
   await click('a[href^="/checkout?"]');
   assert.match(await read(".os-checkout-test"), testMode);
   await click(".os-checkout-card .os-btn-primary");
+  await click('form[method="post"] button[name="cancel"]');
+  assert.match(await read(".os-banner-info"), /payment canceled\. your code still works/i);
+  assert.ok(await wait(() => location.search.includes("canceled=1") && text(".os-apply-btn.is-applied")));
+  await checkMobile("checkout-canceled");
+  await click(".os-checkout-card .os-btn-primary");
   await click('form[method="post"] button:first-child');
   assert.match(await read(".os-receipt-note"), testMode);
   assert.ok((await read(".os-receipt-facts")).includes(code));
+  await checkMobile("receipt");
+  await checkMobile("offer", "/offer");
+  await checkMobile("result", "/result");
+  await checkMobile("home", "/");
 }
 
 async function unlock(scope) {
@@ -474,6 +508,7 @@ async function labels(simulated) {
         if (!/test/i.test(await read('.ci-person-row[aria-current="true"]'))) issues.push("Paid visitor badge");
       }
     }
+    if (simulated) await checkMobile("team:" + tab);
   }
   if (issues.length) throw new Error(issues.join("\n"));
   return tabs.join(", ");

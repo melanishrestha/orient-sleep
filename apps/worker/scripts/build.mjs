@@ -41,7 +41,9 @@ try {
   // wasm-opt not installed in environment; use rustc/LLD wasm-release output directly.
 }
 if (hasWasmOpt) {
-  run(`wasm-opt -Oz --strip-debug "${srcWasm}" -o "${srcWasm}"`);
+  run(
+    `wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-multivalue --enable-reference-types --strip-debug "${srcWasm}" -o "${srcWasm}"`
+  );
 }
 const wasm = readFileSync(srcWasm);
 for (const dir of [home, cargoHome, repoRoot]) {

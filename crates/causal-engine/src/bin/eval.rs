@@ -81,16 +81,16 @@ fn main() {
     for _ in 0..1500 {
         let c_idx = rng.gen_range(0..names.len());
         let ctx = names.get(c_idx).copied().unwrap_or("browser");
-        let Some(dec) = prior.decide(&mut rng, ctx) else {
+        let Some((arm_id, _propensity_score, _, channel)) = prior.decide_arm(&mut rng, ctx) else {
             continue;
         };
-        let conv = rng.gen_bool(true_rate(ctx, dec.arm_id));
-        let arm_slot = match dec.arm_id {
+        let conv = rng.gen_bool(true_rate(ctx, arm_id));
+        let arm_slot = match arm_id {
             300 => 0,
             600 => 1,
             _ => 2,
         };
-        if dec.channel == "random_holdout" {
+        if channel == "random_holdout" {
             arm_counts[0] += 1;
             holdout_counts[arm_slot] += 1;
             let arm_feat = 5 + arm_slot;
@@ -109,7 +109,7 @@ fn main() {
         });
         train_obs.push(EngineObservation {
             context_id: ctx.to_string(),
-            arm_id: dec.arm_id,
+            arm_id,
             converted: conv,
         });
     }
@@ -140,12 +140,12 @@ fn main() {
     for _ in 0..3000 {
         let c_idx = rng.gen_range(0..names.len());
         let ctx = names.get(c_idx).copied().unwrap_or("browser");
-        let Some(dec) = trained.decide(&mut rng, ctx) else {
+        let Some((arm_id, propensity_score, _, channel)) = trained.decide_arm(&mut rng, ctx) else {
             continue;
         };
-        let conv = rng.gen_bool(true_rate(ctx, dec.arm_id));
+        let conv = rng.gen_bool(true_rate(ctx, arm_id));
         let reward = if conv {
-            (2500 - 1100 - dec.arm_id) as f64
+            (2500 - 1100 - arm_id) as f64
         } else {
             0.0
         };
@@ -153,7 +153,7 @@ fn main() {
             .into_iter()
             .map(|d| true_rate(ctx, d) * (2500 - 1100 - d) as f64)
             .fold(0.0_f64, f64::max);
-        if dec.channel == "bandit" {
+        if channel == "bandit" {
             bandit_sum += reward;
             bandit_n += 1.0;
             oracle_sum += best_ev;
@@ -163,8 +163,8 @@ fn main() {
         }
         logged.push(LoggedBanditEvent {
             context_id: ctx.to_string(),
-            arm_id: dec.arm_id,
-            propensity_score: dec.propensity_score,
+            arm_id,
+            propensity_score,
             reward_cents: reward,
         });
     }

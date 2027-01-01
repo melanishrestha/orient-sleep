@@ -931,6 +931,13 @@ export default { fetch(request, env, ctx) {
     await callExtra("extraInvite", "GET", "/", undefined, { status: 403 });
     await callExtra("extraInvite", "GET", "/api/config", undefined, { status: 403 });
     await callExtra("extraInvite", "GET", "/visit/wrong-token", undefined, { status: 403 });
+    const headVisit = await (await mfExtra.getWorker("extraInvite")).fetch(LOCAL + "/visit/invite-secret-99", {
+      method: "HEAD",
+      redirect: "manual",
+    });
+    assert.equal(headVisit.status, 405);
+    assert.match(headVisit.headers.get("Allow") || "", /\bGET\b/);
+    assert.equal(headVisit.headers.get("Set-Cookie"), null);
     const inviteRes = await (await mfExtra.getWorker("extraInvite")).fetch(LOCAL + "/visit/invite-secret-99?view=team", {
       redirect: "manual",
     });
@@ -947,9 +954,45 @@ export default { fetch(request, env, ctx) {
     await callExtra("extraInvite", "GET", "/api/stripe/webhook", undefined, { status: 405 });
     await callExtra("extraInvite", "POST", "/api/webhooks/resend", "{}", { status: 401 });
     assert.equal((await callExtra("extraInvite", "GET", "/api/unsubscribe/" + pollOffer.unsubscribe_token)).unsubscribed, false);
-    pass("SITE_ACCESS=invite blocks un-cookied traffic, issues __Host-orient on /visit/<token>, and keeps webhooks/unsubscribe reachable");
+    pass("SITE_ACCESS=invite blocks un-cookied traffic, refuses HEAD /visit (405), issues __Host-orient on GET, and keeps webhooks/unsubscribe reachable");
 
-    // 4) Stale 'queued' reminder reclaim, mid-flight stillEligible suppress, email.clicked, and email.complained.
+    // 3b) Sec-Fetch-Site: cross-site (403), form Content-Type (415), HEAD empty bodies, and Stripe webhook health telemetry.
+    assert.equal((await callExtra("extraMain", "POST", "/api/event", {
+      visitor_id: null, attempt_id: null, event_type: "preview_pattern_tapped",
+    }, { status: 403, headers: { "Sec-Fetch-Site": "cross-site" } })).code, "origin_forbidden");
+    assert.equal((await callExtra("extraMain", "POST", "/api/event", "event_type=preview_pattern_tapped", {
+      status: 415, headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    })).code, "unsupported_media_type");
+    for (const headPath of ["/api/health", "/api/config", "/api/quiz/schema"]) {
+      const hRes = await (await mfExtra.getWorker("extraMain")).fetch(LOCAL + headPath, { method: "HEAD" });
+      assert.equal(hRes.status, 200, `HEAD ${headPath}`);
+      assert.equal(await hRes.text(), "", `HEAD ${headPath} must have empty body`);
+    }
+    const whHealthOffer = await extraQuizClaim("whhealth@example.invalid");
+    const badWhBody = JSON.stringify({
+      type: "checkout.session.completed",
+      livemode: false,
+      data: {
+        object: {
+          id: "cs_test_" + "d".repeat(12),
+          livemode: false,
+          payment_status: "paid",
+          amount_total: 100,
+          currency: "usd",
+          metadata: { offer_id: whHealthOffer.offer_id, attempt_id: whHealthOffer.attempt_id },
+        },
+      },
+    });
+    const badWhTs = Math.floor(Date.now() / 1000);
+    const badWhSig = createHmac("sha256", stripeWhSecret).update(`${badWhTs}.${badWhBody}`).digest("hex");
+    assert.equal((await callExtra("extraMain", "POST", "/api/stripe/webhook", badWhBody, {
+      status: 400, headers: { "stripe-signature": `t=${badWhTs},v1=${badWhSig}` },
+    })).code, "amount_mismatch");
+    const whHealthRow = await extraDb.prepare("SELECT count FROM stripe_webhook_health WHERE outcome = 'amount_mismatch'").first();
+    assert.equal(whHealthRow?.count, 1);
+    pass("Sec-Fetch-Site (403), form Content-Type (415), HEAD null bodies, and Stripe webhook amount_mismatch health tracking verified");
+
+    // 4) Stale 'queued' reminder reclaim, mid-flight stillEligible suppress, in-flight send suppression preserving provider_message_id, email.clicked & email.complained.
     const reclaimOffer = await extraQuizClaim("reclaim@example.invalid");
     const staleCreatedAt = Date.now() - 400_000;
     await extraDb.prepare(
@@ -986,7 +1029,20 @@ export default { fetch(request, env, ctx) {
     assert.deepEqual([midRes.status, midRes.reason], ["skipped", "not_eligible"]);
     const midJob = await extraDb.prepare("SELECT status FROM v2_email_jobs WHERE offer_id = ? AND job_type = 'reminder_48h'").bind(midOffer.offer_id).first();
     assert.equal(midJob.status, "suppressed");
-    pass("stale queued reminder reclaim, mid-flight stillEligible suppression, email.clicked and email.complained behave correctly");
+
+    const sentSuppOffer = await extraQuizClaim("sentsuppress@example.invalid");
+    outbound = async () => {
+      await callExtra("extraMain", "POST", "/api/unsubscribe/" + sentSuppOffer.unsubscribe_token);
+      return Response.json({ id: "re_stub_midsuppress" });
+    };
+    await callExtra("extraMailer", "POST", "/api/team/trigger-reminder", { email: "sentsuppress@example.invalid" }, { headers: TEAM });
+    const sentSuppJob = await extraDb.prepare(
+      "SELECT status, provider_message_id, sent_at FROM v2_email_jobs WHERE offer_id = ? AND job_type = 'reminder_48h'"
+    ).bind(sentSuppOffer.offer_id).first();
+    assert.equal(sentSuppJob.status, "suppressed");
+    assert.equal(sentSuppJob.provider_message_id, "re_stub_midsuppress");
+    assert.ok(sentSuppJob.sent_at !== null);
+    pass("stale queued reminder reclaim, mid-flight suppression (before & during Resend send), email.clicked and email.complained behave correctly");
   } finally {
     await mfExtra.dispose();
   }

@@ -78,7 +78,7 @@ const SECURITY_HEADERS: Record<string, string> = {
 
 const API_CSP = "default-src 'none'; frame-ancestors 'none'";
 const SPA_CSP =
-  "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; connect-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https://challenges.cloudflare.com; object-src 'none'; connect-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 const HSTS_HEADER = "max-age=31536000; includeSubDomains";
 
 const ALLOWED_ONBOARDING_EVENTS = new Set<string>([
@@ -194,7 +194,14 @@ function currentSyntheticBucketMs(): number {
 }
 
 function scheduleBg(ctx: ExecutionContext | undefined, task: Promise<unknown>): void {
-  const guarded = task.catch(() => {});
+  const guarded = task.catch((err) => {
+    console.warn(
+      JSON.stringify({
+        event: "bg_task_failed",
+        error_type: err instanceof Error ? err.name : typeof err,
+      })
+    );
+  });
   if (ctx) ctx.waitUntil(guarded);
 }
 
@@ -303,9 +310,13 @@ function getCachedSyntheticXRayJson(extraBatches: number, email: string): string
 
 function hydrateVerdictGeneratedAt(bodyJson: string, cachedAtGen: number, reportGen: number): string {
   if (cachedAtGen === reportGen) return bodyJson;
-  const parsed = JSON.parse(bodyJson) as Record<string, unknown>;
-  parsed["generated_at"] = reportGen;
-  return JSON.stringify(parsed);
+  try {
+    const parsed = JSON.parse(bodyJson) as Record<string, unknown>;
+    parsed["generated_at"] = reportGen;
+    return JSON.stringify(parsed);
+  } catch {
+    return bodyJson;
+  }
 }
 
 async function getCachedTeamVerdictResponse(
@@ -469,15 +480,25 @@ function withSecurityHeaders(res: Response, csp: string): Response {
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
-function withTransportSecurity(res: Response, isHttps: boolean): Response {
-  if (!isHttps) return res;
+function withTransportSecurity(res: Response, isHttps: boolean, isHead = false): Response {
+  const needsHeadStrip = isHead && res.body !== null;
+  if (!isHttps && !needsHeadStrip) return res;
   const headers = new Headers(res.headers);
-  headers.set("Strict-Transport-Security", HSTS_HEADER);
+  if (isHttps) headers.set("Strict-Transport-Security", HSTS_HEADER);
+  if (needsHeadStrip) {
+    res.body?.cancel().catch(() => {});
+    return new Response(null, { status: res.status, statusText: res.statusText, headers });
+  }
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
-function rawJsonResponse(bodyJson: string, status = 200, extraHeaders?: Record<string, string>): Response {
-  return new Response(bodyJson, {
+function rawJsonResponse(
+  bodyJson: string,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+  isHead = false
+): Response {
+  return new Response(isHead ? null : bodyJson, {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
@@ -489,8 +510,13 @@ function rawJsonResponse(bodyJson: string, status = 200, extraHeaders?: Record<s
   });
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return rawJsonResponse(JSON.stringify(body), status);
+function jsonResponse(
+  body: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+  isHead = false
+): Response {
+  return rawJsonResponse(JSON.stringify(body), status, extraHeaders, isHead);
 }
 
 function decodeUriParam(raw: string): string {
@@ -543,6 +569,10 @@ async function readJsonObject<T extends Record<string, unknown> = Record<string,
   request: Request,
   maxBytes = 65_536
 ): Promise<T> {
+  const contentType = (request.headers.get("Content-Type") || "").split(";")[0]?.trim().toLowerCase() || "";
+  if (contentType === "application/x-www-form-urlencoded" || contentType === "multipart/form-data") {
+    throw new HttpError(415, "Content-Type must be application/json.", "unsupported_media_type");
+  }
   const text = await readTextLimited(request, maxBytes);
   if (!text.trim()) return {} as T;
   let parsed: unknown;
@@ -659,6 +689,10 @@ async function verifyTeamAccess(request: Request, env: WorkerEnv, clientIp: stri
 }
 
 function verifySameOriginIfPresent(request: Request, url: URL, publicOrigin: string): void {
+  const secFetchSite = (request.headers.get("Sec-Fetch-Site") || "").trim().toLowerCase();
+  if (secFetchSite === "cross-site") {
+    throw new HttpError(403, "Cross-origin POST blocked.", "origin_forbidden");
+  }
   const rawOrigin = request.headers.get("Origin")?.trim() || "";
   if (!rawOrigin) return;
   let parsed: URL;
@@ -1031,6 +1065,7 @@ async function handleApi(
       }
     }
     const ok = dbOk && wasmOk && checkoutMode !== "misconfigured";
+    const isHead = method === "HEAD";
     return jsonResponse(
       {
         ok,
@@ -1042,27 +1077,34 @@ async function handleApi(
         wasm_ready: wasmOk,
         release: env.RELEASE_ID || "orient-v2-wasm",
       },
-      ok ? 200 : 503
+      ok ? 200 : 503,
+      undefined,
+      isHead
     );
   }
 
-  if (path === "/api/config" && method === "GET") {
+  if (path === "/api/config" && (method === "GET" || method === "HEAD")) {
     const tsSiteKey = env.TURNSTILE_SITE_KEY?.trim() ?? "";
     const turnstileReady = Boolean(env.TURNSTILE_SECRET_KEY?.trim() && tsSiteKey);
-    return jsonResponse({
-      quiz_version: QUIZ_VERSION,
-      list_price_cents: TEST_PRICE_CENTS,
-      discount_tiers_cents: [300, 600, 1000],
-      email_live: isEmailLive(env),
-      ai_live: isAiLive(env),
-      checkout_mode: checkoutMode,
-      team_key_required: Boolean(env.TEAM_KEY?.trim()),
-      turnstile_enabled: turnstileReady,
-      turnstile_site_key: turnstileReady ? tsSiteKey : null,
-    });
+    return jsonResponse(
+      {
+        quiz_version: QUIZ_VERSION,
+        list_price_cents: TEST_PRICE_CENTS,
+        discount_tiers_cents: [300, 600, 1000],
+        email_live: isEmailLive(env),
+        ai_live: isAiLive(env),
+        checkout_mode: checkoutMode,
+        team_key_required: Boolean(env.TEAM_KEY?.trim()),
+        turnstile_enabled: turnstileReady,
+        turnstile_site_key: turnstileReady ? tsSiteKey : null,
+      },
+      200,
+      undefined,
+      method === "HEAD"
+    );
   }
 
-  if (path === "/api/quiz/schema" && method === "GET") {
+  if (path === "/api/quiz/schema" && (method === "GET" || method === "HEAD")) {
     const { json, etag } = getCachedQuizSchema();
     const cacheControl = isInviteMode ? "private, no-store" : "public, max-age=300, stale-while-revalidate=3600";
     if (!isInviteMode && matchesIfNoneMatch(request.headers.get("If-None-Match"), etag)) {
@@ -1076,7 +1118,7 @@ async function handleApi(
         },
       });
     }
-    return rawJsonResponse(json, 200, { ETag: etag, "Cache-Control": cacheControl });
+    return rawJsonResponse(json, 200, { ETag: etag, "Cache-Control": cacheControl }, method === "HEAD");
   }
 
   if (method === "POST" && path !== "/api/webhooks/resend" && path !== "/api/stripe/webhook") {
@@ -1391,7 +1433,7 @@ async function handleApi(
 
   if (path === "/api/stripe/webhook") {
     if (method !== "POST") {
-      return jsonResponse({ error: "Method not allowed. Use POST.", code: "method_not_allowed" }, 405);
+      return jsonResponse({ error: "Method not allowed. Use POST.", code: "method_not_allowed" }, 405, { Allow: "POST" });
     }
     const rawBody = await readTextLimited(request, 262_144);
     const secret = env.STRIPE_TEST_WEBHOOK_SECRET?.trim();
@@ -1447,13 +1489,25 @@ async function handleApi(
       const objId = typeof obj.id === "string" ? obj.id : "";
       if (objId.startsWith("cs_test_") && obj.payment_status === "paid" && offerId) {
         const rawAttemptId = metadata?.["attempt_id"];
-        const res = await recordStripeTestOrder(env.DB, {
-          offerId,
-          attemptId: typeof rawAttemptId === "string" ? rawAttemptId : null,
-          stripeSessionId: objId,
-          amountTotalCents: typeof obj.amount_total === "number" ? obj.amount_total : null,
-          currency: typeof obj.currency === "string" ? obj.currency : null,
-        });
+        let res: { order_id: string; created: boolean };
+        try {
+          res = await recordStripeTestOrder(env.DB, {
+            offerId,
+            attemptId: typeof rawAttemptId === "string" ? rawAttemptId : null,
+            stripeSessionId: objId,
+            amountTotalCents: typeof obj.amount_total === "number" ? obj.amount_total : null,
+            currency: typeof obj.currency === "string" ? obj.currency : null,
+          });
+        } catch (err) {
+          if (err instanceof HttpError) {
+            try {
+              await bumpStripeWebhookHealth(env.DB, err.code || "fulfill_error");
+            } catch {
+              // Never mask the primary fulfillment error.
+            }
+          }
+          throw err;
+        }
         await bumpStripeWebhookHealth(env.DB, res.created ? "fulfilled_v2" : "duplicate_ignored");
         return jsonResponse({ ok: true, received: true, order_id: res.order_id, created: res.created });
       }
@@ -1689,19 +1743,25 @@ export default {
   async fetch(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const isHttps = url.protocol === "https:";
+    const isHead = request.method === "HEAD";
     let response: Response;
     try {
-      if (url.pathname === "/health" && (request.method === "GET" || request.method === "HEAD")) {
+      if (url.pathname === "/health" && (request.method === "GET" || isHead)) {
         const checkout = effectiveCheckoutMode(env);
-        response = jsonResponse({
-          ok: checkout !== "misconfigured",
-          mode: "test",
-          checkout,
-          team_protected: Boolean(env.TEAM_KEY?.trim()),
-          service: "orient-sleep-cf-wasm",
-          release: env.RELEASE_ID || "orient-v2-wasm",
-        });
-        return withTransportSecurity(response, isHttps);
+        response = jsonResponse(
+          {
+            ok: checkout !== "misconfigured",
+            mode: "test",
+            checkout,
+            team_protected: Boolean(env.TEAM_KEY?.trim()),
+            service: "orient-sleep-cf-wasm",
+            release: env.RELEASE_ID || "orient-v2-wasm",
+          },
+          200,
+          undefined,
+          isHead
+        );
+        return withTransportSecurity(response, isHttps, isHead);
       }
 
       const webhookOrPublic =
@@ -1712,7 +1772,8 @@ export default {
         url.pathname.startsWith("/unsubscribe/");
 
       const isInviteMode = String(env.SITE_ACCESS ?? "").trim().toLowerCase() === "invite";
-      const inviteToken = env.INVITE?.trim() ?? "";
+      const rawInviteToken = env.INVITE?.trim() ?? "";
+      const inviteToken = rawInviteToken && !/[\r\n;\s]/.test(rawInviteToken) ? rawInviteToken : "";
 
       if (isInviteMode && !webhookOrPublic) {
         if (!inviteToken) {
@@ -1729,10 +1790,22 @@ export default {
               },
             });
           }
-          return withTransportSecurity(response, isHttps);
+          return withTransportSecurity(response, isHttps, isHead);
         }
 
-        if (url.pathname.startsWith("/visit/") && (request.method === "GET" || request.method === "HEAD")) {
+        if (url.pathname.startsWith("/visit/") && (request.method === "GET" || isHead)) {
+          if (isHead) {
+            response = new Response(null, {
+              status: 405,
+              headers: {
+                ...SECURITY_HEADERS,
+                "Content-Security-Policy": API_CSP,
+                "Allow": "GET",
+                "Cache-Control": "private, no-store",
+              },
+            });
+            return withTransportSecurity(response, isHttps, isHead);
+          }
           const clientIp = request.headers.get("CF-Connecting-IP")?.trim() || "local";
           await checkRateLimit(env.CLAIMS, `visit:${clientIp}`, "Too many invite attempts. Please wait a minute.");
           const candidate = url.pathname.slice("/visit/".length);
@@ -1760,7 +1833,7 @@ export default {
               },
             });
           }
-          return withTransportSecurity(response, isHttps);
+          return withTransportSecurity(response, isHttps, isHead);
         }
 
         const cookieVal = parseCookie(request.headers.get("Cookie"), "__Host-orient") || "";
@@ -1781,14 +1854,14 @@ export default {
               },
             });
           }
-          return withTransportSecurity(response, isHttps);
+          return withTransportSecurity(response, isHttps, isHead);
         }
       }
 
       if (url.pathname.startsWith("/api/")) {
         response = await handleApi(request, env, url, ctx, isInviteMode);
       } else {
-        const isGetOrHead = request.method === "GET" || request.method === "HEAD";
+        const isGetOrHead = request.method === "GET" || isHead;
         const hasFileExt = /\/[^/]+\.[a-zA-Z0-9]{1,8}$/.test(url.pathname);
         const isSpaRoute = isGetOrHead && !url.pathname.startsWith("/assets/") && !hasFileExt;
         if (isSpaRoute) {
@@ -1819,9 +1892,9 @@ export default {
             if (!isInviteMode && matchesIfNoneMatch(request.headers.get("If-None-Match"), cachedSpaShell.etag)) {
               response = new Response(null, { status: 304, headers });
             } else {
-              response = new Response(request.method === "HEAD" ? null : cachedSpaShell.html, { status: 200, headers });
+              response = new Response(isHead ? null : cachedSpaShell.html, { status: 200, headers });
             }
-            return withTransportSecurity(response, isHttps);
+            return withTransportSecurity(response, isHttps, isHead);
           }
         }
         let assetRes = await env.ASSETS.fetch(request);
@@ -1843,7 +1916,7 @@ export default {
         response = jsonResponse({ error: "Internal server error.", code: "internal_error" }, 500);
       }
     }
-    return withTransportSecurity(response, isHttps);
+    return withTransportSecurity(response, isHttps, isHead);
   },
 
   async email(message: ForwardableEmailMessage, env: WorkerEnv): Promise<void> {

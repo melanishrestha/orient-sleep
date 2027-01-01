@@ -1093,6 +1093,10 @@ def run_gate_3(
             and cfg.get("email_live") is False
             and cfg.get("ai_live") is False
         ), f"Unexpected /api/config payload: {st_cfg} {cfg}"
+        st_head_cfg, head_cfg_body = client.req("HEAD", "/api/config")
+        assert st_head_cfg == 200 and head_cfg_body == "", (
+            f"HEAD /api/config must return 200 with empty body: {st_head_cfg} {head_cfg_body!r}"
+        )
 
         print(
             f"  [OK 3.2] /api/health healthy (5 warm keep-alive calls: "
@@ -1418,6 +1422,17 @@ def run_gate_3(
             and isinstance(body_csrf, dict)
             and body_csrf.get("code") == "origin_forbidden"
         ), f"Cross-origin POST /api/event must return 403 origin_forbidden: {st_csrf} {body_csrf}"
+        st_sfs, body_sfs = client.req(
+            "POST",
+            "/api/event",
+            body={"visitor_id": None, "attempt_id": None, "event_type": "preview_pattern_tapped"},
+            headers={"Sec-Fetch-Site": "cross-site"},
+        )
+        assert (
+            st_sfs == 403
+            and isinstance(body_sfs, dict)
+            and body_sfs.get("code") == "origin_forbidden"
+        ), f"Sec-Fetch-Site: cross-site POST /api/event must return 403 origin_forbidden: {st_sfs} {body_sfs}"
         st_same, body_same = client.req(
             "POST",
             "/api/event",

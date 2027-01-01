@@ -5,7 +5,8 @@
 //! until their group is large enough. Comparisons measure associations.
 
 use crate::analysis::{
-    RecordEvent, RecordExposure, RecordOffer, RecordOrder, RecordVisit, DROP_IDLE_MS, SEVEN_DAYS_MS,
+    RecordEvent, RecordExposure, RecordOffer, RecordOrder, RecordVisit, DROP_IDLE_MS,
+    MARGIN_SPREAD_CENTS, SEVEN_DAYS_MS,
 };
 use crate::{benjamini_hochberg, erfc_approx, wilson_95, CheckStatus};
 use causal_engine::{
@@ -830,16 +831,28 @@ fn build_journeys<'a>(
             .iter()
             .map(|o| (o.offer_id.as_str(), o.ordered_at)),
     );
-    let checkouts = earliest(
-        input
-            .checkout_starts
-            .iter()
-            .map(|c| (c.offer_id.as_str(), c.started_at)),
-    );
+    let read_checkout_events = input.checkout_starts.is_empty();
+    let mut checkouts = if read_checkout_events {
+        HashMap::new()
+    } else {
+        earliest(
+            input
+                .checkout_starts
+                .iter()
+                .map(|c| (c.offer_id.as_str(), c.started_at)),
+        )
+    };
     // Reading the result still counts as activity before an offer is claimed.
     let mut activity = HashMap::new();
     for e in input.events {
-        if matches!(
+        if read_checkout_events && e.event_type == "checkout_started" {
+            if let Some(id) = e.offer_id.as_deref().filter(|s| !s.is_empty()) {
+                checkouts
+                    .entry(id)
+                    .and_modify(|prev| *prev = (*prev).min(e.occurred_at))
+                    .or_insert(e.occurred_at);
+            }
+        } else if matches!(
             e.event_type.as_str(),
             "result_viewed"
                 | "result_heatmap_tapped"
@@ -1510,7 +1523,7 @@ fn compute_question_value(
                         positive_rate: k as f64 / m as f64,
                     })
                     .collect(),
-                margin_spread_cents: 1100.0,
+                margin_spread_cents: MARGIN_SPREAD_CENTS,
             });
             row
         })
@@ -1646,7 +1659,10 @@ fn pool_paths(mut paths: Counts) -> Counts {
         |_| POOL,
     ];
     for hide in coarser {
-        let mut next = Counts::new();
+        if paths.iter().all(|&(_, n)| n >= MIN_PATH) {
+            break;
+        }
+        let mut next = Counts::with_capacity(paths.len());
         for (path, n) in paths {
             count_in(&mut next, if n < MIN_PATH { hide(path) } else { path }, n);
         }
@@ -3537,5 +3553,49 @@ mod tests {
             assert!(day < 7, "day out of range for {ts}: {day}");
             assert!(hour < 24, "hour out of range for {ts}: {hour}");
         }
+    }
+
+    #[test]
+    fn checkout_started_events_fallback_matches_explicit_checkout_starts() {
+        let ds = generate_synthetic_dataset(NOW, 120, 42);
+        let checkout_starts: Vec<CheckoutStart> = ds
+            .events
+            .iter()
+            .filter(|e| e.event_type == "checkout_started")
+            .filter_map(|e| {
+                Some(CheckoutStart {
+                    offer_id: e.offer_id.clone()?,
+                    started_at: e.occurred_at,
+                })
+            })
+            .collect();
+        let explicit = compute_onboarding(&OnboardingInput {
+            now_ms: NOW,
+            visits: &ds.visits,
+            exposures: &ds.exposures,
+            offers: &ds.offers,
+            orders: &ds.orders,
+            events: &ds.events,
+            answer_changes: &[],
+            checkout_starts: &checkout_starts,
+            repeat_attempt_ids: &[],
+            landing: LandingSource::Visits,
+        });
+        let from_events = compute_onboarding(&OnboardingInput {
+            now_ms: NOW,
+            visits: &ds.visits,
+            exposures: &ds.exposures,
+            offers: &ds.offers,
+            orders: &ds.orders,
+            events: &ds.events,
+            answer_changes: &[],
+            checkout_starts: &[],
+            repeat_attempt_ids: &[],
+            landing: LandingSource::Visits,
+        });
+        assert_eq!(format!("{explicit:?}"), format!("{from_events:?}"));
+
+        let all_large = vec![(0x11111, MIN_PATH), (0x21111, MIN_PATH + 3)];
+        assert_eq!(pool_paths(all_large.clone()), all_large);
     }
 }
