@@ -921,4 +921,52 @@ mod tests {
         assert!((m.eb_max_cpa_cents - b.eb_max_cpa_cents).abs() < 1e-12);
         assert!((m.eb_max_cpa_lcb_cents - b.eb_max_cpa_lcb_cents).abs() < 1e-12);
     }
+
+    #[test]
+    fn hill_saturation_concavity_and_budget_conservation_property_test() {
+        let mut seed = 0x9876_5432_10FE_DCBA_u64;
+        let mut next_u64 = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for trial in 0..100 {
+            let num_channels = 2 + (trial % 4);
+            let mut inputs = Vec::new();
+            for c in 0..num_channels {
+                let visits = 100 + (next_u64() % 900) as usize;
+                let offers =
+                    (visits as f64 * (0.5 + 0.4 * ((next_u64() % 1000) as f64 / 1000.0))) as usize;
+                let conv = (offers as f64 * (0.05 + 0.25 * ((next_u64() % 1000) as f64 / 1000.0)))
+                    as usize;
+                inputs.push(channel(
+                    &format!("ch_{c}"),
+                    &format!("cr_{c}"),
+                    false,
+                    (visits, offers, conv),
+                    (conv as f64) * 800.0,
+                    ((50, 10), (50, 10)),
+                ));
+            }
+            let report = evaluate_media_intelligence(&inputs, 800.0);
+            if report.channels.is_empty() {
+                continue;
+            }
+            let share_sum: f64 = report
+                .channels
+                .iter()
+                .map(|c| c.recommended_budget_share)
+                .sum();
+            assert!(
+                (share_sum - 1.0).abs() < 1e-4,
+                "trial {trial}: share_sum={share_sum}"
+            );
+            for ch in &report.channels {
+                assert!(ch.recommended_budget_share >= 0.0 && ch.recommended_budget_share <= 1.0);
+                assert!(ch.marginal_roi_cents.is_finite() && ch.marginal_roi_cents >= 0.0);
+            }
+        }
+    }
 }

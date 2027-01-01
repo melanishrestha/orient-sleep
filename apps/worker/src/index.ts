@@ -115,7 +115,7 @@ const SYNTHETIC_INFLIGHT = new Map<string, Promise<SyntheticReportEntry>>();
 const SYNTHETIC_VISITORS_CACHE = new Map<string, string>();
 const SYNTHETIC_XRAY_CACHE = new Map<string, string>();
 const VERDICT_CACHE = new Map<string, VerdictCacheEntry>();
-const VERDICT_INFLIGHT = new Map<string, Promise<{ bodyJson: string }>>();
+const VERDICT_INFLIGHT = new Map<string, Promise<{ generatedAt: number; bodyJson: string }>>();
 const VERDICT_SYNTHETIC_TTL_MS = 60 * 60_000;
 const VERDICT_REAL_TTL_MS = 5 * 60_000;
 let cachedSpaShell: SpaShellEntry | null = null;
@@ -166,6 +166,29 @@ function fnv1aHex(text: string): string {
   return (h >>> 0).toString(16).padStart(8, "0");
 }
 
+function edgeCacheVersion(env: WorkerEnv): string {
+  const releaseId = encodeURIComponent(env.RELEASE_ID || "orient-v2-wasm");
+  let schemaHash = "no-schema";
+  try {
+    schemaHash = fnv1aHex(getCachedQuizSchema().etag);
+  } catch {
+    schemaHash = "no-schema";
+  }
+  return `${releaseId}-${schemaHash}`;
+}
+
+function matchesIfNoneMatch(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const trimmed = header.trim();
+  if (!trimmed) return false;
+  if (trimmed === "*") return true;
+  const stripWeak = (tag: string) => tag.replace(/^W\//, "");
+  const target = stripWeak(etag.trim());
+  const tokens = trimmed.match(/(?:W\/)?"(?:\\.|[^"\\])*"/g);
+  if (!tokens) return stripWeak(trimmed) === target;
+  return tokens.some((token) => stripWeak(token) === target);
+}
+
 function currentSyntheticBucketMs(): number {
   return Math.floor(Date.now() / SYNTHETIC_BUCKET_MS) * SYNTHETIC_BUCKET_MS;
 }
@@ -212,8 +235,7 @@ async function getCachedSyntheticReportEntry(
   if (inflight) return inflight;
 
   const promise = (async (): Promise<SyntheticReportEntry> => {
-    const releaseId = encodeURIComponent(env.RELEASE_ID || "orient-v2-wasm");
-    const cacheUrl = `https://cache.orientsleep.internal/synthetic-report/${releaseId}/${bucketMs}/${extraBatches}`;
+    const cacheUrl = `https://cache.orientsleep.internal/synthetic-report/${edgeCacheVersion(env)}/${bucketMs}/${extraBatches}`;
     const edgeCache = getDefaultCache();
     if (edgeCache) {
       try {
@@ -308,12 +330,11 @@ async function getCachedTeamVerdictResponse(
   const inflight = VERDICT_INFLIGHT.get(cacheKey);
   if (inflight) {
     const shared = await inflight;
-    return rawJsonResponse(shared.bodyJson);
+    return rawJsonResponse(hydrateVerdictGeneratedAt(shared.bodyJson, shared.generatedAt, report.generated_at));
   }
 
-  const promise = (async (): Promise<{ bodyJson: string }> => {
-    const releaseId = encodeURIComponent(env.RELEASE_ID || "orient-v2-wasm");
-    const edgeUrl = `https://cache.orientsleep.internal/team-verdict/${releaseId}/${scope}/${fpHash}`;
+  const promise = (async (): Promise<{ generatedAt: number; bodyJson: string }> => {
+    const edgeUrl = `https://cache.orientsleep.internal/team-verdict/${edgeCacheVersion(env)}/${scope}/${fpHash}`;
     const d1Key = scope === "synthetic" ? "verdict_cache_synthetic" : "verdict_cache_real";
     const edgeCache = getDefaultCache();
 
@@ -323,11 +344,15 @@ async function getCachedTeamVerdictResponse(
         if (hit) {
           const cached = JSON.parse(await hit.text()) as { hash?: string; payload?: Record<string, unknown> };
           if (cached.hash === fpHash && isRecord(cached.payload) && cached.payload["source"] === "claude") {
-            const origGen = typeof cached.payload["generated_at"] === "number" ? cached.payload["generated_at"] : report.generated_at;
             cached.payload["generated_at"] = report.generated_at;
             const bodyJson = JSON.stringify(cached.payload);
-            setBoundedMap(VERDICT_CACHE, cacheKey, { hash: fpHash, scope, generatedAt: origGen, bodyJson, cachedAt: Date.now() }, 16);
-            return { bodyJson };
+            setBoundedMap(
+              VERDICT_CACHE,
+              cacheKey,
+              { hash: fpHash, scope, generatedAt: report.generated_at, bodyJson, cachedAt: Date.now() },
+              16
+            );
+            return { generatedAt: report.generated_at, bodyJson };
           }
         }
       } catch {
@@ -342,10 +367,14 @@ async function getCachedTeamVerdictResponse(
       if (row?.value_json && Date.now() - row.updated_at < ttlMs) {
         const cached = JSON.parse(row.value_json) as { hash?: string; payload?: Record<string, unknown> };
         if (cached.hash === fpHash && isRecord(cached.payload) && cached.payload["source"] === "claude") {
-          const origGen = typeof cached.payload["generated_at"] === "number" ? cached.payload["generated_at"] : report.generated_at;
           cached.payload["generated_at"] = report.generated_at;
           const bodyJson = JSON.stringify(cached.payload);
-          setBoundedMap(VERDICT_CACHE, cacheKey, { hash: fpHash, scope, generatedAt: origGen, bodyJson, cachedAt: Date.now() }, 16);
+          setBoundedMap(
+            VERDICT_CACHE,
+            cacheKey,
+            { hash: fpHash, scope, generatedAt: report.generated_at, bodyJson, cachedAt: Date.now() },
+            16
+          );
           if (edgeCache) {
             scheduleBg(
               ctx,
@@ -360,7 +389,7 @@ async function getCachedTeamVerdictResponse(
               )
             );
           }
-          return { bodyJson };
+          return { generatedAt: report.generated_at, bodyJson };
         }
       }
     } catch {
@@ -398,14 +427,14 @@ async function getCachedTeamVerdictResponse(
           .run()
       );
     }
-    return { bodyJson };
+    return { generatedAt: fresh.generated_at, bodyJson };
   })().finally(() => {
     VERDICT_INFLIGHT.delete(cacheKey);
   });
 
   VERDICT_INFLIGHT.set(cacheKey, promise);
   const res = await promise;
-  return rawJsonResponse(res.bodyJson);
+  return rawJsonResponse(hydrateVerdictGeneratedAt(res.bodyJson, res.generatedAt, report.generated_at));
 }
 
 function extractEarlyHintLinks(html: string): string {
@@ -472,16 +501,42 @@ function decodeUriParam(raw: string): string {
   }
 }
 
+const utf8Decoder = new TextDecoder();
+
 async function readTextLimited(request: Request, maxBytes: number): Promise<string> {
   const contentLen = Number.parseInt(request.headers.get("Content-Length") || "0", 10);
   if (Number.isFinite(contentLen) && contentLen > maxBytes) {
     throw new HttpError(413, "Request payload too large.", "payload_too_large");
   }
-  const text = await request.text();
-  if (text.length > maxBytes) {
-    throw new HttpError(413, "Request payload too large.", "payload_too_large");
+  const body = request.body;
+  if (!body) return "";
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new HttpError(413, "Request payload too large.", "payload_too_large");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
   }
-  return text;
+  if (chunks.length === 0) return "";
+  if (chunks.length === 1) return utf8Decoder.decode(chunks[0]!);
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return utf8Decoder.decode(combined);
 }
 
 async function readJsonObject<T extends Record<string, unknown> = Record<string, unknown>>(
@@ -1010,7 +1065,7 @@ async function handleApi(
   if (path === "/api/quiz/schema" && method === "GET") {
     const { json, etag } = getCachedQuizSchema();
     const cacheControl = isInviteMode ? "private, no-store" : "public, max-age=300, stale-while-revalidate=3600";
-    if (!isInviteMode && request.headers.get("If-None-Match") === etag) {
+    if (!isInviteMode && matchesIfNoneMatch(request.headers.get("If-None-Match"), etag)) {
       return new Response(null, {
         status: 304,
         headers: {
@@ -1412,6 +1467,9 @@ async function handleApi(
       await checkRateLimit(env.REQUESTS, `unsub:${clientIp}`, "Too many requests. Please wait a moment and try again.");
     }
     const token = decodeUriParam(path.slice("/api/unsubscribe/".length));
+    if (!token.trim()) {
+      throw new HttpError(404, "Invalid unsubscribe link.", "not_found");
+    }
     if (method === "GET" && (request.headers.get("Accept") || "").includes("text/html")) {
       return new Response(null, {
         status: 302,
@@ -1707,15 +1765,22 @@ export default {
 
         const cookieVal = parseCookie(request.headers.get("Cookie"), "__Host-orient") || "";
         if (!(await timingSafeEqualStr(cookieVal, inviteToken))) {
-          response = new Response("Private Orient Sleep preview. Open your invitation link to continue.", {
-            status: 403,
-            headers: {
-              ...SECURITY_HEADERS,
-              "Content-Security-Policy": API_CSP,
-              "Content-Type": "text/plain; charset=utf-8",
-              "Cache-Control": "private, no-store",
-            },
-          });
+          if (url.pathname.startsWith("/api/")) {
+            response = jsonResponse(
+              { error: "Private Orient Sleep preview. Open your invitation link to continue.", code: "invite_required" },
+              403
+            );
+          } else {
+            response = new Response("Private Orient Sleep preview. Open your invitation link to continue.", {
+              status: 403,
+              headers: {
+                ...SECURITY_HEADERS,
+                "Content-Security-Policy": API_CSP,
+                "Content-Type": "text/plain; charset=utf-8",
+                "Cache-Control": "private, no-store",
+              },
+            });
+          }
           return withTransportSecurity(response, isHttps);
         }
       }
@@ -1723,10 +1788,9 @@ export default {
       if (url.pathname.startsWith("/api/")) {
         response = await handleApi(request, env, url, ctx, isInviteMode);
       } else {
-        const isSpaRoute =
-          (request.method === "GET" || request.method === "HEAD") &&
-          !url.pathname.startsWith("/assets/") &&
-          !/\/[^/]+\.[a-zA-Z0-9]{1,8}$/.test(url.pathname);
+        const isGetOrHead = request.method === "GET" || request.method === "HEAD";
+        const hasFileExt = /\/[^/]+\.[a-zA-Z0-9]{1,8}$/.test(url.pathname);
+        const isSpaRoute = isGetOrHead && !url.pathname.startsWith("/assets/") && !hasFileExt;
         if (isSpaRoute) {
           if (!cachedSpaShell) {
             const shellRes = await env.ASSETS.fetch(new Request(new URL("/", url)));
@@ -1752,7 +1816,7 @@ export default {
               ...SECURITY_HEADERS,
             };
             if (cachedSpaShell.linkHeader) headers["Link"] = cachedSpaShell.linkHeader;
-            if (!isInviteMode && request.headers.get("If-None-Match") === cachedSpaShell.etag) {
+            if (!isInviteMode && matchesIfNoneMatch(request.headers.get("If-None-Match"), cachedSpaShell.etag)) {
               response = new Response(null, { status: 304, headers });
             } else {
               response = new Response(request.method === "HEAD" ? null : cachedSpaShell.html, { status: 200, headers });
@@ -1761,12 +1825,8 @@ export default {
           }
         }
         let assetRes = await env.ASSETS.fetch(request);
-        // Only page routes can fall back to HTML. Missing chunks must stay 404s.
-        if (
-          assetRes.status === 404 &&
-          !url.pathname.startsWith("/assets/") &&
-          (request.method === "GET" || request.method === "HEAD")
-        ) {
+        // Only page routes can fall back to HTML. Missing chunks and static files must stay 404s.
+        if (assetRes.status === 404 && !url.pathname.startsWith("/assets/") && !hasFileExt && isGetOrHead) {
           assetRes = await env.ASSETS.fetch(new Request(new URL("/", url), request));
         }
         const assetContentType = (assetRes.headers.get("Content-Type") || "").toLowerCase();

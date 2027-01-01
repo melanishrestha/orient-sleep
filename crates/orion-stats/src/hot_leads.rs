@@ -1756,4 +1756,196 @@ mod tests {
         }
         assert!(trained.behavioral_lifts[0] > default_behavioral_lifts()[0]);
     }
+
+    #[test]
+    fn hot_leads_calibrated_bias_parity_with_laplace_and_multi_group_rerank() {
+        let mature_ts = TEST_NOW_MS - SEVEN_DAYS_MS - 3_600_000;
+        let mut visits = Vec::with_capacity(64);
+        let mut offers = Vec::with_capacity(64);
+        let mut orders = Vec::new();
+
+        // Imbalanced ~20% conversion cohort so 2D Platt learns a non-zero calibration_bias.
+        for i in 0..60_usize {
+            let id = format!("bias-{i}");
+            let pid = format!("p-bias-{i}");
+            let src = if i % 2 == 0 { "instagram" } else { "google" };
+            visits.push(mk_test_visit(&id, src));
+
+            let mut offer =
+                mk_test_offer(&id, &pid, if i % 3 == 0 { 300 } else { 600 }, true, false);
+            offer.offered_at = mature_ts;
+            offer.arm = "random_holdout".into();
+            offer.propensity_score = 1.0 / 3.0;
+            offer.answers.insert(0, 0);
+            offer.answers.insert(5, if i % 3 == 0 { 3 } else { 0 });
+            offer.answers.insert(6, if i % 3 == 0 { 0 } else { 3 });
+            offers.push(offer);
+
+            if i % 5 == 0 {
+                orders.push(RecordOrder {
+                    order_id: format!("ord-{id}"),
+                    offer_id: id.clone(),
+                    person_id: pid,
+                    visit_id: format!("vis-{id}"),
+                    offer_code: format!("CODE-{id}"),
+                    list_price_cents: 2500,
+                    discount_cents: 600,
+                    net_paid_cents: 1900,
+                    cogs_cents: ESTIMATED_COGS_CENTS,
+                    ordered_at: mature_ts + 1_800_000,
+                    advisor_call_booked: false,
+                    system_ordered: false,
+                    system_revenue_cents: 0,
+                    is_synthetic: false,
+                });
+            }
+        }
+
+        let mut model =
+            train_hot_lead_model_with_events(TEST_NOW_MS, &visits, &offers, &orders, &[]);
+        assert!(model.laplace_model.is_some());
+
+        // Verify exact intercept parity with trained Laplace model + Platt safe_bias().
+        if let Some(ref lap) = model.laplace_model {
+            let expected_intercept =
+                lap.model().intercept / lap.safe_temperature() + lap.safe_bias();
+            assert!((model.calibrated_intercept - expected_intercept).abs() < 1e-12);
+        }
+
+        // Explicitly set non-unit temperature (1.6) and non-zero calibration_bias (-0.35)
+        // and sync scaled weights to lock exact parity under non-zero bias.
+        if let Some(ref mut lap) = model.laplace_model {
+            lap.calibrated.temperature = 1.6;
+            lap.calibrated.calibration_bias = -0.35;
+            let t = lap.safe_temperature();
+            let b = lap.safe_bias();
+            let m = lap.model();
+            model.calibrated_intercept = m.intercept / t + b;
+            for ((step, branch, ans), (w_slot, _)) in &mut model.quiz_weights {
+                if let Some(idx) = quiz_feature_index(*step, branch.as_ref(), *ans) {
+                    *w_slot = m.weights.get(idx).copied().unwrap_or(0.0) / t;
+                }
+            }
+            for (src, (w_slot, _)) in &mut model.ad_source_weights {
+                if let Some(&idx) = model.src_feat_idx.get(src.as_str()) {
+                    *w_slot = m.weights.get(idx).copied().unwrap_or(0.0) / t;
+                }
+            }
+            for (pos, &d) in DISCOUNT_TIERS_CENTS.iter().enumerate() {
+                if let Some(w_slot) = model.discount_weights.get_mut(&d) {
+                    *w_slot = m.weights.get(40 + pos).copied().unwrap_or(0.0) / t;
+                }
+            }
+        }
+
+        // Score a fresh lead with zero behavioral events: verify exact Laplace interval parity.
+        let mut live_offer = mk_test_offer("live-par", "p-live-par", 600, false, false);
+        live_offer.answers.insert(0, 0);
+        live_offer.answers.insert(5, 3);
+        live_offer.answers.insert(6, 0);
+        let live_visit = mk_test_visit("live-par", "instagram");
+
+        let (rows, metas) = score_hot_leads_with_meta(
+            TEST_NOW_MS,
+            std::slice::from_ref(&live_visit),
+            std::slice::from_ref(&live_offer),
+            &[],
+            &[],
+            &model,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(metas.len(), 1);
+        if let (Some(lap), Some(row), Some(meta)) =
+            (model.laplace_model.as_ref(), rows.first(), metas.first())
+        {
+            let feats = encode_offer_features(
+                &live_offer.answers,
+                live_offer.discount_cents,
+                Some("instagram"),
+                &model.src_feat_idx,
+                model.cross_feature_offset,
+                model.has_discount_crosses,
+            );
+            let pi = lap.predict_with_interval(&feats);
+            let expected_p = pi.marginal_mean.clamp(0.01, 0.99);
+            assert!(
+                (row.buy_probability - expected_p).abs() < 1e-12,
+                "row.buy_probability={} vs Laplace marginal_mean={expected_p}",
+                row.buy_probability
+            );
+            assert!(
+                (meta.buy_prob_ci_low - pi.ci_low.min(expected_p).clamp(0.0, 1.0)).abs() < 1e-12
+            );
+            assert!(
+                (meta.buy_prob_ci_high - pi.ci_high.max(expected_p).clamp(0.0, 1.0)).abs() < 1e-12
+            );
+
+            // Also verify linear fallback (when laplace_model is absent and no crosses) matches
+            // Laplace MAP mean `pi.mean` with calibration_bias folded into calibrated_intercept.
+            if !model.has_discount_crosses {
+                let mut linear_only = model.clone();
+                linear_only.laplace_model = None;
+                let linear_rows = score_hot_leads(
+                    TEST_NOW_MS,
+                    std::slice::from_ref(&live_visit),
+                    std::slice::from_ref(&live_offer),
+                    &[],
+                    &[],
+                    &linear_only,
+                );
+                if let Some(lin) = linear_rows.first() {
+                    let expected_map = pi.mean.clamp(0.01, 0.99);
+                    assert!(
+                        (lin.buy_probability - expected_map).abs() < 1e-12,
+                        "linear fallback={} vs Laplace MAP mean={expected_map}",
+                        lin.buy_probability
+                    );
+                }
+            }
+        }
+
+        // Multi-group diversity reranking across (utm_source, segment_key) under the calibrated
+        // non-zero-bias Laplace model keeps the dominant #1 lead first while interleaving a
+        // distinct channel/segment ahead of repeated leads with equal buy_probability.
+        let mut o_a1 = mk_test_offer("o-a1", "p-a1", 600, false, false);
+        o_a1.answers.insert(0, 0);
+        o_a1.answers.insert(5, 3);
+        o_a1.answers.insert(6, 0);
+        o_a1.segment_key = SegmentKey::PriceSensitiveReady;
+
+        let mut o_a2 = o_a1.clone();
+        o_a2.offer_id = "o-a2".into();
+        o_a2.person_id = "p-a2".into();
+        o_a2.visit_id = "vis-o-a2".into();
+
+        let mut o_b1 = o_a1.clone();
+        o_b1.offer_id = "o-b1".into();
+        o_b1.person_id = "p-b1".into();
+        o_b1.visit_id = "vis-o-b1".into();
+        o_b1.reminder_opt_in = true;
+        o_b1.segment_key = SegmentKey::SkepticalComparing;
+
+        let div_visits = [
+            mk_test_visit("o-a1", "podcast"),
+            mk_test_visit("o-a2", "podcast"),
+            mk_test_visit("o-b1", "newsletter"),
+        ];
+        // partner_link_shared boosts p-a1's LTV/risk-adjusted EV while keeping equal buy_probability.
+        let div_events = [mk_test_event(
+            "ev-a1-share",
+            "p-a1",
+            "o-a1",
+            "partner_link_shared",
+        )];
+        let ranked = score_hot_leads(
+            TEST_NOW_MS,
+            &div_visits,
+            &[o_a1, o_a2, o_b1],
+            &[],
+            &div_events,
+            &model,
+        );
+        let ids: Vec<&str> = ranked.iter().map(|r| r.person_id.as_str()).collect();
+        assert_eq!(ids, vec!["p-a1", "p-b1", "p-a2"]);
+    }
 }

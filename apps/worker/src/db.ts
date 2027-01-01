@@ -2492,7 +2492,7 @@ export async function buildRealReportEntry(db: D1Database): Promise<RealReportCa
       return {
         event_id: String(r.id),
         person_id: r.person_id,
-        visit_id: attemptByPerson.get(r.person_id ?? "") ?? r.attempt_id,
+        visit_id: attemptByPerson.get(r.person_id ?? "") ?? r.attempt_id ?? nonEmptyOrNull(r.visitor_id),
         offer_id: offerId,
         event_type: r.event_type,
         occurred_at: r.occurred_at,
@@ -2510,17 +2510,23 @@ export async function buildRealReportEntry(db: D1Database): Promise<RealReportCa
     }
 
     // The event read above is capped, so checkout starts come from the full history.
+    const seenCheckoutOffers = new Set(
+      events.filter((e) => e.event_type === "checkout_started" && e.offer_id).map((e) => e.offer_id)
+    );
     for (const c of onboarding.checkout_starts as Array<{ offer_id: string; started_at: number }>) {
-      events.push({
-        event_id: `checkout_${c.offer_id}`,
-        person_id: null,
-        visit_id: null,
-        offer_id: c.offer_id,
-        event_type: "checkout_started",
-        occurred_at: c.started_at,
-        is_synthetic: false,
-      });
+      if (!seenCheckoutOffers.has(c.offer_id)) {
+        events.push({
+          event_id: `checkout_${c.offer_id}`,
+          person_id: null,
+          visit_id: null,
+          offer_id: c.offer_id,
+          event_type: "checkout_started",
+          occurred_at: c.started_at,
+          is_synthetic: false,
+        });
+      }
     }
+    events.sort((a, b) => a.occurred_at - b.occurred_at || a.event_id.localeCompare(b.event_id));
 
     const report = wrapWasm<EngineReport>("build_real_report", {
       now_ms: ts,
@@ -2594,7 +2600,15 @@ export async function buildTeamIntelligence(
     srm: report["srm"] ?? null,
     model_calibration: report["model_calibration"] ?? null,
     off_policy_eval: banditComparison?.["off_policy_eval"] ?? report["off_policy_eval"] ?? null,
-    proof_summary: proof?.["summary"] ?? null,
+    proof_summary: proof
+      ? {
+          randomization: proof["randomization"] ?? null,
+          randomization_reason: proof["randomization_reason"] ?? null,
+          min_sample: proof["min_sample"] ?? null,
+          clock: proof["clock"] ?? null,
+          findings_count: Array.isArray(proof["findings"]) ? proof["findings"].length : 0,
+        }
+      : null,
     refit_gate: refitGate,
     telemetry: scope === "real" ? telemetry : null,
     cache_ttl_ms: REAL_REPORT_CACHE_TTL_MS,

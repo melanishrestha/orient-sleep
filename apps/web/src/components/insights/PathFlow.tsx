@@ -37,6 +37,8 @@ const merge = (links: FlowLink[], name: (id: string) => string) => {
   return [...sums.values()];
 };
 
+const truncateLabel = (s: string, narrow: boolean) => narrow && s.length > 13 ? s.slice(0, 12) + '…' : s;
+
 /** Narrow screens skip the start and the Q2 answers. Merged counts are plain sums. */
 function simplify({ nodes, links }: Paths, narrow: boolean) {
   const name = (id: string) => {
@@ -51,7 +53,8 @@ function simplify({ nodes, links }: Paths, narrow: boolean) {
     if (seen) seen.count += node.count;
     else {
       const column = narrow ? { 1: 0, 2: 1, 3: 1, 4: 2, 5: 3 }[node.column]! : node.column;
-      kept.set(id, { id, column, count: node.count, label: narrow && id === 'left_later' ? 'Left quiz' : NAMES[id] ?? node.label });
+      const rawLabel = narrow && id === 'left_later' ? 'Left quiz' : NAMES[id] ?? node.label;
+      kept.set(id, { id, column, count: node.count, label: truncateLabel(rawLabel, narrow) });
     }
   }
   return { nodes: [...kept.values()], links: merge(links, name).filter((l) => kept.has(l.from) && kept.has(l.to)) };

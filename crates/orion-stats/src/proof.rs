@@ -832,11 +832,12 @@ struct Pace {
 
 impl Pace {
     fn new(holdout: &[Person], now_ms: i64, saw: &dyn Fn(&Person) -> bool) -> Self {
-        let offered: Vec<i64> = holdout
+        let mut offered: Vec<i64> = holdout
             .iter()
             .filter(|p| saw(p))
             .map(|p| p.offer.offered_at)
             .collect();
+        offered.sort_unstable();
         let since = now_ms.saturating_sub(RATE_WINDOW_DAYS * ONE_DAY_MS);
         let recent = offered.iter().filter(|&&t| t >= since).count();
         let collecting = holdout
@@ -2397,5 +2398,62 @@ mod tests {
             assert_eq!(row.mature_random_n, a.n);
         }
         assert_finite(&report.proof);
+    }
+
+    #[test]
+    fn pace_sorts_offered_timestamps_deterministically() {
+        let now = NOW;
+        let o1 = RecordOffer {
+            offer_id: "1".into(),
+            attempt_id: "1".into(),
+            visit_id: "1".into(),
+            person_id: "1".into(),
+            email: "1@example.com".into(),
+            offer_code: "1".into(),
+            arm: "random_holdout".into(),
+            discount_cents: 300,
+            list_price_cents: 1000,
+            final_price_cents: 700,
+            propensity_score: 0.5,
+            policy_version: "v1".into(),
+            segment_key: SegmentKey::PriceSensitiveReady,
+            answers: BTreeMap::new(),
+            offered_at: now - 1000,
+            reminder_opt_in: false,
+            unsubscribed: false,
+            reminder_status: "none".into(),
+            is_exploration: false,
+            is_retake_return: false,
+            is_synthetic: false,
+        };
+        let o2 = RecordOffer {
+            offered_at: now - 5000,
+            ..o1.clone()
+        };
+        let o3 = RecordOffer {
+            offered_at: now - 2000,
+            ..o1.clone()
+        };
+        let p1 = Person {
+            tier: 0,
+            bought: false,
+            answers: [0; TOTAL_QUIZ_STEPS],
+            offer: &o1,
+        };
+        let p2 = Person {
+            tier: 0,
+            bought: false,
+            answers: [0; TOTAL_QUIZ_STEPS],
+            offer: &o2,
+        };
+        let p3 = Person {
+            tier: 0,
+            bought: false,
+            answers: [0; TOTAL_QUIZ_STEPS],
+            offer: &o3,
+        };
+        let holdout = [p1, p2, p3];
+        let pace = Pace::new(&holdout, now, &|_| true);
+        assert_eq!(pace.offered, vec![now - 5000, now - 2000, now - 1000]);
     }
 }

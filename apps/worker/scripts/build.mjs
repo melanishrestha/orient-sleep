@@ -33,6 +33,16 @@ run("cargo build --manifest-path crates/Cargo.toml --target wasm32-unknown-unkno
 
 const srcWasm = path.join(repoRoot, "crates/target/wasm32-unknown-unknown/wasm-release/orion_wasm.wasm");
 const dstWasm = path.join(workerDir, "src/orion_wasm.wasm");
+let hasWasmOpt = false;
+try {
+  execSync("command -v wasm-opt >/dev/null 2>&1", { stdio: "ignore" });
+  hasWasmOpt = true;
+} catch {
+  // wasm-opt not installed in environment; use rustc/LLD wasm-release output directly.
+}
+if (hasWasmOpt) {
+  run(`wasm-opt -Oz --strip-debug "${srcWasm}" -o "${srcWasm}"`);
+}
 const wasm = readFileSync(srcWasm);
 for (const dir of [home, cargoHome, repoRoot]) {
   if (wasm.includes(dir)) throw new Error("WASM binary contains a local build path");

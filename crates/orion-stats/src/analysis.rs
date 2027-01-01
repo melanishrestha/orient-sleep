@@ -11,9 +11,9 @@ use causal_engine::{
     MediaChannelInput, MediaIntelligenceReport, ProbeCandidate, ProbeOptionDist, SequentialSrm,
 };
 use orion_core::{
-    all_branch_keys, branch_key_for_q1, q2_for_branch, question_for_step, BANDIT_EXPLORE_FLOOR,
-    DISCOUNT_TIERS_CENTS, ESTIMATED_COGS_CENTS, RANDOM_HOLDOUT_PROB, TEST_PRICE_CENTS,
-    TOTAL_QUIZ_STEPS,
+    all_branch_keys, branch_key_for_q1, q2_for_branch, question_for_step, QuizQuestion,
+    BANDIT_EXPLORE_FLOOR, DISCOUNT_TIERS_CENTS, ESTIMATED_COGS_CENTS, RANDOM_HOLDOUT_PROB,
+    TEST_PRICE_CENTS, TOTAL_QUIZ_STEPS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -565,13 +565,15 @@ pub fn compute_team_report_with_landing(
     policy_history: &[PolicyPoint],
     landing: Option<&crate::onboarding::Landing>,
 ) -> TeamReport {
-    // Index orders by offer_id (earliest order per offer)
-    let mut order_by_offer: HashMap<&str, &RecordOrder> = HashMap::new();
+    // Index orders by offer_id (earliest order per offer, deterministic tie-break on order_id)
+    let mut order_by_offer: HashMap<&str, &RecordOrder> = HashMap::with_capacity(orders.len());
     for ord in orders {
         order_by_offer
             .entry(ord.offer_id.as_str())
             .and_modify(|existing| {
-                if ord.ordered_at < existing.ordered_at {
+                if (ord.ordered_at, ord.order_id.as_str())
+                    < (existing.ordered_at, existing.order_id.as_str())
+                {
                     *existing = ord;
                 }
             })
@@ -598,26 +600,35 @@ pub fn compute_team_report_with_landing(
     let split_failed = randomization == CheckStatus::Failed
         || !crate::proof::valid_draw(offers, scope == "synthetic");
 
-    // 2. Bandit vs Random Holdout comparison, Price Tiers, and Elasticity Segments
-    let bandit_comparison =
-        compute_bandit_comparison(offers, &is_mature, &converted_7d, policy_history);
+    // Pre-filter mature offers + single-pass KPI offer counters
+    let mut mature_offers: Vec<(&RecordOffer, Option<&RecordOrder>)> = Vec::new();
+    let mut mature_obs: Vec<OfferObservation> = Vec::new();
+    let mut mature_random_offers: Vec<(&RecordOffer, bool)> = Vec::new();
+    let mut total_discount_sum = 0_i64;
+    let mut unsubscribed_count = 0_usize;
 
-    // 2b. Live Thompson Sampling segment allocation summary from mature observations
-    let mature_obs: Vec<OfferObservation> = offers
-        .iter()
-        .filter(|o| is_mature(o))
-        .map(|o| {
+    for o in offers {
+        total_discount_sum = total_discount_sum.saturating_add(o.discount_cents);
+        if o.unsubscribed {
+            unsubscribed_count += 1;
+        }
+        if is_mature(o) {
+            let ord_opt = converted_7d(o);
+            let conv = ord_opt.is_some();
+            mature_offers.push((o, ord_opt));
+            if !split_failed && o.arm == "random_holdout" {
+                mature_random_offers.push((o, conv));
+            }
             let age_days =
                 (now_ms.saturating_sub(o.offered_at).max(0) as f64) / (ONE_DAY_MS as f64);
-            let conv = converted_7d(o).is_some();
             if o.answers.is_empty() {
-                OfferObservation {
+                mature_obs.push(OfferObservation {
                     segment: o.segment_key,
                     discount_cents: o.discount_cents,
                     converted_7d: conv,
                     age_days: Some(age_days),
                     commercial_answers: None,
-                }
+                });
             } else {
                 let mut obs = OfferObservation::from_answers_with_age(
                     &o.answers,
@@ -626,10 +637,15 @@ pub fn compute_team_report_with_landing(
                     Some(age_days),
                 );
                 obs.segment = o.segment_key;
-                obs
+                mature_obs.push(obs);
             }
-        })
-        .collect();
+        }
+    }
+
+    // 2. Bandit vs Random Holdout comparison, Price Tiers, and Elasticity Segments
+    let bandit_comparison = compute_bandit_comparison(offers, &mature_offers, policy_history);
+
+    // 2b. Live Thompson Sampling segment allocation summary from mature observations
     let latest_version = policy_history
         .last()
         .map(|p| p.policy_version.as_str())
@@ -638,7 +654,7 @@ pub fn compute_team_report_with_landing(
     let policy_summary = policy_allocation_summary(&fitted_policy);
 
     // 3. De-confounded Intent Leaderboard across all 7 questions & all 4 Q2 adaptive branches
-    let mut intent_leaderboard = compute_intent_leaderboard(offers, &is_mature, &converted_7d);
+    let mut intent_leaderboard = compute_intent_leaderboard(&mature_offers);
     if split_failed {
         for row in &mut intent_leaderboard {
             row.fdr_significant = false;
@@ -648,11 +664,6 @@ pub fn compute_team_report_with_landing(
     }
 
     // 4. Branch-aware Funnel Drop-off, Shannon question info-gain audit, and Onboarding Summary
-    let mature_random_offers: Vec<(&RecordOffer, bool)> = offers
-        .iter()
-        .filter(|o| !split_failed && o.arm == "random_holdout" && is_mature(o))
-        .map(|o| (o, converted_7d(o).is_some()))
-        .collect();
     let completed = completed_attempts(exposures);
     let quiz_started = exposures
         .iter()
@@ -708,31 +719,28 @@ pub fn compute_team_report_with_landing(
     let quiz_completed = completed.len();
     let total_offers = offers.len();
     let total_orders = orders.len();
-    let total_net_revenue_cents: i64 = orders
-        .iter()
-        .fold(0_i64, |acc, o| acc.saturating_add(o.net_paid_cents));
-    let total_net_contribution_cents: i64 = orders.iter().fold(0_i64, |acc, o| {
-        acc.saturating_add(o.net_paid_cents.saturating_sub(o.cogs_cents))
-    });
+    let mut total_net_revenue_cents = 0_i64;
+    let mut total_net_contribution_cents = 0_i64;
+    for o in orders {
+        total_net_revenue_cents = total_net_revenue_cents.saturating_add(o.net_paid_cents);
+        total_net_contribution_cents = total_net_contribution_cents
+            .saturating_add(o.net_paid_cents.saturating_sub(o.cogs_cents));
+    }
     let avg_discount_cents = if total_offers > 0 {
-        offers
-            .iter()
-            .fold(0_i64, |acc, o| acc.saturating_add(o.discount_cents)) as f64
-            / total_offers as f64
+        total_discount_sum as f64 / total_offers as f64
     } else {
         0.0
     };
-    let unsubscribed_count = offers.iter().filter(|o| o.unsubscribed).count();
     let overall_conv_rate = if total_offers > 0 {
         total_orders as f64 / total_offers as f64
     } else {
         0.0
     };
-    let mature_offers =
+    let mature_offers_count =
         bandit_comparison.bandit.mature_offers + bandit_comparison.random_holdout.mature_offers;
     let orders_7d = bandit_comparison.bandit.orders_7d + bandit_comparison.random_holdout.orders_7d;
-    let conv_rate_7d = if mature_offers > 0 {
-        orders_7d as f64 / mature_offers as f64
+    let conv_rate_7d = if mature_offers_count > 0 {
+        orders_7d as f64 / mature_offers_count as f64
     } else {
         0.0
     };
@@ -740,8 +748,8 @@ pub fn compute_team_report_with_landing(
         .bandit
         .net_contribution_cents
         .saturating_add(bandit_comparison.random_holdout.net_contribution_cents);
-    let net_contribution_per_claimant_cents = if mature_offers > 0 {
-        mature_net_contrib_cents as f64 / mature_offers as f64
+    let net_contribution_per_claimant_cents = if mature_offers_count > 0 {
+        mature_net_contrib_cents as f64 / mature_offers_count as f64
     } else {
         0.0
     };
@@ -766,8 +774,8 @@ pub fn compute_team_report_with_landing(
         avg_discount_cents,
         unsubscribed_count,
         overall_conv_rate,
-        mature_offers,
-        immature_offers: total_offers.saturating_sub(mature_offers),
+        mature_offers: mature_offers_count,
+        immature_offers: total_offers.saturating_sub(mature_offers_count),
         orders_7d,
         conv_rate_7d,
         net_contribution_per_claimant_cents,
@@ -851,12 +859,27 @@ pub fn compute_team_report_with_landing(
 
     let mut top_voi_question_key: Option<String> = None;
     let mut top_voi_cents_per_min = 0.0_f64;
-    for step in &funnel_dropoff.steps {
-        if step.info_gain_bits > 0.0 && step.info_gain_bits.is_finite() {
+    if !split_failed {
+        for step in &funnel_dropoff.steps {
+            if step.answered < 2 * MIN_GROUP
+                || !(step.info_gain_bits > 0.0 && step.info_gain_bits.is_finite())
+            {
+                continue;
+            }
             let surv = (1.0 - step.dropoff_rate).clamp(0.0, 1.0);
             let minutes = ((step.median_latency_ms.max(0) as f64 / 1000.0) / 60.0).max(0.05);
             let voi = (step.info_gain_bits * surv * 1100.0) / minutes;
-            if voi.is_finite() && voi > top_voi_cents_per_min {
+            if !voi.is_finite() {
+                continue;
+            }
+            let better = match &top_voi_question_key {
+                None => voi > 0.0,
+                Some(best_key) => voi
+                    .total_cmp(&top_voi_cents_per_min)
+                    .then_with(|| best_key.cmp(&step.question_key))
+                    .is_gt(),
+            };
+            if better {
                 top_voi_cents_per_min = voi;
                 top_voi_question_key = Some(step.question_key.clone());
             }
@@ -950,125 +973,170 @@ pub(crate) fn compute_srm(offers: &[RecordOffer]) -> SrmReport {
     }
 }
 
-fn compute_arm_metrics<'a>(
-    arm_name: &str,
-    offers: &[RecordOffer],
-    is_mature: &impl Fn(&RecordOffer) -> bool,
-    converted_7d: &impl Fn(&RecordOffer) -> Option<&'a RecordOrder>,
-) -> ArmMetrics {
-    let mut total_offers = 0_usize;
-    let mut mature_offers = 0_usize;
-    let mut orders_7d = 0_usize;
-    let mut discount_sum_mature = 0_i64;
-    let mut net_revenue_cents = 0_i64;
-    let mut net_contribution_cents = 0_i64;
-    let mut tier_counts_all = [0_usize; 3];
-    let mut tier_counts_mature = [0_usize; 3];
+const NUM_SEGMENTS: usize = SegmentKey::ALL.len();
+const NUM_TIERS: usize = DISCOUNT_TIERS_CENTS.len();
+type SegmentTierTable = [[f64; NUM_TIERS]; NUM_SEGMENTS];
 
+#[derive(Default)]
+struct ArmAccum {
+    total_offers: usize,
+    mature_offers: usize,
+    orders_7d: usize,
+    discount_sum_all: i64,
+    discount_sum_mature: i64,
+    net_revenue_cents: i64,
+    net_contribution_cents: i64,
+    tier_counts_all: [usize; NUM_TIERS],
+    tier_counts_mature: [usize; NUM_TIERS],
+}
+
+impl ArmAccum {
+    fn into_metrics(self, arm_name: &str) -> ArmMetrics {
+        let (conv_rate_7d, conv_ci_low, conv_ci_high) =
+            match wilson_95(self.orders_7d, self.mature_offers) {
+                Some(w) => (w.rate, w.low, w.high),
+                None => (0.0, 0.0, 0.0),
+            };
+        let avg_discount_cents = if self.mature_offers > 0 {
+            self.discount_sum_mature as f64 / self.mature_offers as f64
+        } else if self.total_offers > 0 {
+            self.discount_sum_all as f64 / self.total_offers as f64
+        } else {
+            0.0
+        };
+        let net_contribution_per_claimant_cents = if self.mature_offers > 0 {
+            self.net_contribution_cents as f64 / self.mature_offers as f64
+        } else {
+            0.0
+        };
+        let (tier_counts, denom) = if self.mature_offers > 0 {
+            (self.tier_counts_mature, self.mature_offers as f64)
+        } else {
+            (self.tier_counts_all, self.total_offers.max(1) as f64)
+        };
+        ArmMetrics {
+            arm: arm_name.to_string(),
+            total_offers: self.total_offers,
+            mature_offers: self.mature_offers,
+            orders_7d: self.orders_7d,
+            conv_rate_7d,
+            conv_ci_low,
+            conv_ci_high,
+            avg_discount_cents,
+            net_revenue_cents: self.net_revenue_cents,
+            net_contribution_cents: self.net_contribution_cents,
+            net_contribution_per_claimant_cents,
+            discount_share_300: tier_counts[0] as f64 / denom,
+            discount_share_600: tier_counts[1] as f64 / denom,
+            discount_share_1000: tier_counts[2] as f64 / denom,
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct TierAccum {
+    r_n: usize,
+    r_k: usize,
+    b_n: usize,
+    b_k: usize,
+}
+
+#[derive(Default, Clone, Copy)]
+struct ElasticitySegmentAccum {
+    r_n_tier: [usize; NUM_TIERS],
+    r_k_tier: [usize; NUM_TIERS],
+    b_n_tier: [usize; NUM_TIERS],
+    b_contrib_cents: i64,
+    r_contrib_cents: i64,
+    b_discount_sum: i64,
+    b_total: usize,
+    r_total: usize,
+}
+
+fn compute_bandit_comparison(
+    offers: &[RecordOffer],
+    mature_offers: &[(&RecordOffer, Option<&RecordOrder>)],
+    policy_history: &[PolicyPoint],
+) -> BanditComparison {
+    let mut bandit_acc = ArmAccum::default();
+    let mut random_acc = ArmAccum::default();
     for o in offers {
-        if o.arm != arm_name {
+        let acc = if o.arm == "bandit" {
+            &mut bandit_acc
+        } else if o.arm == "random_holdout" {
+            &mut random_acc
+        } else {
             continue;
+        };
+        acc.total_offers += 1;
+        acc.discount_sum_all = acc.discount_sum_all.saturating_add(o.discount_cents);
+        if let Some(pos) = tier_index(o.discount_cents) {
+            acc.tier_counts_all[pos] += 1;
         }
-        total_offers += 1;
-        let tier_pos = DISCOUNT_TIERS_CENTS
-            .iter()
-            .position(|&d| d == o.discount_cents);
-        if let Some(pos) = tier_pos {
-            tier_counts_all[pos] += 1;
-        }
-        if is_mature(o) {
-            mature_offers += 1;
-            discount_sum_mature = discount_sum_mature.saturating_add(o.discount_cents);
+    }
+
+    let mut tier_accums = [TierAccum::default(); NUM_TIERS];
+    let mut seg_accums = [ElasticitySegmentAccum::default(); NUM_SEGMENTS];
+    for &(o, ord_opt) in mature_offers {
+        let tier_pos = tier_index(o.discount_cents);
+        if o.arm == "bandit" || o.arm == "random_holdout" {
+            let acc = if o.arm == "bandit" {
+                &mut bandit_acc
+            } else {
+                &mut random_acc
+            };
+            acc.mature_offers += 1;
+            acc.discount_sum_mature = acc.discount_sum_mature.saturating_add(o.discount_cents);
             if let Some(pos) = tier_pos {
-                tier_counts_mature[pos] += 1;
+                acc.tier_counts_mature[pos] += 1;
             }
-            if let Some(ord) = converted_7d(o) {
-                orders_7d += 1;
-                net_revenue_cents = net_revenue_cents.saturating_add(ord.net_paid_cents);
-                net_contribution_cents = net_contribution_cents
+            if let Some(ord) = ord_opt {
+                acc.orders_7d += 1;
+                acc.net_revenue_cents = acc.net_revenue_cents.saturating_add(ord.net_paid_cents);
+                acc.net_contribution_cents = acc
+                    .net_contribution_cents
+                    .saturating_add(ord.net_paid_cents.saturating_sub(ord.cogs_cents));
+            }
+        }
+
+        let Some(pos) = tier_pos else {
+            continue;
+        };
+        let s_idx = segment_index(o.segment_key);
+        let t_acc = &mut tier_accums[pos];
+        let s_acc = &mut seg_accums[s_idx];
+        if o.arm == "random_holdout" {
+            t_acc.r_n += 1;
+            s_acc.r_total += 1;
+            s_acc.r_n_tier[pos] += 1;
+            if let Some(ord) = ord_opt {
+                t_acc.r_k += 1;
+                s_acc.r_k_tier[pos] += 1;
+                s_acc.r_contrib_cents = s_acc
+                    .r_contrib_cents
+                    .saturating_add(ord.net_paid_cents.saturating_sub(ord.cogs_cents));
+            }
+        } else if o.arm == "bandit" {
+            t_acc.b_n += 1;
+            s_acc.b_total += 1;
+            s_acc.b_n_tier[pos] += 1;
+            s_acc.b_discount_sum = s_acc.b_discount_sum.saturating_add(o.discount_cents);
+            if let Some(ord) = ord_opt {
+                t_acc.b_k += 1;
+                s_acc.b_contrib_cents = s_acc
+                    .b_contrib_cents
                     .saturating_add(ord.net_paid_cents.saturating_sub(ord.cogs_cents));
             }
         }
     }
 
-    let (conv_rate_7d, conv_ci_low, conv_ci_high) = match wilson_95(orders_7d, mature_offers) {
-        Some(w) => (w.rate, w.low, w.high),
-        None => (0.0, 0.0, 0.0),
-    };
-    let avg_discount_cents = if mature_offers > 0 {
-        discount_sum_mature as f64 / mature_offers as f64
-    } else if total_offers > 0 {
-        let sum: i64 = offers
-            .iter()
-            .filter(|o| o.arm == arm_name)
-            .fold(0_i64, |acc, o| acc.saturating_add(o.discount_cents));
-        sum as f64 / total_offers as f64
-    } else {
-        0.0
-    };
-    let net_contribution_per_claimant_cents = if mature_offers > 0 {
-        net_contribution_cents as f64 / mature_offers as f64
-    } else {
-        0.0
-    };
-    let (tier_counts, denom) = if mature_offers > 0 {
-        (tier_counts_mature, mature_offers as f64)
-    } else {
-        (tier_counts_all, total_offers.max(1) as f64)
-    };
+    let bandit = bandit_acc.into_metrics("bandit");
+    let random_holdout = random_acc.into_metrics("random_holdout");
 
-    ArmMetrics {
-        arm: arm_name.to_string(),
-        total_offers,
-        mature_offers,
-        orders_7d,
-        conv_rate_7d,
-        conv_ci_low,
-        conv_ci_high,
-        avg_discount_cents,
-        net_revenue_cents,
-        net_contribution_cents,
-        net_contribution_per_claimant_cents,
-        discount_share_300: tier_counts[0] as f64 / denom,
-        discount_share_600: tier_counts[1] as f64 / denom,
-        discount_share_1000: tier_counts[2] as f64 / denom,
-    }
-}
-
-fn compute_bandit_comparison<'a>(
-    offers: &[RecordOffer],
-    is_mature: &impl Fn(&RecordOffer) -> bool,
-    converted_7d: &impl Fn(&RecordOffer) -> Option<&'a RecordOrder>,
-    policy_history: &[PolicyPoint],
-) -> BanditComparison {
-    let bandit = compute_arm_metrics("bandit", offers, is_mature, converted_7d);
-    let random_holdout = compute_arm_metrics("random_holdout", offers, is_mature, converted_7d);
-
-    let mut price_tiers = Vec::with_capacity(DISCOUNT_TIERS_CENTS.len());
-    for &discount in &DISCOUNT_TIERS_CENTS {
-        let mut r_n = 0_usize;
-        let mut r_k = 0_usize;
-        let mut b_n = 0_usize;
-        let mut b_k = 0_usize;
-        for o in offers {
-            if !is_mature(o) || o.discount_cents != discount {
-                continue;
-            }
-            let conv = converted_7d(o).is_some();
-            if o.arm == "random_holdout" {
-                r_n += 1;
-                if conv {
-                    r_k += 1;
-                }
-            } else {
-                b_n += 1;
-                if conv {
-                    b_k += 1;
-                }
-            }
-        }
+    let mut price_tiers = Vec::with_capacity(NUM_TIERS);
+    for (&discount, acc) in DISCOUNT_TIERS_CENTS.iter().zip(tier_accums.iter()) {
         let margin = TEST_PRICE_CENTS - ESTIMATED_COGS_CENTS - discount;
-        let (rate, low, high) = match wilson_95(r_k, r_n) {
+        let (rate, low, high) = match wilson_95(acc.r_k, acc.r_n) {
             Some(w) => (w.rate, w.low, w.high),
             None => (0.0, 0.0, 0.0),
         };
@@ -1076,61 +1144,22 @@ fn compute_bandit_comparison<'a>(
             discount_cents: discount,
             final_price_cents: TEST_PRICE_CENTS - discount,
             margin_per_order_cents: margin,
-            random_mature_offers: r_n,
-            random_orders_7d: r_k,
+            random_mature_offers: acc.r_n,
+            random_orders_7d: acc.r_k,
             deconfounded_conv_rate: rate,
             ci_low: low,
             ci_high: high,
             expected_net_contribution_cents: rate * (margin as f64),
-            bandit_mature_offers: b_n,
-            bandit_orders_7d: b_k,
+            bandit_mature_offers: acc.b_n,
+            bandit_orders_7d: acc.b_k,
         });
     }
 
-    let mut elasticity_segments = Vec::with_capacity(SegmentKey::all().len());
-    for &seg in SegmentKey::all() {
-        let mut r_n_tier = [0_usize; 3];
-        let mut r_k_tier = [0_usize; 3];
-        let mut b_n_tier = [0_usize; 3];
-        let mut b_contrib_cents = 0_i64;
-        let mut r_contrib_cents = 0_i64;
-        let mut b_discount_sum = 0_i64;
-        let mut b_total = 0_usize;
-        let mut r_total = 0_usize;
-
-        for o in offers {
-            if !is_mature(o) || o.segment_key != seg {
-                continue;
-            }
-            let Some(pos) = DISCOUNT_TIERS_CENTS
-                .iter()
-                .position(|&d| d == o.discount_cents)
-            else {
-                continue;
-            };
-            let ord_opt = converted_7d(o);
-            if o.arm == "random_holdout" {
-                r_total += 1;
-                r_n_tier[pos] += 1;
-                if let Some(ord) = ord_opt {
-                    r_k_tier[pos] += 1;
-                    r_contrib_cents = r_contrib_cents
-                        .saturating_add(ord.net_paid_cents.saturating_sub(ord.cogs_cents));
-                }
-            } else {
-                b_total += 1;
-                b_n_tier[pos] += 1;
-                b_discount_sum = b_discount_sum.saturating_add(o.discount_cents);
-                if let Some(ord) = ord_opt {
-                    b_contrib_cents = b_contrib_cents
-                        .saturating_add(ord.net_paid_cents.saturating_sub(ord.cogs_cents));
-                }
-            }
-        }
-
+    let mut elasticity_segments = Vec::with_capacity(NUM_SEGMENTS);
+    for (&seg, acc) in SegmentKey::all().iter().zip(seg_accums.iter()) {
         let conv = |idx: usize| -> f64 {
-            if r_n_tier[idx] > 0 {
-                r_k_tier[idx] as f64 / r_n_tier[idx] as f64
+            if acc.r_n_tier[idx] > 0 {
+                acc.r_k_tier[idx] as f64 / acc.r_n_tier[idx] as f64
             } else {
                 0.0
             }
@@ -1143,7 +1172,7 @@ fn compute_bandit_comparison<'a>(
         let ev_600 = conv_600 * ((TEST_PRICE_CENTS - ESTIMATED_COGS_CENTS - 600) as f64);
         let ev_1000 = conv_1000 * ((TEST_PRICE_CENTS - ESTIMATED_COGS_CENTS - 1000) as f64);
 
-        let all_tiers_observed = r_n_tier.iter().all(|&n| n > 0);
+        let all_tiers_observed = acc.r_n_tier.iter().all(|&n| n > 0);
         let max_ev = ev_300.max(ev_600).max(ev_1000);
         let recommended_discount_cents = if !all_tiers_observed || max_ev <= 0.0 {
             0
@@ -1155,14 +1184,14 @@ fn compute_bandit_comparison<'a>(
             1000
         };
 
-        let b_denom = b_total.max(1) as f64;
-        let b_ev = if b_total > 0 {
-            b_contrib_cents as f64 / b_total as f64
+        let b_denom = acc.b_total.max(1) as f64;
+        let b_ev = if acc.b_total > 0 {
+            acc.b_contrib_cents as f64 / acc.b_total as f64
         } else {
             0.0
         };
-        let r_ev = if r_total > 0 {
-            r_contrib_cents as f64 / r_total as f64
+        let r_ev = if acc.r_total > 0 {
+            acc.r_contrib_cents as f64 / acc.r_total as f64
         } else {
             0.0
         };
@@ -1172,9 +1201,9 @@ fn compute_bandit_comparison<'a>(
             segment_label: seg.display_name().to_string(),
             archetype: seg.archetype().to_string(),
             description: seg.description().to_string(),
-            mature_random_offers: r_total,
-            random_tier_offers: r_n_tier,
-            mature_bandit_offers: b_total,
+            mature_random_offers: acc.r_total,
+            random_tier_offers: acc.r_n_tier,
+            mature_bandit_offers: acc.b_total,
             conv_300,
             conv_600,
             conv_1000,
@@ -1182,15 +1211,15 @@ fn compute_bandit_comparison<'a>(
             ev_600_cents: ev_600,
             ev_1000_cents: ev_1000,
             recommended_discount_cents,
-            bandit_avg_discount_cents: if b_total > 0 {
-                b_discount_sum as f64 / b_total as f64
+            bandit_avg_discount_cents: if acc.b_total > 0 {
+                acc.b_discount_sum as f64 / acc.b_total as f64
             } else {
                 0.0
             },
-            bandit_share_300: b_n_tier[0] as f64 / b_denom,
-            bandit_share_600: b_n_tier[1] as f64 / b_denom,
-            bandit_share_1000: b_n_tier[2] as f64 / b_denom,
-            bandit_lift_vs_random_cents: if b_total > 0 && r_total > 0 {
+            bandit_share_300: acc.b_n_tier[0] as f64 / b_denom,
+            bandit_share_600: acc.b_n_tier[1] as f64 / b_denom,
+            bandit_share_1000: acc.b_n_tier[2] as f64 / b_denom,
+            bandit_lift_vs_random_cents: if acc.b_total > 0 && acc.r_total > 0 {
                 b_ev - r_ev
             } else {
                 0.0
@@ -1198,7 +1227,7 @@ fn compute_bandit_comparison<'a>(
         });
     }
 
-    let off_policy_eval = compute_off_policy_eval(offers, is_mature, converted_7d, policy_history);
+    let off_policy_eval = compute_off_policy_eval(mature_offers, policy_history);
 
     BanditComparison {
         bandit,
@@ -1209,10 +1238,6 @@ fn compute_bandit_comparison<'a>(
         off_policy_eval,
     }
 }
-
-const NUM_SEGMENTS: usize = SegmentKey::ALL.len();
-const NUM_TIERS: usize = DISCOUNT_TIERS_CENTS.len();
-type SegmentTierTable = [[f64; NUM_TIERS]; NUM_SEGMENTS];
 
 fn segment_index(seg: SegmentKey) -> usize {
     match seg {
@@ -1335,23 +1360,20 @@ fn sanitize_cadr_metric(v: f64) -> f64 {
 /// - `always_600` ("Always $6 off")
 /// - `always_1000` ("Always $10 off")
 /// - `current_bandit` ("Current Bandit Policy", 2-fold cross-fitted when N >= 100)
-fn compute_off_policy_eval<'a>(
-    offers: &[RecordOffer],
-    is_mature: &impl Fn(&RecordOffer) -> bool,
-    converted_7d: &impl Fn(&RecordOffer) -> Option<&'a RecordOrder>,
+fn compute_off_policy_eval(
+    mature_offers: &[(&RecordOffer, Option<&RecordOrder>)],
     policy_history: &[PolicyPoint],
 ) -> OffPolicyEval {
     const Z_95: f64 = 1.95996398454;
 
-    let mut valid: Vec<(&RecordOffer, bool, f64)> = offers
+    let mut valid: Vec<(&RecordOffer, bool, f64)> = mature_offers
         .iter()
-        .filter(|o| {
-            is_mature(o)
-                && o.propensity_score.is_finite()
+        .filter(|&&(o, _)| {
+            o.propensity_score.is_finite()
                 && o.propensity_score >= 1e-6
                 && o.propensity_score <= 1.0
         })
-        .map(|o| match converted_7d(o) {
+        .map(|&(o, ord_opt)| match ord_opt {
             Some(ord) => (
                 o,
                 true,
@@ -1361,7 +1383,11 @@ fn compute_off_policy_eval<'a>(
         })
         .collect();
 
-    stable_sort(&mut valid, &|a, b| a.0.offered_at.cmp(&b.0.offered_at));
+    stable_sort(&mut valid, &|a, b| {
+        a.0.offered_at
+            .cmp(&b.0.offered_at)
+            .then_with(|| a.0.offer_id.cmp(&b.0.offer_id))
+    });
 
     let n = valid.len();
     let uniform = 1.0 / (NUM_TIERS as f64);
@@ -1454,6 +1480,8 @@ fn compute_off_policy_eval<'a>(
         )
     };
 
+    // CADR evaluates strictly past-only Empirical-Bayes outcome residuals against the
+    // symmetric 2-fold policy ensemble (or snapshot/prior fallback when N < 100).
     let bandit_cadr_table: SegmentTierTable = if use_cross_fit {
         let mut avg = zero_table;
         for s in 0..NUM_SEGMENTS {
@@ -1690,11 +1718,13 @@ fn compute_off_policy_eval<'a>(
     let mut best_static_dr_cents = f64::NEG_INFINITY;
     let mut best_static_snips_cents = f64::NEG_INFINITY;
     for p in policies.iter().take(3) {
-        if p.dr_ev_cents > best_static_dr_cents {
+        if p.dr_ev_cents.is_finite() && p.dr_ev_cents.total_cmp(&best_static_dr_cents).is_gt() {
             best_static_dr_cents = p.dr_ev_cents;
             best_static_policy_key.clone_from(&p.policy_key);
         }
-        if p.snips_ev_cents > best_static_snips_cents {
+        if p.snips_ev_cents.is_finite()
+            && p.snips_ev_cents.total_cmp(&best_static_snips_cents).is_gt()
+        {
             best_static_snips_cents = p.snips_ev_cents;
         }
     }
@@ -1842,62 +1872,90 @@ struct IntentOptionCounts {
     rand_tiers: [(usize, usize); NUM_TIERS], // (k, n)
 }
 
-fn compute_intent_leaderboard<'a>(
-    offers: &[RecordOffer],
-    is_mature: &impl Fn(&RecordOffer) -> bool,
-    converted_7d: &impl Fn(&RecordOffer) -> Option<&'a RecordOrder>,
-) -> Vec<IntentSignalRow> {
-    // Collect all 10 question definitions: Q1, 4 Q2 adaptive branches, Q3..Q7
-    let mut questions = Vec::with_capacity(10);
+fn build_descriptors() -> Vec<QuizQuestion> {
+    let mut descriptors = Vec::with_capacity(10);
     if let Some(q1) = question_for_step(0, None) {
-        questions.push(q1);
+        descriptors.push(q1);
     }
     for branch in all_branch_keys() {
-        questions.push(q2_for_branch(branch));
+        descriptors.push(q2_for_branch(branch));
     }
     for step in 2..TOTAL_QUIZ_STEPS {
         if let Some(q) = question_for_step(step, None) {
-            questions.push(q);
+            descriptors.push(q);
         }
     }
+    descriptors
+}
 
-    let mature_offers: Vec<(&RecordOffer, bool)> = offers
+fn descriptor_index_for(
+    questions: &[QuizQuestion],
+    step_index: usize,
+    branch_key: &str,
+) -> Option<usize> {
+    if step_index == 0 {
+        questions.first().filter(|q| q.step_index == 0).map(|_| 0)
+    } else if step_index == 1 {
+        questions
+            .iter()
+            .position(|q| q.step_index == 1 && q.branch_key == branch_key)
+    } else {
+        questions
+            .iter()
+            .position(|q| q.step_index == step_index && q.branch_key == branch_key)
+    }
+}
+
+fn compute_intent_leaderboard(
+    mature_offers: &[(&RecordOffer, Option<&RecordOrder>)],
+) -> Vec<IntentSignalRow> {
+    let questions = build_descriptors();
+    let branch_keys = all_branch_keys();
+    let q2_slot_by_branch: [Option<usize>; 4] =
+        std::array::from_fn(|b_idx| descriptor_index_for(&questions, 1, branch_keys[b_idx]));
+    let core_slot_by_step: [Option<usize>; TOTAL_QUIZ_STEPS] = std::array::from_fn(|step| {
+        if step == 1 {
+            None
+        } else {
+            descriptor_index_for(&questions, step, "core")
+        }
+    });
+
+    let mut opt_counts: Vec<Vec<IntentOptionCounts>> = questions
         .iter()
-        .filter(|o| is_mature(o))
-        .map(|o| (o, converted_7d(o).is_some()))
+        .map(|q| vec![IntentOptionCounts::default(); q.options.len()])
         .collect();
+    let mut total_rand_tiers = vec![[(0_usize, 0_usize); NUM_TIERS]; questions.len()];
 
-    let mut rows = Vec::with_capacity(40);
-    let mut comp_random_ns = Vec::with_capacity(40);
-    let uniform_avg_discount =
-        DISCOUNT_TIERS_CENTS.iter().sum::<i64>() as f64 / DISCOUNT_TIERS_CENTS.len() as f64;
+    for &(o, ord_opt) in mature_offers {
+        let conv = ord_opt.is_some();
+        let rand_tier = if o.arm == "random_holdout" {
+            tier_index(o.discount_cents)
+        } else {
+            None
+        };
+        let q1_branch_idx = o.answers.get(&0).and_then(|&q1_ans| {
+            let b_key = branch_key_for_q1(q1_ans);
+            branch_keys.iter().position(|&k| k == b_key)
+        });
 
-    for q in &questions {
-        // Eligible offers for this question (accumulated in 1 pass instead of 1 per option):
-        // - For core steps (step != 1): any mature offer that has an answer for `q.step_index`.
-        // - For Q2 adaptive branches (step == 1): mature offers whose Q1 routed them to `q.branch_key`.
-        let mut opt_counts = vec![IntentOptionCounts::default(); q.options.len()];
-        let mut total_rand_tiers = [(0_usize, 0_usize); NUM_TIERS]; // (k, n)
-
-        for &(o, conv) in &mature_offers {
-            if q.step_index == 1 {
-                let Some(&q1_ans) = o.answers.get(&0) else {
-                    continue;
-                };
-                if branch_key_for_q1(q1_ans) != q.branch_key {
-                    continue;
-                }
-            }
-            let Some(&ans) = o.answers.get(&q.step_index) else {
+        for (&step_index, &ans) in &o.answers {
+            let q_idx = if step_index == 1 {
+                q1_branch_idx.and_then(|bi| q2_slot_by_branch[bi])
+            } else {
+                core_slot_by_step.get(step_index).copied().flatten()
+            };
+            let Some(q_idx) = q_idx else {
                 continue;
             };
+            let q = &questions[q_idx];
             let opt_pos = if q.options.get(ans).is_some_and(|opt| opt.index == ans) {
                 Some(ans)
             } else {
                 q.options.iter().position(|opt| opt.index == ans)
             };
             if let Some(pos) = opt_pos {
-                let entry = &mut opt_counts[pos];
+                let entry = &mut opt_counts[q_idx][pos];
                 entry.all_n += 1;
                 if conv {
                     entry.all_k += 1;
@@ -1907,28 +1965,33 @@ fn compute_intent_leaderboard<'a>(
                     entry.bandit_disc_sum = entry.bandit_disc_sum.saturating_add(o.discount_cents);
                 }
             }
-            if o.arm == "random_holdout" {
-                if let Some(t_idx) = tier_index(o.discount_cents) {
-                    total_rand_tiers[t_idx].1 += 1;
+            if let Some(t_idx) = rand_tier {
+                total_rand_tiers[q_idx][t_idx].1 += 1;
+                if conv {
+                    total_rand_tiers[q_idx][t_idx].0 += 1;
+                }
+                if let Some(pos) = opt_pos {
+                    opt_counts[q_idx][pos].rand_tiers[t_idx].1 += 1;
                     if conv {
-                        total_rand_tiers[t_idx].0 += 1;
-                    }
-                    if let Some(pos) = opt_pos {
-                        opt_counts[pos].rand_tiers[t_idx].1 += 1;
-                        if conv {
-                            opt_counts[pos].rand_tiers[t_idx].0 += 1;
-                        }
+                        opt_counts[q_idx][pos].rand_tiers[t_idx].0 += 1;
                     }
                 }
             }
         }
+    }
 
-        for (opt, counts) in q.options.iter().zip(opt_counts.iter()) {
+    let mut rows = Vec::with_capacity(40);
+    let mut comp_random_ns = Vec::with_capacity(40);
+    let uniform_avg_discount =
+        DISCOUNT_TIERS_CENTS.iter().sum::<i64>() as f64 / DISCOUNT_TIERS_CENTS.len() as f64;
+
+    for (q_idx, q) in questions.iter().enumerate() {
+        for (opt, counts) in q.options.iter().zip(opt_counts[q_idx].iter()) {
             let grp_rand_tiers = counts.rand_tiers;
             let mut comp_rand_tiers = [(0_usize, 0_usize); NUM_TIERS];
             for ((comp, &tot), &grp) in comp_rand_tiers
                 .iter_mut()
-                .zip(total_rand_tiers.iter())
+                .zip(total_rand_tiers[q_idx].iter())
                 .zip(grp_rand_tiers.iter())
             {
                 *comp = (tot.0.saturating_sub(grp.0), tot.1.saturating_sub(grp.1));
@@ -2001,12 +2064,22 @@ fn compute_intent_leaderboard<'a>(
 
     // Detect rank shifts between naive ordering and de-confounded ordering to flag confounded rows
     let naive_order = stable_order(rows.len(), &|a, b| {
-        rows[b].naive_rate.total_cmp(&rows[a].naive_rate)
+        rows[b]
+            .naive_rate
+            .total_cmp(&rows[a].naive_rate)
+            .then_with(|| rows[b].sample_n.cmp(&rows[a].sample_n))
+            .then_with(|| rows[a].step_index.cmp(&rows[b].step_index))
+            .then_with(|| rows[a].branch_key.cmp(&rows[b].branch_key))
+            .then_with(|| rows[a].answer_index.cmp(&rows[b].answer_index))
     });
     let deconf_order = stable_order(rows.len(), &|a, b| {
         rows[b]
             .deconfounded_rate
             .total_cmp(&rows[a].deconfounded_rate)
+            .then_with(|| rows[b].lift_pp.total_cmp(&rows[a].lift_pp))
+            .then_with(|| rows[a].step_index.cmp(&rows[b].step_index))
+            .then_with(|| rows[a].branch_key.cmp(&rows[b].branch_key))
+            .then_with(|| rows[a].answer_index.cmp(&rows[b].answer_index))
     });
 
     let mut naive_rank = vec![0_usize; rows.len()];
@@ -2046,6 +2119,10 @@ fn compute_intent_leaderboard<'a>(
         b.deconfounded_rate
             .total_cmp(&a.deconfounded_rate)
             .then_with(|| b.lift_pp.total_cmp(&a.lift_pp))
+            .then_with(|| b.sample_n.cmp(&a.sample_n))
+            .then_with(|| a.step_index.cmp(&b.step_index))
+            .then_with(|| a.branch_key.cmp(&b.branch_key))
+            .then_with(|| a.answer_index.cmp(&b.answer_index))
     });
 
     rows
@@ -2150,6 +2227,15 @@ fn step_display_label(step: &StepDropoffRow) -> String {
     }
 }
 
+#[derive(Default)]
+struct FunnelStepAccum {
+    shown: usize,
+    answered: usize,
+    dropped: usize,
+    pending: usize,
+    latencies: Vec<i64>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_funnel_dropoff(
     now_ms: i64,
@@ -2172,38 +2258,53 @@ fn compute_funnel_dropoff(
     let quiz_completed = completed.len();
     let offer_claimed = offers.len();
 
-    let offer_by_visit: HashMap<&str, &str> = offers
-        .iter()
-        .map(|o| (o.visit_id.as_str(), o.offer_id.as_str()))
-        .collect();
-    let offer_by_person: HashMap<&str, &str> = offers
-        .iter()
-        .map(|o| (o.person_id.as_str(), o.offer_id.as_str()))
-        .collect();
+    let mut offer_by_visit: HashMap<&str, (i64, &str)> = HashMap::with_capacity(offers.len() * 2);
+    let mut offer_by_person: HashMap<&str, (i64, &str)> = HashMap::with_capacity(offers.len());
+    for o in offers {
+        let val = (o.offered_at, o.offer_id.as_str());
+        for key in [o.visit_id.as_str(), o.attempt_id.as_str()] {
+            offer_by_visit
+                .entry(key)
+                .and_modify(|prev| {
+                    if val < *prev {
+                        *prev = val;
+                    }
+                })
+                .or_insert(val);
+        }
+        offer_by_person
+            .entry(o.person_id.as_str())
+            .and_modify(|prev| {
+                if val < *prev {
+                    *prev = val;
+                }
+            })
+            .or_insert(val);
+    }
 
-    let mut checkout_started_set: HashSet<&str> = HashSet::new();
+    let mut checkout_started_set: HashSet<(u8, &str)> = HashSet::new();
     for ev in events {
         if ev.event_type == "checkout_started" {
-            if let Some(ref oid) = ev.offer_id {
-                checkout_started_set.insert(oid.as_str());
-            } else if let Some(oid) = ev
+            if let Some(oid) = ev.offer_id.as_deref().filter(|s| !s.is_empty()) {
+                checkout_started_set.insert((0_u8, oid));
+            } else if let Some(&(_, oid)) = ev
                 .person_id
                 .as_deref()
-                .and_then(|pid| offer_by_person.get(pid).copied())
+                .and_then(|pid| offer_by_person.get(pid))
             {
-                checkout_started_set.insert(oid);
-            } else if let Some(ref vid) = ev.visit_id {
-                let key = offer_by_visit
-                    .get(vid.as_str())
-                    .copied()
-                    .unwrap_or(vid.as_str());
-                checkout_started_set.insert(key);
+                checkout_started_set.insert((0_u8, oid));
+            } else if let Some(vid) = ev.visit_id.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(&(_, oid)) = offer_by_visit.get(vid) {
+                    checkout_started_set.insert((0_u8, oid));
+                } else {
+                    checkout_started_set.insert((1_u8, vid));
+                }
             }
         }
     }
     // Any completed order also implies checkout started
     for ord in orders {
-        checkout_started_set.insert(ord.offer_id.as_str());
+        checkout_started_set.insert((0_u8, ord.offer_id.as_str()));
     }
     let checkout_started = checkout_started_set.len();
     let order_completed = orders.len();
@@ -2241,73 +2342,71 @@ fn compute_funnel_dropoff(
         prev_count = count;
     }
 
-    // Count total Q1 answered attempts so we can compute exact `bypassed` counts for each Q2 branch
-    let q1_answered_attempts: usize = exposures
-        .iter()
-        .filter(|e| e.step_index == 0 && e.answered_at.is_some())
-        .map(|e| e.attempt_id.as_str())
-        .collect::<HashSet<_>>()
-        .len();
-
-    // Build ordered list of 10 step-branch descriptors
-    let mut descriptors = Vec::with_capacity(10);
-    if let Some(q1) = question_for_step(0, None) {
-        descriptors.push(q1);
-    }
-    for b in all_branch_keys() {
-        descriptors.push(q2_for_branch(b));
-    }
-    for step in 2..TOTAL_QUIZ_STEPS {
-        if let Some(q) = question_for_step(step, None) {
-            descriptors.push(q);
+    let descriptors = build_descriptors();
+    let branch_keys = all_branch_keys();
+    let q2_slot_by_branch: [Option<usize>; 4] =
+        std::array::from_fn(|b_idx| descriptor_index_for(&descriptors, 1, branch_keys[b_idx]));
+    let core_slot_by_step: [Option<usize>; TOTAL_QUIZ_STEPS] = std::array::from_fn(|step| {
+        if step == 1 {
+            None
+        } else {
+            descriptor_index_for(&descriptors, step, "core")
         }
-    }
+    });
 
-    // Shannon information gain (bits) per (step_index, branch_key) on mature randomized holdout
-    let mut probe_candidates: Vec<ProbeCandidate> = Vec::with_capacity(descriptors.len());
-    let mut step_holdout_counts: Vec<usize> = Vec::with_capacity(descriptors.len());
-    for q in &descriptors {
-        let mut opt_counts = vec![(0_usize, 0_usize); q.options.len()];
-        let mut total_holdout = 0_usize;
-        for &(o, conv) in mature_random_offers {
-            if q.step_index == 1 {
-                let Some(&q1_ans) = o.answers.get(&0) else {
-                    continue;
-                };
-                if branch_key_for_q1(q1_ans) != q.branch_key {
-                    continue;
-                }
-            }
-            let Some(&ans) = o.answers.get(&q.step_index) else {
+    // Shannon information gain (bits) per (step_index, branch_key) on mature randomized holdout in 1 pass
+    let mut probe_opt_counts: Vec<Vec<(usize, usize)>> = descriptors
+        .iter()
+        .map(|q| vec![(0_usize, 0_usize); q.options.len()])
+        .collect();
+    let mut step_holdout_counts: Vec<usize> = vec![0_usize; descriptors.len()];
+    for &(o, conv) in mature_random_offers {
+        let q1_branch_idx = o.answers.get(&0).and_then(|&q1_ans| {
+            let b_key = branch_key_for_q1(q1_ans);
+            branch_keys.iter().position(|&k| k == b_key)
+        });
+        for (&step_index, &ans) in &o.answers {
+            let q_idx = if step_index == 1 {
+                q1_branch_idx.and_then(|bi| q2_slot_by_branch[bi])
+            } else {
+                core_slot_by_step.get(step_index).copied().flatten()
+            };
+            let Some(q_idx) = q_idx else {
                 continue;
             };
+            let q = &descriptors[q_idx];
             let opt_pos = if q.options.get(ans).is_some_and(|opt| opt.index == ans) {
                 Some(ans)
             } else {
                 q.options.iter().position(|opt| opt.index == ans)
             };
             if let Some(pos) = opt_pos {
-                opt_counts[pos].1 += 1;
+                probe_opt_counts[q_idx][pos].1 += 1;
                 if conv {
-                    opt_counts[pos].0 += 1;
+                    probe_opt_counts[q_idx][pos].0 += 1;
                 }
-                total_holdout += 1;
+                step_holdout_counts[q_idx] += 1;
             }
         }
-        let options: Vec<ProbeOptionDist> = opt_counts
-            .into_iter()
-            .filter(|&(_, n)| n > 0)
-            .map(|(k, n)| ProbeOptionDist {
-                option_prob: n as f64,
-                positive_rate: k as f64 / n as f64,
-            })
-            .collect();
-        step_holdout_counts.push(total_holdout);
-        probe_candidates.push(ProbeCandidate {
-            key: format!("{}:{}", q.step_index, q.branch_key),
-            options,
-        });
     }
+    let probe_candidates: Vec<ProbeCandidate> = descriptors
+        .iter()
+        .zip(probe_opt_counts)
+        .map(|(q, opt_counts)| {
+            let options = opt_counts
+                .into_iter()
+                .filter(|&(_, n)| n > 0)
+                .map(|(k, n)| ProbeOptionDist {
+                    option_prob: n as f64,
+                    positive_rate: k as f64 / n as f64,
+                })
+                .collect();
+            ProbeCandidate {
+                key: format!("{}:{}", q.step_index, q.branch_key),
+                options,
+            }
+        })
+        .collect();
     let probe_rankings = rank_probes_by_info_gain(&probe_candidates);
     let info_gain_by_key: HashMap<&str, f64> = probe_rankings
         .iter()
@@ -2321,42 +2420,119 @@ fn compute_funnel_dropoff(
         })
         .collect();
 
-    // Group exposures by (step_index, branch_key)
-    let mut grouped: HashMap<(usize, &str), Vec<&RecordExposure>> = HashMap::new();
-    for e in exposures {
-        grouped
-            .entry((e.step_index, e.branch_key.as_str()))
-            .or_default()
-            .push(e);
+    // Single pass over exposures for step drop-off, Q1 answered count, quiz duration, and visitor map
+    let mut step_accums: Vec<FunnelStepAccum> = (0..descriptors.len())
+        .map(|_| FunnelStepAccum::default())
+        .collect();
+    let mut q1_answered: HashSet<&str> = HashSet::new();
+    let mut attempt_timings: HashMap<&str, AttemptTiming> = HashMap::new();
+    let mut visitor_by_key_ts: HashMap<&str, (&str, i64)> =
+        HashMap::with_capacity(visits.len() * 2 + quiz_started);
+    for v in visits {
+        let val = (v.visitor_id.as_str(), v.started_at);
+        visitor_by_key_ts
+            .entry(v.visit_id.as_str())
+            .and_modify(|prev| {
+                if (val.1, val.0) < (prev.1, prev.0) {
+                    *prev = val;
+                }
+            })
+            .or_insert(val);
+        if !v.visitor_id.is_empty() {
+            visitor_by_key_ts
+                .entry(v.visitor_id.as_str())
+                .and_modify(|prev| {
+                    if (val.1, val.0) < (prev.1, prev.0) {
+                        *prev = val;
+                    }
+                })
+                .or_insert(val);
+        }
     }
 
-    let mut steps = Vec::with_capacity(descriptors.len());
-    for q in descriptors {
-        let empty: Vec<&RecordExposure> = Vec::new();
-        let exps = grouped
-            .get(&(q.step_index, q.branch_key.as_str()))
-            .unwrap_or(&empty);
-
-        let shown = exps.len();
-        let mut answered = 0_usize;
-        let mut dropped = 0_usize;
-        let mut pending = 0_usize;
-        let mut latencies: Vec<i64> = Vec::with_capacity(shown);
-
-        for e in exps {
+    let mut completed_visitors: HashSet<&str> = HashSet::new();
+    for e in exposures {
+        let ev_val = (e.visitor_id.as_str(), e.shown_at);
+        for key in [e.attempt_id.as_str(), e.visit_id.as_str()] {
+            visitor_by_key_ts
+                .entry(key)
+                .and_modify(|prev| {
+                    if (ev_val.1, ev_val.0) < (prev.1, prev.0) {
+                        *prev = ev_val;
+                    }
+                })
+                .or_insert(ev_val);
+        }
+        if !e.visitor_id.is_empty() {
+            visitor_by_key_ts
+                .entry(e.visitor_id.as_str())
+                .and_modify(|prev| {
+                    if (ev_val.1, ev_val.0) < (prev.1, prev.0) {
+                        *prev = ev_val;
+                    }
+                })
+                .or_insert(ev_val);
+        }
+        if completed.contains_key(e.attempt_id.as_str()) {
+            completed_visitors.insert(e.visitor_id.as_str());
+        }
+        if e.step_index == 0 && e.answered_at.is_some() {
+            q1_answered.insert(e.attempt_id.as_str());
+        }
+        if let Some(ans_ts) = e.answered_at {
+            let lat = e
+                .latency_ms
+                .unwrap_or_else(|| ans_ts.saturating_sub(e.shown_at).max(0))
+                .max(0);
+            attempt_timings
+                .entry(e.attempt_id.as_str())
+                .and_modify(|t| {
+                    t.min_shown = t.min_shown.min(e.shown_at);
+                    t.max_answered = t.max_answered.max(ans_ts);
+                    t.sum_latency_ms = t.sum_latency_ms.saturating_add(lat);
+                })
+                .or_insert(AttemptTiming {
+                    min_shown: e.shown_at,
+                    max_answered: ans_ts,
+                    sum_latency_ms: lat,
+                });
+        }
+        let q_idx = if e.step_index == 1 {
+            branch_keys
+                .iter()
+                .position(|&k| k == e.branch_key.as_str())
+                .and_then(|bi| q2_slot_by_branch[bi])
+        } else {
+            core_slot_by_step
+                .get(e.step_index)
+                .copied()
+                .flatten()
+                .filter(|_| e.branch_key == "core")
+        };
+        if let Some(q_idx) = q_idx {
+            let acc = &mut step_accums[q_idx];
+            acc.shown += 1;
             if let Some(ans_ts) = e.answered_at {
-                answered += 1;
+                acc.answered += 1;
                 let lat = e
                     .latency_ms
                     .unwrap_or_else(|| ans_ts.saturating_sub(e.shown_at).max(0));
-                latencies.push(lat);
+                acc.latencies.push(lat);
             } else if now_ms.saturating_sub(e.shown_at) > DROP_IDLE_MS {
-                dropped += 1;
+                acc.dropped += 1;
             } else {
-                pending += 1;
+                acc.pending += 1;
             }
         }
+    }
+    let q1_answered_attempts = q1_answered.len();
 
+    let mut steps = Vec::with_capacity(descriptors.len());
+    for (q, acc) in descriptors.into_iter().zip(step_accums) {
+        let shown = acc.shown;
+        let answered = acc.answered;
+        let dropped = acc.dropped;
+        let pending = acc.pending;
         let bypassed = if q.step_index == 1 {
             q1_answered_attempts.saturating_sub(shown)
         } else {
@@ -2374,7 +2550,7 @@ fn compute_funnel_dropoff(
         } else {
             0.0
         };
-        let median_latency_ms = median_i64(&latencies);
+        let median_latency_ms = median_i64(&acc.latencies);
         let probe_key = format!("{}:{}", q.step_index, q.branch_key);
         let info_gain_bits = *info_gain_by_key.get(probe_key.as_str()).unwrap_or(&0.0);
 
@@ -2402,7 +2578,8 @@ fn compute_funnel_dropoff(
     let mut lowest_signal_idx: Option<usize> = None;
 
     for (idx, step) in steps.iter().enumerate() {
-        if step.dropped > 0 {
+        let resolved = step.answered + step.dropped;
+        if step.dropped > 0 && resolved >= MIN_GROUP {
             let better = match biggest_drop_idx {
                 None => true,
                 Some(best) => {
@@ -2417,7 +2594,7 @@ fn compute_funnel_dropoff(
                 biggest_drop_idx = Some(idx);
             }
         }
-        if step.median_latency_ms > 0 {
+        if step.answered >= MIN_GROUP && step.median_latency_ms > 0 {
             let better = match slowest_idx {
                 None => true,
                 Some(best) => {
@@ -2471,7 +2648,7 @@ fn compute_funnel_dropoff(
     for (idx, step) in steps.iter_mut().enumerate() {
         step.friction_label = if biggest_drop_idx == Some(idx) {
             "Top drop-off"
-        } else if step.median_latency_ms >= 6_500 {
+        } else if step.answered >= MIN_GROUP && step.median_latency_ms >= 6_500 {
             "Slow hesitation"
         } else if step.info_gain_bits >= 0.015 {
             "High signal"
@@ -2483,29 +2660,6 @@ fn compute_funnel_dropoff(
         .to_string();
     }
 
-    // Per-attempt quiz duration (ms) for median_quiz_seconds
-    let mut attempt_timings: HashMap<&str, AttemptTiming> = HashMap::new();
-    for e in exposures {
-        let Some(ans_ts) = e.answered_at else {
-            continue;
-        };
-        let lat = e
-            .latency_ms
-            .unwrap_or_else(|| ans_ts.saturating_sub(e.shown_at).max(0))
-            .max(0);
-        attempt_timings
-            .entry(e.attempt_id.as_str())
-            .and_modify(|t| {
-                t.min_shown = t.min_shown.min(e.shown_at);
-                t.max_answered = t.max_answered.max(ans_ts);
-                t.sum_latency_ms = t.sum_latency_ms.saturating_add(lat);
-            })
-            .or_insert(AttemptTiming {
-                min_shown: e.shown_at,
-                max_answered: ans_ts,
-                sum_latency_ms: lat,
-            });
-    }
     let attempt_duration_ms = |t: &AttemptTiming| -> i64 {
         let wall_ms = t.max_answered.saturating_sub(t.min_shown).max(0);
         if wall_ms > 0 && wall_ms <= DROP_IDLE_MS {
@@ -2559,34 +2713,25 @@ fn compute_funnel_dropoff(
     };
 
     // Deduplicate partner shares, heatmap taps, and preview taps by distinct visitor / attempt actor
-    let mut visitor_by_key: HashMap<&str, &str> =
-        HashMap::with_capacity(visits.len() + quiz_started);
-    for v in visits {
-        visitor_by_key.insert(v.visit_id.as_str(), v.visitor_id.as_str());
-    }
-    let mut completed_visitors: HashSet<&str> = HashSet::new();
-    for e in exposures {
-        visitor_by_key
-            .entry(e.attempt_id.as_str())
-            .or_insert(e.visitor_id.as_str());
-        visitor_by_key
-            .entry(e.visit_id.as_str())
-            .or_insert(e.visitor_id.as_str());
-        if completed.contains_key(e.attempt_id.as_str()) {
-            completed_visitors.insert(e.visitor_id.as_str());
-        }
-    }
     let mut visitor_by_offer: HashMap<&str, &str> = HashMap::with_capacity(offers.len());
-    let mut visitor_by_person: HashMap<&str, &str> = HashMap::with_capacity(offers.len());
+    let mut visitor_by_person_ts: HashMap<&str, (i64, &str, &str)> =
+        HashMap::with_capacity(offers.len());
     let mut claimed_visitors: HashSet<&str> = HashSet::with_capacity(offers.len());
     for o in offers {
-        let resolved_visitor = visitor_by_key
+        let resolved_visitor = visitor_by_key_ts
             .get(o.attempt_id.as_str())
-            .or_else(|| visitor_by_key.get(o.visit_id.as_str()))
-            .copied();
+            .or_else(|| visitor_by_key_ts.get(o.visit_id.as_str()))
+            .map(|&(vid, _)| vid);
         if let Some(vid) = resolved_visitor {
             visitor_by_offer.insert(o.offer_id.as_str(), vid);
-            visitor_by_person.entry(o.person_id.as_str()).or_insert(vid);
+            visitor_by_person_ts
+                .entry(o.person_id.as_str())
+                .and_modify(|prev| {
+                    if (o.offered_at, o.offer_id.as_str()) < (prev.0, prev.1) {
+                        *prev = (o.offered_at, o.offer_id.as_str(), vid);
+                    }
+                })
+                .or_insert((o.offered_at, o.offer_id.as_str(), vid));
             claimed_visitors.insert(vid);
         }
     }
@@ -2605,7 +2750,7 @@ fn compute_funnel_dropoff(
         };
         if let Some(set) = target {
             let actor = if let Some(vid) = ev.visit_id.as_deref().filter(|s| !s.is_empty()) {
-                if let Some(&visitor) = visitor_by_key.get(vid) {
+                if let Some(&(visitor, _)) = visitor_by_key_ts.get(vid) {
                     (0_u8, visitor)
                 } else {
                     (1_u8, vid)
@@ -2617,7 +2762,7 @@ fn compute_funnel_dropoff(
                     (2_u8, oid)
                 }
             } else if let Some(pid) = ev.person_id.as_deref().filter(|s| !s.is_empty()) {
-                if let Some(&visitor) = visitor_by_person.get(pid) {
+                if let Some(&(_, _, visitor)) = visitor_by_person_ts.get(pid) {
                     (0_u8, visitor)
                 } else {
                     (3_u8, pid)
@@ -2731,26 +2876,27 @@ fn compute_funnel_dropoff(
         )
     } else if macro_dominates && quiz_started > 0 {
         format!(
-            "Early live cohort ({total_visits} {visit_word}, {quiz_started} {quiz_word}, {median_quiz_seconds:.0}s median): biggest leak is {biggest_macro_leak_label} ({biggest_macro_leak_drop_pct:.1}% drop); question buyer signal unlocks after 7-day purchase maturity."
+            "Median quiz time is {median_quiz_seconds:.0}s across {total_visits} {visit_word} ({quiz_started} {quiz_word} started). The biggest drop is {biggest_macro_leak_label} ({biggest_macro_leak_drop_pct:.1}%). Purchase prediction needs a week-old group."
         )
     } else if macro_dominates {
         format!(
-            "Early live cohort ({total_visits} {visit_word}): biggest leak is {biggest_macro_leak_label} ({biggest_macro_leak_drop_pct:.1}% drop); quiz timing and 7-day buyer signal populate once visitors start Q1."
+            "{total_visits} {visit_word} recorded so far; the biggest drop is {biggest_macro_leak_label} ({biggest_macro_leak_drop_pct:.1}%). Quiz timing and purchase prediction fill in as people start Q1."
         )
     } else if biggest_drop_idx.is_some() {
         format!(
-            "Early live cohort ({quiz_started} {quiz_word}, {median_quiz_seconds:.0}s median): {biggest_drop_step} leads drop-off ({drop_pct:.1}%); question buyer signal unlocks after 7-day purchase maturity."
+            "Median quiz time is {median_quiz_seconds:.0}s across {quiz_started} {quiz_word}. {biggest_drop_step} has the highest drop-off ({drop_pct:.1}%). Purchase prediction needs a week-old group."
         )
     } else if slowest_idx.is_some() {
         format!(
-            "Early live cohort ({quiz_started} {quiz_word}, {median_quiz_seconds:.0}s median) with zero funnel drop-off; slowest step is {slowest_step} ({slowest_step_seconds:.1}s), and question buyer signal unlocks after 7-day purchase maturity."
+            "Median quiz time is {median_quiz_seconds:.0}s across {quiz_started} {quiz_word} with no drop-off yet. {slowest_step} takes longest ({slowest_step_seconds:.1}s). Purchase prediction needs a week-old group."
         )
     } else if quiz_started > 0 {
         format!(
-            "Early live cohort ({quiz_started} {quiz_word} started); timing, drop-off, and 7-day buyer signal populate as visitors complete the quiz."
+            "{quiz_started} {quiz_word} started so far. Timing, drop-off, and purchase prediction fill in as people finish and a week passes."
         )
     } else {
-        "No live visits yet; leaks, timing, and 7-day buyer signal populate soon.".to_string()
+        "No live visits yet; timing, drop-off, and purchase prediction appear as people arrive."
+            .to_string()
     };
 
     let onboarding_summary = OnboardingSummary {
@@ -2815,6 +2961,12 @@ struct AdBucket {
     system_revenue_cents: i64,
 }
 
+fn norm_attr<'a>(raw: Option<&'a str>, fallback: &'a str) -> &'a str {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_ad_attribution<'a>(
     now_ms: i64,
@@ -2830,8 +2982,9 @@ fn compute_ad_attribution<'a>(
 ) -> Vec<AdAttributionRow> {
     const DEFAULT_AD_KEY: (&str, &str, &str) = ("direct", "organic", "none");
 
-    // Map visit_id -> (source, campaign, ad_id) without cloning Strings
-    let mut visit_key_map: HashMap<&str, (&str, &str, &str)> = HashMap::with_capacity(visits.len());
+    // Map visit_id -> ((source, campaign, ad_id), started_at) without cloning Strings
+    let mut visit_key_map: HashMap<&str, ((&str, &str, &str), i64)> =
+        HashMap::with_capacity(visits.len());
     let mut buckets: BTreeMap<(&str, &str, &str), AdBucket> = BTreeMap::new();
 
     // A visit can predate its offer. Wait until each is seven days old
@@ -2845,9 +2998,9 @@ fn compute_ad_attribution<'a>(
     let mut buyers = HashSet::new();
     for v in visits {
         let key = (
-            v.utm_source.as_deref().unwrap_or("direct"),
-            v.utm_campaign.as_deref().unwrap_or("organic"),
-            v.ad_id.as_deref().unwrap_or("none"),
+            norm_attr(v.utm_source.as_deref(), "direct"),
+            norm_attr(v.utm_campaign.as_deref(), "organic"),
+            norm_attr(v.ad_id.as_deref(), "none"),
         );
         let bucket = buckets.entry(key).or_default();
         bucket.visits += 1;
@@ -2857,7 +3010,14 @@ fn compute_ad_attribution<'a>(
         {
             bucket.settled_visits += 1;
         }
-        visit_key_map.insert(v.visit_id.as_str(), key);
+        visit_key_map
+            .entry(v.visit_id.as_str())
+            .and_modify(|prev| {
+                if (v.started_at, key) < (prev.1, prev.0) {
+                    *prev = (key, v.started_at);
+                }
+            })
+            .or_insert((key, v.started_at));
     }
 
     // Started and completed quiz attempts per ad key
@@ -2880,14 +3040,14 @@ fn compute_ad_attribution<'a>(
         started_visits.insert(o.visit_id.as_str());
     }
     for vid in started_visits {
-        if let Some(&key) = visit_key_map.get(vid) {
+        if let Some(&(key, _)) = visit_key_map.get(vid) {
             if let Some(bucket) = buckets.get_mut(&key) {
                 bucket.quiz_started += 1;
             }
         }
     }
     for vid in completed_visits {
-        if let Some(&key) = visit_key_map.get(vid) {
+        if let Some(&(key, _)) = visit_key_map.get(vid) {
             if let Some(bucket) = buckets.get_mut(&key) {
                 bucket.quiz_completed += 1;
             }
@@ -2911,8 +3071,7 @@ fn compute_ad_attribution<'a>(
 
         let key = visit_key_map
             .get(o.visit_id.as_str())
-            .copied()
-            .unwrap_or(DEFAULT_AD_KEY);
+            .map_or(DEFAULT_AD_KEY, |&(k, _)| k);
         if let Some(bucket) = buckets.get_mut(&key) {
             bucket.offers += 1;
             bucket.mature_offers += usize::from(is_mature(o));
@@ -2939,8 +3098,7 @@ fn compute_ad_attribution<'a>(
     for ord in orders {
         let key = visit_key_map
             .get(ord.visit_id.as_str())
-            .copied()
-            .unwrap_or(DEFAULT_AD_KEY);
+            .map_or(DEFAULT_AD_KEY, |&(k, _)| k);
         if let Some(bucket) = buckets.get_mut(&key) {
             bucket.orders += 1;
             bucket.net_revenue_cents = bucket.net_revenue_cents.saturating_add(ord.net_paid_cents);
@@ -2984,13 +3142,19 @@ fn compute_ad_attribution<'a>(
         };
         // All-visit revenue and contribution stay descriptive, on the same
         // denominator as visits. CAC and actions use only settled visits.
-        let settled_margin =
+        let settled_margin_raw =
             bucket.settled_contribution_cents as f64 / bucket.settled_visits.max(1) as f64;
-        let max_cac_cents = settled_margin.round().max(0.0) as i64;
-        let source_trimmed = source.trim();
-        let is_zero_cac = source_trimmed.eq_ignore_ascii_case("referral")
-            || source_trimmed.eq_ignore_ascii_case("direct")
-            || source_trimmed.eq_ignore_ascii_case("organic");
+        let settled_margin = if settled_margin_raw.is_finite() {
+            settled_margin_raw
+        } else {
+            0.0
+        };
+        let max_cac_cents = if settled_margin.is_finite() {
+            settled_margin.round().max(0.0) as i64
+        } else {
+            0
+        };
+        let is_zero_cac = is_zero_cac_source(source);
         let conv_ci_low =
             wilson_95(bucket.settled_buyers, bucket.settled_visits).map_or(0.0, |w| w.low);
         let channel_action = if is_zero_cac {
@@ -3034,6 +3198,9 @@ fn compute_ad_attribution<'a>(
     stable_sort(&mut rows, &|a, b| {
         b.net_rev_per_visitor_cents
             .total_cmp(&a.net_rev_per_visitor_cents)
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.campaign.cmp(&b.campaign))
+            .then_with(|| a.ad_id.cmp(&b.ad_id))
     });
 
     rows
@@ -3071,13 +3238,36 @@ fn compute_isotonic_audit(
     for seg in elasticity_segments {
         let raw_rates = [seg.conv_300, seg.conv_600, seg.conv_1000];
         let n = seg.random_tier_offers;
-        let weights = [n[0] as f64, n[1] as f64, n[2] as f64];
-        let iso = pava_isotonic_nondecreasing(&raw_rates, &weights);
-        let isotonic_rates = [
-            iso.first().copied().unwrap_or(0.0),
-            iso.get(1).copied().unwrap_or(0.0),
-            iso.get(2).copied().unwrap_or(0.0),
-        ];
+        let mut pop_idx = [0_usize; NUM_TIERS];
+        let mut pop_rates = [0.0_f64; NUM_TIERS];
+        let mut pop_weights = [0.0_f64; NUM_TIERS];
+        let mut pop_len = 0_usize;
+        for t in 0..NUM_TIERS {
+            if n[t] > 0 {
+                pop_idx[pop_len] = t;
+                pop_rates[pop_len] = raw_rates[t];
+                pop_weights[pop_len] = n[t] as f64;
+                pop_len += 1;
+            }
+        }
+        let mut isotonic_rates = [0.0_f64; NUM_TIERS];
+        if pop_len > 0 {
+            let iso = pava_isotonic_nondecreasing(&pop_rates[..pop_len], &pop_weights[..pop_len]);
+            let mut has_obs = [false; NUM_TIERS];
+            for (k, &tier_pos) in pop_idx[..pop_len].iter().enumerate() {
+                isotonic_rates[tier_pos] = iso.get(k).copied().unwrap_or(0.0);
+                has_obs[tier_pos] = true;
+            }
+            // Carry populated isotonic value forward into unobserved upper/middle tiers without pulling populated tiers down.
+            let mut last = 0.0_f64;
+            for t in 0..NUM_TIERS {
+                if has_obs[t] {
+                    last = isotonic_rates[t];
+                } else {
+                    isotonic_rates[t] = last;
+                }
+            }
+        }
         let inv_01 = n[0] > 0 && n[1] > 0 && raw_rates[0] > raw_rates[1] + 1e-6;
         let inv_12 = n[1] > 0 && n[2] > 0 && raw_rates[1] > raw_rates[2] + 1e-6;
         let inv_02 = n[0] > 0 && n[1] == 0 && n[2] > 0 && raw_rates[0] > raw_rates[2] + 1e-6;
@@ -3108,19 +3298,22 @@ fn compute_media_intelligence<'a>(
     let mut buckets: BTreeMap<(&str, &str), MediaBucket> = BTreeMap::new();
 
     for v in visits {
-        let source = v
-            .utm_source
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("direct");
+        let source = norm_attr(v.utm_source.as_deref(), "direct");
         let creative = v
             .utm_content
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| v.ad_id.as_deref().filter(|s| !s.trim().is_empty()))
-            .unwrap_or("none");
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| norm_attr(v.ad_id.as_deref(), "none"));
         let key = (source, creative);
-        visit_info.insert(v.visit_id.as_str(), (key, v.started_at));
+        visit_info
+            .entry(v.visit_id.as_str())
+            .and_modify(|prev| {
+                if (v.started_at, key) < (prev.1, prev.0) {
+                    *prev = (key, v.started_at);
+                }
+            })
+            .or_insert((key, v.started_at));
         let bucket = buckets.entry(key).or_insert_with(|| MediaBucket {
             is_organic: is_zero_cac_source(source),
             ..MediaBucket::default()
@@ -3304,8 +3497,8 @@ mod tests {
             is_retake_return: false,
             is_synthetic: false,
         };
-        let offers = [offer];
-        let ope = compute_off_policy_eval(&offers, &|_| true, &|_| None, &[]);
+        let mature = [(&offer, None)];
+        let ope = compute_off_policy_eval(&mature, &[]);
         for est in &ope.policies {
             assert!(est.ips_ev_cents.is_finite());
             assert!(est.ips_ci_low_cents <= est.ips_ev_cents);
@@ -4008,5 +4201,360 @@ mod tests {
                 && legacy_order.is_ok()
                 && legacy_event.is_ok()
         );
+    }
+
+    #[test]
+    fn top_voi_and_friction_labels_require_min_sample_and_calm_headline() {
+        let now = 1_767_000_000_000_i64;
+        let shown_at = now - SEVEN_DAYS_MS - 10_000_000;
+        let mut visits = Vec::new();
+        let mut exposures = Vec::new();
+        let mut offers = Vec::new();
+        let mut orders = Vec::new();
+        // 15 attempts (< MIN_GROUP = 20): 5 drop at Q1 and 10 finish with slow 9s Q3 latency.
+        for i in 0..15_usize {
+            let aid = format!("small-a{i:02}");
+            let vid = format!("small-v{i:02}");
+            let uid = format!("small-u{i:02}");
+            visits.push(RecordVisit {
+                visit_id: vid.clone(),
+                visitor_id: uid.clone(),
+                started_at: shown_at,
+                utm_source: Some("meta".to_string()),
+                utm_medium: None,
+                utm_campaign: Some("c1".to_string()),
+                utm_content: None,
+                ad_id: Some("ad1".to_string()),
+                referrer: None,
+                is_synthetic: false,
+            });
+            for step in 0..TOTAL_QUIZ_STEPS {
+                let branch = if step == 1 { "heat_trap" } else { "core" };
+                let dropped_here = i < 5 && step == 0;
+                if i < 5 && step > 0 {
+                    break;
+                }
+                let lat = if step == 2 { 9_000 } else { 2_000 };
+                exposures.push(RecordExposure {
+                    attempt_id: aid.clone(),
+                    visit_id: vid.clone(),
+                    visitor_id: uid.clone(),
+                    step_index: step,
+                    question_key: if step == 1 {
+                        q2_for_branch(branch).key
+                    } else {
+                        question_for_step(step, None)
+                            .map(|q| q.key)
+                            .unwrap_or_default()
+                    },
+                    branch_key: branch.to_string(),
+                    shown_at: shown_at + (step as i64) * 10_000,
+                    answered_at: if dropped_here {
+                        None
+                    } else {
+                        Some(shown_at + (step as i64) * 10_000 + lat)
+                    },
+                    answer_index: if dropped_here { None } else { Some(i % 2) },
+                    latency_ms: if dropped_here { None } else { Some(lat) },
+                    is_synthetic: false,
+                });
+            }
+            if i >= 5 {
+                let mut answers = BTreeMap::new();
+                for s in 0..TOTAL_QUIZ_STEPS {
+                    answers.insert(s, if s == 6 { i % 2 } else { 0 });
+                }
+                let tier = DISCOUNT_TIERS_CENTS[i % 3];
+                offers.push(RecordOffer {
+                    offer_id: format!("off-{i:02}"),
+                    attempt_id: aid,
+                    visit_id: vid.clone(),
+                    person_id: format!("per-{i:02}"),
+                    email: format!("u{i:02}@example.com"),
+                    offer_code: format!("CODE-{i:02}"),
+                    arm: "random_holdout".to_string(),
+                    discount_cents: tier,
+                    list_price_cents: TEST_PRICE_CENTS,
+                    final_price_cents: TEST_PRICE_CENTS - tier,
+                    propensity_score: 1.0 / 3.0,
+                    policy_version: "v1".to_string(),
+                    segment_key: SegmentKey::HighIntentLowFriction,
+                    answers,
+                    offered_at: shown_at + 100_000,
+                    reminder_opt_in: false,
+                    unsubscribed: false,
+                    reminder_status: "none".to_string(),
+                    is_exploration: false,
+                    is_retake_return: false,
+                    is_synthetic: false,
+                });
+                if i % 2 == 0 {
+                    orders.push(RecordOrder {
+                        order_id: format!("ord-{i:02}"),
+                        offer_id: format!("off-{i:02}"),
+                        person_id: format!("per-{i:02}"),
+                        visit_id: vid,
+                        offer_code: format!("CODE-{i:02}"),
+                        list_price_cents: TEST_PRICE_CENTS,
+                        discount_cents: tier,
+                        net_paid_cents: TEST_PRICE_CENTS - tier,
+                        cogs_cents: ESTIMATED_COGS_CENTS,
+                        ordered_at: shown_at + 200_000,
+                        advisor_call_booked: false,
+                        system_ordered: false,
+                        system_revenue_cents: 0,
+                        is_synthetic: false,
+                    });
+                }
+            }
+        }
+        let report =
+            compute_team_report("real", now, &visits, &exposures, &offers, &orders, &[], &[]);
+        assert_eq!(report.intelligence.top_voi_question_key, None);
+        assert!(report.intelligence.top_voi_cents_per_min.abs() < 1e-12);
+        assert_eq!(
+            report.funnel_dropoff.onboarding_summary.biggest_drop_step,
+            "None yet"
+        );
+        assert_eq!(
+            report.funnel_dropoff.onboarding_summary.slowest_step,
+            "None yet"
+        );
+        assert!(report
+            .funnel_dropoff
+            .steps
+            .iter()
+            .all(|s| s.friction_label != "Top drop-off" && s.friction_label != "Slow hesitation"));
+        assert!(!report
+            .funnel_dropoff
+            .onboarding_summary
+            .plain_english_headline
+            .contains("Early live cohort"));
+    }
+
+    #[test]
+    fn ope_same_timestamp_offers_are_order_independent() {
+        let offered_at = 1_760_000_000_000_i64;
+        let mut offers = Vec::with_capacity(120);
+        let mut orders = Vec::with_capacity(40);
+        for i in 0..120_usize {
+            let tier = DISCOUNT_TIERS_CENTS[i % 3];
+            let seg = SegmentKey::ALL[i % SegmentKey::ALL.len()];
+            let oid = format!("same-ts-off-{i:03}");
+            offers.push(RecordOffer {
+                offer_id: oid.clone(),
+                attempt_id: format!("att-{i:03}"),
+                visit_id: format!("vis-{i:03}"),
+                person_id: format!("per-{i:03}"),
+                email: format!("u{i:03}@example.com"),
+                offer_code: format!("CODE-{i:03}"),
+                arm: if i % 3 == 0 {
+                    "random_holdout"
+                } else {
+                    "bandit"
+                }
+                .to_string(),
+                discount_cents: tier,
+                list_price_cents: TEST_PRICE_CENTS,
+                final_price_cents: TEST_PRICE_CENTS - tier,
+                propensity_score: if i % 3 == 0 { 0.3 } else { 0.5 },
+                policy_version: "v1".to_string(),
+                segment_key: seg,
+                answers: BTreeMap::new(),
+                offered_at,
+                reminder_opt_in: false,
+                unsubscribed: false,
+                reminder_status: "none".to_string(),
+                is_exploration: false,
+                is_retake_return: false,
+                is_synthetic: false,
+            });
+            if i % 3 == 0 {
+                orders.push(RecordOrder {
+                    order_id: format!("ord-{i:03}"),
+                    offer_id: oid,
+                    person_id: format!("per-{i:03}"),
+                    visit_id: format!("vis-{i:03}"),
+                    offer_code: format!("CODE-{i:03}"),
+                    list_price_cents: TEST_PRICE_CENTS,
+                    discount_cents: tier,
+                    net_paid_cents: TEST_PRICE_CENTS - tier,
+                    cogs_cents: ESTIMATED_COGS_CENTS,
+                    ordered_at: offered_at + 10_000,
+                    advisor_call_booked: false,
+                    system_ordered: false,
+                    system_revenue_cents: 0,
+                    is_synthetic: false,
+                });
+            }
+        }
+        let fwd_pairs: Vec<(&RecordOffer, Option<&RecordOrder>)> = offers
+            .iter()
+            .map(|o| (o, orders.iter().find(|ord| ord.offer_id == o.offer_id)))
+            .collect();
+        let mut rev_pairs = fwd_pairs.clone();
+        rev_pairs.reverse();
+
+        let fwd = compute_off_policy_eval(&fwd_pairs, &[]);
+        let rev = compute_off_policy_eval(&rev_pairs, &[]);
+        for (a, b) in fwd.policies.iter().zip(rev.policies.iter()) {
+            assert_eq!(a.policy_key, b.policy_key);
+            assert!((a.dr_ev_cents - b.dr_ev_cents).abs() < 1e-12);
+            assert!((a.cadr_ev_cents - b.cadr_ev_cents).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn isotonic_audit_ignores_unpopulated_tiers_and_preserves_monotonicity() {
+        let seg = ElasticitySegment {
+            segment: SegmentKey::HighIntentLowFriction,
+            segment_label: "High Intent".to_string(),
+            archetype: "test".to_string(),
+            description: "test".to_string(),
+            mature_random_offers: 20,
+            random_tier_offers: [10, 0, 10],
+            mature_bandit_offers: 0,
+            conv_300: 0.60,
+            conv_600: 0.0,
+            conv_1000: 0.50,
+            ev_300_cents: 0.0,
+            ev_600_cents: 0.0,
+            ev_1000_cents: 0.0,
+            recommended_discount_cents: 300,
+            bandit_avg_discount_cents: 0.0,
+            bandit_share_300: 0.0,
+            bandit_share_600: 0.0,
+            bandit_share_1000: 0.0,
+            bandit_lift_vs_random_cents: 0.0,
+        };
+        let (rows, inv_cnt) = compute_isotonic_audit(&[seg]);
+        assert_eq!(inv_cnt, 1);
+        assert_eq!(rows.len(), 1);
+        // Unpopulated $6 tier must NOT pull the $3/$10 weighted pool (11/20 = 0.55) down to 6/11.
+        for r in rows[0].isotonic_rates {
+            assert!((r - 0.55).abs() < 1e-12, "got {r}");
+        }
+    }
+
+    #[test]
+    fn pre_quiz_and_post_quiz_preview_taps_dedupe_and_empty_utm_normalizes() {
+        let now = 1_767_000_000_000_i64;
+        let visits = [RecordVisit {
+            visit_id: "att-1".to_string(),
+            visitor_id: "vis-u1".to_string(),
+            started_at: now - 60_000,
+            utm_source: Some("   ".to_string()),
+            utm_medium: None,
+            utm_campaign: Some("".to_string()),
+            utm_content: None,
+            ad_id: Some("  ".to_string()),
+            referrer: None,
+            is_synthetic: false,
+        }];
+        let exposures = [RecordExposure {
+            attempt_id: "att-1".to_string(),
+            visit_id: "att-1".to_string(),
+            visitor_id: "vis-u1".to_string(),
+            step_index: 0,
+            question_key: "q1_disruption".to_string(),
+            branch_key: "core".to_string(),
+            shown_at: now - 50_000,
+            answered_at: Some(now - 45_000),
+            answer_index: Some(0),
+            latency_ms: Some(5_000),
+            is_synthetic: false,
+        }];
+        let offers = [RecordOffer {
+            offer_id: "off-1".to_string(),
+            attempt_id: "att-1".to_string(),
+            visit_id: "att-1".to_string(),
+            person_id: "per-1".to_string(),
+            email: "u1@example.com".to_string(),
+            offer_code: "CODE1".to_string(),
+            arm: "bandit".to_string(),
+            discount_cents: 300,
+            list_price_cents: TEST_PRICE_CENTS,
+            final_price_cents: TEST_PRICE_CENTS - 300,
+            propensity_score: 0.7,
+            policy_version: "v1".to_string(),
+            segment_key: SegmentKey::CuriousBrowser,
+            answers: BTreeMap::new(),
+            offered_at: now - 20_000,
+            reminder_opt_in: false,
+            unsubscribed: false,
+            reminder_status: "none".to_string(),
+            is_exploration: false,
+            is_retake_return: false,
+            is_synthetic: false,
+        }];
+        let events = [
+            // Pre-quiz landing tap carrying visitor_id in visit_id
+            RecordEvent {
+                event_id: "ev-pre-1".to_string(),
+                person_id: None,
+                visit_id: Some("vis-u1".to_string()),
+                offer_id: None,
+                event_type: "preview_pattern_tapped".to_string(),
+                occurred_at: now - 59_000,
+                is_synthetic: false,
+            },
+            // Second tap on landing + third tap carrying attempt_id -> all 3 collapse to 1 visitor
+            RecordEvent {
+                event_id: "ev-pre-2".to_string(),
+                person_id: None,
+                visit_id: Some("vis-u1".to_string()),
+                offer_id: None,
+                event_type: "preview_pattern_tapped".to_string(),
+                occurred_at: now - 58_000,
+                is_synthetic: false,
+            },
+            RecordEvent {
+                event_id: "ev-post-1".to_string(),
+                person_id: None,
+                visit_id: Some("att-1".to_string()),
+                offer_id: None,
+                event_type: "preview_pattern_tapped".to_string(),
+                occurred_at: now - 15_000,
+                is_synthetic: false,
+            },
+            // Checkout started once by visit_id (no offer_id) + once by offer_id -> dedupes to 1
+            RecordEvent {
+                event_id: "ev-co-visit".to_string(),
+                person_id: None,
+                visit_id: Some("att-1".to_string()),
+                offer_id: None,
+                event_type: "checkout_started".to_string(),
+                occurred_at: now - 10_000,
+                is_synthetic: false,
+            },
+            RecordEvent {
+                event_id: "ev-co-offer".to_string(),
+                person_id: None,
+                visit_id: None,
+                offer_id: Some("off-1".to_string()),
+                event_type: "checkout_started".to_string(),
+                occurred_at: now - 9_000,
+                is_synthetic: false,
+            },
+        ];
+
+        let report =
+            compute_team_report("real", now, &visits, &exposures, &offers, &[], &events, &[]);
+        assert_eq!(
+            report.funnel_dropoff.onboarding_summary.preview_taps_count,
+            1
+        );
+        let co_stage = report
+            .funnel_dropoff
+            .stages
+            .iter()
+            .find(|s| s.stage_key == "checkout_started");
+        assert_eq!(co_stage.map(|s| s.count), Some(1));
+        assert_eq!(report.ad_attribution.len(), 1);
+        assert_eq!(report.ad_attribution[0].source, "direct");
+        assert_eq!(report.ad_attribution[0].campaign, "organic");
+        assert_eq!(report.ad_attribution[0].ad_id, "none");
+        assert!(report.ad_attribution[0].is_zero_cac);
+        assert_eq!(report.media_intelligence.channels[0].channel_id, "direct");
     }
 }

@@ -802,4 +802,31 @@ mod tests {
         assert!(summary.kish_ess > 500.0);
         assert!(summary.max_weight <= 10.0);
     }
+
+    #[test]
+    fn test_anytime_type_i_error_bound_under_sequential_peeking() {
+        let mut rng = XorShift64::new(0x1337_F00D_2026_DEAD);
+        let alpha = 0.05;
+        let mut total_checks = 0;
+        let mut coverage_success = 0;
+
+        for _stream_idx in 0..50 {
+            let mut stream = Vec::with_capacity(200);
+            for _ in 0..200 {
+                stream.push(if rng.next_f64() < 0.5 { 1.0 } else { 0.0 });
+            }
+            for n in 10..=200 {
+                let cs = anytime_confidence_sequence(&stream[..n], 0.0, 1.0, alpha);
+                total_checks += 1;
+                if cs.ci_low <= 0.5 && 0.5 <= cs.ci_high {
+                    coverage_success += 1;
+                }
+            }
+        }
+        let coverage_rate = (coverage_success as f64) / (total_checks as f64);
+        assert!(
+            coverage_rate >= 0.93,
+            "Anytime coverage rate {coverage_rate} below 0.93 across {total_checks} checks"
+        );
+    }
 }

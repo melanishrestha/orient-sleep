@@ -1100,6 +1100,7 @@ export function verdictInputFingerprint(env: IntegrationSecrets, scope: Scope, r
   const v = buildFindings(scope, rep);
   const model = env.ANTHROPIC_MODEL?.trim() || "claude-haiku-4-5-20251001";
   return JSON.stringify({
+    version: "v2",
     scope: v.scope,
     model,
     overall: v.overall,
@@ -1118,7 +1119,16 @@ export function verdictInputFingerprint(env: IntegrationSecrets, scope: Scope, r
       evidence: f.evidence,
       basis: f.basis,
       caveat: f.caveat,
+      p: f.p ?? null,
+      q: f.q ?? null,
+      groups: f.groups ?? null,
       says: f.say(f.subject),
+    })),
+    hidden: v.hidden.map((f) => ({
+      id: f.id,
+      list: f.list,
+      topic: f.topic,
+      subject: f.subject,
     })),
     actions: v.actions.map((a) => ({
       key: a.key,

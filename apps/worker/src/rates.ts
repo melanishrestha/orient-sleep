@@ -1,4 +1,4 @@
-import type { ArmMetrics, TeamReport } from "../../web/src/api/types";
+import type { ArmMetrics, TeamReport, PolicySegmentAllocation } from "../../web/src/api/types";
 
 export const MIN_SAMPLE = 20;
 
@@ -9,7 +9,7 @@ export function readableRate(n: number, rate: unknown): number | null {
 }
 
 export type EngineReport = Omit<TeamReport, "policy_summary"> & {
-  policy_summary: Array<{ total_observations: number; expected_conversion_rate: number }>;
+  policy_summary: Array<PolicySegmentAllocation & { expected_conversion_rate: number }>;
 };
 
 export function publishReport(report: EngineReport) {

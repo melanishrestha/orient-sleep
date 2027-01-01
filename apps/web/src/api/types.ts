@@ -101,7 +101,6 @@ export type CheckStatus = 'pending' | 'passed' | 'failed';
 
 export interface SrmCheck {
   observed: number[];
-  expected?: number[];
   expected_ratios?: number[];
   chi_square: number;
   p_value: number;
@@ -216,6 +215,7 @@ export interface PolicyPoint {
   share_1000: number;
   bandit_net_contribution_cents: number;
   random_net_contribution_cents: number;
+  segment_winners?: Record<string, number>;
 }
 
 export interface PolicySegmentAllocation {
@@ -245,6 +245,14 @@ export interface OffPolicyEstimate {
   effective_sample_size: number;
   matched_observations: number;
   lift_vs_best_static_cents: number;
+  cadr_ev_cents?: number;
+  cadr_ci_low_cents?: number;
+  cadr_ci_high_cents?: number;
+  anytime_ci_low_cents?: number;
+  anytime_ci_high_cents?: number;
+  switch_dr_ev_cents?: number;
+  max_weight?: number;
+  mean_weight?: number;
 }
 
 export interface FunnelStage {
@@ -319,6 +327,9 @@ export interface AdAttributionRow {
   max_cac_cents?: number;
   is_zero_cac?: boolean;
   channel_action?: 'scale' | 'hold' | 'pause' | 'organic';
+  simulated_advisor_calls?: number;
+  simulated_system_orders?: number;
+  simulated_system_rev_cents?: number;
 }
 
 export interface HotLeadRow {
@@ -335,6 +346,12 @@ export interface HotLeadRow {
   offered_at: number;
   reminder_status: string;
   is_synthetic: boolean;
+  buy_prob_ci_low?: number;
+  buy_prob_ci_high?: number;
+  uncertainty_pp?: number;
+  freshness_multiplier?: number;
+  risk_adjusted_ev_cents?: number;
+  expected_ltv_cents?: number;
 }
 
 export interface CalibrationMetrics {
@@ -615,6 +632,8 @@ export interface TeamReport {
   hot_leads: HotLeadRow[];
   telemetry?: LiveTelemetry;
   proof: ProofReport;
+  intelligence?: Record<string, unknown>;
+  media_intelligence?: Record<string, unknown>;
 }
 
 /** `result` is null, and `more_needed` above zero, until every compared group has `min_sample` people. */

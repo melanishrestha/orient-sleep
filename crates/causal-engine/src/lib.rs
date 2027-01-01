@@ -183,6 +183,20 @@ pub fn srm_chi_square(observed: &[usize], expected_ratios: &[f64]) -> SrmCheck {
         }
     }
 
+    if chi2 <= 0.0 {
+        return SrmCheck {
+            chi_square: 0.0,
+            p_value: 1.0,
+            passed: true,
+            total_n,
+            min_n: SRM_MIN_N,
+            status: CheckStatus::Passed,
+            is_alert: false,
+            observed: observed.to_vec(),
+            expected_ratios: expected_ratios.to_vec(),
+        };
+    }
+
     if !chi2.is_finite() || chi2 < 0.0 {
         let passed = !chi2.is_sign_positive();
         return SrmCheck {
@@ -669,14 +683,32 @@ fn integrate_active_arm(
     } else {
         let mut span = 12.0 * sigma_i;
         let mut cur = (mu_i - span).max(0.0);
+        let mut last_cur = -1.0;
+        let mut last_beta = 0.0;
         for _ in 0..10 {
-            if cur <= 0.0 || regularized_incomplete_beta(cur, arm.alpha, arm.beta) <= 1e-12 {
+            if cur <= 0.0 {
+                break;
+            }
+            let b = if (cur - last_cur).abs() < 1e-14 {
+                last_beta
+            } else {
+                let res = regularized_incomplete_beta(cur, arm.alpha, arm.beta);
+                last_cur = cur;
+                last_beta = res;
+                res
+            };
+            if b <= 1e-12 {
                 break;
             }
             span *= 2.0;
             cur = (mu_i - span).max(0.0);
         }
-        if cur > 0.0 && regularized_incomplete_beta(cur, arm.alpha, arm.beta) > 1e-12 {
+        let final_beta = if (cur - last_cur).abs() < 1e-14 {
+            last_beta
+        } else {
+            regularized_incomplete_beta(cur, arm.alpha, arm.beta)
+        };
+        if cur > 0.0 && final_beta > 1e-12 {
             0.0
         } else {
             cur
@@ -688,16 +720,29 @@ fn integrate_active_arm(
     } else {
         let mut span = 12.0 * sigma_i;
         let mut cur = (mu_i + span).min(1.0);
+        let mut last_cur = -1.0;
+        let mut last_tail = 0.0;
         for _ in 0..10 {
-            let tail = 1.0 - regularized_incomplete_beta(cur, arm.alpha, arm.beta);
+            let tail = if (cur - last_cur).abs() < 1e-14 {
+                last_tail
+            } else {
+                let res = 1.0 - regularized_incomplete_beta(cur, arm.alpha, arm.beta);
+                last_cur = cur;
+                last_tail = res;
+                res
+            };
             if cur >= 1.0 || tail <= 1e-12 {
                 break;
             }
             span *= 2.0;
             cur = (mu_i + span).min(1.0);
         }
-        let tail = 1.0 - regularized_incomplete_beta(cur, arm.alpha, arm.beta);
-        if cur < 1.0 && tail > 1e-12 {
+        let final_tail = if (cur - last_cur).abs() < 1e-14 {
+            last_tail
+        } else {
+            1.0 - regularized_incomplete_beta(cur, arm.alpha, arm.beta)
+        };
+        if cur < 1.0 && final_tail > 1e-12 {
             1.0
         } else {
             cur
@@ -1009,8 +1054,33 @@ pub struct EngineObservation {
     pub converted: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ContextualBanditEngineRaw {
+    pub policy_version: String,
+    pub holdout_prob: f64,
+    pub explore_floor: f64,
+    pub min_reward_cents: f64,
+    pub contexts: BTreeMap<String, Vec<BanditArmSpec>>,
+}
+
+impl From<ContextualBanditEngineRaw> for ContextualBanditEngine {
+    fn from(raw: ContextualBanditEngineRaw) -> Self {
+        let mut engine = Self {
+            policy_version: raw.policy_version,
+            holdout_prob: raw.holdout_prob,
+            explore_floor: raw.explore_floor,
+            min_reward_cents: raw.min_reward_cents,
+            contexts: raw.contexts,
+            win_probs_cache: BTreeMap::new(),
+        };
+        engine.rebuild_win_probs_cache();
+        engine
+    }
+}
+
 /// Portable contextual Thompson-Sampling profit bandit with fixed random holdout + explore floor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "ContextualBanditEngineRaw")]
 pub struct ContextualBanditEngine {
     pub policy_version: String,
     pub holdout_prob: f64,
@@ -2511,5 +2581,34 @@ mod tests {
             }
         }
         assert_eq!(total_contexts, 500);
+    }
+
+    #[test]
+    fn contextual_bandit_engine_deserialization_populates_cache() {
+        let specs = vec![BanditArmSpec {
+            arm_id: 1,
+            unit_reward_cents: 300.0,
+            alpha: 5.0,
+            beta: 5.0,
+        }];
+        let engine = ContextualBanditEngine::new(
+            "v1",
+            0.1,
+            0.1,
+            100.0,
+            BTreeMap::from([("ctx1".to_string(), specs)]),
+        );
+        let json = serde_json::to_string(&engine).unwrap();
+        let deserialized: ContextualBanditEngine = serde_json::from_str(&json).unwrap();
+        assert!(!deserialized.win_probs_cache.is_empty());
+        assert!(deserialized.win_probs_cache.contains_key("ctx1"));
+    }
+
+    #[test]
+    fn srm_chi_square_zero_chi2_returns_exact_one() {
+        let res = srm_chi_square(&[50, 50], &[1.0, 1.0]);
+        assert_eq!(res.chi_square, 0.0);
+        assert_eq!(res.p_value, 1.0);
+        assert!(res.passed);
     }
 }

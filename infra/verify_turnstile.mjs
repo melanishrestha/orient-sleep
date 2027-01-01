@@ -1,18 +1,43 @@
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
-const require = createRequire(new URL("../apps/worker/package.json", import.meta.url));
+const workerDir = fileURLToPath(new URL("../apps/worker/", import.meta.url));
+const dryRunDir = join(workerDir, "dist-dry-run");
+const require = createRequire(join(workerDir, "package.json"));
 const { Miniflare, convertV4MiniflareOptions } = require("miniflare");
 const { unstable_readConfig } = require("wrangler");
-const config = unstable_readConfig({ config: "wrangler.jsonc" });
+const config = unstable_readConfig({ config: join(workerDir, "wrangler.jsonc") });
 const db = config.d1_databases.find(binding => binding.binding === "DB");
 const site = { TURNSTILE_SITE_KEY: "local-site" };
 const secret = { TURNSTILE_SECRET_KEY: "local-secret" };
 const valid = { success: true, hostname: "orientsleep.com", action: "offer_claim" };
 const calls = [];
 let reply;
+
+let tempPersistDir = null;
+let persistDir = process.argv[2];
+if (!persistDir) {
+  tempPersistDir = mkdtempSync(join(tmpdir(), "orient_turnstile_d1_"));
+  persistDir = tempPersistDir;
+  const schemaPath = join(tempPersistDir, "schema.sql");
+  const migrationsDir = join(workerDir, "migrations");
+  const schemaSql = readdirSync(migrationsDir)
+    .filter(f => f.endsWith(".sql"))
+    .sort()
+    .map(f => readFileSync(join(migrationsDir, f), "utf8"))
+    .join("\n");
+  writeFileSync(schemaPath, schemaSql, "utf8");
+  execFileSync(
+    join(workerDir, "node_modules", ".bin", "wrangler"),
+    ["d1", "execute", "DB", "--local", "--persist-to", tempPersistDir, "--file", schemaPath],
+    { cwd: workerDir, stdio: "ignore" }
+  );
+}
 
 async function siteverify(request) {
   const form = new URLSearchParams(await request.text());
@@ -31,9 +56,9 @@ function worker(name, keys) {
     compatibilityDate: config.compatibility_date,
     compatibilityFlags: config.compatibility_flags,
     modules: [
-      { type: "ESModule", path: "dist-dry-run/index.js" },
-      ...readdirSync("dist-dry-run").filter(file => file.endsWith(".wasm"))
-        .map(file => ({ type: "CompiledWasm", path: "dist-dry-run/" + file })),
+      { type: "ESModule", path: "index.js", contents: readFileSync(join(dryRunDir, "index.js"), "utf8") },
+      ...readdirSync(dryRunDir).filter(file => file.endsWith(".wasm"))
+        .map(file => ({ type: "CompiledWasm", path: file, contents: readFileSync(join(dryRunDir, file)) })),
     ],
     bindings: { PUBLIC_ORIGIN: config.vars.PUBLIC_ORIGIN, MAIL_MODE: "preview", RESULT_WRITER: "rules_fallback", ...keys },
     d1Databases: { DB: db.preview_database_id ?? db.database_id },
@@ -43,7 +68,7 @@ function worker(name, keys) {
 
 const mf = new Miniflare(convertV4MiniflareOptions({
   cf: false,
-  resourcePersistencePath: join(process.argv[2], "v3"),
+  resourcePersistencePath: join(persistDir, "v3"),
   workers: [worker("enabled", { ...site, ...secret }), worker("site-only", site), worker("secret-only", secret)],
 }));
 
@@ -115,4 +140,7 @@ try {
   }
 } finally {
   await mf.dispose();
+  if (tempPersistDir) {
+    rmSync(tempPersistDir, { recursive: true, force: true });
+  }
 }

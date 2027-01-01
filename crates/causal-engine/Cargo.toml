@@ -8,5 +8,8 @@ description = "Pure-Rust, zero-bloat causal measurement, contextual profit Thomp
 rand = { workspace = true }
 serde = { workspace = true }
 
+[dev-dependencies]
+serde_json = { workspace = true }
+
 [lints]
 workspace = true

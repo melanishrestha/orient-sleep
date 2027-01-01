@@ -221,6 +221,20 @@ fn main() {
         0.0
     };
 
+    let mut max_bias_err = 0.0_f64;
+    let mut map_theta = Vec::with_capacity(1 + laplace.calibrated.model.weights.len());
+    map_theta.push(laplace.calibrated.model.intercept);
+    map_theta.extend_from_slice(&laplace.calibrated.model.weights);
+    for c_idx in 0..names.len() {
+        for arm_slot in 0..arms.len() {
+            let feats = &[c_idx * 3 + arm_slot];
+            let direct_prob = laplace.score_sample(&map_theta, feats);
+            let expected_prob = laplace.calibrated.predict_proba(feats);
+            max_bias_err = max_bias_err.max((direct_prob - expected_prob).abs());
+        }
+    }
+    let laplace_posterior_sample_bias_err = max_bias_err;
+
     let bandit_avg = bandit_sum / bandit_n.max(1.0);
     let random_avg = random_sum / random_n.max(1.0);
     let oracle_avg = oracle_sum / bandit_n.max(1.0);
@@ -263,6 +277,7 @@ fn main() {
         seq_srm_skew.e_value
     );
     println!("METRIC laplace_ci_coverage={laplace_ci_coverage:.4}");
+    println!("METRIC laplace_posterior_sample_bias_err={laplace_posterior_sample_bias_err:.2e}");
     println!("METRIC hierarchical_eb_mse_reduction={hierarchical_eb_mse_reduction:.4}");
     println!("METRIC top_probe_voi_cents_per_min={top_probe_voi_cents_per_min:.2}");
     println!("METRIC media_allocation_hhi={media_allocation_hhi:.4}");

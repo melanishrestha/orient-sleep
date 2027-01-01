@@ -799,6 +799,198 @@ try {
   }
   pass("20 mature offers can show the overall answer rate while 19 random offers still hide the adjusted rate");
 
+  // Extra edge coverage on a clean isolated D1 without disturbing the fixed-clock dataset above.
+  const stripeWhSecret = "whsec_extra_funnel_test_secret";
+  const midUnsubWrapper = `import app from "./index.js";
+export default { fetch(request, env, ctx) {
+  const DB = {
+    batch: (s) => env.DB.batch(s),
+    prepare: (sql) => {
+      const stmt = env.DB.prepare(sql);
+      if (!sql.includes("INSERT OR IGNORE INTO v2_email_jobs")) return stmt;
+      return {
+        bind: (...args) => {
+          const bound = stmt.bind(...args);
+          return {
+            run: async () => {
+              const res = await bound.run();
+              await env.DB.prepare("UPDATE v2_people SET reminder_opt_in = 0 WHERE email_normalized = 'midunsub@example.invalid'").run();
+              return res;
+            },
+          };
+        },
+      };
+    },
+  };
+  return app.fetch(request, { ...env, DB }, ctx);
+} };`;
+  const mfExtra = new Miniflare(convertV4MiniflareOptions({
+    cf: false,
+    workers: [
+      { ...worker("extraMain", { STRIPE_TEST_WEBHOOK_SECRET: stripeWhSecret }), d1Databases: { DB: "funnel-rules-extra" } },
+      { ...worker("extraMailer", { MAIL_MODE: "resend", RESEND_API_KEY: "stub", MAIL_FROM: "noreply@orientsleep.com" }), d1Databases: { DB: "funnel-rules-extra" } },
+      { ...worker("extraMailerRace", { MAIL_MODE: "resend", RESEND_API_KEY: "stub", MAIL_FROM: "noreply@orientsleep.com" }, [{ type: "ESModule", path: "midrace.js", contents: midUnsubWrapper }]), d1Databases: { DB: "funnel-rules-extra" } },
+      { ...worker("extraBuiltin", { CHECKOUT_MODE: "test_builtin" }), d1Databases: { DB: "funnel-rules-extra" } },
+      { ...worker("extraInviteEmpty", { SITE_ACCESS: "invite" }), d1Databases: { DB: "funnel-rules-extra" } },
+      { ...worker("extraInvite", { SITE_ACCESS: "invite", INVITE: "invite-secret-99" }), d1Databases: { DB: "funnel-rules-extra" } },
+    ],
+  }));
+  try {
+    const extraDb = await mfExtra.getD1Database("DB", "extraMain");
+    for (const file of readdirSync(workerDir + "migrations").sort()) {
+      const sql = readFileSync(workerDir + "migrations/" + file, "utf8").replace(/^\s*--.*$/gm, "");
+      for (const statement of sql.match(/\s*CREATE TRIGGER[\s\S]*?\bEND;|[^;]+;/gi) ?? []) {
+        if (statement.trim()) await extraDb.prepare(statement).run();
+      }
+    }
+    const callExtra = async (appName, method, path, body, { status = 200, headers = {} } = {}) => {
+      const res = await (await mfExtra.getWorker(appName)).fetch(LOCAL + path, {
+        method,
+        headers: { ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...headers },
+        body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+      });
+      const text = await res.text();
+      assert.equal(res.status, status, `${appName} ${method} ${path}: ${text.slice(0, 300)}`);
+      return (res.headers.get("Content-Type") ?? "").includes("json") ? JSON.parse(text) : text;
+    };
+    const extraQuizClaim = async (email) => {
+      const v = await callExtra("extraMain", "POST", "/api/visit/start", {});
+      for (let step_index = 0; step_index < 7; step_index++) {
+        await callExtra("extraMain", "POST", "/api/quiz/answer", { attempt_id: v.attempt_id, step_index, answer_index: 0 });
+      }
+      return callExtra("extraMain", "POST", "/api/offer/claim", { attempt_id: v.attempt_id, email, reminder_opt_in: true });
+    };
+
+    // 1) Pre-webhook /api/checkout/stripe-status paid fulfillment + webhook replay idempotency + amount/currency mismatch.
+    const pollOffer = await extraQuizClaim("paidpoll@example.invalid");
+    const mismatchSession = "cs_test_" + "b".repeat(12);
+    outbound = () => Response.json({
+      id: mismatchSession, livemode: false, payment_status: "paid", status: "complete",
+      amount_total: 100, currency: "usd",
+      metadata: { offer_id: pollOffer.offer_id, attempt_id: pollOffer.attempt_id },
+    });
+    assert.equal((await callExtra("extraMain", "GET", "/api/checkout/stripe-status?session_id=" + mismatchSession, undefined, { status: 400 })).code, "amount_mismatch");
+    outbound = () => Response.json({
+      id: mismatchSession, livemode: false, payment_status: "paid", status: "complete",
+      amount_total: pollOffer.final_price_cents, currency: "eur",
+      metadata: { offer_id: pollOffer.offer_id, attempt_id: pollOffer.attempt_id },
+    });
+    assert.equal((await callExtra("extraMain", "GET", "/api/checkout/stripe-status?session_id=" + mismatchSession, undefined, { status: 400 })).code, "currency_mismatch");
+
+    const paidSession = "cs_test_" + "c".repeat(12);
+    outbound = () => Response.json({
+      id: paidSession, livemode: false, payment_status: "paid", status: "complete",
+      amount_total: pollOffer.final_price_cents, currency: "usd",
+      metadata: { offer_id: pollOffer.offer_id, attempt_id: pollOffer.attempt_id },
+    });
+    const polled = await callExtra("extraMain", "GET", "/api/checkout/stripe-status?session_id=" + paidSession);
+    assert.equal(polled.status, "paid");
+    assert.equal(polled.receipt.created, true);
+    assert.equal(polled.receipt.payment_mode, "stripe_test");
+    const webhookBody = JSON.stringify({
+      type: "checkout.session.completed",
+      livemode: false,
+      data: {
+        object: {
+          id: paidSession,
+          livemode: false,
+          payment_status: "paid",
+          amount_total: pollOffer.final_price_cents,
+          currency: "usd",
+          metadata: { offer_id: pollOffer.offer_id, attempt_id: pollOffer.attempt_id },
+        },
+      },
+    });
+    const whTs = Math.floor(Date.now() / 1000);
+    const whSig = createHmac("sha256", stripeWhSecret).update(`${whTs}.${webhookBody}`).digest("hex");
+    const replay = await callExtra("extraMain", "POST", "/api/stripe/webhook", webhookBody, {
+      headers: { "stripe-signature": `t=${whTs},v1=${whSig}` },
+    });
+    assert.deepEqual([replay.created, replay.order_id], [false, polled.receipt.order_id]);
+    const stripeOrders = await extraDb.prepare("SELECT id, payment_ref FROM v2_orders WHERE offer_id = ?").bind(pollOffer.offer_id).all();
+    assert.equal(stripeOrders.results.length, 1);
+    assert.equal(stripeOrders.results[0].payment_ref, paidSession);
+
+    // 2) CHECKOUT_MODE="test_builtin": 0002 decline keeps code valid; 4242 approves; second try 409.
+    const builtinOffer = await extraQuizClaim("builtin@example.invalid");
+    const declined = await callExtra("extraBuiltin", "POST", "/api/checkout/complete", {
+      code: builtinOffer.code, test_card_last4: "0002",
+    });
+    assert.deepEqual([declined.ok, declined.status, declined.code_still_valid], [false, "declined", true]);
+    const approved = await callExtra("extraBuiltin", "POST", "/api/checkout/complete", {
+      code: builtinOffer.code, test_card_last4: "4242",
+    });
+    assert.deepEqual([approved.ok, approved.status, approved.redeemed], [true, "succeeded", true]);
+    assert.equal((await callExtra("extraBuiltin", "POST", "/api/checkout/complete", {
+      code: builtinOffer.code, test_card_last4: "4242",
+    }, { status: 409 })).code, "conflict");
+    pass("pre-webhook stripe-status paid fulfillment and test_builtin decline/approve/burn work end-to-end");
+
+    // 3) SITE_ACCESS=invite gate (503 unconfigured / 403 blocked / 303 Set-Cookie / webhookOrPublic exempt).
+    assert.equal((await callExtra("extraInviteEmpty", "GET", "/api/config", undefined, { status: 503 })).code, "invite_unconfigured");
+    await callExtra("extraInvite", "GET", "/", undefined, { status: 403 });
+    await callExtra("extraInvite", "GET", "/api/config", undefined, { status: 403 });
+    await callExtra("extraInvite", "GET", "/visit/wrong-token", undefined, { status: 403 });
+    const inviteRes = await (await mfExtra.getWorker("extraInvite")).fetch(LOCAL + "/visit/invite-secret-99?view=team", {
+      redirect: "manual",
+    });
+    assert.equal(inviteRes.status, 303);
+    assert.equal(inviteRes.headers.get("Location"), "/team");
+    const setCookie = inviteRes.headers.get("Set-Cookie") || "";
+    assert.match(setCookie, /__Host-orient=invite-secret-99/);
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /Secure/i);
+    await callExtra("extraInvite", "GET", "/api/config", undefined, {
+      headers: { Cookie: "__Host-orient=invite-secret-99" },
+    });
+    assert.equal((await callExtra("extraInvite", "GET", "/api/health")).ok, true);
+    await callExtra("extraInvite", "GET", "/api/stripe/webhook", undefined, { status: 405 });
+    await callExtra("extraInvite", "POST", "/api/webhooks/resend", "{}", { status: 401 });
+    assert.equal((await callExtra("extraInvite", "GET", "/api/unsubscribe/" + pollOffer.unsubscribe_token)).unsubscribed, false);
+    pass("SITE_ACCESS=invite blocks un-cookied traffic, issues __Host-orient on /visit/<token>, and keeps webhooks/unsubscribe reachable");
+
+    // 4) Stale 'queued' reminder reclaim, mid-flight stillEligible suppress, email.clicked, and email.complained.
+    const reclaimOffer = await extraQuizClaim("reclaim@example.invalid");
+    const staleCreatedAt = Date.now() - 400_000;
+    await extraDb.prepare(
+      `INSERT INTO v2_email_jobs (id, idempotency_key, offer_id, person_id, job_type, status, attempts, created_at, is_synthetic)
+       SELECT 'emj_stale_1', 'rem:' || id, id, person_id, 'reminder_48h', 'queued', 1, ?, 0 FROM v2_offers WHERE id = ?`
+    ).bind(staleCreatedAt, reclaimOffer.offer_id).run();
+    outbound = () => Response.json({ id: "re_stub_reclaim" });
+    const reclaimed = await callExtra("extraMailer", "POST", "/api/team/trigger-reminder", { email: "reclaim@example.invalid" }, { headers: TEAM });
+    assert.deepEqual([reclaimed.status, reclaimed.sent], ["sent", 1]);
+    const reclaimJob = await extraDb.prepare("SELECT status, attempts FROM v2_email_jobs WHERE id = 'emj_stale_1'").first();
+    assert.deepEqual([reclaimJob.status, reclaimJob.attempts], ["sent", 2]);
+
+    const svixHeaders = (id, raw) => {
+      const stamp = String(Math.floor(Date.now() / 1000));
+      const sig = createHmac("sha256", SVIX_KEY).update(`${id}.${stamp}.${raw}`).digest("base64");
+      return { "svix-id": id, "svix-timestamp": stamp, "svix-signature": `v1,${sig}` };
+    };
+    const clickRaw = JSON.stringify({ type: "email.clicked", data: { email_id: "re_stub_reclaim" } });
+    const clickRes = await callExtra("extraMain", "POST", "/api/webhooks/resend", clickRaw, { headers: svixHeaders("msg_click_1", clickRaw) });
+    assert.equal(clickRes.recorded_event, "email_clicked");
+    assert.ok((await extraDb.prepare("SELECT clicked_at FROM v2_email_jobs WHERE id = 'emj_stale_1'").first()).clicked_at !== null);
+
+    const compRaw = JSON.stringify({ type: "email.complained", data: { email_id: "re_stub_reclaim" } });
+    const compRes = await callExtra("extraMain", "POST", "/api/webhooks/resend", compRaw, { headers: svixHeaders("msg_comp_1", compRaw) });
+    assert.equal(compRes.recorded_event, "email_complained");
+    const compJob = await extraDb.prepare("SELECT status, last_error FROM v2_email_jobs WHERE id = 'emj_stale_1'").first();
+    assert.deepEqual([compJob.status, compJob.last_error], ["failed", "email.complained"]);
+    const compRem = await callExtra("extraMailer", "POST", "/api/team/trigger-reminder", { email: "reclaim@example.invalid" }, { headers: TEAM });
+    assert.deepEqual([compRem.status, compRem.reason], ["skipped", "not_eligible"]);
+
+    const midOffer = await extraQuizClaim("midunsub@example.invalid");
+    outbound = () => assert.fail("mid-flight unsubscribed lead must not reach Resend");
+    const midRes = await callExtra("extraMailerRace", "POST", "/api/team/trigger-reminder", { email: "midunsub@example.invalid" }, { headers: TEAM });
+    assert.deepEqual([midRes.status, midRes.reason], ["skipped", "not_eligible"]);
+    const midJob = await extraDb.prepare("SELECT status FROM v2_email_jobs WHERE offer_id = ? AND job_type = 'reminder_48h'").bind(midOffer.offer_id).first();
+    assert.equal(midJob.status, "suppressed");
+    pass("stale queued reminder reclaim, mid-flight stillEligible suppression, email.clicked and email.complained behave correctly");
+  } finally {
+    await mfExtra.dispose();
+  }
+
   console.log(`ALL ${passed} FUNNEL RULE CHECKS PASSED`);
 } finally {
   await mf.dispose();

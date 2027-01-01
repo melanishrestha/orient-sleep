@@ -502,6 +502,130 @@ fn diagonal_hessian_sqrt(
     diag
 }
 
+struct IrlsScratch {
+    theta: Vec<f64>,
+    grad: Vec<f64>,
+    hess: Vec<f64>,
+    next_grad: Vec<f64>,
+    next_hess: Vec<f64>,
+    chol_l: Vec<f64>,
+    chol_y: Vec<f64>,
+    delta: Vec<f64>,
+    cand: Vec<f64>,
+    valid_idx: Vec<usize>,
+}
+
+impl IrlsScratch {
+    fn new(dim: usize) -> Self {
+        let mat = dim.saturating_mul(dim);
+        Self {
+            theta: vec![0.0_f64; dim],
+            grad: vec![0.0_f64; dim],
+            hess: vec![0.0_f64; mat],
+            next_grad: vec![0.0_f64; dim],
+            next_hess: vec![0.0_f64; mat],
+            chol_l: vec![0.0_f64; mat],
+            chol_y: vec![0.0_f64; dim],
+            delta: vec![0.0_f64; dim],
+            cand: vec![0.0_f64; dim],
+            valid_idx: Vec::with_capacity(16),
+        }
+    }
+}
+
+fn theta_linear_score(theta: &[f64], features: &[usize]) -> f64 {
+    let mut z = theta.first().copied().unwrap_or(0.0);
+    for &f in features {
+        if let Some(&w) = theta.get(f + 1) {
+            z += w;
+        }
+    }
+    z
+}
+
+fn forward_solve_chol_var(dim: usize, chol_l: &[f64], v: &mut [f64]) -> f64 {
+    let mut var = 0.0_f64;
+    for i in 0..dim {
+        let Some(row_l_i) = chol_l.get(i * dim..(i + 1) * dim) else {
+            return 0.0;
+        };
+        let (Some(v_i), Some(l_ii), Some(li_prefix), Some(v_prefix)) = (
+            v.get(i).copied(),
+            row_l_i.get(i).copied(),
+            row_l_i.get(..i),
+            v.get(..i),
+        ) else {
+            return 0.0;
+        };
+        if !l_ii.is_finite() || l_ii <= 1e-12 {
+            return 0.0;
+        }
+        let dot: f64 = li_prefix
+            .iter()
+            .zip(v_prefix.iter())
+            .map(|(&lik, &vk)| lik * vk)
+            .sum();
+        let vi = (v_i - dot) / l_ii;
+        if !vi.is_finite() {
+            return 0.0;
+        }
+        if let Some(slot) = v.get_mut(i) {
+            *slot = vi;
+        }
+        var += vi * vi;
+    }
+    if var.is_finite() && var >= 0.0 {
+        var
+    } else {
+        0.0
+    }
+}
+
+fn score_with_weights_and_bias(
+    weights: &[f64],
+    features: &[usize],
+    temperature: f64,
+    bias: f64,
+) -> f64 {
+    let Some(&intercept) = weights.first() else {
+        return 0.5;
+    };
+    let max_feat = weights.len().saturating_sub(1);
+    let mut z = if intercept.is_finite() {
+        intercept
+    } else {
+        0.0
+    };
+    if max_feat <= 128 {
+        let mut seen = [false; 129];
+        for &f in features {
+            if f < max_feat {
+                let idx = f + 1;
+                if let Some(flag) = seen.get_mut(idx) {
+                    if !*flag {
+                        *flag = true;
+                        if let Some(&w) = weights.get(idx) {
+                            if w.is_finite() {
+                                z += w;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let active = dedup_active_indices(features, max_feat);
+        for &idx in active.iter().skip(1) {
+            if let Some(&w) = weights.get(idx) {
+                if w.is_finite() {
+                    z += w;
+                }
+            }
+        }
+    }
+    sigmoid(z / safe_temperature_value(temperature) + safe_bias_value(bias))
+}
+
 impl LogisticModel {
     /// Train an L2-regularized binary logistic model:
     /// - Exact damped Newton-Raphson (IRLS + pure-Rust Cholesky) for `n_features <= 128`:
@@ -555,41 +679,73 @@ impl LogisticModel {
         lambda: f64,
         max_iters: usize,
     ) -> Self {
-        let (model, _) = Self::train_irls_cholesky_with_options(
-            n_features, examples, lambda, max_iters, false, None, 1e-8,
+        let mut sc = IrlsScratch::new(n_features + 1);
+        Self::train_irls_into_scratch(
+            n_features, examples, lambda, max_iters, false, None, 1e-8, &mut sc,
         );
-        model
+        let intercept = sc.theta.first().copied().unwrap_or(0.0);
+        let weights = sc.theta.into_iter().skip(1).collect();
+        Self {
+            n_features,
+            intercept,
+            weights,
+            l2_lambda: lambda,
+            trained_n: examples.len(),
+        }
     }
 
-    fn train_irls_cholesky_warm(
+    fn train_irls_cholesky_laplace_with_scratch(
         n_features: usize,
         examples: &[&SparseExample],
         lambda: f64,
         max_iters: usize,
-        init_theta: Option<&[f64]>,
+        scratch: Option<&mut IrlsScratch>,
     ) -> (Self, Vec<f64>) {
-        let (model, _) = Self::train_irls_cholesky_with_options(
-            n_features, examples, lambda, max_iters, false, init_theta, 1e-4,
-        );
-        let mut theta = Vec::with_capacity(n_features + 1);
-        theta.push(model.intercept);
-        theta.extend_from_slice(&model.weights);
-        (model, theta)
-    }
-
-    fn train_irls_cholesky_laplace(
-        n_features: usize,
-        examples: &[&SparseExample],
-        lambda: f64,
-        max_iters: usize,
-    ) -> (Self, Vec<f64>) {
-        Self::train_irls_cholesky_with_options(
-            n_features, examples, lambda, max_iters, true, None, 1e-8,
-        )
+        if let Some(sc) = scratch {
+            let laplace_ok = Self::train_irls_into_scratch(
+                n_features, examples, lambda, max_iters, true, None, 1e-8, sc,
+            );
+            let intercept = sc.theta.first().copied().unwrap_or(0.0);
+            let weights = sc.theta.iter().skip(1).copied().collect();
+            let final_chol = if laplace_ok {
+                sc.chol_l.clone()
+            } else {
+                Vec::new()
+            };
+            (
+                Self {
+                    n_features,
+                    intercept,
+                    weights,
+                    l2_lambda: lambda,
+                    trained_n: examples.len(),
+                },
+                final_chol,
+            )
+        } else {
+            let mut sc = IrlsScratch::new(n_features + 1);
+            let laplace_ok = Self::train_irls_into_scratch(
+                n_features, examples, lambda, max_iters, true, None, 1e-8, &mut sc,
+            );
+            let intercept = sc.theta.first().copied().unwrap_or(0.0);
+            let weights = sc.theta.into_iter().skip(1).collect();
+            let final_chol = if laplace_ok { sc.chol_l } else { Vec::new() };
+            (
+                Self {
+                    n_features,
+                    intercept,
+                    weights,
+                    l2_lambda: lambda,
+                    trained_n: examples.len(),
+                },
+                final_chol,
+            )
+        }
     }
 
     #[inline(never)]
-    fn train_irls_cholesky_with_options(
+    #[allow(clippy::too_many_arguments)]
+    fn train_irls_into_scratch(
         n_features: usize,
         examples: &[&SparseExample],
         lambda: f64,
@@ -597,32 +753,54 @@ impl LogisticModel {
         compute_final_laplace: bool,
         init_theta: Option<&[f64]>,
         tol: f64,
-    ) -> (Self, Vec<f64>) {
+        scratch: &mut IrlsScratch,
+    ) -> bool {
         let dim = n_features + 1; // index 0 = unregularized intercept, 1..=n_features = L2 weights
+        let IrlsScratch {
+            theta,
+            grad,
+            hess,
+            next_grad,
+            next_hess,
+            chol_l,
+            chol_y,
+            delta,
+            cand,
+            valid_idx,
+        } = scratch;
 
-        let mut total_w = 0.0_f64;
-        let mut pos_w = 0.0_f64;
-        for &ex in examples {
-            let w = if ex.weight.is_finite() && ex.weight > 0.0 {
-                ex.weight
-            } else {
-                1.0
-            };
-            total_w += w;
-            if ex.label {
-                pos_w += w;
-            }
+        if examples.is_empty() {
+            theta.fill(0.0);
+            return false;
         }
-        let base_p = safe_base_rate(pos_w, total_w, examples);
-        let mut theta = vec![0.0_f64; dim];
+
         if let Some(init) = init_theta.filter(|t| t.len() == dim) {
             for (slot, &val) in theta.iter_mut().zip(init.iter()) {
-                if val.is_finite() {
-                    *slot = val.clamp(-10.0, 10.0);
+                *slot = if val.is_finite() {
+                    val.clamp(-10.0, 10.0)
+                } else {
+                    0.0
+                };
+            }
+        } else {
+            let mut total_w = 0.0_f64;
+            let mut pos_w = 0.0_f64;
+            for &ex in examples {
+                let w = if ex.weight.is_finite() && ex.weight > 0.0 {
+                    ex.weight
+                } else {
+                    1.0
+                };
+                total_w += w;
+                if ex.label {
+                    pos_w += w;
                 }
             }
-        } else if let Some(slot) = theta.first_mut() {
-            *slot = logit(base_p);
+            let base_p = safe_base_rate(pos_w, total_w, examples);
+            theta.fill(0.0);
+            if let Some(slot) = theta.first_mut() {
+                *slot = logit(base_p);
+            }
         }
 
         let objective = |th: &[f64]| -> f64 {
@@ -655,32 +833,19 @@ impl LogisticModel {
             loss
         };
 
-        let mut grad = vec![0.0_f64; dim];
-        let mut hess = vec![0.0_f64; dim * dim];
-        let mut chol_l = vec![0.0_f64; dim * dim];
-        let mut chol_y = vec![0.0_f64; dim];
-        let mut delta = vec![0.0_f64; dim];
-        let mut cand = vec![0.0_f64; dim];
-        let mut valid_idx: Vec<usize> = Vec::with_capacity(16);
-        let mut cur_obj = 0.0_f64;
-        let mut hess_matches_theta = false;
+        let mut cur_obj =
+            assemble_irls_system(n_features, examples, theta, lambda, grad, hess, valid_idx);
+        let mut hess_matches_theta = true;
         let mut chol_matches_theta = false;
 
-        for iter in 0..max_iters {
-            let obj_now = assemble_irls_system(
-                n_features,
-                examples,
-                &theta,
-                lambda,
-                &mut grad,
-                &mut hess,
-                &mut valid_idx,
-            );
-            if iter == 0 {
-                cur_obj = obj_now;
+        for _ in 0..max_iters {
+            if !hess_matches_theta {
+                cur_obj = assemble_irls_system(
+                    n_features, examples, theta, lambda, grad, hess, valid_idx,
+                );
+                hess_matches_theta = true;
+                chol_matches_theta = false;
             }
-            hess_matches_theta = true;
-            chol_matches_theta = false;
 
             if grad.iter().any(|g| !g.is_finite()) {
                 break;
@@ -690,29 +855,50 @@ impl LogisticModel {
                 break;
             }
 
-            if !cholesky_solve_in_place(dim, &hess, &grad, &mut chol_l, &mut chol_y, &mut delta) {
+            if !cholesky_solve_in_place(dim, hess, grad, chol_l, chol_y, delta) {
                 break;
             }
             chol_matches_theta = true;
 
-            // Backtracking line search ensuring monotone objective decrease.
+            // Fast path: evaluate step = 1.0 with full IRLS assembly so an accepted full Newton
+            // step reuses `next_grad` and `next_hess` on the next iteration (halving exp/ln_1p passes).
+            for ((slot, &th), &dj) in cand.iter_mut().zip(theta.iter()).zip(delta.iter()) {
+                *slot = (th - dj).clamp(-10.0, 10.0);
+            }
+            let full_obj = assemble_irls_system(
+                n_features, examples, cand, lambda, next_grad, next_hess, valid_idx,
+            );
+
             let mut step = 1.0_f64;
             let mut accepted = false;
-            for _ in 0..12 {
-                for ((slot, &th), &dj) in cand.iter_mut().zip(theta.iter()).zip(delta.iter()) {
-                    *slot = (th - step * dj).clamp(-10.0, 10.0);
+            if full_obj.is_finite() && full_obj <= cur_obj + 1e-12 {
+                std::mem::swap(theta, cand);
+                std::mem::swap(grad, next_grad);
+                std::mem::swap(hess, next_hess);
+                cur_obj = full_obj;
+                hess_matches_theta = true;
+                chol_matches_theta = false;
+                accepted = true;
+            } else {
+                // Rare backtracking fallback: lightweight objective-only halving steps.
+                step = 0.5;
+                for _ in 0..11 {
+                    for ((slot, &th), &dj) in cand.iter_mut().zip(theta.iter()).zip(delta.iter()) {
+                        *slot = (th - step * dj).clamp(-10.0, 10.0);
+                    }
+                    let next_obj = objective(cand);
+                    if next_obj.is_finite() && next_obj <= cur_obj + 1e-12 {
+                        theta.copy_from_slice(cand);
+                        cur_obj = next_obj;
+                        hess_matches_theta = false;
+                        chol_matches_theta = false;
+                        accepted = true;
+                        break;
+                    }
+                    step *= 0.5;
                 }
-                let next_obj = objective(&cand);
-                if next_obj.is_finite() && next_obj <= cur_obj + 1e-12 {
-                    theta.copy_from_slice(&cand);
-                    cur_obj = next_obj;
-                    hess_matches_theta = false;
-                    chol_matches_theta = false;
-                    accepted = true;
-                    break;
-                }
-                step *= 0.5;
             }
+
             if !accepted {
                 break;
             }
@@ -728,41 +914,18 @@ impl LogisticModel {
             }
         }
 
-        let final_chol = if compute_final_laplace {
+        if compute_final_laplace {
             if !hess_matches_theta {
-                assemble_irls_system(
-                    n_features,
-                    examples,
-                    &theta,
-                    lambda,
-                    &mut grad,
-                    &mut hess,
-                    &mut valid_idx,
-                );
+                assemble_irls_system(n_features, examples, theta, lambda, grad, hess, valid_idx);
             }
             if !chol_matches_theta {
                 chol_l.fill(0.0);
-                if !cholesky_factor_lower(dim, &hess, &mut chol_l) {
-                    chol_l.clear();
-                }
+                return cholesky_factor_lower(dim, hess, chol_l);
             }
-            chol_l
+            true
         } else {
-            Vec::new()
-        };
-
-        let intercept = theta.first().copied().unwrap_or(0.0);
-        let weights = theta.into_iter().skip(1).collect();
-        (
-            Self {
-                n_features,
-                intercept,
-                weights,
-                l2_lambda: lambda,
-                trained_n: examples.len(),
-            },
-            final_chol,
-        )
+            false
+        }
     }
 
     #[inline(never)]
@@ -920,10 +1083,10 @@ impl LogisticModel {
                 temperature: 1.0,
                 calibration_bias: 0.0,
                 calibration: CalibrationMetrics::cold_start(n, positives, base_rate),
-                best_loss: f64::NAN,
                 k: 0,
                 fold_of: Vec::new(),
                 oof_labels: Vec::new(),
+                scratch: None,
             };
         }
 
@@ -943,6 +1106,17 @@ impl LogisticModel {
         let n_lambdas = AUTO_CALIBRATED_LAMBDA_GRID.len();
         let mut logits_by_lambda: Vec<Vec<f64>> =
             (0..n_lambdas).map(|_| Vec::with_capacity(n)).collect();
+        let mut scratch = if n_features <= 128 {
+            Some(IrlsScratch::new(n_features + 1))
+        } else {
+            None
+        };
+        let cv_iters = max_passes.clamp(1, 15);
+        let mut warm_theta: Vec<f64> = if n_features <= 128 {
+            Vec::with_capacity(n_features + 1)
+        } else {
+            Vec::new()
+        };
 
         for fold in 0..k {
             train_set.clear();
@@ -954,28 +1128,38 @@ impl LogisticModel {
                     train_set.push(ex);
                 }
             }
-            let mut warm_theta: Option<Vec<f64>> = None;
+            warm_theta.clear();
             // Walk descending lambda (heaviest regularization first) to warm-start Newton iterations.
             for idx in (0..n_lambdas).rev() {
                 let Some(&lambda) = AUTO_CALIBRATED_LAMBDA_GRID.get(idx) else {
                     continue;
                 };
-                let model = if n_features <= 128 && !train_set.is_empty() {
-                    let (m, next_theta) = Self::train_irls_cholesky_warm(
-                        n_features,
-                        &train_set,
-                        lambda,
-                        max_passes.clamp(1, 15),
-                        warm_theta.as_deref(),
-                    );
-                    warm_theta = Some(next_theta);
-                    m
+                if let Some(sc) = scratch.as_mut() {
+                    if !train_set.is_empty() {
+                        let init = if warm_theta.is_empty() {
+                            None
+                        } else {
+                            Some(warm_theta.as_slice())
+                        };
+                        Self::train_irls_into_scratch(
+                            n_features, &train_set, lambda, cv_iters, false, init, 1e-4, sc,
+                        );
+                        warm_theta.clear();
+                        warm_theta.extend_from_slice(&sc.theta);
+                    } else {
+                        sc.theta.fill(0.0);
+                    }
+                    if let Some(bucket) = logits_by_lambda.get_mut(idx) {
+                        for &ex in &test_set {
+                            bucket.push(theta_linear_score(&sc.theta, &ex.features));
+                        }
+                    }
                 } else {
-                    Self::train_refs(n_features, &train_set, lambda, max_passes)
-                };
-                if let Some(bucket) = logits_by_lambda.get_mut(idx) {
-                    for &ex in &test_set {
-                        bucket.push(model.linear_score(&ex.features));
+                    let model = Self::train_refs(n_features, &train_set, lambda, max_passes);
+                    if let Some(bucket) = logits_by_lambda.get_mut(idx) {
+                        for &ex in &test_set {
+                            bucket.push(model.linear_score(&ex.features));
+                        }
                     }
                 }
             }
@@ -1010,10 +1194,10 @@ impl LogisticModel {
             temperature,
             calibration_bias,
             calibration,
-            best_loss,
             k,
             fold_of,
             oof_labels,
+            scratch,
         }
     }
 
@@ -1026,8 +1210,42 @@ impl LogisticModel {
         examples: &[SparseExample],
         max_passes: usize,
     ) -> CalibratedLogisticModel {
-        let sel = Self::select_auto_calibrated_params_with_folds(n_features, examples, max_passes);
-        let model = Self::train(n_features, examples, sel.selected_lambda, max_passes);
+        let mut sel =
+            Self::select_auto_calibrated_params_with_folds(n_features, examples, max_passes);
+        let model = if let Some(mut sc) = sel.scratch.take() {
+            if examples.is_empty() {
+                Self {
+                    n_features,
+                    intercept: 0.0,
+                    weights: vec![0.0_f64; n_features],
+                    l2_lambda: sel.selected_lambda,
+                    trained_n: 0,
+                }
+            } else {
+                let refs: Vec<&SparseExample> = examples.iter().collect();
+                Self::train_irls_into_scratch(
+                    n_features,
+                    &refs,
+                    sel.selected_lambda,
+                    max_passes.clamp(1, 30),
+                    false,
+                    None,
+                    1e-8,
+                    &mut sc,
+                );
+                let intercept = sc.theta.first().copied().unwrap_or(0.0);
+                let weights = sc.theta.into_iter().skip(1).collect();
+                Self {
+                    n_features,
+                    intercept,
+                    weights,
+                    l2_lambda: sel.selected_lambda,
+                    trained_n: examples.len(),
+                }
+            }
+        } else {
+            Self::train(n_features, examples, sel.selected_lambda, max_passes)
+        };
 
         CalibratedLogisticModel {
             model,
@@ -1044,10 +1262,10 @@ struct AutoCalibratedSelection {
     temperature: f64,
     calibration_bias: f64,
     calibration: CalibrationMetrics,
-    best_loss: f64,
     k: usize,
     fold_of: Vec<usize>,
     oof_labels: Vec<bool>,
+    scratch: Option<IrlsScratch>,
 }
 
 impl LaplaceLogisticModel {
@@ -1059,11 +1277,11 @@ impl LaplaceLogisticModel {
         examples: &[SparseExample],
         max_passes: usize,
     ) -> Self {
-        let sel = LogisticModel::select_auto_calibrated_params_with_folds(
+        let mut sel = LogisticModel::select_auto_calibrated_params_with_folds(
             n_features, examples, max_passes,
         );
         let refs: Vec<&SparseExample> = examples.iter().collect();
-        Self::train_laplace_refs_with_lambda(
+        Self::train_laplace_refs_with_lambda_scratch(
             n_features,
             &refs,
             sel.selected_lambda,
@@ -1071,6 +1289,7 @@ impl LaplaceLogisticModel {
             sel.calibration_bias,
             sel.calibration,
             max_passes,
+            sel.scratch.as_mut(),
         )
     }
 
@@ -1083,7 +1302,7 @@ impl LaplaceLogisticModel {
         aux_examples: &[SparseExample],
         max_passes: usize,
     ) -> (Self, bool) {
-        let sel = LogisticModel::select_auto_calibrated_params_with_folds(
+        let mut sel = LogisticModel::select_auto_calibrated_params_with_folds(
             n_features,
             primary_examples,
             max_passes,
@@ -1093,13 +1312,14 @@ impl LaplaceLogisticModel {
             && primary_examples.len() >= 30
             && sel.k > 0
             && !sel.fold_of.is_empty()
-            && sel.best_loss.is_finite()
+            && sel.calibration.log_loss.is_finite()
         {
             let mut train_set: Vec<&SparseExample> =
                 Vec::with_capacity(primary_examples.len() + aux_examples.len());
             let mut test_set: Vec<&SparseExample> =
                 Vec::with_capacity(primary_examples.len() / sel.k + 1);
             let mut ips_logits: Vec<f64> = Vec::with_capacity(primary_examples.len());
+            let cv_iters = max_passes.clamp(1, 15);
 
             for fold in 0..sel.k {
                 train_set.clear();
@@ -1113,40 +1333,49 @@ impl LaplaceLogisticModel {
                 }
                 train_set.extend(aux_examples.iter());
 
-                let model = if n_features <= 128 && !train_set.is_empty() {
-                    LogisticModel::train_irls_cholesky_warm(
-                        n_features,
-                        &train_set,
-                        sel.selected_lambda,
-                        max_passes.clamp(1, 15),
-                        None,
-                    )
-                    .0
+                if let Some(sc) = sel.scratch.as_mut() {
+                    if !train_set.is_empty() {
+                        LogisticModel::train_irls_into_scratch(
+                            n_features,
+                            &train_set,
+                            sel.selected_lambda,
+                            cv_iters,
+                            false,
+                            None,
+                            1e-4,
+                            sc,
+                        );
+                    } else {
+                        sc.theta.fill(0.0);
+                    }
+                    for &ex in &test_set {
+                        ips_logits.push(theta_linear_score(&sc.theta, &ex.features));
+                    }
                 } else {
-                    LogisticModel::train_refs(
+                    let model = LogisticModel::train_refs(
                         n_features,
                         &train_set,
                         sel.selected_lambda,
                         max_passes,
-                    )
-                };
-                for &ex in &test_set {
-                    ips_logits.push(model.linear_score(&ex.features));
+                    );
+                    for &ex in &test_set {
+                        ips_logits.push(model.linear_score(&ex.features));
+                    }
                 }
             }
 
-            let ips_loss = mean_log_loss_from_logits(&ips_logits, &sel.oof_labels);
-            if ips_loss.is_finite() && (ips_loss + 1e-4 < sel.best_loss) {
-                let ips_oof_pairs: Vec<_> = ips_logits.into_iter().zip(sel.oof_labels).collect();
-                let (ips_temp, ips_bias) = fit_platt_newton(&ips_oof_pairs);
-                let method = format!("l2_logistic_cv{}_temp", sel.k);
-                let ips_cal = evaluate_predictions(
-                    &logits_to_preds(&ips_oof_pairs, ips_temp, ips_bias),
-                    &method,
-                );
+            let ips_oof_pairs: Vec<_> = ips_logits.into_iter().zip(sel.oof_labels).collect();
+            let (ips_temp, ips_bias) = fit_platt_newton(&ips_oof_pairs);
+            let method = format!("l2_logistic_cv{}_temp", sel.k);
+            let ips_cal = evaluate_predictions(
+                &logits_to_preds(&ips_oof_pairs, ips_temp, ips_bias),
+                &method,
+            );
+            if ips_cal.log_loss.is_finite() && (ips_cal.log_loss + 1e-4 < sel.calibration.log_loss)
+            {
                 let combined_refs: Vec<&SparseExample> =
                     primary_examples.iter().chain(aux_examples.iter()).collect();
-                let ips_laplace = Self::train_laplace_refs_with_lambda(
+                let ips_laplace = Self::train_laplace_refs_with_lambda_scratch(
                     n_features,
                     &combined_refs,
                     sel.selected_lambda,
@@ -1154,13 +1383,14 @@ impl LaplaceLogisticModel {
                     ips_bias,
                     ips_cal,
                     max_passes,
+                    sel.scratch.as_mut(),
                 );
                 return (ips_laplace, true);
             }
         }
 
         let primary_refs: Vec<&SparseExample> = primary_examples.iter().collect();
-        let base_laplace = Self::train_laplace_refs_with_lambda(
+        let base_laplace = Self::train_laplace_refs_with_lambda_scratch(
             n_features,
             &primary_refs,
             sel.selected_lambda,
@@ -1168,6 +1398,7 @@ impl LaplaceLogisticModel {
             sel.calibration_bias,
             sel.calibration,
             max_passes,
+            sel.scratch.as_mut(),
         );
         (base_laplace, false)
     }
@@ -1183,7 +1414,7 @@ impl LaplaceLogisticModel {
         max_passes: usize,
     ) -> Self {
         let refs: Vec<&SparseExample> = examples.iter().collect();
-        Self::train_laplace_refs_with_lambda(
+        Self::train_laplace_refs_with_lambda_scratch(
             n_features,
             &refs,
             l2_lambda,
@@ -1191,10 +1422,12 @@ impl LaplaceLogisticModel {
             0.0,
             calibration,
             max_passes,
+            None,
         )
     }
 
-    fn train_laplace_refs_with_lambda(
+    #[allow(clippy::too_many_arguments)]
+    fn train_laplace_refs_with_lambda_scratch(
         n_features: usize,
         refs: &[&SparseExample],
         l2_lambda: f64,
@@ -1202,6 +1435,7 @@ impl LaplaceLogisticModel {
         calibration_bias: f64,
         calibration: CalibrationMetrics,
         max_passes: usize,
+        scratch: Option<&mut IrlsScratch>,
     ) -> Self {
         let lambda = if l2_lambda.is_finite() && l2_lambda > 0.0 {
             l2_lambda
@@ -1241,11 +1475,12 @@ impl LaplaceLogisticModel {
                 (model, diag, true)
             }
         } else if n_features <= 128 {
-            let (model, chol) = LogisticModel::train_irls_cholesky_laplace(
+            let (model, chol) = LogisticModel::train_irls_cholesky_laplace_with_scratch(
                 n_features,
                 refs,
                 lambda,
                 max_passes.clamp(1, 30),
+                scratch,
             );
             if dim.checked_mul(dim) == Some(chol.len()) {
                 (model, chol, false)
@@ -1304,18 +1539,47 @@ impl LaplaceLogisticModel {
             return (mu, 0.0);
         }
         let max_feat = self.calibrated.model.n_features.min(dim.saturating_sub(1));
-        let active = dedup_active_indices(features, max_feat);
 
         if self.is_diagonal || dim.checked_mul(dim) != Some(self.chol_l.len()) {
             if self.chol_l.len() != dim {
                 return (mu, 0.0);
             }
             let mut var = 0.0_f64;
-            for &idx in &active {
-                if let Some(&d) = self.chol_l.get(idx) {
-                    if d.is_finite() && d > 1e-12 {
-                        let inv = 1.0 / d;
+            if dim <= 129 {
+                let mut seen = [false; 129];
+                if let Some(flag) = seen.first_mut() {
+                    *flag = true;
+                }
+                if let Some(&d0) = self.chol_l.first() {
+                    if d0.is_finite() && d0 > 1e-12 {
+                        let inv = 1.0 / d0;
                         var += inv * inv;
+                    }
+                }
+                for &f in features {
+                    if f < max_feat {
+                        let idx = f + 1;
+                        if let Some(flag) = seen.get_mut(idx) {
+                            if !*flag {
+                                *flag = true;
+                                if let Some(&d) = self.chol_l.get(idx) {
+                                    if d.is_finite() && d > 1e-12 {
+                                        let inv = 1.0 / d;
+                                        var += inv * inv;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let active = dedup_active_indices(features, max_feat);
+                for &idx in &active {
+                    if let Some(&d) = self.chol_l.get(idx) {
+                        if d.is_finite() && d > 1e-12 {
+                            let inv = 1.0 / d;
+                            var += inv * inv;
+                        }
                     }
                 }
             }
@@ -1328,38 +1592,36 @@ impl LaplaceLogisticModel {
         }
 
         // Forward-solve L v = x in place; var = ||v||_2^2 = x^T (L L^T)^{-1} x.
+        if dim <= 129 {
+            let mut v = [0.0_f64; 129];
+            if let Some(v_slice) = v.get_mut(..dim) {
+                if let Some(slot) = v_slice.first_mut() {
+                    *slot = 1.0;
+                }
+                for &f in features {
+                    if f < max_feat {
+                        if let Some(slot) = v_slice.get_mut(f + 1) {
+                            *slot = 1.0;
+                        }
+                    }
+                }
+                return (mu, forward_solve_chol_var(dim, &self.chol_l, v_slice));
+            }
+            return (mu, 0.0);
+        }
+
         let mut v = vec![0.0_f64; dim];
-        for &idx in &active {
-            if let Some(slot) = v.get_mut(idx) {
-                *slot = 1.0;
+        if let Some(slot) = v.first_mut() {
+            *slot = 1.0;
+        }
+        for &f in features {
+            if f < max_feat {
+                if let Some(slot) = v.get_mut(f + 1) {
+                    *slot = 1.0;
+                }
             }
         }
-        let mut var = 0.0_f64;
-        for i in 0..dim {
-            let mut sum = v.get(i).copied().unwrap_or(0.0);
-            for k in 0..i {
-                sum -= self.chol_l.get(i * dim + k).copied().unwrap_or(0.0)
-                    * v.get(k).copied().unwrap_or(0.0);
-            }
-            let lii = self.chol_l.get(i * dim + i).copied().unwrap_or(0.0);
-            if !lii.is_finite() || lii <= 1e-12 {
-                return (mu, 0.0);
-            }
-            let vi = sum / lii;
-            if !vi.is_finite() {
-                return (mu, 0.0);
-            }
-            if let Some(slot) = v.get_mut(i) {
-                *slot = vi;
-            }
-            var += vi * vi;
-        }
-        let safe_var = if var.is_finite() && var >= 0.0 {
-            var
-        } else {
-            0.0
-        };
-        (mu, safe_var)
+        (mu, forward_solve_chol_var(dim, &self.chol_l, &mut v))
     }
 
     /// Computes Platt-calibrated MAP probability, MacKay probit-Laplace moderated mean,
@@ -1449,26 +1711,15 @@ impl LaplaceLogisticModel {
         theta
     }
 
+    /// Evaluates a sampled `[intercept, w_0, ...]` parameter vector on deduplicated active
+    /// features using this model's Platt `temperature` and `calibration_bias`.
+    pub fn score_sample(&self, weights: &[f64], features: &[usize]) -> f64 {
+        score_with_weights_and_bias(weights, features, self.safe_temperature(), self.safe_bias())
+    }
+
     /// Evaluates a sampled `[intercept, w_0, ...]` parameter vector on deduplicated active features.
     pub fn score_with_weights(weights: &[f64], features: &[usize], temperature: f64) -> f64 {
-        let Some(&intercept) = weights.first() else {
-            return 0.5;
-        };
-        let max_feat = weights.len().saturating_sub(1);
-        let active = dedup_active_indices(features, max_feat);
-        let mut z = if intercept.is_finite() {
-            intercept
-        } else {
-            0.0
-        };
-        for &idx in active.iter().skip(1) {
-            if let Some(&w) = weights.get(idx) {
-                if w.is_finite() {
-                    z += w;
-                }
-            }
-        }
-        sigmoid(z / safe_temperature_value(temperature))
+        score_with_weights_and_bias(weights, features, temperature, 0.0)
     }
 }
 
@@ -1748,7 +1999,7 @@ fn fit_platt_newton(oof_logits: &[(f64, bool)]) -> (f64, f64) {
         // Projected active set: freeze a coordinate sitting on a bound whose descent leaves the box.
         let a_fixed = (a <= A_MIN + EDGE && g_a > 0.0) || (a >= A_MAX - EDGE && g_a < 0.0);
         let b_fixed = (b <= BIAS_MIN + EDGE && g_b > 0.0) || (b >= BIAS_MAX - EDGE && g_b < 0.0);
-        let (d_a, d_b) = match (a_fixed, b_fixed) {
+        let (mut d_a, mut d_b) = match (a_fixed, b_fixed) {
             (true, true) => break,
             (true, false) => (0.0, g_b / h_bb),
             (false, true) => (g_a / h_aa, 0.0),
@@ -1766,6 +2017,12 @@ fn fit_platt_newton(oof_logits: &[(f64, bool)]) -> (f64, f64) {
         };
         if !d_a.is_finite() || !d_b.is_finite() {
             break;
+        }
+        let max_d = d_a.abs().max(d_b.abs());
+        if max_d > 2.0 {
+            let scale = 2.0 / max_d;
+            d_a *= scale;
+            d_b *= scale;
         }
         let free_grad_sq =
             (if a_fixed { 0.0 } else { g_a * g_a }) + (if b_fixed { 0.0 } else { g_b * g_b });
@@ -2879,5 +3136,137 @@ mod tests {
                 assert!((compute_roc_auc(&preds) - expected).abs() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn laplace_score_sample_applies_platt_bias_and_matches_predict_with_interval() {
+        use rand::SeedableRng;
+
+        let examples: Vec<SparseExample> = (0..120)
+            .map(|i| {
+                let bucket = i % 3;
+                let k = i / 3;
+                let (features, label) = match bucket {
+                    0 => (vec![0, 3], k < 16),
+                    1 => (vec![1, 3], k < 6),
+                    _ => (vec![2, 4], k < 2),
+                };
+                SparseExample {
+                    features,
+                    label,
+                    weight: 1.0,
+                }
+            })
+            .collect();
+
+        let mut lap = LaplaceLogisticModel::train_laplace_auto_calibrated(5, &examples, 30);
+        lap.calibrated.temperature = 1.4;
+        lap.calibrated.calibration_bias = -0.35;
+
+        let mut theta_map = vec![lap.model().intercept];
+        theta_map.extend(lap.model().weights.iter().copied());
+
+        for q in [&[0_usize, 3][..], &[1, 3], &[2, 4], &[0, 0, 99]] {
+            let s_sample = lap.score_sample(&theta_map, q);
+            let pi = lap.predict_with_interval(q);
+            assert!(s_sample.is_finite() && (0.0..=1.0).contains(&s_sample));
+            if q.len() <= 2 {
+                assert!(
+                    (s_sample - pi.mean).abs() < 1e-12,
+                    "score_sample={s_sample} vs pi.mean={} on {q:?}",
+                    pi.mean
+                );
+                let s_nobias =
+                    LaplaceLogisticModel::score_with_weights(&theta_map, q, lap.safe_temperature());
+                assert!(
+                    (s_sample - s_nobias).abs() > 1e-2,
+                    "score_sample must apply non-zero calibration_bias"
+                );
+            }
+        }
+        assert!(
+            (lap.score_sample(&theta_map, &[0]) - lap.score_sample(&theta_map, &[0, 0, 99])).abs()
+                < 1e-12
+        );
+        assert_eq!(lap.score_sample(&[], &[0]).to_bits(), 0.5_f64.to_bits());
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(202_701);
+        let draws = 2_000_usize;
+        let q = &[0_usize, 3];
+        let mut sum = 0.0_f64;
+        for _ in 0..draws {
+            let w = lap.sample_posterior_weights(&mut rng);
+            let p = lap.score_sample(&w, q);
+            assert!(p.is_finite() && (0.0..=1.0).contains(&p));
+            sum += p;
+        }
+        let mc_mean = sum / draws as f64;
+        let pi = lap.predict_with_interval(q);
+        assert!(
+            (mc_mean - pi.marginal_mean).abs() < 0.025,
+            "posterior MC mean {mc_mean:.4} drifted from MacKay marginal_mean {:.4}",
+            pi.marginal_mean
+        );
+    }
+
+    #[test]
+    fn laplace_aux_transfer_gates_on_calibrated_oof_log_loss() {
+        use rand::{Rng, SeedableRng};
+
+        let true_w = [-0.6_f64, 1.3, -1.1, 0.9, -0.8, 0.7, -0.6];
+        let mut rng = rand::rngs::StdRng::seed_from_u64(202_702);
+
+        let make_examples = |rng: &mut rand::rngs::StdRng,
+                             n: usize,
+                             intercept_shift: f64,
+                             flip_signal: bool|
+         -> Vec<SparseExample> {
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut feats = Vec::new();
+                let mut z = true_w[0] + intercept_shift;
+                for f in 0..6_usize {
+                    if rng.gen_bool(0.45) {
+                        feats.push(f);
+                        if let Some(&w) = true_w.get(f + 1) {
+                            z += if flip_signal { -w } else { w };
+                        }
+                    }
+                }
+                let label = rng.gen_bool(sigmoid(z));
+                out.push(SparseExample {
+                    features: feats,
+                    label,
+                    weight: 1.0,
+                });
+            }
+            out
+        };
+
+        let primary = make_examples(&mut rng, 48, 0.0, false);
+        let base_only = LaplaceLogisticModel::train_laplace_auto_calibrated(6, &primary, 30);
+
+        let helpful_aux = make_examples(&mut rng, 240, 1.2, false);
+        let (transferred, used_helpful) =
+            LaplaceLogisticModel::train_laplace_with_aux_transfer(6, &primary, &helpful_aux, 30);
+        assert!(
+            used_helpful,
+            "expected helpful shifted-base-rate aux transfer to be accepted"
+        );
+        assert!(
+            transferred.calibration().log_loss + 1e-4 < base_only.calibration().log_loss,
+            "accepted aux transfer must strictly improve calibrated OOF log-loss: {} vs {}",
+            transferred.calibration().log_loss,
+            base_only.calibration().log_loss
+        );
+
+        let harmful_aux = make_examples(&mut rng, 240, 0.0, true);
+        let (rejected, used_harmful) =
+            LaplaceLogisticModel::train_laplace_with_aux_transfer(6, &primary, &harmful_aux, 30);
+        assert!(
+            !used_harmful,
+            "expected anti-correlated aux transfer to be rejected"
+        );
+        assert!((rejected.calibration().log_loss - base_only.calibration().log_loss).abs() < 1e-12);
     }
 }

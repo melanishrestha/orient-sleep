@@ -29,13 +29,12 @@ import sqlite3
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-PERSIST_DIR = "/tmp/orient_harness_d1"
-WORKERD_LOG_PATH = "/tmp/orient_harness_workerd.log"
 TEAM_SECRET = "harness-isolated-team-key-99"
 WH_SECRET = "whsec_harness_isolated_test_secret_99"
 RESEND_WH_SECRET = "whsec_" + base64.b64encode(b"orient-harness-resend-svix-key-99").decode("ascii")
@@ -281,6 +280,14 @@ def verify_local_d1_query_plans(persist_dir: str) -> None:
                         "attempt_id=?",
                         False,
                     ),
+                    (
+                        "v2_orders(payment_ref, is_synthetic)",
+                        "EXPLAIN QUERY PLAN SELECT * FROM v2_orders WHERE payment_ref = ? AND is_synthetic = 0",
+                        ("cs_test_probe",),
+                        ("idx_v2_orders_payment_ref_synth",),
+                        "payment_ref=?",
+                        False,
+                    ),
                 ]
                 for label, sql, params, expected_indexes, required_clause, require_covering in plan_specs:
                     rows = conn.execute(sql, params).fetchall()
@@ -417,9 +424,9 @@ def terminate_process_group(proc: subprocess.Popen[str] | None) -> None:
             pass
 
 
-def read_workerd_log_tail(max_chars: int = 3500) -> str:
+def read_workerd_log_tail(log_path: str, max_chars: int = 3500) -> str:
     try:
-        with open(WORKERD_LOG_PATH, "r", encoding="utf-8", errors="replace") as fh:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
             return fh.read()[-max_chars:]
     except OSError:
         return ""
@@ -493,7 +500,9 @@ def run_gate_1(repo: str, worker_dir: str, metrics: dict[str, float | int]) -> N
     assert not leaks, "Forbidden leaks detected in apps/web/dist/:\n  " + "\n  ".join(leaks)
     print(f"  [OK] Scanned {scanned_files} files in apps/web/dist/ (0 forbidden leaks; favicon.svg present)")
 
-    # Assert WASM size budgets (raw <= 900 KiB, gzip <= 300 KiB).
+    raw_kib_budget = WASM_RAW_BUDGET_BYTES // 1024
+    gzip_kib_budget = WASM_GZIP_BUDGET_BYTES // 1024
+    # Assert WASM size budgets against configured constants.
     wasm_path = os.path.join(worker_dir, "src", "orion_wasm.wasm")
     assert os.path.isfile(wasm_path), f"Missing compiled WASM binary: {wasm_path}"
     with open(wasm_path, "rb") as fh:
@@ -501,14 +510,14 @@ def run_gate_1(repo: str, worker_dir: str, metrics: dict[str, float | int]) -> N
     wasm_raw_bytes = len(wasm_bytes)
     wasm_gzip_bytes = len(gzip.compress(wasm_bytes, compresslevel=9))
     assert wasm_raw_bytes <= WASM_RAW_BUDGET_BYTES, (
-        f"orion_wasm.wasm raw size {wasm_raw_bytes} B exceeds 900 KiB ({WASM_RAW_BUDGET_BYTES} B)"
+        f"orion_wasm.wasm raw size {wasm_raw_bytes} B exceeds {raw_kib_budget} KiB ({WASM_RAW_BUDGET_BYTES} B)"
     )
     assert wasm_gzip_bytes <= WASM_GZIP_BUDGET_BYTES, (
-        f"orion_wasm.wasm gzip size {wasm_gzip_bytes} B exceeds 300 KiB ({WASM_GZIP_BUDGET_BYTES} B)"
+        f"orion_wasm.wasm gzip size {wasm_gzip_bytes} B exceeds {gzip_kib_budget} KiB ({WASM_GZIP_BUDGET_BYTES} B)"
     )
     print(
-        f"  [OK] orion_wasm.wasm budgets: raw={wasm_raw_bytes / 1024:.1f} KiB (<=900), "
-        f"gzip={wasm_gzip_bytes / 1024:.1f} KiB (<=300)"
+        f"  [OK] orion_wasm.wasm budgets: raw={wasm_raw_bytes / 1024:.1f} KiB (<={raw_kib_budget}), "
+        f"gzip={wasm_gzip_bytes / 1024:.1f} KiB (<={gzip_kib_budget})"
     )
 
     # Assert Worker dry-run bundle exports inbound email() rejection handler.
@@ -701,11 +710,15 @@ def run_gate_2(repo: str, metrics: dict[str, float | int]) -> None:
     print("[PASS GATE 2] Formal math tests & causal-engine offline eval verified")
 
 
-def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.Popen[str]:
+def run_gate_3(
+    worker_dir: str,
+    persist_dir: str,
+    workerd_log_path: str,
+    metrics: dict[str, float | int],
+) -> subprocess.Popen[str]:
     print("\n=== GATE 3: Adversarial Isolated workerd + Local D1 Proof ===")
 
-    # 3.1 Clean isolated D1 + migration idempotency proof (apply 0004 twice).
-    shutil.rmtree(PERSIST_DIR, ignore_errors=True)
+    # 3.1 Clean isolated D1 + migration idempotency proof (apply 0004..0008 twice).
     run_checked(
         [
             "npx",
@@ -715,7 +728,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             "DB",
             "--local",
             "--persist-to",
-            PERSIST_DIR,
+            persist_dir,
             "--file",
             "migrations/0003_orient_v2.sql",
         ],
@@ -731,7 +744,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             "DB",
             "--local",
             "--persist-to",
-            PERSIST_DIR,
+            persist_dir,
             "--file",
             "migrations/0004_hardening_indexes.sql",
         ],
@@ -747,7 +760,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             "DB",
             "--local",
             "--persist-to",
-            PERSIST_DIR,
+            persist_dir,
             "--file",
             "migrations/0004_hardening_indexes.sql",
         ],
@@ -763,7 +776,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             "DB",
             "--local",
             "--persist-to",
-            PERSIST_DIR,
+            persist_dir,
             "--file",
             "migrations/0005_onboarding_and_offer_indexes.sql",
         ],
@@ -779,7 +792,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             "DB",
             "--local",
             "--persist-to",
-            PERSIST_DIR,
+            persist_dir,
             "--file",
             "migrations/0005_onboarding_and_offer_indexes.sql",
         ],
@@ -795,7 +808,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             "DB",
             "--local",
             "--persist-to",
-            PERSIST_DIR,
+            persist_dir,
             "--file",
             "migrations/0006_landing_views.sql",
         ],
@@ -811,7 +824,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             "DB",
             "--local",
             "--persist-to",
-            PERSIST_DIR,
+            persist_dir,
             "--file",
             "migrations/0006_landing_views.sql",
         ],
@@ -827,7 +840,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             "DB",
             "--local",
             "--persist-to",
-            PERSIST_DIR,
+            persist_dir,
             "--file",
             "migrations/0007_backend_intelligence_indexes.sql",
         ],
@@ -843,7 +856,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             "DB",
             "--local",
             "--persist-to",
-            PERSIST_DIR,
+            persist_dir,
             "--file",
             "migrations/0007_backend_intelligence_indexes.sql",
         ],
@@ -859,7 +872,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             "DB",
             "--local",
             "--persist-to",
-            PERSIST_DIR,
+            persist_dir,
             "--file",
             "migrations/0008_covering_indexes_and_dedupe.sql",
         ],
@@ -875,14 +888,46 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             "DB",
             "--local",
             "--persist-to",
-            PERSIST_DIR,
+            persist_dir,
             "--file",
             "migrations/0008_covering_indexes_and_dedupe.sql",
         ],
         cwd=worker_dir,
         label="D1 migration 0008_covering_indexes_and_dedupe.sql (pass 2 idempotency)",
     )
-    verify_local_d1_query_plans(PERSIST_DIR)
+    run_checked(
+        [
+            "npx",
+            "wrangler",
+            "d1",
+            "execute",
+            "DB",
+            "--local",
+            "--persist-to",
+            persist_dir,
+            "--file",
+            "migrations/0009_order_receipt_index.sql",
+        ],
+        cwd=worker_dir,
+        label="D1 migration 0009_order_receipt_index.sql (pass 1)",
+    )
+    run_checked(
+        [
+            "npx",
+            "wrangler",
+            "d1",
+            "execute",
+            "DB",
+            "--local",
+            "--persist-to",
+            persist_dir,
+            "--file",
+            "migrations/0009_order_receipt_index.sql",
+        ],
+        cwd=worker_dir,
+        label="D1 migration 0009_order_receipt_index.sql (pass 2 idempotency)",
+    )
+    verify_local_d1_query_plans(persist_dir)
 
     # 3.2 Start local wrangler dev on free port with isolated dummy keys (ZERO real mail/Stripe).
     port = free_port()
@@ -895,7 +940,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         "--port",
         str(port),
         "--persist-to",
-        PERSIST_DIR,
+        persist_dir,
         "--show-interactive-dev-session=false",
         "--var",
         "CHECKOUT_MODE:stripe-test",
@@ -912,7 +957,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         "--var",
         f"RESEND_WEBHOOK_SECRET:{RESEND_WH_SECRET}",
     ]
-    with open(WORKERD_LOG_PATH, "w", encoding="utf-8") as log_fh:
+    with open(workerd_log_path, "w", encoding="utf-8") as log_fh:
         proc = subprocess.Popen(
             cmd,
             cwd=worker_dir,
@@ -1005,7 +1050,18 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
                 f"{label} missing Permissions-Policy ({hmap.get('permissions-policy')!r})"
             )
 
-        st_schema, schema = client.req("GET", "/api/quiz/schema")
+        st_miss, _ = client.req("GET", "/missing.js")
+        assert st_miss == 404, f"Missing static file GET /missing.js must return 404 (not 200 HTML): {st_miss}"
+        root_etag = root_hdrs.get("etag", "")
+        assert root_etag, f"GET / missing ETag header: {root_hdrs}"
+        assert client.req("GET", "/", headers={"If-None-Match": root_etag})[0] == 304, (
+            f"GET / with matching If-None-Match {root_etag!r} must return 304"
+        )
+        assert client.req("GET", "/", headers={"If-None-Match": f'W/"other", {root_etag}'})[0] == 304, (
+            f"GET / with comma-separated If-None-Match must return 304"
+        )
+
+        st_schema, schema, schema_hdrs, _ = client.request_with_headers("GET", "/api/quiz/schema")
         assert (
             st_schema == 200
             and isinstance(schema, dict)
@@ -1017,6 +1073,14 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and isinstance(schema.get("shared_questions"), list)
             and len(schema["shared_questions"]) == 5
         ), f"Unexpected /api/quiz/schema payload: {st_schema} {schema}"
+        schema_etag = schema_hdrs.get("etag", "")
+        assert schema_etag, f"GET /api/quiz/schema missing ETag header: {schema_hdrs}"
+        assert client.req("GET", "/api/quiz/schema", headers={"If-None-Match": schema_etag})[0] == 304, (
+            f"GET /api/quiz/schema with matching If-None-Match {schema_etag!r} must return 304"
+        )
+        assert client.req("GET", "/api/quiz/schema", headers={"If-None-Match": f'W/"other", {schema_etag}'})[0] == 304, (
+            "GET /api/quiz/schema with comma-separated If-None-Match must return 304"
+        )
 
         st_cfg, cfg = client.req("GET", "/api/config")
         assert (
@@ -1033,7 +1097,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         print(
             f"  [OK 3.2] /api/health healthy (5 warm keep-alive calls: "
             f"min={health_min_ms:.1f}ms, median={health_ms:.1f}ms <50ms, max={health_max_ms:.1f}ms), "
-            f"CSP/security headers (GET / & API), /api/quiz/schema & /api/config OK"
+            f"CSP/security headers, 404 /missing.js, 304 ETag, /api/quiz/schema & /api/config OK"
         )
 
         # 3.3 Fail-closed TEAM_KEY matrix across ALL team routes (missing auth + wrong Bearer -> 401).
@@ -1170,8 +1234,10 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and syn_xr.get("email") == lead_email
             and len(syn_xr.get("exposures", [])) >= 7
             and syn_xr.get("ai_result", {}).get("headline")
+            and isinstance(syn_xr.get("offer"), dict)
+            and "unsubscribe_token" not in syn_xr["offer"]
             and xr_ms < 80.0
-        ), f"Synthetic X-Ray SLA failed: status={st}, ms={xr_ms:.1f}ms"
+        ), f"Synthetic X-Ray SLA or token-redaction failed: status={st}, ms={xr_ms:.1f}ms, offer={syn_xr.get('offer') if isinstance(syn_xr, dict) else None}"
 
         st, memo = client.req("POST", "/api/team/ai-memo", body={"scope": "synthetic"}, headers=hdr)
         assert (
@@ -1265,6 +1331,14 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and not isinstance(syn_ope_policies[0].get("cadr_ev_cents"), bool)
             and math.isfinite(float(syn_ope_policies[0]["cadr_ev_cents"]))
         ), f"Invalid synthetic off_policy_eval.policies[0].cadr_ev_cents: {syn_ope}"
+        syn_proof_sum = syn_intel.get("proof_summary")
+        assert (
+            isinstance(syn_proof_sum, dict)
+            and syn_proof_sum.get("randomization") == "passed"
+            and isinstance(syn_proof_sum.get("findings_count"), int)
+            and not isinstance(syn_proof_sum.get("findings_count"), bool)
+            and syn_proof_sum["findings_count"] > 0
+        ), f"Invalid synthetic proof_summary: {syn_proof_sum}"
         print(
             f"  [OK 3.4] Synthetic SLAs (cold={cold_ms:.0f}ms, warm={warm_ms:.1f}ms <150ms, "
             f"visitors={vis_ms:.1f}ms <80ms, xray={xr_ms:.1f}ms <80ms), CAC-to-Zero, AI memo (3 bullets), "
@@ -1366,9 +1440,19 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and isinstance(body_big, dict)
             and body_big.get("code") == "payload_too_large"
         ), f"Oversized (>4 KiB) POST /api/event must return 413 payload_too_large: {st_big} {body_big}"
+        utf8_payload = json.dumps(
+            {"event_type": "preview_pattern_tapped", "meta": {"pad": "\u2603" * 1500}},
+            ensure_ascii=False,
+        )
+        st_utf8, body_utf8 = client.req("POST", "/api/event", raw_body=utf8_payload)
+        assert (
+            st_utf8 == 413
+            and isinstance(body_utf8, dict)
+            and body_utf8.get("code") == "payload_too_large"
+        ), f"3-byte UTF-8 (>4 KiB byte length, <4K code units) POST /api/event must return 413: {st_utf8} {body_utf8}"
         print(
             "  [OK 3.5] Adversarial fuzzing, 0/6-answer lockouts, honeypot (400), sqlmap (403), "
-            "CSRF Origin (403/200), >4KiB payload (413) & session_id guard (400) OK"
+            "CSRF Origin (403/200), >4KiB ASCII/UTF-8 payloads (413) & session_id guard (400) OK"
         )
 
         # 3.6 End-to-end Zero-CAC referral + branch-switch + retake/incognito anti-gaming.
@@ -1388,17 +1472,16 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         assert st == 200 and isinstance(v1, dict)
         att1 = v1["attempt_id"]
 
-        # Q1=0 (heat_trap), switch Back to Q1=1 (wake_3am), then complete Q2..Q7.
+        # Q1=0 (heat_trap), switch Back to Q1=1 (wake_3am), then complete Q2..Q7 (with oversized latency_ms clamp test on step 5).
         st, sw0 = client.req("POST", "/api/quiz/answer", body={"attempt_id": att1, "step_index": 0, "answer_index": 0})
         assert st == 200 and isinstance(sw0, dict) and sw0.get("branch_key") == "heat_trap"
         st, sw1 = client.req("POST", "/api/quiz/answer", body={"attempt_id": att1, "step_index": 0, "answer_index": 1})
         assert st == 200 and isinstance(sw1, dict) and sw1.get("branch_key") == "wake_3am"
         for step in range(1, 7):
-            assert client.req(
-                "POST",
-                "/api/quiz/answer",
-                body={"attempt_id": att1, "step_index": step, "answer_index": 0},
-            )[0] == 200
+            ans_body: dict[str, object] = {"attempt_id": att1, "step_index": step, "answer_index": 0}
+            if step == 5:
+                ans_body["latency_ms"] = 9_999_999
+            assert client.req("POST", "/api/quiz/answer", body=ans_body)[0] == 200
 
         st, brief0 = client.req("POST", "/api/quiz/result", body={"attempt_id": att1})
         assert st == 200 and isinstance(brief0, dict), f"/api/quiz/result failed: {st} {brief0}"
@@ -1450,7 +1533,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and brief["answers"].get("6") == 2
         ), f"Unexpected post-rebranch /api/quiz/result payload: {brief}"
 
-        # Onboarding micro-telemetry: adversarial rejection + null/null no-op + flush + tap cap + dedupe.
+        # Onboarding micro-telemetry: adversarial rejection + null/null no-op + pre-quiz/post-quiz visitor collapse + tap cap + dedupe.
         assert client.req(
             "POST",
             "/api/event",
@@ -1488,6 +1571,24 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and ev_null.get("ok") is True
             and ev_null.get("recorded") is False
         ), f"POST /api/event with null/null visitor must gracefully return recorded=False: {st_null} {ev_null}"
+
+        # Two preview_pattern_tapped events from 1 visitor (one pre-quiz with attempt_id=None, one with att1) must collapse to preview_taps_count=1.
+        st_pre, ev_pre = client.req(
+            "POST",
+            "/api/event",
+            body={
+                "visitor_id": v1["visitor_id"],
+                "attempt_id": None,
+                "event_type": "preview_pattern_tapped",
+                "meta": {"pattern": "sleep_onset"},
+            },
+        )
+        assert (
+            st_pre == 200
+            and isinstance(ev_pre, dict)
+            and ev_pre.get("ok") is True
+            and ev_pre.get("recorded") is True
+        ), f"Pre-quiz preview_pattern_tapped event failed: {st_pre} {ev_pre}"
 
         st_prev, ev_prev = client.req(
             "POST",
@@ -1999,6 +2100,12 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and isinstance(real_tel.get("policy_version"), str)
             and bool(real_tel["policy_version"].strip())
         ), f"Invalid real telemetry: {real_tel}"
+        real_proof_sum = real_intel.get("proof_summary")
+        assert (
+            isinstance(real_proof_sum, dict)
+            and real_proof_sum.get("randomization") == "pending"
+            and real_proof_sum.get("findings_count") == 0
+        ), f"Invalid real proof_summary: {real_proof_sum}"
 
         st, real_xr = client.req(
             "POST",
@@ -2020,6 +2127,13 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
             and real_xr.get("attribution", {}).get("utm_source") == "referral"
             and real_xr.get("ai_result", {}).get("headline")
         ), f"Real Visitor X-Ray incomplete: {st} {real_xr}"
+        step5_exp = next(
+            (e for e in real_xr.get("exposures", []) if isinstance(e, dict) and e.get("step_index") == 5),
+            None,
+        )
+        assert isinstance(step5_exp, dict) and step5_exp.get("latency_ms") == 1_800_000, (
+            f"Expected clamped step 5 latency_ms == 1800000 in Real X-Ray exposures: {step5_exp}"
+        )
         xray_event_types = {
             ev.get("event_type")
             for ev in real_xr.get("events", [])
@@ -2123,7 +2237,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
 
         # Resend Svix HMAC webhook matrix (missing/bad/stale/non-numeric -> 401; delivered & bounced -> 200 + auto-suppression).
         bob_msg_id = "re_harness_bob_001"
-        set_local_d1_email_provider_id(PERSIST_DIR, str(c_bob["offer_id"]), bob_msg_id)
+        set_local_d1_email_provider_id(persist_dir, str(c_bob["offer_id"]), bob_msg_id)
         deliv_raw = json.dumps({"type": "email.delivered", "data": {"email_id": bob_msg_id}})
         bounce_raw = json.dumps({"type": "email.bounced", "data": {"email_id": bob_msg_id}})
 
@@ -2236,7 +2350,7 @@ def run_gate_3(worker_dir: str, metrics: dict[str, float | int]) -> subprocess.P
         return proc
     except Exception:
         terminate_process_group(proc)
-        logs = read_workerd_log_tail(3500)
+        logs = read_workerd_log_tail(workerd_log_path, 3500)
         if logs:
             print("\n--- WORKERD LOGS (tail) ---\n" + logs, file=sys.stderr)
         raise
@@ -2247,6 +2361,8 @@ def main() -> int:
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     worker_dir = os.path.join(repo, "apps", "worker")
     dry_run_dir = os.path.join(worker_dir, "dist-dry-run")
+    persist_dir = tempfile.mkdtemp(prefix="orient_harness_d1_")
+    workerd_log_path = os.path.join(persist_dir, "workerd.log")
 
     metrics: dict[str, float | int] = {}
     proc: subprocess.Popen[str] | None = None
@@ -2254,7 +2370,7 @@ def main() -> int:
     try:
         run_gate_1(repo, worker_dir, metrics)
         run_gate_2(repo, metrics)
-        proc = run_gate_3(worker_dir, metrics)
+        proc = run_gate_3(worker_dir, persist_dir, workerd_log_path, metrics)
 
         total_s = round(time.monotonic() - t_start, 2)
         metrics["harness_total_seconds"] = total_s
@@ -2271,12 +2387,8 @@ def main() -> int:
         return 1
     finally:
         terminate_process_group(proc)
-        shutil.rmtree(PERSIST_DIR, ignore_errors=True)
+        shutil.rmtree(persist_dir, ignore_errors=True)
         shutil.rmtree(dry_run_dir, ignore_errors=True)
-        try:
-            os.remove(WORKERD_LOG_PATH)
-        except OSError:
-            pass
 
 
 if __name__ == "__main__":
